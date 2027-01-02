@@ -17,7 +17,7 @@ from typing import Any
 
 from reef.control.collection_reads import collection_revision, collection_tasks
 from reef.control.data_access import DataAccess
-from reef.control.operations.data import Use, check_uses, sync_touched
+from reef.control.operations.data import DataWrite, Use, check_uses, sync_touched
 from reef.core.work.data import check_owner
 from reef.storage.data.sets import ScenarioHold, check_expected_generation, check_expected_instance_id, check_hold
 from reef.storage.data.task_collections import (
@@ -31,7 +31,7 @@ from reef.storage.data.tasks import SPLIT_NAMES
 logger = logging.getLogger(__name__)
 
 
-def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> DataWrite:
     """Store ``body``, ``{"benchmarks", "collections", "average"}``, as the collection ``name`` of ``owner``, in
     place of one with the name, then sync each scenario that holds it or a collection above it; return ``{owner,
     name, benchmarks, collections, average, synced}``. ``synced`` is True when no scenario holds the collection.
@@ -55,7 +55,7 @@ def save_collection(data: DataAccess, owner: str, name: str, body: Mapping[str, 
         logger.info(
             "the collection %r of %r changed: syncing the %d scenarios that hold it", name, owner, len(scenarios)
         )
-    return {"owner": owner, **collection.to_json(), "synced": sync_touched(data, owner, scenarios)}
+    return DataWrite({"owner": owner, **collection.to_json()}, sync_touched(data, owner, scenarios))
 
 
 def list_collections(data: DataAccess, owner: str, *, counts: bool = False) -> dict[str, Any]:
@@ -130,7 +130,7 @@ def checked_hold(data: DataAccess, owner: str, scenario: str, kind: str, split: 
 
 def hold_set(
     data: DataAccess, owner: str, scenario: str, kind: str, name: str, body: Mapping[str, Any]
-) -> tuple[dict[str, Any], str | None]:
+) -> tuple[DataWrite, str | None]:
     """Make ``scenario`` of ``owner`` hold the set or collection ``name`` of ``kind``, then sync the scenario;
     return ``({owner, scenario, kind, name, split, item_count, via, generation, synced}, etag)``.
 
@@ -168,7 +168,7 @@ def hold_set(
         hold = holds.hold(owner, scenario, kind, name, split, expected_instance_id=instance_id)
     else:
         hold = holds.hold(owner, scenario, kind, name, split)
-    return {"owner": owner, **hold.to_json(), "synced": sync_touched(data, owner, [scenario])}, hold.etag
+    return DataWrite({"owner": owner, **hold.to_json()}, sync_touched(data, owner, [scenario])), hold.etag
 
 
 def release_set(
@@ -180,7 +180,7 @@ def release_set(
     split: str | None,
     *,
     expected_generation: str | None = None,
-) -> dict[str, Any]:
+) -> DataWrite:
     """End the hold of the set or collection ``name`` of ``kind`` in ``split`` by ``scenario`` of ``owner``, then
     sync the scenario; return ``{owner, scenario, kind, name, split, released, synced}``. ``released`` is False when
     the scenario did not hold the set in that split on an unconditional release. The scenario keeps the uses of a
@@ -201,16 +201,15 @@ def release_set(
         released = holds.release(owner, scenario, kind, name, split, expected_generation=expected_generation)
     else:
         released = holds.release(owner, scenario, kind, name, split)
-    synced = sync_touched(data, owner, [scenario]) if released else True
-    return {
+    receipt = {
         "owner": owner,
         "scenario": scenario,
         "kind": kind,
         "name": name,
         "split": split,
         "released": released,
-        "synced": synced,
     }
+    return DataWrite(receipt, sync_touched(data, owner, [scenario] if released else []))
 
 
 def list_holds(data: DataAccess, owner: str, scenario: str, kind: str) -> dict[str, Any]:
@@ -230,7 +229,7 @@ def list_holders(data: DataAccess, owner: str, kind: str, name: str) -> dict[str
     return {"owner": owner, "kind": kind, "name": name, "holds": [hold.to_json() for hold in holds]}
 
 
-def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, Any]) -> DataWrite:
     """Make one scenario hold the collection ``name`` of ``owner`` in one split, from ``{"scenario", "split"}``;
     return ``{owner, name, scenario, split, holds, task_count, synced}``.
 
@@ -261,15 +260,15 @@ def add_to_scenario(data: DataAccess, owner: str, name: str, body: Mapping[str, 
         ScenarioHold(scenario, "benchmark", benchmark, split, count, via=name)
         for benchmark, count in benchmark_counts.items()
     ]
-    return {
+    receipt = {
         "owner": owner,
         "name": name,
         "scenario": scenario,
         "split": split,
         "holds": [hold.to_json() for hold in holds],
         "task_count": held.item_count,
-        "synced": sync_touched(data, owner, [scenario]),
     }
+    return DataWrite(receipt, sync_touched(data, owner, [scenario]))
 
 
 __all__ = [

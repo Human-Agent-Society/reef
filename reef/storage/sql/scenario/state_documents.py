@@ -69,10 +69,13 @@ class SQLStateStore(StateStore):
     def write_state_document(self, *, key: str, document: str) -> None:
         if not key:
             raise ValueError("a state document needs a non-empty key")
-        state_documents = self.table
         with self.database._transaction(write=True) as connection:
-            connection.execute(state_documents.delete().where(self.matching(document_key=key)))
-            connection.execute(state_documents.insert().values(**self.key, document_key=key, document=document))
+            self.write_document_in(connection, key=key, document=document)
+
+    def write_document_in(self, connection: Connection, *, key: str, document: str) -> None:
+        """Write the document in the caller's write transaction."""
+        connection.execute(self.table.delete().where(self.matching(document_key=key)))
+        connection.execute(self.table.insert().values(**self.key, document_key=key, document=document))
 
     def delete_state_document(self, *, key: str) -> None:
         state_documents = self.table

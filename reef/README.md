@@ -29,6 +29,7 @@ protocol definitions within Reef.
 - **`deploy/`**: runs `reef serve`, which reads the config and starts the processes, and the commands that act on a
   running Reef: `reef recipe run|status|stop`, which runs a recipe directory on a scenario.
   `reef token create` calls no Reef: it signs a token for a client of one scenario.
+  `reef migrate` runs while no service does: it converts the stored calls of an earlier Reef.
   - `routing/`: commands for a deployment that uses Semantic Router.
   - `server/`: selects services in `services.py` and builds their dispatchers and configured stores in `startup.py`.
     `service_contracts.py` describes each service and its queues; the services reference is generated from it.

@@ -10,13 +10,17 @@ import subprocess
 import tarfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 import yaml
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.config import MCPServerConfig
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.harness.adapters import get_adapter
 from reef.harness.deps import DEP_BUILDS, DependencyBuild, artifact_deps
@@ -974,6 +978,48 @@ def test_a_uv_archive_is_the_checked_download_of_the_pinned_version_and_is_downl
     monkeypatch.setitem(UV_BUILDS, "aarch64", UvBuild((tmp_path / "missing.tar.gz").as_uri(), build.sha256))
     with pytest.raises(UvRuntimeError, match="cannot download"):
         uv_archive("aarch64", tmp_path / "cache")
+
+
+@settings(max_examples=20, deadline=None)
+@given(
+    runtime=st.sampled_from(["node", "uv"]),
+    files=st.dictionaries(st.text("abc", min_size=1, max_size=3), st.binary(max_size=8), min_size=1),
+    processes=st.integers(2, 4),
+)
+@example(runtime="node", files={"a": b""}, processes=2)
+@example(runtime="uv", files={"a": b""}, processes=2)
+def test_processes_that_unpack_one_host_runtime_at_once_all_get_it(
+    runtime: str, files: dict[str, bytes], processes: int
+) -> None:
+    started = threading.Barrier(processes)
+    open_archive = tarfile.open
+
+    def open_together(*args, **kwargs):
+        # Each process found no directory before any of them unpacks.
+        started.wait(10)
+        return open_archive(*args, **kwargs)
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        cache = Path(directory)
+        archive = cache / "archive.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, content in files.items():
+                info = tarfile.TarInfo(f"top/{name}")
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+        module = f"reef.harness.harbor.{runtime}_runtime"
+        patch.setattr(f"{module}.{runtime}_archive", lambda name, cache: archive)
+        # A lock holds back the threads of one process only.
+        patch.setattr("reef.harness.harbor.node_runtime.download_lock", nullcontext())
+        patch.setattr(uv_runtime, "download_locks", SimpleNamespace(setdefault=lambda name, lock: nullcontext()))
+        patch.setattr(tarfile, "open", open_together)
+        with ThreadPoolExecutor(processes) as pool:
+            results = list(pool.map({"node": host_node, "uv": host_uv}[runtime], [cache] * processes))
+
+        assert len(set(results)) == 1
+        unpacked = results[0] if runtime == "node" else results[0].parent
+        assert {path.name: path.read_bytes() for path in unpacked.iterdir()} == files
+        assert sorted(cache.iterdir()) == sorted([archive, unpacked])
 
 
 def test_the_host_uv_and_wheel_platform_match_the_host_and_container(

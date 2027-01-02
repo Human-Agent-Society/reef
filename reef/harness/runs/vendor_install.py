@@ -15,12 +15,14 @@ before, and an explicit ``harness.binary`` skips this module entirely.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from reef.execution.sandbox.process import SandboxProgram
@@ -37,6 +39,9 @@ PREFIX_ENV = "REEF_HARNESS_PREFIX"
 #: Beside the prefix, the ``git`` kind's installed ``repository@ref``, because
 #: ``--version`` reports the package version, which a ref moves independently of.
 PIN_FILE = ".reef-install-pin"
+
+#: In the prefix, the empty file whose ``flock`` an install holds.
+LOCK_FILE = ".reef-install-lock"
 
 #: A vendor install clones, builds and downloads; a version probe only execs.
 INSTALL_TIMEOUT_S = 900.0
@@ -66,18 +71,44 @@ def resolve_binary(descriptor: AdapterDescriptor, *, prefix: Path | None = None)
         return descriptor.binary
     root = prefix if prefix is not None else install_prefix(descriptor)
     binary = root / install.binary_path
-    with tempfile.TemporaryDirectory(prefix="reef-probe-") as probe_root:
-        pinned = is_pinned(install, binary, root, env=version_probe_env(descriptor, Path(probe_root)))
-    if pinned:
-        return str(binary)
-    root.mkdir(parents=True, exist_ok=True)
-    install_pinned(install, root)
+    with install_lock(root):
+        with tempfile.TemporaryDirectory(prefix="reef-probe-") as probe_root:
+            pinned = is_pinned(install, binary, root, env=version_probe_env(descriptor, Path(probe_root)))
+        if pinned:
+            return str(binary)
+        root.mkdir(parents=True, exist_ok=True)
+        install_pinned(install, root)
     if not os.access(binary, os.X_OK):
         raise VendorInstallError(
             f"installing {pin_label(install)} left no executable at {binary}; "
             f"install the harness binary yourself and set harness.binary to its path"
         )
     return str(binary)
+
+
+@contextmanager
+def install_lock(prefix: Path) -> Iterator[None]:
+    """Hold ``prefix`` for one probe and install, against the other threads and processes of this host.
+
+    Two installs into one prefix remove each other's files, and a probe can find a half-written install. A prefix that
+    this process cannot write, or whose filesystem has no locks, is probed without one.
+    """
+    if os.name == "nt":
+        yield
+        return
+    # Reef imports on platforms without fcntl.
+    import fcntl
+
+    lock = None
+    try:
+        with contextlib.suppress(OSError):
+            prefix.mkdir(parents=True, exist_ok=True)
+            lock = os.open(prefix / LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o660)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 class AdapterProgram(SandboxProgram):

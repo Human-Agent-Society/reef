@@ -193,6 +193,28 @@ def parse_content_length(headers: Mapping[str, str] | Message) -> int:
     return int(stripped)
 
 
+def read_request_body(headers: Message, stream: io.BufferedIOBase) -> bytes:
+    """The whole body of the request with ``headers``, which a ``BaseHTTPRequestHandler`` reads from ``stream``.
+
+    The body comes with its length or in chunks, or the request has none. ``ValueError`` for a body with another
+    framing or with both, and for one that ends early: the connection cannot serve another request then.
+    """
+    encodings = [value.strip().lower() for value in headers.get_all("Transfer-Encoding") or []]
+    length = parse_content_length(headers)
+    if not encodings:
+        body = stream.read(length) if length else b""
+        if len(body) < length:
+            raise ValueError("the request body ended early")
+        return body
+    if encodings != ["chunked"] or headers.get_all("Content-Length"):
+        raise ValueError("a request body comes with its length or in chunks")
+    reader = ChunkedReplyReader(stream)
+    try:
+        return b"".join(iter(lambda: reader.read_some(65536), b""))
+    except EOFError:
+        raise ValueError("the request body ended early") from None
+
+
 def validate_answer_seconds(value: float) -> float:
     """Validate an answer timeout in seconds and return it as a finite positive float."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -397,7 +419,7 @@ class Relay:
 
             def relay_request(self) -> None:
                 try:
-                    length = parse_content_length(self.headers)
+                    body = read_request_body(self.headers, self.rfile)
                 except ValueError:
                     self.close_connection = True
                     self.send_response(400)
@@ -405,7 +427,7 @@ class Relay:
                     self.end_headers()
                     return
                 headers = {name: value for name, value in self.headers.items() if name.lower() != "host"}
-                pending = relay.enqueue(self.command, self.path, headers, self.rfile.read(length) if length else b"")
+                pending = relay.enqueue(self.command, self.path, headers, body)
                 answer_seconds = ANSWER_SECONDS if relay.answer_seconds is None else relay.answer_seconds
                 first = None
                 ended = False

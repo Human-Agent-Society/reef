@@ -18,9 +18,10 @@ import stat
 import threading
 import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Self, cast
 from urllib.parse import unquote
@@ -44,17 +45,64 @@ from reef.core.plugins import ConfiguredPlugin, PluginSettings
 #: The one file of a reference artifact: the Hugging Face revision whose files are the artifact's content.
 REFERENCE_FILE = "hf-reference.json"
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
-#: Read size used when streaming S3 objects for SHA-256 hashing (1 MiB).
-S3_HASH_CHUNK_BYTES = 1 << 20
+#: Read size used when streaming files and S3 objects for SHA-256 hashing (1 MiB).
+HASH_CHUNK_BYTES = 1 << 20
 #: Small S3 objects that one import downloads at the same time. Most of a small download is waiting for S3, so more
 #: threads are faster, but they delay the requests that the service answers in the same process.
 S3_DOWNLOAD_THREADS = 16
+#: Files of the Hub that one import stages at the same time, as many as ``snapshot_download`` downloads.
+HUB_DOWNLOAD_THREADS = 8
 
 
 class SourceChangedError(ResourceConflictError, ValueError):
     """An import cannot read the files of its selected source snapshot."""
 
     code = "source_conflict"
+
+
+def transfer_files(transfer: Callable[[str], None], paths: Sequence[str], threads: int) -> None:
+    """Run ``transfer`` for each of ``paths``, in up to ``threads`` threads at once.
+
+    Each transfer first checks that none failed. After a failure, a transfer starts only if another thread checked
+    before the failure, so at most ``threads - 1`` start after it. Then raise the error of a failed transfer. No
+    thread runs after the call, except when a ``KeyboardInterrupt`` ends its wait for the running transfers. Python
+    raises that error only on the main thread, and a Reef service imports on other threads.
+    """
+    # Set by the first transfer that fails. A free thread can take a queued transfer before ``wait`` returns and the
+    # pool cancels the rest, so each transfer checks it first. A transfer in another thread that checked just before
+    # the failure still starts: the check and the request are not one step.
+    failed = threading.Event()
+
+    def _transfer(path: str) -> None:
+        if failed.is_set():
+            return
+        try:
+            transfer(path)
+        except BaseException:
+            failed.set()
+            raise
+
+    pool = ThreadPoolExecutor(threads, thread_name_prefix="reef-source-transfer")
+    try:
+        transfers = [pool.submit(_transfer, path) for path in paths]
+        wait(transfers, return_when=FIRST_EXCEPTION)
+    finally:
+        # Also after a KeyboardInterrupt, cancel what did not start, and wait for the rest: the caller deletes the
+        # directory after a failure.
+        pool.shutdown(cancel_futures=True)
+    for each in transfers:
+        each.result()
+
+
+def write_hashed(chunks: Iterable[bytes], target: Path) -> str:
+    """Write ``chunks`` to the new file ``target``; return the SHA-256 of what it wrote."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with target.open("xb") as staged:
+        for chunk in chunks:
+            digest.update(chunk)
+            staged.write(chunk)
+    return digest.hexdigest()
 
 
 class SourceFiles(ArtifactFiles):
@@ -83,7 +131,7 @@ class SourceFiles(ArtifactFiles):
     def copy_into(self, directory: Path) -> None: ...
 
     def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
-        """Copy the source and verify selected file digests. Version-aware readers can stage just those paths.
+        """Copy the source and verify selected file digests. Each built-in reader stages just those paths.
 
         The destination is a private, empty directory. Callers supply normalized paths from this listing.
         A reader that links must ensure its linked files are immutable, as with the Hub's content cache.
@@ -124,6 +172,17 @@ class DirectorySource(DirectoryFiles, SourceFiles):
                 shutil.copy2(self.directory / relative, target)
                 os.chmod(target, stat.S_IMODE(target.stat().st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
 
+    def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
+        """Copy just the chosen files. Each digest covers the staged bytes. After the last copy, a second read of every
+        file must give its digest again, so that the staged files are those of one moment."""
+        digests = {}
+        for path in paths:
+            with self.file(path).open("rb") as file:
+                digests[path] = write_hashed(iter(partial(file.read, HASH_CHUNK_BYTES), b""), directory / path)
+        if any(self.sha256(path) != digest for path, digest in digests.items()):
+            raise SourceChangedError("source changed during staging")
+        return digests
+
 
 class S3PrefixFiles(SourceFiles):
     """An import's files from one S3 bucket and prefix, indexed by normalized relative path.
@@ -147,12 +206,8 @@ class S3PrefixFiles(SourceFiles):
     If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
     ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
     ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
-    ``S3_DOWNLOAD_THREADS`` threads of the one ``client``. Each download first checks that no download failed. After a
-    failure, a download starts only if another thread checked before the failure, so at most
-    ``S3_DOWNLOAD_THREADS - 1`` downloads start after it. ``copy_into`` then raises ``ArtifactSourceError`` with the
-    key of a failed download. No thread writes after ``copy_into`` returns or raises, except when a
-    ``KeyboardInterrupt`` ends its wait for the running downloads. Python raises that error only on the main thread,
-    and a Reef service imports on other threads.
+    ``S3_DOWNLOAD_THREADS`` threads of the one ``client`` (``transfer_files``). It raises ``ArtifactSourceError`` with
+    the key of a failed download.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
@@ -223,7 +278,7 @@ class S3PrefixFiles(SourceFiles):
         try:
             body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
             with contextlib.closing(body):
-                while chunk := body.read(S3_HASH_CHUNK_BYTES):
+                while chunk := body.read(HASH_CHUNK_BYTES):
                     digest.update(chunk)
         except self.client_errors as exc:
             raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
@@ -239,21 +294,17 @@ class S3PrefixFiles(SourceFiles):
             raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
 
     def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
-        """Stream the listed objects conditional on their ETags. Each digest covers exactly the staged bytes."""
+        """Stream the listed objects conditional on their ETags, in ``S3_DOWNLOAD_THREADS`` threads. Each digest
+        covers exactly the staged bytes."""
         from botocore.exceptions import ClientError
 
-        digests = {}
-        for path in paths:
-            key = self.key(path)
-            target = directory / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            digest = hashlib.sha256()
+        digests: dict[str, str] = {}
+
+        def _stage(path: str) -> None:
             try:
-                response = self.client.get_object(Bucket=self.bucket, Key=key, IfMatch=self.etags[path])
-                with contextlib.closing(response["Body"]) as body, target.open("xb") as staged:
-                    while chunk := body.read(S3_HASH_CHUNK_BYTES):
-                        digest.update(chunk)
-                        staged.write(chunk)
+                response = self.client.get_object(Bucket=self.bucket, Key=self.key(path), IfMatch=self.etags[path])
+                with contextlib.closing(response["Body"]) as body:
+                    digests[path] = write_hashed(iter(partial(body.read, HASH_CHUNK_BYTES), b""), directory / path)
             except self.client_errors as exc:
                 if isinstance(exc, ClientError) and exc.response["Error"]["Code"] in {
                     "404",
@@ -263,29 +314,19 @@ class S3PrefixFiles(SourceFiles):
                 }:
                     raise SourceChangedError("a listed object changed or disappeared") from None
                 raise ArtifactSourceError("could not read the listed objects") from None
-            digests[path] = digest.hexdigest()
+
+        transfer_files(_stage, paths, S3_DOWNLOAD_THREADS)
         return digests
 
     def copy_into(self, directory: Path) -> None:
         from boto3.s3.transfer import TransferConfig
 
-        # Set by the first download that fails. A free thread can take a queued download before ``wait`` returns and
-        # the pool cancels the rest, so each download checks it first. A download in another thread that checked just
-        # before the failure still starts: the check and the request are not one step.
-        failed = threading.Event()
-
         def _download(path: str, config: TransferConfig) -> None:
-            if failed.is_set():
-                return
             key = self.keys[path]
             try:
                 self.client.download_file(self.bucket, key, str(directory / path), Config=config)
             except self.client_errors as exc:
-                failed.set()
                 raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
-            except BaseException:
-                failed.set()
-                raise
 
         for path in self.listed:
             (directory / path).parent.mkdir(parents=True, exist_ok=True)
@@ -294,16 +335,7 @@ class S3PrefixFiles(SourceFiles):
         in_parts, in_one_thread = TransferConfig(), TransferConfig(use_threads=False)
         small = [path for path in self.listed if self.size_bytes[path] < in_parts.multipart_threshold]
         large = [path for path in self.listed if self.size_bytes[path] >= in_parts.multipart_threshold]
-        pool = ThreadPoolExecutor(S3_DOWNLOAD_THREADS, thread_name_prefix="reef-s3-download")
-        try:
-            downloads = [pool.submit(_download, path, in_one_thread) for path in small]
-            wait(downloads, return_when=FIRST_EXCEPTION)
-        finally:
-            # Also after a KeyboardInterrupt, cancel what did not start, and wait for the rest: the caller deletes the
-            # directory after a failure.
-            pool.shutdown(cancel_futures=True)
-        for download in downloads:
-            download.result()
+        transfer_files(partial(_download, config=in_one_thread), small, S3_DOWNLOAD_THREADS)
         for path in large:
             _download(path, in_parts)
 
@@ -509,19 +541,20 @@ class HuggingFaceRevisionFiles(SourceFiles):
         DirectorySource(snapshot.local_path, source_version=self.version, link=True).copy_into(directory)
 
     def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
-        """Copy just the chosen files of this commit, verifying any known LFS digests."""
-        staged = DirectoryFiles(directory)
+        """Copy just the chosen files of this commit, verifying any known LFS digests. Download
+        ``HUB_DOWNLOAD_THREADS`` files at once."""
         digests: dict[str, str] = {}
-        for path in paths:
+
+        def _stage(path: str) -> None:
             relative = PurePosixPath(path)
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError("a Hub file path must stay inside the staging directory")
-            target = directory / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(self.download(path), target)
-            digests[path] = staged.sha256(path)
+            with self.download(path).open("rb") as file:
+                digests[path] = write_hashed(iter(partial(file.read, HASH_CHUNK_BYTES), b""), directory / relative)
             if path in self.lfs_sha256 and self.lfs_sha256[path] != digests[path]:
                 raise SourceChangedError("Hub file differs from the listed content")
+
+        transfer_files(_stage, paths, HUB_DOWNLOAD_THREADS)
         return digests
 
     def download(self, path: str) -> Path:

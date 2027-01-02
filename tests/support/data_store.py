@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, replace
@@ -27,6 +28,8 @@ from reef.storage.scenario.record_items import (
     record_item,
     run_call_item,
 )
+from reef.storage.sql.data.token_ids import attach_token_ids
+from reef.storage.sql.data.trajectory_nodes import NodeTexts, trajectory_json
 from tests.support.conversations import conversation
 
 ATIF = {"schema_version": "ATIF-v1.4", "agent": {"name": "fixture"}, "steps": [{"step_id": 1, "message": "hi"}]}
@@ -178,3 +181,38 @@ def inference_record(record_id: str, body: str, *, scenario: str = "coding") -> 
             created_at=1.0,
         )
     )
+
+
+def rewrite_as_version_14(store) -> None:
+    """Give the open ``store`` the tables and the content that a Reef of version 14 would have written: each call of a
+    trajectory node holds all its token IDs, in the row or in the segment line, and no row holds them apart."""
+    database = store.database
+    nodes = database.nodes_table
+    prefix = "" if nodes.schema is None else f"{nodes.schema}."
+    with database.transaction(read_only=True) as connection:
+        rows = connection.execute(select(nodes).order_by(nodes.c.node_sequence)).mappings().all()
+        changes = []
+        for row in rows:
+            owner, sequence = row["owner"], row["node_sequence"]
+            content = database.trajectory_nodes(owner).contents(connection, [sequence])[sequence]
+            texts = database.trajectory_nodes(owner).texts(connection, [row])[sequence]
+            call = json.loads(content.call_json)
+            if content.token_ids is not None:
+                call = attach_token_ids(call, content.token_ids)
+            older = NodeTexts(texts.entries_json, texts.shape_json, trajectory_json(call), None)
+            changes.append((row, older))
+    for row, older in changes:
+        values = {"body_bytes": older.size(), "tokens_json": None, "token_marks": None}
+        if row["segment_id"] is None:
+            values |= {"call_json": older.call_json}
+        else:
+            (place,) = database.write_segment(database.partition(row["owner"]), [older.line()])
+            values |= {
+                "segment_id": place.segment_id, "segment_offset": place.offset, "segment_length": place.length
+            }  # fmt: skip
+        with database.transaction() as connection:
+            connection.execute(nodes.update().where(nodes.c.node_sequence == row["node_sequence"]).values(**values))
+    with database.transaction() as connection:
+        for column in ("tokens_json", "token_marks"):
+            connection.exec_driver_sql(f"ALTER TABLE {prefix}data_record_node DROP COLUMN {column}")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 14")

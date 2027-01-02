@@ -52,7 +52,7 @@ from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.deletes import ItemDeletes, stored_item
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
-from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json, trajectory_json
+from reef.storage.sql.data.trajectory_nodes import NewNode, node_call, trajectory_json
 from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
 
@@ -194,7 +194,7 @@ class ItemWrites:
                     payload,
                     key,
                     shape,
-                    node_call_json(payload, shape),
+                    *node_call(payload, shape),
                     declared_item_id(payload, metadata),
                 )
             encode = trajectory_json if metadata["kind"] in ("record", "trajectory") else canonical_json

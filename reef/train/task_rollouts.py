@@ -32,7 +32,7 @@ from reef_client.sse import synthesize_sse_events
 from reef.core.errors import inference_aborted
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.evaluation.requests import rename_legacy_sandbox_key
-from reef.core.http.wire import parse_content_length
+from reef.execution.sandbox.relay import read_request_body
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError, TaskRolloutRunner
 from reef.protocol.base import finite_float
@@ -356,13 +356,13 @@ class ChatEndpoint:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
                 try:
-                    length = parse_content_length(self.headers)
+                    raw = read_request_body(self.headers, self.rfile)
                 except ValueError as exc:
                     self.close_connection = True
                     self.reply(400, {"error": {"message": str(exc)}})
                     return
                 try:
-                    payload = json.loads((self.rfile.read(length) if length else b"") or b"{}")
+                    payload = json.loads(raw or b"{}")
                 except json.JSONDecodeError as exc:
                     self.reply(400, {"error": {"message": f"the request is not JSON: {exc}"}})
                     return

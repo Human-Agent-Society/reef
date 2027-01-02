@@ -129,6 +129,24 @@ async def finished(client: TestClient, location: str) -> dict[str, Any]:
     )
 
 
+def test_an_import_names_a_single_task_after_its_whole_directory_name(tmp_path: Path) -> None:
+    write_harbor_task(task_for("task", "record-1", 9000), tmp_path)
+    (tmp_path / "task").rename(tmp_path / "task#1?a b")
+
+    async def check(client: TestClient) -> None:
+        # The reader of file:// takes '#' and '?' as they are, and decodes percent escapes.
+        for uri in (f"file://{tmp_path}/task#1?a b/", f"file://{tmp_path}/task%231%3Fa%20b"):
+            started = await client.post(
+                f"{DATA}/imports", headers=AUTH, json={"uri": uri, "metadata": {"kind": "task"}}
+            )
+            ended = await finished(client, f"{DATA}/imports/{(await started.json())['id']}")
+            assert ended["state"] == "finished", ended
+            listing = await (await client.get(DATA, headers=AUTH)).json()
+            assert [item["id"] for item in listing["items"]] == ["task#1?a b"]
+
+    served(dispatcher_for(tmp_path / "reef", live=upload_live()), check)
+
+
 def test_an_import_from_a_uri_stores_tasks_and_trajectories_and_an_export_writes_them_back(tmp_path: Path) -> None:
     tasks = tmp_path / "source-tasks"
     for name in ("task-a", "task-b"):

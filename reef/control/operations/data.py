@@ -9,16 +9,15 @@ HTTP.
 from __future__ import annotations
 
 import json
-import time
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.control.data_access import DataAccess
+from reef.control.operations.item_ends import ItemEnds
 from reef.core.values import finite_json_number, reject_json_constant
 from reef.core.work.data import (
-    DATA_SYNC_QUEUE,
     ITEM_KINDS,
     MAX_ITEMS_PER_CREATE,
     MAX_QUERY_LIMIT,
@@ -61,9 +60,6 @@ FILTER_FIELDS = (
 )
 #: The longest time a write waits for control to sync the scenarios that it touched.
 SYNC_WAIT_SECONDS = 30.0
-
-#: The wait between two looks at the sync items.
-SYNC_POLL_SECONDS = 0.05
 
 
 def item_json(item: StoredItem, *, content: bool) -> dict[str, Any]:
@@ -113,21 +109,35 @@ def using_scenarios(store: DataStore, owner: str, metadata: Iterable[Mapping[str
     return scenarios
 
 
-def sync_touched(data: DataAccess, owner: str, scenarios: Iterable[str], *, wait: bool = True) -> bool:
-    """Ask control to sync each scenario in ``scenarios`` with the items of ``owner``; return whether every sync
-    ended, within ``SYNC_WAIT_SECONDS`` when ``wait``, or at once otherwise."""
-    queue = data.queue
-    pending = {request_data_sync(queue, owner, scenario).id for scenario in sorted(set(scenarios))}
-    deadline = time.monotonic() + (SYNC_WAIT_SECONDS if wait else 0.0)
-    while pending:
-        # A sync item that is gone or final has ended.
-        pending = {
-            item.id for item in queue.read_items(DATA_SYNC_QUEUE, sorted(pending), payload=False) if not item.final
-        }
-        if not pending or time.monotonic() >= deadline:
-            break
-        time.sleep(SYNC_POLL_SECONDS)
-    return not pending
+@dataclass(frozen=True)
+class DataWrite:
+    """A committed data write, whose syncs control may still run.
+
+    Values: ``receipt`` is the answer of the write without ``synced``. ``sync_ids`` has the ``data_sync`` items that the
+    write asked for (``sync_touched``). ``wait`` is whether the client wants to wait for them.
+
+    Purpose: the data operations return it from their thread, and the route finishes it on the event loop.
+    """
+
+    receipt: Mapping[str, Any]
+    sync_ids: frozenset[str] = frozenset()
+    wait: bool = True
+
+    async def answer(self, syncs: ItemEnds) -> dict[str, Any]:
+        """The answer of the write, with ``synced``: whether every sync ended, within ``SYNC_WAIT_SECONDS`` when
+        ``wait``, or at once otherwise. ``syncs`` waits for the items of ``DATA_SYNC_QUEUE``."""
+        if self.wait:
+            ended = await syncs.wait(self.sync_ids, SYNC_WAIT_SECONDS)
+        else:
+            ended = await syncs.ended_now(self.sync_ids)
+        # A sync item that is gone has ended.
+        return {**self.receipt, "synced": self.sync_ids <= ended.keys()}
+
+
+def sync_touched(data: DataAccess, owner: str, scenarios: Iterable[str]) -> frozenset[str]:
+    """Ask control to sync each scenario in ``scenarios`` with the items of ``owner``; return the IDs of the
+    ``data_sync`` items that run the syncs. Do not wait for them on this thread: control can need it."""
+    return frozenset(request_data_sync(data.queue, owner, scenario).id for scenario in sorted(set(scenarios)))
 
 
 def repair_sync(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -158,7 +168,7 @@ def check_uses(data: DataAccess, owner: str, uses: Mapping[str, list[Use]]) -> N
         data.scenarios.check_use(scenario, any(use.trajectory for use in scenario_uses))
 
 
-def create_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def create_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> DataWrite:
     """Create record and artifact items from ``{"items": [{"id", "content", "metadata"}], "set_instances"?}``;
     return them.
 
@@ -227,8 +237,7 @@ def create_trajectory_items(
     metadata: Mapping[str, Any],
     *,
     set_instances: Mapping[str, Mapping[str, str]] | None = None,
-    wait: bool = True,
-) -> dict[str, Any]:
+) -> DataWrite:
     """Create a trajectory item for each ATIF document of ``documents`` (``jsonl_trajectories``), each with
     ``metadata``, whose ``kind`` is ``trajectory``; return ``{owner, items, synced}`` as ``store_items`` does.
     ``set_instances`` is as in ``store_items``."""
@@ -236,7 +245,7 @@ def create_trajectory_items(
     if not isinstance(metadata, Mapping) or metadata.get("kind", "trajectory") != "trajectory":
         raise ValueError("the metadata of trajectory items is an object whose kind is trajectory")
     items = [NewItem(item_id, document, {**metadata, "kind": "trajectory"}) for item_id, document in documents]
-    return store_items(data, owner, items, set_instances=set_instances, wait=wait)
+    return store_items(data, owner, items, set_instances=set_instances)
 
 
 def check_items(
@@ -288,16 +297,14 @@ def store_items(
     items: Sequence[NewItem],
     *,
     set_instances: Mapping[str, Mapping[str, str]] | None = None,
-    wait: bool = True,
-) -> dict[str, Any]:
+) -> DataWrite:
     """Check and store 1 to ``MAX_ITEMS_PER_CREATE`` trajectory, record and artifact items of ``owner`` in one
     transaction, then sync the scenarios that they name; return ``{owner, items, synced}``, without content.
 
     Each item's metadata passes ``created_metadata``, and its content follows the rules of its kind
     (``reef.storage.data.item_kinds``), which the store checks. ``set_instances`` is None, or the instance ID that the
     client read for each of some stored sets of the items (``check_expected_instances``, RFC #2953): the store then
-    stores the items only while each set has that instance, else ``SetRevisionConflictError``. ``wait`` is as in
-    ``sync_touched``.
+    stores the items only while each set has that instance, else ``SetRevisionConflictError``.
     """
     created, expected = check_items(data, owner, items, set_instances)
     store = data.require_store()
@@ -307,8 +314,8 @@ def store_items(
     else:
         stored = store.create(owner, list(items), expected_instance_ids=expected)
     # A scenario that holds the trajectory set of a new trajectory uses it too.
-    synced = sync_touched(data, owner, using_scenarios(store, owner, created), wait=wait)
-    return {"owner": owner, "items": [item_json(item, content=False) for item in stored], "synced": synced}
+    syncs = sync_touched(data, owner, using_scenarios(store, owner, created))
+    return DataWrite({"owner": owner, "items": [item_json(item, content=False) for item in stored]}, syncs)
 
 
 def requested_filter(fields: Mapping[str, object]) -> ItemFilter:
@@ -468,9 +475,9 @@ def read_item(data: DataAccess, owner: str, item_id: str, *, reference: bool = F
     return {"owner": owner, **item_json(item, content=True)}
 
 
-def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> DataWrite:
     """Apply ``{"ids": [...], "patch": {...}, "wait": bool, "expected_revisions": {...}}``, one JSON merge patch on
-    each item's metadata; return the items. ``wait`` is optional, true by default, and is as in ``sync_touched``.
+    each item's metadata; return the items. ``wait`` is optional, true by default, and is as in ``DataWrite``.
     ``expected_revisions`` is optional (RFC #3475): when present, each named item's current ``metadata_revision`` must
     match or the whole batch fails with ``ItemRevisionConflictError`` (HTTP 412).
 
@@ -540,15 +547,15 @@ def update_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
         for item in preview
     ):
         touched |= changed_use_scenarios(store, owner, preview, updated)
-    synced = sync_touched(data, owner, touched, wait=wait)
-    return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
+    receipt = {"owner": owner, "items": [item_json(item, content=False) for item in updated]}
+    return DataWrite(receipt, sync_touched(data, owner, touched), wait)
 
 
-def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> DataWrite:
     """Apply ``{"ids": [...], "lists": {key: {add, remove}}, "wait": bool, "expected_revisions": {...}}``: add values
     to the list under each key of each item's metadata, and remove values from it, in one transaction
     (``DataStore.update_lists``, RFC #1843); return the items. ``wait`` is optional, true by default, and is as in
-    ``sync_touched``. ``expected_revisions`` is optional (RFC #3475), checked atomically as in ``update_items``.
+    ``DataWrite``. ``expected_revisions`` is optional (RFC #3475), checked atomically as in ``update_items``.
 
     Each value of ``lists`` is a ``ListChange`` (``ListChange.from_json``). The other keys of the metadata stay. Only
     the scenarios whose uses the write changes sync (``changed_use_scenarios``), as after ``update_items``. Raise
@@ -595,8 +602,8 @@ def update_item_lists(data: DataAccess, owner: str, body: Mapping[str, Any]) -> 
     else:
         updated = store.update_lists(owner, item_ids, changes)
     touched = changed_use_scenarios(store, owner, current, updated, named)
-    synced = sync_touched(data, owner, touched, wait=wait)
-    return {"owner": owner, "items": [item_json(item, content=False) for item in updated], "synced": synced}
+    receipt = {"owner": owner, "items": [item_json(item, content=False) for item in updated]}
+    return DataWrite(receipt, sync_touched(data, owner, touched), wait)
 
 
 def changed_use_scenarios(
@@ -632,7 +639,7 @@ def changed_use_scenarios(
     return scenarios
 
 
-def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
+def delete_item(data: DataAccess, owner: str, item_id: str) -> DataWrite:
     """Delete one item of ``owner``; the scenarios that used it lose its upload. ``ItemNotFoundError`` if unknown.
 
     The item becomes a deleted item of ``owner`` (``DataStore.delete``): ``restore_items`` brings it back until
@@ -649,13 +656,13 @@ def delete_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
     deleted = bool(policy.archive(owner, [item_id])) if policy else store.delete(owner, item_id)
     # A delete that another delete overlapped still syncs the scenarios that it read: the other one can end before its
     # sync.
-    synced = sync_touched(data, owner, touched)
+    syncs = sync_touched(data, owner, touched)
     if not deleted:
         raise ItemNotFoundError(f"another write deleted or replaced item {item_id!r} of {owner!r}")
-    return {"owner": owner, "id": item_id, "deleted": True, "synced": synced}
+    return DataWrite({"owner": owner, "id": item_id, "deleted": True}, syncs)
 
 
-def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> DataWrite:
     """Delete the items of ``{"ids": [...]}`` as ``delete_item`` does, all or none, and sync each scenario that used
     one of them once. Return ``{owner, deleted, synced}``, with the number of deleted items.
 
@@ -684,7 +691,7 @@ def delete_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[
         sync_touched(data, owner, touched)
         raise
     touched |= using_scenarios(store, owner, [item.metadata for item in deleted])
-    return {"owner": owner, "deleted": len(deleted), "synced": sync_touched(data, owner, touched)}
+    return DataWrite({"owner": owner, "deleted": len(deleted)}, sync_touched(data, owner, touched))
 
 
 def check_deletes(data: DataAccess, owner: str, items: Iterable[StoredItem]) -> None:
@@ -759,6 +766,7 @@ def parsed_set_instances(text: str | None) -> dict[str, dict[str, str]] | None:
 __all__ = [
     "FILTER_FIELDS",
     "SYNC_WAIT_SECONDS",
+    "DataWrite",
     "count_items",
     "create_items",
     "create_trajectory_items",

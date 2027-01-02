@@ -10,7 +10,8 @@ item's inputs, so work that runs again writes the same result.
 Two fields order the work:
 
 - Items with the same ``serial_key`` run one at a time, in ``created_sequence`` order: a worker can take one only
-  when every earlier item with that key is final. The training jobs of one trainer use this.
+  when every earlier item with that key is final and no later one is held. A later one can be held when ``retry``
+  queued an earlier item again. The training jobs of one trainer use this.
 - A worker can take an item only at or after its ``available_at`` time. A polling item uses this to wait.
 
 A worker can also keep the log lines of each attempt of an item (``WorkQueue.logs``). They go with the item when
@@ -227,8 +228,8 @@ class WorkBacklog:
 
     - ``ready`` items are those that ``WorkQueue.take`` can assign at that moment. No two of them have the same
       ``serial_key``, so workers with enough free slots can hold all of them at once.
-    - ``waiting`` items are the other queued items: their ``available_at`` is later, or an earlier item with their
-      ``serial_key`` is not final.
+    - ``waiting`` items are the other queued items: their ``available_at`` is later, or of the items with their
+      ``serial_key``, an earlier one is not final or a later one is held.
     - ``held`` items are ``assigned`` or ``running``. An item whose lease expired is held until a worker returns it
       (``WorkMaintenance.requeue_expired``).
 
@@ -437,8 +438,8 @@ class WorkQueue(ABC):
         """Assign a queued item of ``queue`` that ``worker_id`` can take and return it, or None when there is none.
 
         A worker can take an item when its ``kind`` is in ``kinds``, its ``available_at`` is not after ``now``,
-        and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. With ``item_ids``,
-        its ``id`` must also be one of them. An item that becomes one that the worker can take during the call, such as
+        and, of the items with the same ``serial_key``, every one with a lower ``created_sequence`` is final and none
+        is held. With ``item_ids``, its ``id`` must also be one of them. An item that becomes one that the worker can take during the call, such as
         a requeued item, can wait for the next call although its order is lower. When ``fair_group``
         is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
         set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
@@ -757,8 +758,10 @@ class WorkQueue(ABC):
         ages: list[float] = []
         open_serial_keys: set[str] = set()
         # In creation order, so an earlier open item of the same serial key comes first.
-        for item in self.items(queue, states=OPEN_STATES, payload=False):
-            blocked = item.serial_key in open_serial_keys
+        items = self.items(queue, states=OPEN_STATES, payload=False)
+        held_serial_keys = {item.serial_key for item in items if item.serial_key and item.state in HELD_STATES}
+        for item in items:
+            blocked = item.serial_key in open_serial_keys or item.serial_key in held_serial_keys
             if item.serial_key is not None:
                 open_serial_keys.add(item.serial_key)
             if kinds is not None and item.kind not in kinds:

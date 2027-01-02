@@ -279,7 +279,7 @@ def test_each_attempt_is_reported_with_its_own_calls_whatever_the_order(events):
         post = sent.__call__
 
         def record_post(reef_url, report, **options):
-            posts.setdefault(report.commit_hash, []).append(report.references)
+            posts.setdefault(report.commit_hash, []).append((report.references, report.calls))
             return post(reef_url, report, **options)
 
         patch.setattr("recipes.beta.coral.examples.adapter.watcher.report_attempt", record_post)
@@ -308,7 +308,8 @@ def test_each_attempt_is_reported_with_its_own_calls_whatever_the_order(events):
                 watcher = _watcher(root, journal)
         assert posts.keys() == submitted.keys()
         for commit, references in posts.items():
-            assert set(references) == {submitted[commit][1]}
+            own = submitted[commit][1]
+            assert set(references) == {(own, own)}
 
 
 def test_a_call_that_reef_no_longer_keeps_is_left_out(tmp_path, fake_reef, monkeypatch):
@@ -359,7 +360,7 @@ def test_a_report_names_the_last_call_of_each_conversation(parents, random):
     trajectories = {reference: set(store.trajectory("s", reference)) for reference in report.references}
     for reference, calls in trajectories.items():
         assert calls & set(report.references) == {reference}
-    assert set().union(*trajectories.values()) == set(records)
+    assert set().union(*trajectories.values()) == set(records) == set(report.calls)
 
 
 @pytest.mark.integration

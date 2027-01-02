@@ -473,14 +473,22 @@ class TunnelPump:
             # line cannot hold is percent-encoded.
             url = URL(quote(accepted, safe=VISIBLE_ASCII), encoded=True)
             try:
-                async with local.request(
-                    method,
-                    url,
-                    headers=headers,
-                    data=body or None,
-                    allow_redirects=False,
-                    timeout=ClientTimeout(total=None, sock_read=answer_seconds),
-                ) as response:
+                try:
+                    response = await local.request(
+                        method,
+                        url,
+                        headers=headers,
+                        data=body or None,
+                        allow_redirects=False,
+                        timeout=ClientTimeout(total=None, sock_read=answer_seconds),
+                    )
+                except ValueError as refused:
+                    # HTTP cannot carry the request, such as one with a line break in a header. Nothing was sent.
+                    await upload.post_stream(
+                        static_reply(400, {"Content-Type": "text/plain"}, str(refused).encode("utf-8"))
+                    )
+                    return True
+                async with response:
                     try:
                         await upload.post_stream(relay_body(response))
                     except (ClientConnectionError, ClientPayloadError, ClientResponseError, TimeoutError) as exc:

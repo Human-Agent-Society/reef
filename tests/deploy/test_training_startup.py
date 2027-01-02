@@ -248,6 +248,7 @@ Path('http.json').write_text(json.dumps({'reef': config['reef'], 'env': {key: os
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header('x-reef-process-key', os.environ['REEF_PROCESS_KEY'])
         self.end_headers()
 # Serve on the listener that reef serve bound for reef.port 0, as the Reef server does.
 server = HTTPServer(('127.0.0.1', 0), Handler, bind_and_activate=False)
