@@ -12,15 +12,22 @@ from hypothesis import strategies as st
 
 from reef.core.model_metadata import ModelMetadata
 from reef.evaluation.harness import runner as runner_module
+from reef.evaluation.harness.policy import ScoreComparison, compare_scores
 from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker
 from reef.evaluation.harness.scoring import ScoredRun, TaskScorer
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
-from reef.execution.sandbox.process import LocalExecutor
+from reef.execution.sandbox.process import (
+    LocalExecutor,
+    ProcessOutcome,
+    ProgramExecutor,
+    ProgramLaunchError,
+    ProgramTimeoutError,
+)
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
 from reef.harness.runs.trajectory import final_assistant_text, reader_for
-from reef.protocol.evaluation.scores import RolloutScore
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from tests.support.harness_jobs import PI_SEED, harness_backend
 
 
@@ -317,3 +324,47 @@ def test_cancelled_evaluation_run_leaves_record_dir_absent_for_next_run(cancel_s
         record = json.loads((record_dir / runner_module.RECORD_RUN_FILE).read_text())
         assert (record["task"], record["score"], record["exit_code"], record["failure"]) == ("task", 1.0, 0, None)
         assert {p.name for p in record_dir.iterdir()} == {"session.jsonl", runner_module.RECORD_RUN_FILE}
+
+
+class ScriptedExecutor(ProgramExecutor):
+    """Ends the run of each task as ``ends`` says: ``answers``, ``hangs`` past its time limit, or ``cannot start``."""
+
+    def __init__(self, ends: dict[str, str]) -> None:
+        self.ends = ends
+
+    def preflight(self) -> None:
+        return None
+
+    def launch(self, argv, **kwargs) -> ProcessOutcome:
+        end = self.ends[argv[-1]]
+        if end == "hangs":
+            raise ProgramTimeoutError("run timed out after 30.0s")
+        if end == "cannot start":
+            raise ProgramLaunchError("no such binary")
+        return ProcessOutcome(0, "", "")
+
+
+class AnswerScorer(TaskScorer):
+    def score(self, task: str, result: TaskResult) -> float:
+        return 1.0
+
+
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(st.lists(st.tuples(*[st.sampled_from(["answers", "hangs", "cannot start"])] * 2), min_size=1, max_size=5))
+@example([("hangs", "answers")] * 4 + [("answers", "hangs")])
+def test_a_run_that_passes_its_time_limit_loses_and_one_that_cannot_start_is_dropped(pairs):
+    """Only a run that the environment could not start leaves its pair out of the comparison."""
+    tasks = [f"task {index}" for index in range(len(pairs))]
+    sides = []
+    for side in range(2):
+        ends = {task: pair[side] for task, pair in zip(tasks, pairs, strict=True)}
+        worker = TaskEvaluationWorker(get_adapter("pi"), AnswerScorer(), None, 30.0, ScriptedExecutor(ends), False)
+        runs = [worker.run_and_score({}, task, None, None) for task in tasks]
+        assert [run.failure and run.failure.stage for run in runs] == [
+            {"answers": None, "hangs": "timeout", "cannot start": "launch"}[ends[task]] for task in tasks
+        ]
+        sides.append(RolloutScores.by_task(tasks, [run.score for run in runs]))
+    dropped = sum("cannot start" in pair for pair in pairs)
+    wins, losses = pairs.count(("answers", "hangs")), pairs.count(("hangs", "answers"))
+    assert compare_scores(*sides) == ScoreComparison(wins, losses, len(pairs) - dropped - wins - losses, dropped)
