@@ -5,13 +5,12 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from abc import ABC, abstractmethod
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluations.activation.activations import EvaluationActivations
 from reef.control.evaluations.settlement import polling
-from reef.control.evaluations.settlement.polling import SettlementCursor, SettlementSchedule
+from reef.control.evaluations.settlement.polling import SettlementCursor, SettlementSchedule, SettlementSteps
 from reef.core.threads import start_daemon_thread
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX
 from reef.core.work.inference import SERVING_QUEUE
@@ -19,19 +18,6 @@ from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)
-
-
-class SettlementSteps(ABC):
-    """The two steps of settlement that ``ResultReader`` runs on its thread."""
-
-    @abstractmethod
-    def settle_changed(self, scenario: str, evaluation_id: str) -> bool:
-        """Settle one evaluation, and return whether that ended without a failure."""
-
-    @abstractmethod
-    def fail_stopped(self, scenarios: tuple[str, ...] | None = None) -> tuple[str, ...]:
-        """Fail the evaluations of ``scenarios``, by default of all, whose rollouts the queue lost. Return the
-        scenarios that need another scan."""
 
 
 class ResultReader:
@@ -107,7 +93,13 @@ class ResultReader:
                 logger.exception("could not read the evaluations queue")
                 self.stopped.wait(polling.RESULT_POLL_SECONDS)
                 continue
-            cursor.apply(changes, steps.settle_changed, self.schedule, queue, polling.DUE_SETTLE_RETRY_SECONDS)
+            cursor.apply(
+                changes,
+                steps,
+                self.schedule,
+                queue,
+                polling.DUE_SETTLE_RETRY_SECONDS,
+            )
             activations = self.schedule.apply_due(
                 queue.current_time(), self.activations, steps.settle_changed, polling.DUE_SETTLE_RETRY_SECONDS
             )

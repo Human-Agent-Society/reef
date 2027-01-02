@@ -2,6 +2,7 @@
 
 import time
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -93,6 +94,7 @@ def test_a_round_uses_the_loaded_scenario_and_cannot_return_to_source_after_test
 @given(st.sampled_from([None, ScenarioNotFoundError, OSError]), st.integers(1, 10000))
 def test_only_a_missing_scenario_is_benign_when_a_late_rollout_settles(failure, number):
     service = Mock()
+    service.attempt = partial(results.EvaluationResults.attempt, service)
     service.settle.side_effect = None if failure is None else failure("evaluation")
     with patch.object(results, "logger") as logger:
         name = f"scenario-{number}"

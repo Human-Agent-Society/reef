@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Collection, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from reef.control.evaluations.progress import RolloutCounts, count_rollouts, evaluation_progress
+from reef.control.evaluations.progress import (
+    RolloutCounts,
+    RolloutPart,
+    count_rollouts,
+    evaluation_progress,
+    rollout_part,
+)
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
@@ -35,6 +41,8 @@ class RunningRollouts:
 
     items: dict[str, WorkItem]
     counts: RolloutCounts | None = None
+    #: How many items are in each ``RolloutPart``. The next snapshot counts only the items that changed.
+    parts: Counter[RolloutPart] = field(default_factory=Counter)
 
 
 class EvaluationWork:
@@ -127,20 +135,26 @@ class EvaluationWork:
             EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=kind, id_prefix=prefix
         )
         if changes.items:
-            # A new dict: another thread may read ``kept`` now.
+            # New objects: another thread may read the kept ones now.
             items = {**kept, **{item.id: item for item in changes.items}}
+            parts = snapshot.parts.copy()
+            for item in changes.items:
+                if item.id in kept:
+                    parts[rollout_part(kept[item.id])] -= 1
+                parts[rollout_part(item)] += 1
             if len(items) != len(kept):
                 items = dict(sorted(items.items(), key=lambda entry: item_position(entry[0])[1:]))
         else:
-            items = kept
+            items, parts = kept, snapshot.parts
         sequence = changes.sequence
         if len(items) != changes.count:
             # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
             # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
             found = self.queue.items(EVALUATIONS_QUEUE, scenario=scenario, kind=kind, id_prefix=prefix, payload=False)
             items = {item.id: item for item in sorted(found, key=lambda item: item_position(item.id)[1:])}
+            parts = Counter(map(rollout_part, found))
         if items is not kept:
-            snapshot = RunningRollouts(items)
+            snapshot = RunningRollouts(items, parts=parts)
         with self.running_rollouts_lock:
             # A read that began later can have stored newer items already.
             if key not in self.running_rollouts_kept or self.running_rollouts_kept[key][0] <= sequence:
@@ -149,6 +163,12 @@ class EvaluationWork:
                 while len(self.running_rollouts_kept) > RUNNING_ROLLOUTS_KEPT:
                     self.running_rollouts_kept.popitem(last=False)
         return snapshot
+
+    def kept_snapshot(self, evaluation_id: str, scenario: str) -> RunningRollouts | None:
+        """The running snapshot of an evaluation whose rollouts an earlier call read, else None."""
+        with self.running_rollouts_lock:
+            kept = (scenario, evaluation_id, EVALUATION_ROLLOUT_KIND) in self.running_rollouts_kept
+        return self.running_snapshot(evaluation_id, scenario) if kept else None
 
     def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
         """Drop what ``running_snapshot`` keeps of an evaluation, such as one that ended."""
