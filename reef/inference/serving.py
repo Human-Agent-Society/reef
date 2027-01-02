@@ -20,9 +20,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +33,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.weight_layout import ADAPTER_DIR, ArtifactWeights, WeightFiles, WeightLayout
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.engine_contracts import AdapterEngine, InferenceBackend
+from reef.inference.engine_session import EngineSession, OpenedEngines, ServingEngines
 from reef.inference.residency import (
     AdapterCapacityExhaustedError,
     AdapterEvictionFailedError,
@@ -58,76 +58,6 @@ logger = logging.getLogger(__name__)
 
 #: Seconds between two health checks of the serving engines' service.
 HEALTH_INTERVAL_S = 30.0
-
-
-@dataclass(frozen=True)
-class OpenedEngines:
-    """Engines that inference took: ``backend`` drives them, and ``attached`` is whether they ran already, under the
-    weights and versions that a former inference worker gave them; false for engines that ``open`` started.
-
-    Purpose: ``ServingEngines.open`` makes it; ``SavedWeightServingRuntime.open`` reads it.
-    """
-
-    backend: InferenceBackend
-    attached: bool
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.backend, InferenceBackend):
-            raise TypeError("opened engines need an InferenceBackend")
-        if not isinstance(self.attached, bool):
-            raise TypeError("attached is a bool")
-
-
-class ServingEngines(ABC):
-    """The engines of a serving runtime, which only the inference worker opens.
-
-    Values: ``base_url`` is the engines' HTTP(S) address, known without opening them. ``open`` attaches to the
-    engines that run, or starts them when none run (``OpenedEngines``). A runtime takes the engines of one
-    successful ``open``. After an ``open`` that raised, the runtime may call it again, and that call must give
-    engines in a known state: ``ComponentEngines`` then starts a new stack in place of a half-started one.
-    ``check_health`` raises when the engines failed; the runtime calls it on a schedule after ``open``.
-    ``request_pinning`` declares that the engines' receiver protects each request's weights.
-    ``close`` releases what ``open`` took and stops no engine that serves requests.
-
-    Purpose: a ``SavedWeightServingRuntime`` holds one and opens it in ``InferenceRuntime.open``. A process that
-    runs no inference worker never opens it, so it only sends requests to ``base_url``.
-    """
-
-    @property
-    @abstractmethod
-    def base_url(self) -> str: ...
-
-    @property
-    def request_pinning(self) -> bool:
-        """Whether the engines' receiver keeps each admitted request on the weights that the request selected.
-
-        True declares all of the following; a ``SavedWeightServingRuntime`` refuses engines that do not declare it.
-        The receiver admits a request only under a model name that the engines serve now, and refuses any other
-        name before generation. Before the engines pause, load weights or unload an adapter, every admitted request
-        has ended, also one whose client disconnected. When the receiver cannot confirm that a generation ended, it
-        admits nothing until the engines are replaced. ``InferenceBackend.recover`` replaces every engine or none.
-        The default declares nothing: an implementation returns True only for a receiver that enforces these rules.
-        """
-        return False
-
-    def set_owner_sequence(self, sequence: int) -> None:
-        """Set the durable serving-owner sequence for a receiver that fences control calls."""
-        return
-
-    @abstractmethod
-    def open(self) -> OpenedEngines: ...
-
-    @abstractmethod
-    def check_health(self) -> None:
-        """Raise when the engines failed."""
-
-    def check_engines_health(self) -> None:
-        """Raise when the engines themselves failed, even if the receiver quarantined its bindings."""
-        self.check_health()
-
-    def close(self) -> None:
-        """Release what ``open`` took; the default holds nothing."""
-        return
 
 
 class ArtifactWeightFiles(ArtifactWeights):
@@ -180,9 +110,9 @@ class SavedWeightServingRuntime(InferenceRuntime):
     them. Before that, the runtime only sends requests, and an operation that changes the engines raises
     ``ReefError``. ``weights`` gives each snapshot's weight files; the default is ``ArtifactWeightFiles``.
 
-    The boolean engines_open starts false. It is true from the return of engines.open until
-    engines.close succeeds, even if version initialization or generation preparation fails.
-    The backend in ``_opened`` is available only after both steps succeed.
+    ``EngineSession`` owns the engines and health watcher. A partial open still requires shutdown.
+    The backend becomes available once version initialization, generation preparation and watcher startup
+    have all succeeded.
 
     Runtime load IDs belong to one fresh incarnation, so a restart never reuses an ID for other weights. The base
     model serves under the first one, ``base_version``, and each load under the next unused one;
@@ -228,20 +158,18 @@ class SavedWeightServingRuntime(InferenceRuntime):
         super().__init__(base_url=engines.base_url, inference_timeout_s=inference_timeout_s)
         self._apis = normalize_provider_apis(apis=apis, label="serving runtime api")
         self._weights = ArtifactWeightFiles() if weights is None else weights
+        self.session = EngineSession(engines)
         self.engines = engines
-        self._opened: InferenceBackend | None = None
-        self.engines_open = False
         self._handler = handler
         self._model_path = model_path
-        self.lock = threading.RLock()
+        self.lock = self.session.lock
         self._incarnation = new_runtime_load_id_incarnation()
         self._next_sequence = 1
         self.base_version = str(RuntimeLoadId(self._incarnation, 0))
         self.loaded_version = self.base_version
         self.recovery_pending = False
         self.health_interval_s = health_interval_s
-        self.stopping = threading.Event()
-        self._watcher: threading.Thread | None = None
+        self.stopping = self.session.stopping
 
     @property
     def api(self) -> str:
@@ -264,21 +192,14 @@ class SavedWeightServingRuntime(InferenceRuntime):
     def open(self) -> None:
         """Take control of the engines: attach to them or start them, stamp the base model's version on engines that
         it started, and prepare generation. A call after a successful one does nothing; a call after one that raised
-        opens the engines again (``ServingEngines.open``)."""
-        with self.lock:
-            if self._opened is not None:
-                return
-            opened = self.engines.open()
-            self.engines_open = True
-            backend = opened.backend
-            if not opened.attached:
-                backend.initialize_version(self.loaded_version)
-            self.prepare_generation(opened)
-            self._opened = backend
-            watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
-            watcher.start()
-            # Only a thread that runs: ``shutdown`` joins it.
-            self._watcher = watcher
+        opens the engines again (``ServingEngines.open``). Shutdown is terminal."""
+        watcher = threading.Thread(target=self.watch_engines, name="reef-serving-health", daemon=True)
+        self.session.open(self.loaded_version, self.prepare_generation, watcher)
+
+    @property
+    def engines_open(self) -> bool:
+        """Whether this runtime owes the engines a close, even if its startup failed."""
+        return self.session.engines_open
 
     def prepare_generation(self, opened: OpenedEngines) -> None:
         """Resume the opened engines. Full-weight serving keeps them paused until its first verified activation."""
@@ -287,11 +208,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
     @property
     def backend(self) -> InferenceBackend:
         """The backend of the opened engines; ``ReefError`` before ``open``."""
-        if self._opened is None:
-            raise ReefError(
-                "the serving runtime is not open: only the inference worker, which opens it, changes the engines"
-            )
-        return self._opened
+        return self.session.backend
 
     @property
     def inference_handler(self) -> InferenceHandler:
@@ -359,13 +276,7 @@ class SavedWeightServingRuntime(InferenceRuntime):
 
     def shutdown(self) -> None:
         self.close_admission()
-        self.stopping.set()
-        if self._watcher is not None:
-            self._watcher.join()
-        with self.lock:
-            if self.engines_open:
-                self.engines.close()
-                self.engines_open = False
+        self.session.shutdown()
 
 
 class BackendAdapterEngine(AdapterEngine):

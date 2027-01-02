@@ -802,6 +802,64 @@ def test_template_preparation_uses_the_configured_class_and_reuses_each_built_al
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("resources", ["", "cpus = 2\nmemory_mb = 4096\n"], ids=["unset", "set"])
+@pytest.mark.parametrize("source", ["image", "plain", "copy-modes"])
+@pytest.mark.parametrize("suffix", [None, "-custom"])
+def test_the_template_plan_is_what_each_environment_builds_and_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resources: str, source: str, suffix: str | None
+) -> None:
+    cache = TemplateCache(monkeypatch)
+    import e2b
+
+    from reef.plugins.sandbox import E2BTrialEnvironment, TemplatePlan
+
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+    write_separate_verifier_task(tmp_path)
+    task = tmp_path / "task"
+    image = "registry.example/app:1"
+    image_line = f'docker_image = "{image}"\n' if source == "image" else ""
+    (task / "task.toml").write_text(
+        f'[verifier]\nenvironment_mode = "separate"\n\n[environment]\nbuild_timeout_sec = 120\n{image_line}{resources}'
+    )
+    copied = "COPY --chmod=0500 tool /opt/tool\n" if source == "copy-modes" else "COPY tool /opt/tool\n"
+    (task / "environment" / "Dockerfile").write_text(f"FROM python:3.12-slim\n{copied}")
+    if suffix is not None:
+        monkeypatch.setattr(E2BTrialEnvironment, "template_alias_suffix", lambda env: suffix)
+
+    environments = trial_environments(tmp_path, builds_templates=True)
+    plans = []
+    for environment in environments:
+        assert isinstance(environment, E2BTrialEnvironment)
+        plans.append(environment.template_plan)
+    assert cache.built == cache.started == []
+    plan, verifier = plans
+    assert isinstance(plan, TemplatePlan) and plan.alias != verifier.alias
+    assert (plan.cpu_count, plan.memory_mb) == ((2, 4096) if resources else (None, None))
+    if source == "image":
+        assert (plan.image, plan.dockerfile, plan.context_directory) == (image, None, None)
+    else:
+        expected = "COPY tool /opt/tool\n" + ("RUN chmod 0500 /opt/tool\n" if source == "copy-modes" else "")
+        assert plan.dockerfile == f"FROM python:3.12-slim\n{expected}"
+        assert (plan.image, plan.context_directory) == (None, task / "environment")
+        assert "/opt/tool" not in repr(plan)
+    assert verifier.context_directory == task / "tests"
+    assert plan.alias.endswith(suffix or ("__copy-modes" if source == "copy-modes" else ""))
+    for environment in environments:
+        asyncio.run(environment.start(force_build=False))
+    assert cache.built == cache.started == [plan.alias, verifier.alias]
+    for each in plans:
+        if each.image is not None:
+            template = e2b.Template().from_image(each.image)
+        else:
+            template = e2b.Template(file_context_path=str(each.context_directory)).from_dockerfile(each.dockerfile)
+        assert cache.templates[each.alias] == (
+            each.cpu_count,
+            each.memory_mb,
+            json.loads(e2b.Template.to_json(template)),
+        )
+
+
+@pytest.mark.integration
 def test_only_an_e2b_trial_can_be_told_to_build_no_template(tmp_path: Path) -> None:
     task_path = tmp_path / "task"
     task_path.mkdir()
@@ -936,6 +994,9 @@ def test_image_selection_follows_the_directory_and_never_falls_back_to_a_build(t
         for env, image_spec in zip(trials, images, strict=True):
             assert isinstance(env, E2BTrialEnvironment)
             assert env.prepared_image == image_spec
+            # The plan of a prepared environment is that of a build, which it does not make.
+            assert env.template_plan.image is None
+            assert env.template_plan.context_directory == pair / "task" / image_spec.directory
             skip_retry_pause(env._create_sandbox.retry, monkeypatch)
             with pytest.raises(TemplateNotPreparedError, match="only from a template"):
                 asyncio.run(env.start(force_build=True))

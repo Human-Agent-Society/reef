@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import FromClause, Table, and_, exists, func, select
+from sqlalchemy import FromClause, Table, and_, cast, exists, func, select
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -82,6 +83,7 @@ class ItemReads:
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
         before: int | None = None,
+        rollout: tuple[int, int] | None = None,
     ) -> tuple[StoredItem, ...]:
         check_page(owner, after, limit, before)
         items = self.database.items_table
@@ -99,6 +101,19 @@ class ItemReads:
             )
         )
         source, sequence, conditions = self.filtered(owner, item_filter, after)
+        if rollout is not None:
+            # Match the nested location in the evaluation's indexed range. Keep the
+            # final type and shape checks in the reader, including for old metadata.
+            task_index, repeat = rollout
+            metadata = items.c.metadata_json
+            if self.database.sqlite:
+                # An outsize JSON integer can exceed SQLite's signed parameter range.
+                for field, number in (("task_index", task_index), ("repeat", repeat)):
+                    if 0 <= number < 2**63:
+                        conditions.append(func.json_extract(metadata, f"$.evaluation.{field}") == number)
+            else:
+                location = {"task_index": task_index, "repeat": repeat}
+                conditions.append(cast(metadata, JSONB).contains({"evaluation": location}))
         statement = select(*columns).select_from(source).where(*conditions)
         # A page before a sequence reads backward from it, newest first. ``sequence`` is the column of the item
         # sequence that ``filtered`` reads in order: the use's for a scenario, else the item's.

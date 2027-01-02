@@ -19,6 +19,7 @@ from reef.config.layout import (
 from reef.config.loading import load_config
 from reef.config.parsing import check_component_sections, normalize_service_config, service_config_from_mapping
 from reef.config.settings import ServiceSettings, service_config_arguments
+from reef.core.config import ConfigArgument
 from reef.core.errors import DeployConfigError
 from reef.deploy import orchestrator
 from reef.deploy.cli import _apply_overrides, _parse_overrides
@@ -450,9 +451,16 @@ def test_whole_native_object_then_leaf_override_and_flag_values():
         native_arguments({"layers": ["--port=123"]})
 
 
-def test_public_references_keep_opaque_key_spelling():
-    config = {"reef": {"inference_options": {"custom-key": 2}}, "reference": "${inference.options.custom-key}"}
-    assert translate_references(config, ())["reference"] == "${reef.inference_options.custom-key}"
+def test_public_references_use_the_longest_declared_path_and_keep_opaque_key_spelling():
+    nested = ConfigArgument(
+        "profile", ("reef", "profile"), "object", False, {}, "", public_path=("inference", "options", "model_profile")
+    )
+    references = ["${inference.options.model-profile.custom-key}", "${inference.options.custom-key}", "${UNKNOWN}"]
+    assert translate_references({"refs": references}, (nested,))["refs"] == [
+        "${reef.profile.custom-key}",
+        "${reef.inference_options.custom-key}",
+        "${UNKNOWN}",
+    ]
 
 
 def test_shipped_reef_yamls_use_the_public_layout():

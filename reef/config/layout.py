@@ -244,16 +244,20 @@ def translate_references(config: dict[str, Any], arguments: tuple[ConfigArgument
     }
     paths.update({".".join(public): ".".join(internal) for public, internal in SECTION_PATHS.items()})
 
+    # Keep one character beyond the longest declared path to distinguish a dot from a longer field name.
+    limit = max(map(len, paths)) + 1
+
+    def replace_reference(match: re.Match[str]) -> str:
+        original = match.group(1)
+        source = original[:limit].replace("-", "_")
+        while source:
+            if source in paths:
+                return "${" + paths[source] + original[len(source) :] + "}"
+            source = source.rpartition(".")[0]
+        return match.group(0)
+
     def convert(value: Any) -> Any:
         if isinstance(value, str):
-
-            def replace_reference(match: re.Match[str]) -> str:
-                reference = match.group(1).replace("-", "_")
-                for source in sorted(paths, key=len, reverse=True):
-                    if reference == source or reference.startswith(source + "."):
-                        return "${" + paths[source] + match.group(1)[len(source) :] + "}"
-                return match.group(0)
-
             return re.sub(r"\$\{([^}]+)\}", replace_reference, value)
         if isinstance(value, dict):
             return {key: convert(item) for key, item in value.items()}

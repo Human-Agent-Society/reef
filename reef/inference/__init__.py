@@ -8,7 +8,8 @@ contracts and engines does not load those handlers.
 
 The modules at the package root hold the contracts and their coordination:
 ``contracts`` the request, runtime and backend contracts; ``lifecycle`` the
-ownership and shutdown state machine for a runtime's engines; ``deployment`` the
+ownership and shutdown state machine for a runtime's lease; ``engine_session`` the
+engines and health watcher of a saved-weight runtime; ``deployment`` the
 inference component; ``registry`` the serving runtime kinds; ``serving`` and
 ``residency`` the serving of saved weights on engines; ``engine_groups`` the
 serving of each scenario's full weights in engine groups of their own; ``connections`` the outbound HTTP

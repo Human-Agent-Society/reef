@@ -36,7 +36,7 @@ from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
-from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.work.jobs import JobPayload
 from reef.core.work.queue import NewWork
 from reef.core.work.training import JOB_KIND_CONTRACT, JOBS_QUEUE, job_kind
@@ -112,6 +112,8 @@ from tests.support.slime_driver import (
     REUSABLE_DRIVER,
     SETTINGS,
     ScriptedComponent,
+    continuing_job,
+    ended,
     new_service,
     ran,
     sft_job,
@@ -525,7 +527,7 @@ def stepped(tmp_path, parsed):
     component = new_service()
     yield component
     # A test whose driver did not release its workers leaves the failure, which this close would raise.
-    component.release_failure = None
+    component.driver_owner.release_failure = None
     component.close()
 
 
@@ -534,19 +536,6 @@ def reusing(stepped):
     """The ``stepped`` component with its job thread, which runs each submitted job."""
     stepped.start_jobs()
     return stepped
-
-
-def ended(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
-    """Submit ``job`` and return its status once it ended."""
-    component.submit(job)
-    wait_until(lambda: component.status(job.job_id).state != "running")
-    return component.status(job.job_id)
-
-
-def continuing_job(component: SlimeTrainingComponent, previous: str, job_id: str) -> TrainingJob:
-    """The job that continues the last checkpoint of the job ``previous``, as Reef submits it."""
-    start = component.status(previous).checkpoints[-1].path
-    return replace(sft_job(component, job_id, start), previous_job_id=previous)
 
 
 def driver_events(component: SlimeTrainingComponent) -> list[tuple[str, str]]:
@@ -625,10 +614,10 @@ def test_job_logs_and_checkpoints_stay_isolated_across_dataset_reload_and_scenar
         (other_id, "train job-3"),
     ]
     reusing.archive_scenario("s")
-    assert reusing.idle_driver is not None and reusing.idle_driver.job.job_id == "job-3"
+    assert reusing.driver_owner.idle_driver is not None and reusing.driver_owner.idle_driver.job.job_id == "job-3"
     assert Path(fourth.checkpoints[-1].path).is_dir()
     reusing.archive_scenario("other")
-    assert reusing.idle_driver is None and driver_events(reusing)[-1] == (other_id, "close")
+    assert reusing.driver_owner.idle_driver is None and driver_events(reusing)[-1] == (other_id, "close")
 
 
 @pytest.mark.integration
@@ -650,12 +639,12 @@ def test_restart_recovers_legacy_jobs_once_without_accepting_new_legacy_options(
         wait_until(lambda: restarted.status("job-0").state != "running")
         status = restarted.status("job-0")
         assert status.state == "finished", status.error
-        idle = restarted.idle_driver
+        idle = restarted.driver_owner.idle_driver
         assert idle.job.job_id == "job-0"
         restarted.submit(job)
         with pytest.raises(ValueError, match=r"takes no .*step_deadline_seconds"):
             restarted.submit(replace(job, job_id="new", start=status.checkpoints[0].path))
-        assert restarted.status("job-0") == status and restarted.idle_driver.process is idle.process
+        assert restarted.status("job-0") == status and restarted.driver_owner.idle_driver.process is idle.process
     finally:
         restarted.close()
     assert [event for _, event in driver_events(restarted)] == ["start", "train job-0", "close"]
@@ -665,7 +654,7 @@ def test_restart_recovers_legacy_jobs_once_without_accepting_new_legacy_options(
 def test_lost_worker_and_sigterm_replace_only_the_affected_generation(reusing):
     first = ended(reusing, sft_job(reusing))
     assert first.state == "finished", first.error
-    initial = reusing.idle_driver.process
+    initial = reusing.driver_owner.idle_driver.process
     directory = reusing.job_directory("job-1")
     directory.mkdir()
     (directory / "lost-worker").touch()
@@ -673,17 +662,17 @@ def test_lost_worker_and_sigterm_replace_only_the_affected_generation(reusing):
     assert replaced.state == "finished", replaced.error
     assert (replaced.metrics["rollout_id"], replaced.metrics["driver_started"]) == (1, 1)
     assert initial.poll() is not None
-    replacement = reusing.idle_driver.process
+    replacement = reusing.driver_owner.idle_driver.process
     replacement.terminate()
     replacement.wait()
     recovered = ended(reusing, continuing_job(reusing, "job-1", "job-2"))
     assert recovered.state == "finished", recovered.error
     assert (recovered.metrics["rollout_id"], recovered.metrics["driver_started"]) == (2, 1)
-    final = reusing.idle_driver.process
+    final = reusing.driver_owner.idle_driver.process
     assert len({initial.pid, replacement.pid, final.pid}) == 3
     reused = ended(reusing, continuing_job(reusing, "job-2", "job-3"))
     assert reused.state == "finished" and "driver_started" not in reused.metrics
-    assert reusing.idle_driver.job.job_id == "job-3"
+    assert reusing.driver_owner.idle_driver.job.job_id == "job-3"
     assert driver_events(reusing) == [
         (str(process.pid), event)
         for process, actions in (
@@ -699,7 +688,7 @@ def test_lost_worker_and_sigterm_replace_only_the_affected_generation(reusing):
 @pytest.mark.parametrize("moment", ["before write", "broken pipe", "successful write"])
 def test_killed_idle_driver_blocks_jobs_and_archive_through_restart_at_every_handoff_boundary(reusing, moment):
     ended(reusing, sft_job(reusing))
-    process = reusing.idle_driver.process
+    process = reusing.driver_owner.idle_driver.process
 
     def die_during_write(request):
         process.kill()
@@ -714,7 +703,7 @@ def test_killed_idle_driver_blocks_jobs_and_archive_through_restart_at_every_han
         process.wait()
     else:
         requests = types.SimpleNamespace(closed=False, write=die_during_write)
-        reusing.idle_driver = replace(reusing.idle_driver, requests=requests)
+        reusing.driver_owner.idle_driver = replace(reusing.driver_owner.idle_driver, requests=requests)
 
     # A successful write transfers responsibility to the next job, even if no work begins.
     accepted = moment == "successful write"
@@ -730,7 +719,7 @@ def test_killed_idle_driver_blocks_jobs_and_archive_through_restart_at_every_han
     assert retry.state == "failed" and failure in retry.error, retry.error
     with pytest.raises(RuntimeError, match="did not confirm the release"):
         reusing.archive_scenario("s")
-    assert scenario_save_root(reusing.root, "s").is_dir() and reusing.idle_driver is None
+    assert scenario_save_root(reusing.root, "s").is_dir() and reusing.driver_owner.idle_driver is None
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0"]
 
     following = continuing_job(reusing, "job-0", "job-3")
@@ -740,7 +729,7 @@ def test_killed_idle_driver_blocks_jobs_and_archive_through_restart_at_every_han
         status = ran(restarted, following)
         assert status.state == "finished" and status.metrics["rollout_id"] == 1, status.error
         assert status.metrics["driver_started"] == 1
-        assert restarted.idle_driver.process.pid != process.pid
+        assert restarted.driver_owner.idle_driver.process.pid != process.pid
     finally:
         restarted.close()
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "start", "train job-3", "close"]
@@ -778,7 +767,7 @@ def test_checkpointless_outcomes_resume_from_the_last_good_rollout_only_after_re
         reusing.cancel("job-1")
     wait_until(lambda: reusing.status("job-1").state != "running" and driver_events(reusing)[-1][1] == "close")
     status = reusing.status("job-1")
-    assert not status.checkpoints and reusing.idle_driver is None
+    assert not status.checkpoints and reusing.driver_owner.idle_driver is None
     events = ["start"]
     if previous:
         events.append("train job-0")
@@ -875,7 +864,7 @@ def kill_service_at(is_reached: Callable[[], bool], script: str, root: Path, *ar
 def test_service_loss_serializes_recovery_and_archive_even_when_a_late_checkpoint_arrives(
     tmp_path, parsed, monkeypatch, caplog, moment, job_id, late_checkpoint
 ):
-    monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 0)
+    monkeypatch.setattr(driver_handoff, "ARCHIVE_WAIT_S", 0)
     component = new_service()
     directory, events = component.job_directory(job_id), component.root / "driver-events"
     directory.mkdir()
@@ -948,10 +937,10 @@ def test_service_loss_serializes_recovery_and_archive_even_when_a_late_checkpoin
 def lose_service(component: SlimeTrainingComponent) -> subprocess.Popen[bytes]:
     """Close what the kernel closes when the process of ``component`` ends: the input of its idle driver, and its own
     descriptor of the lock. Return the driver, which the component no longer knows."""
-    idle = component.idle_driver
+    idle = component.driver_owner.idle_driver
     idle.requests.close()
-    component.idle_driver = None
-    component.drop_driver_lock()
+    component.driver_owner.idle_driver = None
+    component.driver_owner.drop_driver_lock()
     return idle.process
 
 
@@ -975,7 +964,11 @@ def test_waiter_cancellation_and_shutdown_survive_each_outcome_of_an_orphaned_dr
         wait_until(lambda: "job job-2 waits" in caplog.text and driver_events(stepped)[-1][1] == "closing")
         if ending == "clean release":
             waiting.close()
-            assert orphan.poll() is None and waiting.driver_lock is None and waiting.driver_request is None
+            assert (
+                orphan.poll() is None
+                and waiting.driver_owner.driver_lock is None
+                and waiting.driver_owner.driver_request is None
+            )
             assert waiting.status("job-2").state == "running"
         else:
             if ending == "SIGKILL":
@@ -993,7 +986,7 @@ def test_waiter_cancellation_and_shutdown_survive_each_outcome_of_an_orphaned_dr
     finally:
         held_close.unlink(missing_ok=True)
         orphan.wait()
-        waiting.release_failure = None
+        waiting.driver_owner.release_failure = None
         waiting.close()
     events = ["start", "train job-0", "closing", *([] if ending == "SIGKILL" else ["close"])]
     assert [event for _, event in driver_events(stepped)] == events
@@ -1021,8 +1014,9 @@ def stop_at(
     component: SlimeTrainingComponent, monkeypatch: pytest.MonkeyPatch, step: str, stop: Callable[[], None]
 ) -> None:
     """Let ``component`` call ``stop`` in each job: before ``run``, when ``run_job`` already looked for a cancel, or
-    after another method ``step``."""
-    call = getattr(component, step)
+    after another method ``step`` of it or of its ``driver_owner``."""
+    owner = component if hasattr(component, step) else component.driver_owner
+    call = getattr(owner, step)
 
     def call_and_stop(*arguments):
         if step == "run":
@@ -1032,7 +1026,7 @@ def stop_at(
         stop()
         return result
 
-    monkeypatch.setattr(component, step, call_and_stop)
+    monkeypatch.setattr(owner, step, call_and_stop)
 
 
 @pytest.mark.integration
@@ -1061,7 +1055,7 @@ def test_cancellation_at_every_prelaunch_boundary_leaves_nothing_to_replay_after
         assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
         assert not (stepped.job_directory(step) / DRIVER_LOG).exists()
         assert not scenario_save_root(stepped.root, "s").exists() and not (stepped.root / "driver-events").exists()
-        assert stepped.driver_lock is None and stepped.driver_request is None
+        assert stepped.driver_owner.driver_lock is None and stepped.driver_owner.driver_request is None
         assert not is_driver_lock_taken(stepped.root) and not is_lock_taken(stepped.root / DRIVER_REQUEST_FILE)
     # Only a job that was already cancelled before run avoids the model download.
     assert prepared == list(steps[1:])
@@ -1149,7 +1143,7 @@ def test_a_job_that_stops_before_it_has_a_driver_starts_none(
 def test_repeated_failed_launches_never_displace_the_original_workers(reusing, monkeypatch, is_local):
     assert ended(reusing, sft_job(reusing)).state == "finished"
     service = reusing if is_local else new_service()
-    process = reusing.idle_driver.process
+    process = reusing.driver_owner.idle_driver.process
     is_ready = driver_handoff.StandbyDriver.is_ready
     failures = (
         ("write files", "no space left on device"),
@@ -1214,14 +1208,14 @@ def test_repeated_failed_launches_never_displace_the_original_workers(reusing, m
                 wait_until((directory / "importing").exists)
                 cancel()
             # A cancelled job publishes its result before its run ends.
-            wait_until(lambda: service.status(job_id).state != "running" and service.reusable_job is None)
+            wait_until(lambda: service.status(job_id).state != "running" and service.driver_owner.reusable_job is None)
         return service.status(job_id)
 
     try:
         if not is_local:
             service.start_jobs()
         for index, (moment, error) in enumerate(failures, 1):
-            idle = reusing.idle_driver
+            idle = reusing.driver_owner.idle_driver
             job_id = f"failed-{index}"
             status = fail_launch(moment, job_id)
             assert status.state == "failed" and error in status.error, (moment, status.error)
@@ -1230,8 +1224,8 @@ def test_repeated_failed_launches_never_displace_the_original_workers(reusing, m
             else:
                 assert not list(service.job_directory(job_id).glob("driver*"))
                 assert not other_root.exists()
-            reusing.hand_over_idle_driver()
-            assert service.driver_request is None and reusing.idle_driver is idle
+            reusing.driver_owner.hand_over_idle_driver()
+            assert service.driver_owner.driver_request is None and reusing.driver_owner.idle_driver is idle
             assert idle.process is process and process.poll() is None
             reused = ended(reusing, continuing_job(reusing, f"job-{index - 1}", f"job-{index}"))
             assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
@@ -1246,7 +1240,7 @@ def test_repeated_failed_launches_never_displace_the_original_workers(reusing, m
 
 def verify_ready_handoff(reusing, service, trained):
     """After all the failed launches, hand over the same workers only once a real successor is ready."""
-    idle = reusing.idle_driver
+    idle = reusing.driver_owner.idle_driver
     directory = service.job_directory("ready")
     held_import = directory / "held-import"
     directory.mkdir()
@@ -1254,8 +1248,8 @@ def verify_ready_handoff(reusing, service, trained):
     try:
         service.submit(replace(sft_job(service, "ready"), scenario="fresh"))
         wait_until((directory / "importing").exists)
-        reusing.hand_over_idle_driver()
-        assert reusing.idle_driver is idle and idle.process.poll() is None
+        reusing.driver_owner.hand_over_idle_driver()
+        assert reusing.driver_owner.idle_driver is idle and idle.process.poll() is None
         if service is not reusing:
             reused = ended(reusing, continuing_job(reusing, idle.job.job_id, "last"))
             assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
@@ -1294,7 +1288,7 @@ def assert_terminal_redelivery(component, *job_ids):
     observer = new_service()
     files = {}
     events = driver_events(component)
-    idle = component.idle_driver
+    idle = component.driver_owner.idle_driver
     try:
         jobs = []
         for job_id in job_ids:
@@ -1308,10 +1302,10 @@ def assert_terminal_redelivery(component, *job_ids):
             assert before.state in ("finished", "failed")
             observer.submit(job)
             assert observer.status(job.job_id) == before
-            assert not observer.queue and observer.driver_request is None
+            assert not observer.queue and observer.driver_owner.driver_request is None
     finally:
         observer.close()
-    assert driver_events(component) == events and component.idle_driver is idle
+    assert driver_events(component) == events and component.driver_owner.idle_driver is idle
     assert {path: path.read_bytes() if path.exists() else None for path in files} == files
 
 
@@ -1371,12 +1365,12 @@ def test_inherited_child_cannot_block_archive_or_training_on_the_recreated_scena
         # The archive stops the driver, and then it needs the lock.
         stepped.archive_scenario("s")
         os.kill(child, 0)
-        assert not scenario_save_root(stepped.root, "s").exists() and stepped.driver_lock is None
+        assert not scenario_save_root(stepped.root, "s").exists() and stepped.driver_owner.driver_lock is None
         restarted = new_service()
         try:
             fresh = ran(restarted, sft_job(restarted, "fresh"))
             assert fresh.state == "finished" and fresh.metrics["rollout_id"] == 0, fresh.error
-            assert restarted.idle_driver.process.pid != child
+            assert restarted.driver_owner.idle_driver.process.pid != child
             os.kill(child, 0)
         finally:
             restarted.close()
@@ -1403,14 +1397,14 @@ def test_bidirectional_handoff_retains_one_checkpoint_chain_per_scenario_under_r
         if moment == "while the job trains":
             wait_until(lambda: "job job-1 waits" in caplog.text)
             # The first service can see the request from here on, and its driver trains on.
-            reusing.hand_over_idle_driver()
+            reusing.driver_owner.hand_over_idle_driver()
             assert reusing.status("job-0").state == "running"
             assert [event for _, event in driver_events(reusing)] == ["start", "train job-0"]
             hanging.unlink()
         wait_until(lambda: other.status("job-1").state != "running")
         first, second = reusing.status("job-0"), other.status("job-1")
         assert (first.state, second.state) == ("finished", "finished"), (first.error, second.error)
-        assert len(first.checkpoints) == 1 and reusing.idle_driver is None
+        assert len(first.checkpoints) == 1 and reusing.driver_owner.idle_driver is None
 
         # The first service gets the lock back in the same way. Then no service waits, and it keeps its driver.
         assert ended(reusing, continuing_job(reusing, "job-0", "job-2")).state == "finished"
@@ -1450,9 +1444,9 @@ def test_a_request_arriving_during_publication_gets_the_lock_only_after_the_cont
 
     def wait_then_write(job, directory, files):
         # Another service starts to wait after this job was ready and before the job took the idle driver.
-        with stepped.idle_driver_lock:
+        with stepped.driver_owner.idle_driver_lock:
             requests.append(take_request(stepped))
-        stepped.hand_over_idle_driver()
+        stepped.driver_owner.hand_over_idle_driver()
         write_driver_files(job, directory, files)
 
     monkeypatch.setattr(stepped, "write_driver_files", wait_then_write)
@@ -1460,7 +1454,7 @@ def test_a_request_arriving_during_publication_gets_the_lock_only_after_the_cont
         status = ran(stepped, continuing_job(stepped, "job-0", "job-1"))
         assert status.state == "finished" and "driver_started" not in status.metrics, status.error
         # The next job of this service cannot come first.
-        assert stepped.idle_driver is None and stepped.driver_lock is None
+        assert stepped.driver_owner.idle_driver is None and stepped.driver_owner.driver_lock is None
         # The waiting participant can take the actual lock while it still owns the request.
         lock = driver_handoff.locked_file(stepped.root / DRIVER_LOCK_FILE)
         assert lock is not None
@@ -1485,12 +1479,12 @@ def test_withdrawn_requests_spare_the_owner_and_only_shutdown_replays_on_restart
         wait_until(lambda: events.exists() and "train job-0" in events.read_text())
         other.submit(replace(sft_job(other, "job-1"), scenario="other"))
         wait_until(lambda: "job job-1 waits" in caplog.text)
-        assert other.driver_request is not None
+        assert other.driver_owner.driver_request is not None
         if ending == "cancel":
             other.cancel("job-1")
         else:
             other.close()
-        wait_until(lambda: other.driver_request is None)
+        wait_until(lambda: other.driver_owner.driver_request is None)
         hanging.unlink()
         wait_until(lambda: reusing.status("job-0").state != "running")
         reused = ended(reusing, continuing_job(reusing, "job-0", "job-2"))
@@ -1501,7 +1495,7 @@ def test_withdrawn_requests_spare_the_owner_and_only_shutdown_replays_on_restart
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "train job-2"]
     # The thread that looks for requests ends with the idle driver.
     reusing.close()
-    wait_until(lambda: not reusing.is_idle_driver_watched)
+    wait_until(lambda: not reusing.driver_owner.is_idle_driver_watched)
 
     restarted = new_service()
     restarted.start_jobs()
@@ -1523,25 +1517,25 @@ def test_withdrawn_requests_spare_the_owner_and_only_shutdown_replays_on_restart
 @pytest.mark.parametrize("moment", ["as soon as it has the request", "while it waits"])
 def test_cancelled_request_cannot_be_revived_by_redelivery_before_the_next_poll(reusing, monkeypatch, moment):
     assert ended(reusing, sft_job(reusing)).state == "finished"
-    idle, other, request = reusing.idle_driver, new_service(), reusing.root / DRIVER_REQUEST_FILE
-    take_driver_lock, can_look_again, kept = other.take_driver_lock, threading.Event(), []
+    idle, other, request = reusing.driver_owner.idle_driver, new_service(), reusing.root / DRIVER_REQUEST_FILE
+    take_driver_lock, can_look_again, kept = other.driver_owner.take_driver_lock, threading.Event(), []
 
     def cancel_then_hand_over() -> None:
         other.cancel("job-1")
-        reusing.hand_over_idle_driver()
+        reusing.driver_owner.hand_over_idle_driver()
         # The other service did not look at its job yet, so it still has the lock of its request.
-        assert other.driver_request is not None
-        kept.append(reusing.idle_driver is idle and idle.process.poll() is None)
+        assert other.driver_owner.driver_request is not None
+        kept.append(reusing.driver_owner.idle_driver is idle and idle.process.poll() is None)
         # A duplicate can arrive while the cancelled request still owns the file descriptor.
         other.submit(replace(sft_job(other, "job-1"), scenario="other"))
-        reusing.hand_over_idle_driver()
-        assert reusing.idle_driver is idle
+        reusing.driver_owner.hand_over_idle_driver()
+        assert reusing.driver_owner.idle_driver is idle
 
     def take_then_cancel(lock_file):
         lock = take_driver_lock(lock_file)
         # The first service can have the lock of the request for a moment, when it looks for one.
-        if other.driver_request is not None:
-            with reusing.idle_driver_lock:
+        if other.driver_owner.driver_request is not None:
+            with reusing.driver_owner.idle_driver_lock:
                 cancel_then_hand_over()
         return lock
 
@@ -1555,17 +1549,17 @@ def test_cancelled_request_cannot_be_revived_by_redelivery_before_the_next_poll(
         with monkeypatch.context() as patch:
             other.start_jobs()
             if moment == "as soon as it has the request":
-                patch.setattr(other, "take_driver_lock", take_then_cancel)
+                patch.setattr(other.driver_owner, "take_driver_lock", take_then_cancel)
                 other.submit(replace(sft_job(other, "job-1"), scenario="other"))
             else:
                 patch.setattr(driver_handoff, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=hold_look))
                 # The thread of the first service that looks for requests needs this lock.
-                with reusing.idle_driver_lock:
+                with reusing.driver_owner.idle_driver_lock:
                     other.submit(replace(sft_job(other, "job-1"), scenario="other"))
                     wait_until(lambda: request.read_text() == "job-1")
                     cancel_then_hand_over()
                 can_look_again.set()
-            wait_until(lambda: bool(kept) and other.reusable_job is None)
+            wait_until(lambda: bool(kept) and other.driver_owner.reusable_job is None)
         assert kept == [True] and other.status("job-1").error == "cancelled"
         reused = ended(reusing, continuing_job(reusing, "job-0", "job-2"))
         assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
@@ -1592,16 +1586,19 @@ def test_competing_recovery_attempts_observe_one_result_and_leave_the_original_w
     def recover(failure):
         other = new_service()
         services.append(other)
-        take_driver_lock, wait_for_driver_lock = other.take_driver_lock, other.wait_for_driver_lock
+        take_driver_lock, wait_for_driver_lock = (
+            other.driver_owner.take_driver_lock,
+            other.driver_owner.wait_for_driver_lock,
+        )
 
         def wait_without_process(job, directory, standby):
             def take_then_end(lock_file):
                 lock = take_driver_lock(lock_file)
-                assert other.driver_request is not None
+                assert other.driver_owner.driver_request is not None
                 standby.process.kill()
                 return lock
 
-            monkeypatch.setattr(other, "take_driver_lock", take_then_end)
+            monkeypatch.setattr(other.driver_owner, "take_driver_lock", take_then_end)
             return wait_for_driver_lock(job, directory, standby)
 
         if failure in ("prepare_driver_files", "write_driver_files"):
@@ -1611,13 +1608,13 @@ def test_competing_recovery_attempts_observe_one_result_and_leave_the_original_w
         elif failure == "import":
             (directory / "failing-import").touch()
         elif failure == "death while waiting":
-            monkeypatch.setattr(other, "wait_for_driver_lock", wait_without_process)
+            monkeypatch.setattr(other.driver_owner, "wait_for_driver_lock", wait_without_process)
         caplog.clear()
         other.start_jobs()
         logged = "job job-0 waits" if failure is None else "job job-0 cannot be prepared or launched"
         wait_until(lambda: logged in caplog.text)
         (directory / "failing-import").unlink(missing_ok=True)
-        assert (other.driver_request is None) is (failure is not None)
+        assert (other.driver_owner.driver_request is None) is (failure is not None)
 
     try:
         reusing.submit(sft_job(reusing))
@@ -1628,13 +1625,16 @@ def test_competing_recovery_attempts_observe_one_result_and_leave_the_original_w
             assert reusing.status("job-0").state == "running" and not (directory / RESULT_FILE).exists()
         hanging.unlink()
         wait_until(
-            lambda: reusing.status("job-0").state != "running" and all(s.reusable_job is None for s in services)
+            lambda: (
+                reusing.status("job-0").state != "running"
+                and all(s.driver_owner.reusable_job is None for s in services)
+            )
         )
         status = reusing.status("job-0")
         assert status.state == "finished" and len(status.checkpoints) == 1, status.error
         for service in services:
             assert service.status("job-0") == status
-            assert service.driver_request is None and service.driver_lock is None
+            assert service.driver_owner.driver_request is None and service.driver_owner.driver_lock is None
         reused = ended(reusing, continuing_job(reusing, "job-0", "job-1"))
         assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
     finally:
@@ -1649,7 +1649,7 @@ def test_competing_recovery_attempts_observe_one_result_and_leave_the_original_w
 def test_racing_launch_failure_and_idle_handoff_publish_one_durable_winner(stepped, monkeypatch, caplog, first):
     caplog.set_level("INFO", logger=driver_handoff.logger.name)
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    idle, other = stepped.idle_driver, new_service()
+    idle, other = stepped.driver_owner.idle_driver, new_service()
     directory = stepped.job_directory("job-1")
     monkeypatch.setattr(other, "driver_command", lambda directory: [str(directory / "missing-python")])
     try:
@@ -1676,8 +1676,8 @@ def test_racing_launch_failure_and_idle_handoff_publish_one_durable_winner(stepp
 
                 def train_then_write(path, value):
                     if path.name == RESULT_FILE and not trainings:
-                        stepped.hand_over_idle_driver()
-                        assert stepped.idle_driver is idle
+                        stepped.driver_owner.hand_over_idle_driver()
+                        assert stepped.driver_owner.idle_driver is idle
                         trainings.append(pool.submit(stepped.run_job, "job-1"))
                         wait_until(lambda: "job job-1 waits for an archive or a failed job" in caplog.text)
                     write_json(path, value)
@@ -1687,7 +1687,7 @@ def test_racing_launch_failure_and_idle_handoff_publish_one_durable_winner(stepp
                 for training in trainings:
                     training.result()
             assert failed.state == "failed" and "FileNotFoundError" in failed.error
-            assert len(trainings) == 1 and stepped.idle_driver is idle
+            assert len(trainings) == 1 and stepped.driver_owner.idle_driver is idle
     finally:
         other.close()
     assert_terminal_redelivery(stepped, "job-0", "job-1")
@@ -1714,10 +1714,10 @@ def test_launch_failure_and_terminated_idle_driver_release_only_after_their_dura
         failed = ran(stepped, sft_job(stepped))
     assert failed.state == "failed" and "FileNotFoundError" in failed.error
     # Another service that could train the job since would take the result as a cancel.
-    assert taken == [True] and stepped.driver_lock is None and not is_driver_lock_taken(stepped.root)
+    assert taken == [True] and stepped.driver_owner.driver_lock is None and not is_driver_lock_taken(stepped.root)
     # Reuse the same service and root after the failed launch, with a real driver this time.
     assert ran(stepped, sft_job(stepped, "first")).state == "finished"
-    process, record, synced = stepped.idle_driver.process, stepped.root / UNRELEASED_DRIVER_FILE, []
+    process, record, synced = stepped.driver_owner.idle_driver.process, stepped.root / UNRELEASED_DRIVER_FILE, []
     process.terminate()
     process.wait()
     monkeypatch.setattr(driver_handoff, "fsync_dir", lambda path: synced.append((path, record.exists())))
@@ -1725,11 +1725,11 @@ def test_launch_failure_and_terminated_idle_driver_release_only_after_their_dura
     stop_at(stepped, monkeypatch, "continued_driver", lambda: stepped.cancel("job-1"))
     assert ran(stepped, continuing_job(stepped, "first", "job-1")).error == "cancelled"
     # The sync comes after the removal, so a crash of the host cannot bring the record back.
-    assert synced == [(stepped.root, False)] and not record.exists() and stepped.release_failure is None
+    assert synced == [(stepped.root, False)] and not record.exists() and stepped.driver_owner.release_failure is None
     following = ran(stepped, continuing_job(stepped, "first", "job-2"))
     assert following.state == "finished" and following.metrics["driver_started"] == 1, following.error
     # This driver removes its own record, so the component has nothing to sync.
-    stepped.stop_idle_driver()
+    stepped.driver_owner.stop_idle_driver()
     assert len(synced) == 1 and not record.exists()
     assert_terminal_redelivery(stepped, "job-0", "first", "job-1", "job-2")
     assert stepped.status("job-0") == failed
@@ -1777,11 +1777,11 @@ def test_cross_scenario_archive_preserves_both_checkpoint_histories_while_anothe
             hanging.unlink()
             wait_until(lambda: reusing.status("job-1").state != "running")
         with monkeypatch.context() as patch:
-            patch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
-            patch.setattr(slime_component, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=start_driver))
+            patch.setattr(driver_handoff, "ARCHIVE_WAIT_S", 60)
+            patch.setattr(driver_handoff, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=start_driver))
             archiving.archive_scenario("other")
         assert len(waits) == (1 if moment == "while the driver starts" else 0) and not save_root.exists()
-        assert archiving.driver_lock is None and archiving.driver_request is None
+        assert archiving.driver_owner.driver_lock is None and archiving.driver_owner.driver_request is None
 
         hanging.unlink(missing_ok=True)
         wait_until(lambda: reusing.status("job-1").state != "running")
@@ -1804,14 +1804,14 @@ def test_cross_scenario_archive_preserves_both_checkpoint_histories_while_anothe
 @pytest.mark.integration
 @pytest.mark.parametrize("moment", ["while the job trains", "while the driver is idle"])
 def test_concurrent_archive_waits_for_release_and_cannot_move_a_redelivered_job_twice(reusing, monkeypatch, moment):
-    monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
+    monkeypatch.setattr(driver_handoff, "ARCHIVE_WAIT_S", 60)
     directory, save_root = reusing.job_directory("job-0"), scenario_save_root(reusing.root, "s")
     events, hanging, held_close = reusing.root / "driver-events", directory / "hanging", directory / "held-close"
     directory.mkdir()
     held_close.touch()
     if moment == "while the job trains":
         hanging.touch()
-    archiving, scenario_lock = new_service(), slime_component.scenario_lock_file(reusing.root, "s")
+    archiving, scenario_lock = new_service(), driver_handoff.scenario_lock_file(reusing.root, "s")
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             reusing.submit(sft_job(reusing))
@@ -1822,7 +1822,7 @@ def test_concurrent_archive_waits_for_release_and_cannot_move_a_redelivered_job_
             if moment == "while the job trains":
                 wait_until(lambda: is_lock_taken(scenario_lock))
                 # The archive interrupts no job, and the end of the job stops the driver.
-                reusing.hand_over_idle_driver()
+                reusing.driver_owner.hand_over_idle_driver()
                 assert reusing.status("job-0").state == "running" and save_root.is_dir()
                 hanging.unlink()
             wait_until(lambda: driver_events(reusing)[-1][1] == "closing")
@@ -1834,7 +1834,7 @@ def test_concurrent_archive_waits_for_release_and_cannot_move_a_redelivered_job_
             hanging.unlink(missing_ok=True)
             held_close.unlink(missing_ok=True)
     assert [event for _, event in driver_events(reusing)] == ["start", "train job-0", "closing", "close"]
-    assert reusing.status("job-0").state == "finished" and reusing.idle_driver is None
+    assert reusing.status("job-0").state == "finished" and reusing.driver_owner.idle_driver is None
     assert_terminal_redelivery(reusing, "job-0")
     # An archive that comes second has nothing to move, and no call left a lock.
     for service in (reusing, archiving):
@@ -1848,9 +1848,9 @@ def test_concurrent_archive_waits_for_release_and_cannot_move_a_redelivered_job_
 @pytest.mark.integration
 def test_archive_wait_releases_only_the_uncancelled_job_and_preserves_the_idle_owner_until_then(stepped, monkeypatch):
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    original = stepped.idle_driver.process
+    original = stepped.driver_owner.idle_driver.process
     save_root, job_thread = scenario_save_root(stepped.root, "other"), threading.get_ident()
-    scenario_lock = slime_component.scenario_lock_file(stepped.root, "other")
+    scenario_lock = driver_handoff.scenario_lock_file(stepped.root, "other")
     archives = [driver_handoff.locked_file(scenario_lock)]
     waiting = []
 
@@ -1871,7 +1871,10 @@ def test_archive_wait_releases_only_the_uncancelled_job_and_preserves_the_idle_o
             patch.setattr(driver_handoff, "time", types.SimpleNamespace(monotonic=time.monotonic, sleep=end_wait))
             cancelled = ran(stepped, replace(sft_job(stepped, "job-1"), scenario="other"))
             assert cancelled.error == "cancelled" and not save_root.exists()
-            assert stepped.idle_driver.job.job_id == "job-0" and stepped.idle_driver.process is original
+            assert (
+                stepped.driver_owner.idle_driver.job.job_id == "job-0"
+                and stepped.driver_owner.idle_driver.process is original
+            )
             assert is_lock_taken(scenario_lock)
             status = ran(stepped, replace(sft_job(stepped, "job-2"), scenario="other"))
     finally:
@@ -1884,7 +1887,7 @@ def test_archive_wait_releases_only_the_uncancelled_job_and_preserves_the_idle_o
 
 @pytest.mark.integration
 def test_archive_defers_through_unknown_driver_records_and_moves_once_after_release(stepped, monkeypatch):
-    monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 0)
+    monkeypatch.setattr(driver_handoff, "ARCHIVE_WAIT_S", 0)
     save_root, path = scenario_save_root(stepped.root, "s"), stepped.root / UNRELEASED_DRIVER_FILE
     save_root.mkdir(parents=True)
     sentinel = save_root / "data"
@@ -1898,8 +1901,8 @@ def test_archive_defers_through_unknown_driver_records_and_moves_once_after_rele
                 path.chmod(0)
             with pytest.raises(ItemDeferredError, match="another training service still runs"):
                 stepped.archive_scenario("s")
-            assert sentinel.read_text() == "still training" and stepped.release_failure is None
-            assert not is_lock_taken(slime_component.scenario_lock_file(stepped.root, "s"))
+            assert sentinel.read_text() == "still training" and stepped.driver_owner.release_failure is None
+            assert not is_lock_taken(driver_handoff.scenario_lock_file(stepped.root, "s"))
     finally:
         path.unlink(missing_ok=True)
         os.close(driver_lock)
@@ -1914,11 +1917,11 @@ def test_archive_defers_through_unknown_driver_records_and_moves_once_after_rele
 def test_unreleased_workers_block_every_scenario_until_recovery_then_only_the_requested_archive_moves(
     stepped, monkeypatch, ending
 ):
-    monkeypatch.setattr(slime_component, "ARCHIVE_WAIT_S", 60)
+    monkeypatch.setattr(driver_handoff, "ARCHIVE_WAIT_S", 60)
     assert ran(stepped, replace(sft_job(stepped), scenario="other")).state == "finished"
     assert ran(stepped, sft_job(stepped, "job-1")).state == "finished"
     failure = "driver of job job-1 did not confirm the release of its workers"
-    process = stepped.idle_driver.process
+    process = stepped.driver_owner.idle_driver.process
     if ending == "failed handoff":
         (stepped.job_directory("job-1") / "failing-close").touch()
         other = new_service()
@@ -1930,7 +1933,7 @@ def test_unreleased_workers_block_every_scenario_until_recovery_then_only_the_re
                 with pytest.raises(RuntimeError, match=failure):
                     service.archive_scenario("s")
         finally:
-            other.release_failure = None
+            other.driver_owner.release_failure = None
             other.close()
         assert [event for _, event in driver_events(stepped)][-3:] == ["start", "train job-1", "close"]
     else:
@@ -1942,7 +1945,7 @@ def test_unreleased_workers_block_every_scenario_until_recovery_then_only_the_re
         with pytest.raises(RuntimeError, match=failure):
             new_service().archive_scenario(scenario)
         assert scenario_save_root(stepped.root, scenario).is_dir()
-    assert (stepped.release_failure is None) is (ending == "lost service")
+    assert (stepped.driver_owner.release_failure is None) is (ending == "lost service")
     confirm_release(stepped.root, continuing_job(stepped, "job-1", "retry"), failure)
     recovered = new_service()
     try:
@@ -1963,11 +1966,11 @@ def test_every_group_and_other_umask_only_affects_lock_creation(stepped):
     def take_and_drop() -> None:
         lock_file = driver_handoff.open_lock_file(stepped.root / DRIVER_LOCK_FILE)
         try:
-            assert stepped.take_driver_lock(lock_file) is not None
+            assert stepped.driver_owner.take_driver_lock(lock_file) is not None
         finally:
             os.close(lock_file)
         assert is_driver_lock_taken(stepped.root)
-        stepped.drop_driver_lock()
+        stepped.driver_owner.drop_driver_lock()
 
     previous = os.umask(0)
     try:
@@ -1995,7 +1998,7 @@ def test_repaired_permissions_admit_one_job_after_each_lock_denies_access(steppe
     save_root = scenario_save_root(stepped.root, "s")
     save_root.mkdir(parents=True)
     request = stepped.root / DRIVER_REQUEST_FILE
-    locks = (stepped.root / DRIVER_LOCK_FILE, request, slime_component.scenario_lock_file(stepped.root, "s"))
+    locks = (stepped.root / DRIVER_LOCK_FILE, request, driver_handoff.scenario_lock_file(stepped.root, "s"))
     for index, path in enumerate(locks):
         path.touch()
         path.chmod(0o444)
@@ -2006,7 +2009,7 @@ def test_repaired_permissions_admit_one_job_after_each_lock_denies_access(steppe
             if path != request:
                 with pytest.raises(PermissionError):
                     stepped.archive_scenario("s")
-            assert stepped.driver_lock is None and stepped.driver_request is None
+            assert stepped.driver_owner.driver_lock is None and stepped.driver_owner.driver_request is None
             assert (path.stat().st_ino, path.stat().st_mode) == (created.st_ino, created.st_mode)
         finally:
             path.chmod(0o644)
@@ -2053,7 +2056,7 @@ def test_unreadable_release_record_blocks_restart_and_repairs_do_not_authorize_r
 
 @pytest.mark.integration
 def test_pending_cancellation_during_startup_allows_clean_recovery_without_a_stale_lock(stepped, monkeypatch):
-    driver_metrics, killpg = stepped.driver_metrics, os.killpg
+    driver_metrics, killpg = stepped.driver_owner.driver_metrics, os.killpg
     held_start, starting = (stepped.job_directory("job-0") / name for name in ("held-start", "starting"))
     held_start.parent.mkdir()
     held_start.touch()
@@ -2074,7 +2077,7 @@ def test_pending_cancellation_during_startup_allows_clean_recovery_without_a_sta
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "killpg", signal_then_go_on)
-        patch.setattr(stepped, "driver_metrics", cancel_then_stop)
+        patch.setattr(stepped.driver_owner, "driver_metrics", cancel_then_stop)
         cancelled = ran(stepped, sft_job(stepped))
 
     assert starting.exists()
@@ -2169,7 +2172,7 @@ def test_interrupted_release_during_signal_handler_replacement_requires_confirma
 def test_cancellation_survives_restart_and_release_repair_with_or_without_a_checkpoint(
     reusing, monkeypatch, caplog, moment, logged
 ):
-    driver_metrics, directory = reusing.driver_metrics, reusing.job_directory("job-0")
+    driver_metrics, directory = reusing.driver_owner.driver_metrics, reusing.job_directory("job-0")
     directory.mkdir()
     (directory / "failing-close").touch()
 
@@ -2187,12 +2190,12 @@ def test_cancellation_survives_restart_and_release_repair_with_or_without_a_chec
             wait_until(lambda: events.exists() and "train job-0" in events.read_text())
             reusing.cancel("job-0")
         else:
-            patch.setattr(reusing, "driver_metrics", keep_then_cancel)
+            patch.setattr(reusing.driver_owner, "driver_metrics", keep_then_cancel)
             reusing.submit(sft_job(reusing))
         wait_until(lambda: logged in caplog.text)
 
     status = reusing.status("job-0")
-    assert (status.state, status.error) == ("failed", "cancelled") and reusing.idle_driver is None
+    assert (status.state, status.error) == ("failed", "cancelled") and reusing.driver_owner.idle_driver is None
     # The job thread is alive, and it starts no driver for the next job.
     following = continuing_job(reusing, "job-0", "job-1") if status.checkpoints else sft_job(reusing, "job-1")
     refused = ended(reusing, following)
@@ -2216,7 +2219,7 @@ def test_archive_at_completion_isolates_recreated_scenarios_even_when_rollout_nu
 ):
     # The scenario that the deletion worker archives while each job ends. No job of the scenario "other" runs.
     archived = {"job-0": "s", "job-1": "other", "job-2": "other"}
-    driver_metrics = stepped.driver_metrics
+    driver_metrics = stepped.driver_owner.driver_metrics
 
     def read_then_archive(path):
         value = read_json(path)
@@ -2226,7 +2229,7 @@ def test_archive_at_completion_isolates_recreated_scenarios_even_when_rollout_nu
 
     def keep_then_archive(process, job, directory):
         metrics = driver_metrics(process, job, directory)
-        assert stepped.idle_driver.process is process
+        assert stepped.driver_owner.idle_driver.process is process
         stepped.archive_scenario(archived[job.job_id])
         return metrics
 
@@ -2234,13 +2237,13 @@ def test_archive_at_completion_isolates_recreated_scenarios_even_when_rollout_nu
         # driver_metrics has read the result of the job and takes the lock next.
         monkeypatch.setattr(driver_handoff, "read_json", read_then_archive)
     else:
-        monkeypatch.setattr(stepped, "driver_metrics", keep_then_archive)
+        monkeypatch.setattr(stepped.driver_owner, "driver_metrics", keep_then_archive)
 
     first = ran(stepped, sft_job(stepped))
 
     # The archive does not fail the job, and its driver released the workers.
     assert first.state == "finished" and first.checkpoints, first.error
-    assert stepped.idle_driver is None
+    assert stepped.driver_owner.idle_driver is None
     process_id = driver_events(stepped)[0][0]
     assert driver_events(stepped) == [(process_id, "start"), (process_id, "train job-0"), (process_id, "close")]
 
@@ -2251,7 +2254,7 @@ def test_archive_at_completion_isolates_recreated_scenarios_even_when_rollout_nu
     events = driver_events(stepped)[3:]
     new_id = events[0][0]
     assert events == [(new_id, "start"), (new_id, "train job-1")] and new_id != process_id
-    assert stepped.idle_driver.job.job_id == "job-1"
+    assert stepped.driver_owner.idle_driver.job.job_id == "job-1"
     # A redelivery of the archived job names the same rollout path as the new scenario.
     assert first.checkpoints[0].path == second.checkpoints[0].path
     assert_terminal_redelivery(stepped, "job-0", "job-1")
@@ -2269,7 +2272,7 @@ def test_cancellation_winner_is_durable_across_duplicate_delivery_and_a_second_c
     stepped, monkeypatch, moment
 ):
     idle_driver = driver_handoff.IdleDriver
-    driver_metrics = stepped.driver_metrics
+    driver_metrics = stepped.driver_owner.driver_metrics
 
     def cancel_then_keep(process, requests, job):
         # The last stopping check passed, but the driver is not yet visible to the component.
@@ -2279,7 +2282,7 @@ def test_cancellation_winner_is_durable_across_duplicate_delivery_and_a_second_c
     def keep_then_cancel(process, job, directory):
         metrics = driver_metrics(process, job, directory)
         # The driver is idle, and run_job has not written the job's result yet.
-        assert stepped.idle_driver.process is process
+        assert stepped.driver_owner.idle_driver.process is process
         stepped.cancel(job.job_id)
         return metrics
 
@@ -2287,11 +2290,11 @@ def test_cancellation_winner_is_durable_across_duplicate_delivery_and_a_second_c
         if moment == "before the driver is kept":
             patch.setattr(driver_handoff, "IdleDriver", cancel_then_keep)
         else:
-            patch.setattr(stepped, "driver_metrics", keep_then_cancel)
+            patch.setattr(stepped.driver_owner, "driver_metrics", keep_then_cancel)
         cancelled = ran(stepped, sft_job(stepped))
 
     assert (cancelled.state, cancelled.error) == ("failed", "cancelled")
-    assert stepped.idle_driver is None
+    assert stepped.driver_owner.idle_driver is None
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
 
     # The next job starts a new driver. A cancel after it finished, and one of a job that never ran, keep that driver.
@@ -2325,7 +2328,7 @@ def test_recovery_after_result_write_failure_reuses_the_saved_checkpoint_without
 
     def refuse_result(path, value):
         if path.name == RESULT_FILE:
-            assert stepped.idle_driver.job.job_id == "job-0"
+            assert stepped.driver_owner.idle_driver.job.job_id == "job-0"
             raise OSError("no space left on device")
         write_json(path, value)
 
@@ -2335,7 +2338,7 @@ def test_recovery_after_result_write_failure_reuses_the_saved_checkpoint_without
         with pytest.raises(OSError, match="no space left"):
             ran(stepped, sft_job(stepped))
 
-    assert stepped.idle_driver is None and stepped.reusable_job is None
+    assert stepped.driver_owner.idle_driver is None and stepped.driver_owner.reusable_job is None
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "close"]
     # The job keeps its checkpoint and has not ended, so a restart resumes it.
     status = stepped.status("job-0")
@@ -2345,7 +2348,7 @@ def test_recovery_after_result_write_failure_reuses_the_saved_checkpoint_without
     events = [event for _, event in driver_events(stepped)][3:]
     if released:
         assert following.state == "finished", following.error
-        assert events == ["start", "train job-1"] and stepped.idle_driver.job.job_id == "job-1"
+        assert events == ["start", "train job-1"] and stepped.driver_owner.idle_driver.job.job_id == "job-1"
     else:
         assert following.state == "failed" and "driver of job job-0 did not confirm the release" in following.error
         assert events == []
@@ -2390,7 +2393,7 @@ def test_cancellation_and_archived_layout_failures_leave_the_previous_model_resu
     stepped.submit(replace(sft_job(stepped, "job-1", start), scenario="other"))
     stepped.cancel("job-1")
     stepped.run_job("job-1")
-    assert stepped.idle_driver.job.job_id == "job-0"
+    assert stepped.driver_owner.idle_driver.job.job_id == "job-0"
 
     for archived in (False, True):
         job_id = "archived" if archived else "unsupported"
@@ -2401,7 +2404,7 @@ def test_cancellation_and_archived_layout_failures_leave_the_previous_model_resu
         assert failed.state == "failed" and "of the type 'gpt_oss'" in failed.error
         assert not scenario_save_root(stepped.root, "other").exists()
         assert not (stepped.job_directory(job_id) / DRIVER_FILE).exists()
-        assert stepped.idle_driver.job.job_id == "job-0"
+        assert stepped.driver_owner.idle_driver.job.job_id == "job-0"
     reused = ran(stepped, continuing_job(stepped, "job-0", "job-3"))
     assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
     assert [event for _, event in driver_events(stepped)] == ["start", "train job-0", "train job-3"]
@@ -2440,7 +2443,7 @@ def test_repeated_download_failures_and_shutdown_hand_over_only_after_a_ready_re
 ):
     assert ended(reusing, sft_job(reusing)).state == "finished"
     model = tmp_path / "model"
-    original = reusing.idle_driver.process
+    original = reusing.driver_owner.idle_driver.process
     save_root = scenario_save_root(reusing.root, "other")
     errors = (
         ("bad-layout", "of the type 'gpt_oss'"),
@@ -2460,24 +2463,24 @@ def test_repeated_download_failures_and_shutdown_hand_over_only_after_a_ready_re
         try:
             other.submit(replace(sft_job(other, job_id, str(other.model_base_start(str(model)))), scenario="other"))
             assert held_download.has_started.wait(timeout=60)
-            reusing.hand_over_idle_driver()
-            assert reusing.idle_driver.process is original and other.driver_request is None
+            reusing.driver_owner.hand_over_idle_driver()
+            assert reusing.driver_owner.idle_driver.process is original and other.driver_owner.driver_request is None
             assert [path.name for path in directory.iterdir()] == [JOB_FILE] and not save_root.exists()
             if job_id == "cancel":
                 other.cancel(job_id)
             elif job_id == "close":
                 closing.start()
                 wait_until(lambda service=other: service.closed)
-            assert other.reusable_job is not None
+            assert other.driver_owner.reusable_job is not None
             held_download.can_finish.set()
-            wait_until(lambda service=other: service.reusable_job is None)
+            wait_until(lambda service=other: service.driver_owner.reusable_job is None)
             status = other.status(job_id)
             assert status.state == ("running" if error is None else "failed")
             assert (error or "") in (status.error or "")
             assert not (directory / DRIVER_FILE).exists() and not save_root.exists()
             reused = ended(reusing, continuing_job(reusing, f"job-{index - 1}", f"job-{index}"))
             assert reused.state == "finished" and "driver_started" not in reused.metrics, reused.error
-            assert reusing.idle_driver.process is original and reused.metrics["rollout_id"] == index
+            assert reusing.driver_owner.idle_driver.process is original and reused.metrics["rollout_id"] == index
         finally:
             held_download.can_finish.set()
             if closing.ident is not None:
@@ -2490,11 +2493,11 @@ def test_repeated_download_failures_and_shutdown_hand_over_only_after_a_ready_re
     restarted.start_jobs()
     try:
         assert held_download.has_started.wait(timeout=60)
-        assert reusing.idle_driver.process is original and restarted.driver_request is None
+        assert reusing.driver_owner.idle_driver.process is original and restarted.driver_owner.driver_request is None
         held_download.can_finish.set()
         wait_until(lambda: restarted.status("close").state != "running")
         status = restarted.status("close")
-        assert status.state == "finished" and reusing.idle_driver is None, status.error
+        assert status.state == "finished" and reusing.driver_owner.idle_driver is None, status.error
         assert (
             read_json(restarted.job_directory("close") / DRIVER_FILE)["arguments"][-1]
             == f"--hf-checkpoint={model.resolve()}"
@@ -2525,7 +2528,11 @@ def test_download_allows_an_intervening_job_but_reclaims_only_its_own_scenario(r
         # The download of the first service does not end before the other service trained.
         ready = ended(other, replace(sft_job(other, "job-2"), scenario="ready"))
         assert ready.state == "finished" and reusing.status("job-1").state == "running", ready.error
-        assert (reusing.idle_driver, reusing.driver_lock, reusing.driver_request) == (None, None, None)
+        assert (
+            reusing.driver_owner.idle_driver,
+            reusing.driver_owner.driver_lock,
+            reusing.driver_owner.driver_request,
+        ) == (None, None, None)
         assert [path.name for path in reusing.job_directory("job-1").iterdir()] == [JOB_FILE]
         # Finish a full rollout and a continuation on the intervening service before releasing the download.
         next_job = replace(continuing_job(other, "job-2", "job-3"), scenario="ready")
@@ -2556,20 +2563,22 @@ def test_download_allows_an_intervening_job_but_reclaims_only_its_own_scenario(r
 @pytest.mark.integration
 def test_preparation_protects_only_a_continuation_against_its_own_scenario_archive(stepped, monkeypatch):
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    original = stepped.idle_driver.process
+    original = stepped.driver_owner.idle_driver.process
 
     def run_contender(job, archive):
         kept = []
 
         def request():
-            with stepped.idle_driver_lock:
+            with stepped.driver_owner.idle_driver_lock:
                 if archive:
-                    lock = driver_handoff.locked_file(slime_component.scenario_lock_file(stepped.root, "s"))
+                    lock = driver_handoff.locked_file(driver_handoff.scenario_lock_file(stepped.root, "s"))
                 else:
                     lock = take_request(stepped)
                 try:
-                    stepped.hand_over_idle_driver()
-                    kept.append((stepped.idle_driver is not None, stepped.driver_lock is not None))
+                    stepped.driver_owner.hand_over_idle_driver()
+                    kept.append(
+                        (stepped.driver_owner.idle_driver is not None, stepped.driver_owner.driver_lock is not None)
+                    )
                 finally:
                     os.close(lock)
 
@@ -2579,10 +2588,10 @@ def test_preparation_protects_only_a_continuation_against_its_own_scenario_archi
         protected = archive and job.scenario == "s"
         assert status.state == "finished" and kept == [(protected, protected)], status.error
         assert ("driver_started" in status.metrics) is not protected
-        assert stepped.idle_driver.job.job_id == job.job_id
+        assert stepped.driver_owner.idle_driver.job.job_id == job.job_id
 
     run_contender(continuing_job(stepped, "job-0", "job-1"), archive=True)
-    assert stepped.idle_driver.process is original
+    assert stepped.driver_owner.idle_driver.process is original
     run_contender(continuing_job(stepped, "job-1", "job-2"), archive=False)
     assert original.poll() is not None
     run_contender(replace(sft_job(stepped, "job-3"), scenario="other"), archive=True)
@@ -2613,7 +2622,7 @@ def test_failed_continuations_leave_the_live_driver_and_checkpoint_intact_until_
     component = ScriptedComponent(replace(SETTINGS, arguments=arguments))
     try:
         assert ran(component, sft_job(component)).state == "finished"
-        idle = component.idle_driver
+        idle = component.driver_owner.idle_driver
         path = scenario_save_root(component.root, "s") / SCENARIO_FILE
         earlier = read_json(path)
         checkpoint = Path(component.status("job-0").checkpoints[-1].path) / "start.json"
@@ -2623,7 +2632,7 @@ def test_failed_continuations_leave_the_live_driver_and_checkpoint_intact_until_
             failed = ran(component, continuing_job(component, "job-0", job_id))
             assert failed.state == "failed" and error in failed.error
             assert not (component.job_directory(job_id) / DRIVER_FILE).exists()
-            assert component.idle_driver is idle and idle.process.poll() is None
+            assert component.driver_owner.idle_driver is idle and idle.process.poll() is None
             assert checkpoint.read_bytes() == original
 
         role_config.unlink()
@@ -2680,7 +2689,7 @@ def test_checkpoint_refusal_cannot_reclaim_a_new_owner_or_replay_the_failed_queu
 ):
     refused = sft_job(stepped)
     worker = job_worker(stepped, refused, tmp_path, RefusingChecks())
-    driver_metrics, take_abandoned_run = stepped.driver_metrics, worker.take_abandoned_run
+    driver_metrics, take_abandoned_run = stepped.driver_owner.driver_metrics, worker.take_abandoned_run
 
     def keep_then_refuse(process, job, directory):
         metrics = driver_metrics(process, job, directory)
@@ -2697,7 +2706,7 @@ def test_checkpoint_refusal_cannot_reclaim_a_new_owner_or_replay_the_failed_queu
     # The worker finds the job that the component already has, so the test chooses when the worker reads it.
     with monkeypatch.context() as patch:
         if moment == "before result":
-            patch.setattr(stepped, "driver_metrics", keep_then_refuse)
+            patch.setattr(stepped.driver_owner, "driver_metrics", keep_then_refuse)
             ran(stepped, refused)
         else:
             ran(stepped, refused)
@@ -2710,7 +2719,7 @@ def test_checkpoint_refusal_cannot_reclaim_a_new_owner_or_replay_the_failed_queu
     item = worker.queue.read(JOBS_QUEUE, "job-0")
     assert item.state == "failed" and "refused checkpoint 2 of job job-0" in item.error
     assert stepped.status("job-0").state == ("failed" if moment == "before result" else "finished")
-    idle = stepped.idle_driver
+    idle = stepped.driver_owner.idle_driver
     transferred = moment in ("during handoff", "after handoff")
     if transferred:
         assert idle is not None and idle.job.job_id == "job-1"
@@ -2720,7 +2729,7 @@ def test_checkpoint_refusal_cannot_reclaim_a_new_owner_or_replay_the_failed_queu
     # The next idle poll must leave the same queue result and ownership. Verify actual use, too.
     assert not worker.run_once()
     assert worker.queue.read(JOBS_QUEUE, "job-0") == item
-    assert stepped.idle_driver is idle
+    assert stepped.driver_owner.idle_driver is idle
     if transferred:
         continued = ran(stepped, continuing_job(stepped, "job-1", "job-2"))
         assert continued.state == "finished" and continued.metrics["rollout_id"] == 2, continued.error
@@ -2764,7 +2773,7 @@ def test_queue_retry_transfers_ownership_once_and_can_continue_after_failed_atte
 
     item = queue.read(JOBS_QUEUE, "job-0")
     assert item.state == "finished", item.error
-    idle = reusing.idle_driver
+    idle = reusing.driver_owner.idle_driver
     assert idle is not None and idle.job.job_id == "job-0" and idle.process.poll() is None
     # A successful retry must retain usable workers even when the failed attempt releases its resources later.
     assert not worker.run_once()
@@ -2772,7 +2781,7 @@ def test_queue_retry_transfers_ownership_once_and_can_continue_after_failed_atte
     second = ended(reusing, continuing_job(reusing, "job-0", "job-1"))
     assert second.state == "finished" and second.metrics["rollout_id"] == 1, second.error
     assert "driver_started" not in second.metrics
-    assert reusing.idle_driver.process is idle.process
+    assert reusing.driver_owner.idle_driver.process is idle.process
     assert driver_events(reusing) == [
         (str(idle.process.pid), event) for event in ("start", "train job-0", "train job-1")
     ]
@@ -3106,9 +3115,9 @@ def test_live_driver_tracks_prepared_overrides_across_continuations_restarts_and
                 assert status.metrics["driver_started"] == 1
                 assert (directory / "parsed-role-config").read_text() == prepared
             if overrides == standalone:
-                assert component.idle_driver is None
+                assert component.driver_owner.idle_driver is None
             else:
-                idle = component.idle_driver
+                idle = component.driver_owner.idle_driver
                 assert idle is not None and idle.job.job_id == job_id
                 assert (idle.process.pid in pids) is reused
                 pids.append(idle.process.pid)
@@ -3128,7 +3137,7 @@ def test_live_driver_tracks_prepared_overrides_across_continuations_restarts_and
             "train job-5",
         ]
         component.archive_scenario("s")
-        assert component.idle_driver is None
+        assert component.driver_owner.idle_driver is None
         with pytest.raises(ProcessLookupError):
             os.kill(pids[-1], 0)
     finally:
@@ -3292,7 +3301,7 @@ def test_algorithm_role_selection_is_independent_of_deployment_file_contents_and
         job = replace(sft_job(component, "fresh"), parameters=parameters(f"{__name__}:SiblingRoleConfigAlgorithm"))
         status = ran(component, job)
         assert status.state == "finished", status.error
-        assert component.idle_driver is None
+        assert component.driver_owner.idle_driver is None
     finally:
         component.close()
 
@@ -3376,7 +3385,7 @@ def test_session_disposal_releases_only_the_driver_lock_even_with_a_surviving_ch
 
     created = earlier_locks()
     lock_file = driver_handoff.open_lock_file(stepped.root / DRIVER_LOCK_FILE)
-    assert stepped.take_driver_lock(lock_file) is not None and not session.exists()
+    assert stepped.driver_owner.take_driver_lock(lock_file) is not None and not session.exists()
     os.close(lock_file)
     monkeypatch.setattr(slime_runner, "serving_session", lambda args: "rollout:abc")
     monkeypatch.setattr(slime_runner, "serving_config_digest", lambda _args: "digest-fixed")
@@ -3489,7 +3498,7 @@ def test_successor_cannot_train_until_orphan_disposal_releases_the_lock(tmp_path
 def test_timed_out_disposal_leaves_the_lease_retryable_exactly_once(stepped, monkeypatch, hang, keeps_record):
     session, record = stepped.root / SERVING_FILE, {"session": "rollout:abc", "lease": "0" * 32}
     write_json(session, record)
-    stepped.has_unstopped_driver = keeps_record
+    stepped.driver_owner.has_unstopped_driver = keeps_record
     with monkeypatch.context() as patch:
         if hang == "interpreter":
             patch.setattr(stepped, "disposal", "import time; time.sleep(600)")
@@ -3510,8 +3519,8 @@ def test_timed_out_disposal_leaves_the_lease_retryable_exactly_once(stepped, mon
                 (stepped.root / name).unlink()
         assert ("--dispose-and-keep-record" in command) is keeps_record
         assert record["lease"] in command
-    stepped.has_unstopped_driver = False
-    stepped.drop_driver_lock()
+    stepped.driver_owner.has_unstopped_driver = False
+    stepped.driver_owner.drop_driver_lock()
     assert read_json(session) == record and not is_driver_lock_taken(stepped.root)
     stepped.close()
     assert not session.exists()
@@ -3552,7 +3561,7 @@ def test_restarts_isolate_disposal_logs_and_preserve_other_services_read_only_fi
     # A disposal that fails runs once for each close, and its output is in a log of this service.
     with pytest.raises(subprocess.CalledProcessError):
         stepped.close()
-    assert disposals() == 1 and session.exists() and stepped.driver_lock is None
+    assert disposals() == 1 and session.exists() and stepped.driver_owner.driver_lock is None
     [own_log] = stepped.root.glob("reef-serving-*.log")
     assert "the Ray cluster does not answer" in own_log.read_text() and str(own_log) in caplog.text
 
@@ -3603,7 +3612,7 @@ def refuse_signals(patch: pytest.MonkeyPatch) -> None:
 def prevent_stop(component: SlimeTrainingComponent, patch: pytest.MonkeyPatch) -> None:
     """Make each stop of the idle driver of ``component`` fail soon: the driver takes no signal, and it hangs when its
     input ends, after the event ``stuck``. A later stop must wait for cleanup or kill the process."""
-    (component.job_directory(component.idle_driver.job.job_id) / "stuck").touch()
+    (component.job_directory(component.driver_owner.idle_driver.job.job_id) / "stuck").touch()
     refuse_signals(patch)
 
 
@@ -3612,7 +3621,7 @@ def prevent_stop(component: SlimeTrainingComponent, patch: pytest.MonkeyPatch) -
 @pytest.mark.parametrize("replaced", [False, True])
 def test_retrying_close_only_disposes_the_original_lease(stepped, monkeypatch, failure, replaced):
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
+    process, session = stepped.driver_owner.idle_driver.process, stepped.root / SERVING_FILE
     has_session = failure != "driver without session"
     driver_stuck = failure != "session"
     unreachable = failure in ("session", "both")
@@ -3651,7 +3660,7 @@ def test_retrying_close_only_disposes_the_original_lease(stepped, monkeypatch, f
                 stepped.close()
         else:
             stepped.close()
-        assert process.poll() is not None and stepped.idle_driver is None
+        assert process.poll() is not None and stepped.driver_owner.idle_driver is None
         assert read_json(session) == (newer if changed else None)
         attempts = int(has_session) + int(unreachable and not replaced)
         assert disposals.read_text().splitlines() == [original["lease"]] * attempts
@@ -3668,7 +3677,7 @@ def test_handover_and_close_preserve_a_replacement_lease_through_record_removal_
     stepped, monkeypatch, stopped_by, is_replaced
 ):
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    process, session = stepped.idle_driver.process, stepped.root / SERVING_FILE
+    process, session = stepped.driver_owner.idle_driver.process, stepped.root / SERVING_FILE
     held_close = stepped.job_directory("job-0") / "held-close"
     held_close.touch()
     record = {"session": "rollout:abc", "lease": "0" * 32}
@@ -3707,10 +3716,10 @@ def test_handover_and_close_preserve_a_replacement_lease_through_record_removal_
     else:
         request = take_request(stepped)
         try:
-            stepped.hand_over_idle_driver()
+            stepped.driver_owner.hand_over_idle_driver()
         finally:
             os.close(request)
-    assert stepped.idle_driver is None and not is_driver_lock_taken(stepped.root)
+    assert stepped.driver_owner.idle_driver is None and not is_driver_lock_taken(stepped.root)
     # Only the record of the disposed session is gone, and no call disposed a session again.
     assert read_json(session) == (record if is_replaced else None)
     stepped.close()
@@ -3732,9 +3741,9 @@ def test_repeated_restarts_leave_an_orphans_session_until_it_releases_the_lock(s
 
     def close_new_service() -> None:
         replacement = new_service()
-        replacement.dispose_command = lambda lease: [sys.executable, "-c", LOCKED_DISPOSAL]
+        replacement.dispose_command = lambda lease, keeps_record: [sys.executable, "-c", LOCKED_DISPOSAL]
         replacement.close()
-        assert replacement.driver_lock is None
+        assert replacement.driver_owner.driver_lock is None
 
     try:
         for _ in range(2):
@@ -3754,7 +3763,7 @@ def test_repeated_restarts_leave_an_orphans_session_until_it_releases_the_lock(s
         status = ran(successor, continuing_job(successor, "job-0", "job-1"))
         assert status.state == "finished", status.error
         assert status.metrics["rollout_id"] == 1
-        assert successor.idle_driver.process.pid != orphan.pid
+        assert successor.driver_owner.idle_driver.process.pid != orphan.pid
     finally:
         successor.close()
 
@@ -3764,7 +3773,7 @@ def test_repeated_restarts_leave_an_orphans_session_until_it_releases_the_lock(s
 def test_cancellation_fences_a_surviving_driver_until_the_next_service_disposes_its_lease(
     stepped, monkeypatch, is_replaced
 ):
-    driver_metrics, events = stepped.driver_metrics, stepped.root / "driver-events"
+    driver_metrics, events = stepped.driver_owner.driver_metrics, stepped.root / "driver-events"
     drivers: list[subprocess.Popen[bytes]] = []
     stepped.job_directory("job-0").mkdir()
     (stepped.job_directory("job-0") / "hanging").touch()
@@ -3782,12 +3791,12 @@ def test_cancellation_fences_a_surviving_driver_until_the_next_service_disposes_
     try:
         with monkeypatch.context() as patch:
             refuse_signals(patch)
-            patch.setattr(stepped, "driver_metrics", cancel_then_stop)
+            patch.setattr(stepped.driver_owner, "driver_metrics", cancel_then_stop)
             cancelled = ran(stepped, sft_job(stepped))
         assert cancelled.state == "failed" and cancelled.error == "cancelled"
-        assert stepped.idle_driver is None
+        assert stepped.driver_owner.idle_driver is None
         with pytest.raises(RuntimeError, match="exit status None;"):
-            stepped.stop_idle_driver()
+            stepped.driver_owner.stop_idle_driver()
         assert drivers[0].poll() is None
         write_json(session, record)
         held.touch()
@@ -3813,8 +3822,8 @@ def test_cancellation_fences_a_surviving_driver_until_the_next_service_disposes_
             process.wait()
 
     # The service ends too. The next one finds the record, and its close disposes what the driver could have started.
-    stepped.has_unstopped_driver = False
-    stepped.drop_driver_lock()
+    stepped.driver_owner.has_unstopped_driver = False
+    stepped.driver_owner.drop_driver_lock()
     new_service().close()
     assert [event for _, event in driver_events(stepped)][-2:] == ["disposed", "disposed"] and not session.exists()
 
@@ -3826,7 +3835,7 @@ def test_cancellation_fences_a_surviving_driver_until_the_next_service_disposes_
 @pytest.mark.parametrize("ending", [signal.SIGTERM, signal.SIGKILL])
 def test_only_a_confirmed_stop_allows_the_next_service_to_train_after_a_signal_race(stepped, monkeypatch, ending):
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    idle, killpg = stepped.idle_driver, os.killpg
+    idle, killpg = stepped.driver_owner.idle_driver, os.killpg
 
     def end_then_signal(process_group, signal_number):
         # The driver ends, and its exit status is read, between the component's check and the signal.
@@ -3843,7 +3852,7 @@ def test_only_a_confirmed_stop_allows_the_next_service_to_train_after_a_signal_r
         else:
             with pytest.raises(RuntimeError, match=f"exit status {-signal.SIGKILL};"):
                 stepped.close()
-    assert stepped.idle_driver is None and idle.requests.closed
+    assert stepped.driver_owner.idle_driver is None and idle.requests.closed
 
     assert (stepped.root / UNRELEASED_DRIVER_FILE).exists() is (ending == signal.SIGKILL)
     restarted = new_service()
@@ -3851,12 +3860,12 @@ def test_only_a_confirmed_stop_allows_the_next_service_to_train_after_a_signal_r
         status = ran(restarted, replace(sft_job(restarted, "job-1"), scenario="other"))
         if ending == signal.SIGTERM:
             assert status.state == "finished", status.error
-            assert restarted.idle_driver.process.pid != idle.process.pid
+            assert restarted.driver_owner.idle_driver.process.pid != idle.process.pid
         else:
             assert status.state == "failed" and "job job-0 did not confirm" in status.error
             assert not (restarted.job_directory("job-1") / DRIVER_LOG).exists()
     finally:
-        restarted.release_failure = None
+        restarted.driver_owner.release_failure = None
         restarted.close()
 
 
@@ -3866,7 +3875,7 @@ def test_refused_stop_blocks_both_continuations_and_new_scenarios_across_restart
     with monkeypatch.context() as patch:
         prevent_stop(stepped, patch)
         with pytest.raises(PermissionError):
-            stepped.stop_idle_driver()
+            stepped.driver_owner.stop_idle_driver()
     wait_until(lambda: driver_events(stepped)[-1][1] == "stuck")
 
     # Retrying SIGTERM during cleanup cannot make the driver report a successful release.
@@ -3885,7 +3894,7 @@ def test_refused_stop_blocks_both_continuations_and_new_scenarios_across_restart
         assert status.state == "failed" and "job job-0 did not confirm" in status.error
         assert [event for _, event in driver_events(restarted)] == ["start", "train job-0", "stuck"]
     finally:
-        restarted.release_failure = None
+        restarted.driver_owner.release_failure = None
         restarted.close()
 
 
@@ -3895,7 +3904,7 @@ def test_refused_stop_blocks_both_continuations_and_new_scenarios_across_restart
 def test_failed_release_blocks_other_scenarios_and_survives_restart(stepped, monkeypatch, caller, marker):
     exit_status = RELEASE_FAILED_EXIT_STATUS if marker == "failing-close" else -signal.SIGKILL
     assert ran(stepped, sft_job(stepped)).state == "finished"
-    idle, save_root = stepped.idle_driver, scenario_save_root(stepped.root, "s")
+    idle, save_root = stepped.driver_owner.idle_driver, scenario_save_root(stepped.root, "s")
     session = stepped.root / SERVING_FILE
     write_json(session, {"session": "rollout:abc", "lease": "0" * 32})
     stepped.disposal = DISPOSAL
@@ -3927,7 +3936,7 @@ def test_failed_release_blocks_other_scenarios_and_survives_restart(stepped, mon
 
     # The driver's log can hold the samples of a scenario that is not the caller's.
     assert "the workers did not end" not in str(raised.value)
-    assert idle.process.returncode == exit_status and stepped.idle_driver is None
+    assert idle.process.returncode == exit_status and stepped.driver_owner.idle_driver is None
     # Only ``close`` disposes the session, also when it fails.
     assert session.exists() is (caller != "close")
 
@@ -3954,13 +3963,13 @@ def test_failed_release_blocks_other_scenarios_and_survives_restart(stepped, mon
             restarted.archive_scenario("s")
         assert save_root.is_dir()
     finally:
-        restarted.release_failure = None
+        restarted.driver_owner.release_failure = None
         restarted.close()
 
 
 @pytest.mark.integration
 def test_close_during_publication_prevents_resume_while_workers_are_unaccounted_for(stepped, monkeypatch):
-    driver_metrics = stepped.driver_metrics
+    driver_metrics = stepped.driver_owner.driver_metrics
 
     def keep_then_close(process, job, directory):
         metrics = driver_metrics(process, job, directory)
@@ -3968,7 +3977,7 @@ def test_close_during_publication_prevents_resume_while_workers_are_unaccounted_
         stepped.closed = True
         return metrics
 
-    monkeypatch.setattr(stepped, "driver_metrics", keep_then_close)
+    monkeypatch.setattr(stepped.driver_owner, "driver_metrics", keep_then_close)
     stepped.job_directory("job-0").mkdir()
     (stepped.job_directory("job-0") / "failing-close").touch()
     # A closed component writes no result, so the job resumes after a restart.
@@ -3976,7 +3985,7 @@ def test_close_during_publication_prevents_resume_while_workers_are_unaccounted_
 
     with pytest.raises(RuntimeError, match="did not confirm the release"):
         stepped.close()
-    assert stepped.idle_driver is None
+    assert stepped.driver_owner.idle_driver is None
 
     directory = stepped.job_directory("job-0")
     assert not (directory / RESULT_FILE).exists()
@@ -3988,7 +3997,7 @@ def test_close_during_publication_prevents_resume_while_workers_are_unaccounted_
         assert status.state == "failed" and "job job-0 did not confirm" in status.error
         assert [event for _, event in driver_events(restarted)] == ["start", "train job-0", "close"]
     finally:
-        restarted.release_failure = None
+        restarted.driver_owner.release_failure = None
         restarted.close()
 
 
@@ -4097,27 +4106,27 @@ def test_only_documented_driver_exit_codes_release_persisted_ownership(stepped, 
     )
     for status in exits:
         process = FakeDriver("release", refused=("SIGTERM", "SIGKILL"), status=status)
-        stepped.idle_driver = driver_handoff.IdleDriver(process, process.stdin, job)
-        stepped.release_failure = None
+        stepped.driver_owner.idle_driver = driver_handoff.IdleDriver(process, process.stdin, job)
+        stepped.driver_owner.release_failure = None
         record.touch()
         with monkeypatch.context() as patch:
             patch.setattr(os, "killpg", process.signal_group)
             for _ in range(refusals):
                 with pytest.raises(PermissionError, match="SIGKILL"):
-                    stepped.stop_idle_driver()
-                assert process.stdin.closed and stepped.idle_driver.process is process
-                assert stepped.release_failure is None and record.exists()
+                    stepped.driver_owner.stop_idle_driver()
+                assert process.stdin.closed and stepped.driver_owner.idle_driver.process is process
+                assert stepped.driver_owner.release_failure is None and record.exists()
         process.steps.append("release")
         # All possible normal exits and all signal deaths. Only the documented success,
         # handled error and graceful shutdown exits confirm that the workers ended.
         released = status in (0, 1, signal.SIGTERM)
         for _ in range(2):
             if released:
-                stepped.stop_idle_driver()
+                stepped.driver_owner.stop_idle_driver()
             else:
                 with pytest.raises(RuntimeError, match=f"exit status {status};"):
-                    stepped.stop_idle_driver()
-            assert stepped.idle_driver is None and process.stdin.closed
+                    stepped.driver_owner.stop_idle_driver()
+            assert stepped.driver_owner.idle_driver is None and process.stdin.closed
             assert record.exists() is not released, status
 
 
@@ -4161,11 +4170,11 @@ def test_failure_metrics_and_ownership_are_independent_of_the_request_pipe(statu
                 write_json(directory / DRIVER_ERROR_FILE, {"metrics": {"trained_steps": steps + 1}})
             failure = RuntimeError if saved == "none" else JobFailedWithMetricsError
             with pytest.raises(failure, match=f"exited with {status}; the end of {DRIVER_LOG}:\nout of memory") as exc:
-                component.driver_metrics(process, sft_job(component), directory)
+                component.driver_owner.driver_metrics(process, sft_job(component), directory)
             if saved != "none":
                 # Failure metrics take precedence over a previously flushed successful result.
                 assert exc.value.metrics == {"trained_steps": steps + int(saved in ("error", "both"))}
-            assert component.idle_driver is None
+            assert component.driver_owner.idle_driver is None
             assert process.stdin is None or process.stdin.closed
             if status in (1, signal.SIGTERM):
                 component.archive_scenario("s")
@@ -4178,7 +4187,7 @@ def test_failure_metrics_and_ownership_are_independent_of_the_request_pipe(statu
                     component.archive_scenario("s")
                 assert save_root.is_dir() and not (component.root / "driver-events").exists()
         finally:
-            component.release_failure = None
+            component.driver_owner.release_failure = None
             component.close()
 
 
@@ -4197,7 +4206,7 @@ def test_handover_retries_a_refused_stop_only_while_a_relevant_service_waits(wai
         component = new_service()
         process = FakeDriver("release", refused=("SIGTERM", "SIGKILL"))
         patch.setattr(os, "killpg", process.signal_group)
-        component.idle_driver = driver_handoff.IdleDriver(process, process.stdin, sft_job(component))
+        component.driver_owner.idle_driver = driver_handoff.IdleDriver(process, process.stdin, sft_job(component))
         try:
             for index, request in enumerate([*requests, "waiting"]):
                 before = len(process.steps)
@@ -4207,19 +4216,25 @@ def test_handover_retries_a_refused_stop_only_while_a_relevant_service_waits(wai
                 elif request != "none":
                     scenario = "s" if request == "waiting" else "other"
                     descriptor = driver_handoff.locked_file(
-                        slime_component.scenario_lock_file(component.root, scenario)
+                        driver_handoff.scenario_lock_file(component.root, scenario)
                     )
                 try:
-                    component.hand_over_idle_driver()
-                    assert component.idle_driver.process is process and component.release_failure is None
+                    component.driver_owner.hand_over_idle_driver()
+                    assert (
+                        component.driver_owner.idle_driver.process is process
+                        and component.driver_owner.release_failure is None
+                    )
                     if request == "waiting":
                         assert "refused SIGKILL" in process.steps[before:]
                     else:
                         assert len(process.steps) == before
                     if index == len(requests):
                         process.steps.append("release")
-                        component.hand_over_idle_driver()
-                        assert component.idle_driver is None and component.release_failure is None
+                        component.driver_owner.hand_over_idle_driver()
+                        assert (
+                            component.driver_owner.idle_driver is None
+                            and component.driver_owner.release_failure is None
+                        )
                 finally:
                     if descriptor is not None:
                         os.close(descriptor)
@@ -4749,9 +4764,9 @@ driver.main()
         assert (directory / "closed").exists()
         assert not (directory / DRIVER_RESULT_FILE).exists()
         assert (component.root / UNRELEASED_DRIVER_FILE).exists() is failed_close
-        assert (component.release_failure is not None) is failed_close
+        assert (component.driver_owner.release_failure is not None) is failed_close
         if failed_close:
-            assert f"exit status {RELEASE_FAILED_EXIT_STATUS};" in component.release_failure
+            assert f"exit status {RELEASE_FAILED_EXIT_STATUS};" in component.driver_owner.release_failure
         log = (directory / DRIVER_LOG).read_text()
         assert ("the GPUs stayed held" in log) is failed_close
         if refused:
@@ -4765,7 +4780,7 @@ driver.main()
             assert status.error.startswith(f"JobFailedWithMetricsError: the Slime driver exited with {code};")
             assert "boom after step 1" in status.error
     finally:
-        component.release_failure = None
+        component.driver_owner.release_failure = None
         component.close()
 
     if refused and not failed_close:
@@ -4926,7 +4941,7 @@ write_json(directory / "driver-result.json", {{"metrics": {{"pid": os.getpid(), 
     try:
         first = ended(component, sft_job(component))
         assert first.state == "finished", first.error
-        pid = component.idle_driver.process.pid
+        pid = component.driver_owner.idle_driver.process.pid
         second = ended(component, continuing_job(component, "job-0", "job-1"))
         directory = component.job_directory("job-1")
         assert int((directory / "warm-pid").read_text()) == pid
@@ -4934,7 +4949,7 @@ write_json(directory / "driver-result.json", {{"metrics": {{"pid": os.getpid(), 
             os.kill(pid, 0)
         assert (directory / "fresh-ran").exists() is (barrier is None)
         assert (directory / ROLLOUT_FILE).exists() is (barrier == "rollout")
-        assert (component.release_failure is not None) is (barrier in ("release", "late cleanup"))
+        assert (component.driver_owner.release_failure is not None) is (barrier in ("release", "late cleanup"))
         if barrier is None:
             assert second.state == "finished", second.error
             assert second.metrics["driver_started"] == 1
@@ -4947,13 +4962,13 @@ write_json(directory / "driver-result.json", {{"metrics": {{"pid": os.getpid(), 
             if barrier == "late cleanup":
                 assert (directory / "polled-after-error").exists()
                 assert not (directory / DRIVER_RESULT_FILE).exists()
-                assert "job job-1 did not confirm" in component.release_failure
+                assert "job job-1 did not confirm" in component.driver_owner.release_failure
                 assert second.error == prefix
                 payload["error"] += "; then closing the Slime runner failed: cleanup boom"
             assert read_json(directory / error_file) == payload
-            assert component.idle_driver is None
+            assert component.driver_owner.idle_driver is None
     finally:
-        component.release_failure = None
+        component.driver_owner.release_failure = None
         component.close()
     restarted = Component(SETTINGS)
     assert restarted.status("job-0") == first
@@ -5226,7 +5241,7 @@ def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(
         while (status := component.status("job-1")).state == "running":
             assert time.monotonic() < started + 45
             time.sleep(0.1)
-        assert component.release_failure is None
+        assert component.driver_owner.release_failure is None
         assert not (component.root / UNRELEASED_DRIVER_FILE).exists()
         assert "the next job reached its rollout" in (status.error or "")
         if colocated:
@@ -5238,10 +5253,10 @@ def test_a_cancel_during_generation_leaves_the_deployment_able_to_train(
         while (code_status := component.status("job-2")).state == "running":
             assert time.monotonic() < started + 45
             time.sleep(0.1)
-        assert component.release_failure is None
+        assert component.driver_owner.release_failure is None
         assert "the next job reached its rollout" in (code_status.error or "")
     finally:
-        component.release_failure = None
+        component.driver_owner.release_failure = None
         component.close()
 
 
@@ -5354,11 +5369,11 @@ def check_base_submission(
     driver_lock = driver_handoff.locked_file(component.root / DRIVER_LOCK_FILE)
     assert driver_lock is not None
     try:
-        component.driver_lock = driver_lock
-        component.check_driver_record()
+        component.driver_owner.driver_lock = driver_lock
+        component.driver_owner.check_driver_record()
         component.check_launch(job1, files)
     finally:
-        component.drop_driver_lock()
+        component.driver_owner.drop_driver_lock()
 
     assert not storage.intent_path.exists()
     assert not hf.exists()
@@ -5458,7 +5473,7 @@ def check_live_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal:
             # Construction runs storage preflight before the component can check the driver.
             restarted = Component(settings)
             with pytest.raises(RuntimeError, match="driver of job job-0 did not confirm the release of its workers"):
-                restarted.check_driver_record()
+                restarted.driver_owner.check_driver_record()
             assert storage.intent_path.read_bytes() == intent
             assert (hf0 / "partial.safetensors").read_bytes() == b"p" * 16
             assert (staging0 / "staged").read_bytes() == b"s" * 8
@@ -5470,7 +5485,7 @@ def check_live_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal:
     if not terminal:
         tracker.unlink()
     (tmp_path / UNRELEASED_DRIVER_FILE).unlink()
-    restarted.release_failure = None
+    restarted.driver_owner.release_failure = None
 
     job1 = sft_job(restarted, "job-1")
     launch_args = copy.copy(make_args())
@@ -5479,11 +5494,11 @@ def check_live_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal:
     driver_lock = driver_handoff.locked_file(restarted.root / DRIVER_LOCK_FILE)
     assert driver_lock is not None
     try:
-        restarted.driver_lock = driver_lock
-        restarted.check_driver_record()
+        restarted.driver_owner.driver_lock = driver_lock
+        restarted.driver_owner.check_driver_record()
         restarted.check_launch(job1, files)
     finally:
-        restarted.drop_driver_lock()
+        restarted.driver_owner.drop_driver_lock()
 
     assert not storage.intent_path.exists()
     assert not hf0.exists()
@@ -5689,9 +5704,11 @@ def fail_job_publication_once(monkeypatch, component, directory):
     original_retry = component.retry_job
 
     def observe_retry(job_id: str, exc: OSError, *, wait_first: bool = False) -> None:
-        with component.idle_driver_lock:
-            pending_files = dict(component.adopted_job_files)
-            idle_pid = None if component.idle_driver is None else component.idle_driver.process.pid
+        with component.driver_owner.idle_driver_lock:
+            pending_files = dict(component.driver_owner.adopted_job_files)
+            idle_pid = (
+                None if component.driver_owner.idle_driver is None else component.driver_owner.idle_driver.process.pid
+            )
         with component.jobs_lock:
             has_adopted = job_id in component.adopted_submissions
         retry_snapshot.update(
@@ -5714,8 +5731,8 @@ def fail_job_publication_once(monkeypatch, component, directory):
 
 def wait_for_adoption_cleanup(component):
     def pending_cleared() -> bool:
-        with component.idle_driver_lock:
-            if component.adopted_job_files:
+        with component.driver_owner.idle_driver_lock:
+            if component.driver_owner.adopted_job_files:
                 return False
         with component.jobs_lock:
             return not component.adopted_submissions
@@ -5756,14 +5773,14 @@ def test_job_publication_uses_the_submitting_hosts_paths_under_the_driver_lock(t
     if mode == "retry":
         retried, retry_snapshot = fail_job_publication_once(monkeypatch, component, directory)
     other_driver_waits = 0
-    original_wait = component.wait_while_trained_elsewhere
+    original_wait = component.driver_owner.wait_while_trained_elsewhere
 
     def observe_wait(job: TrainingJob, job_dir: Path) -> None:
         nonlocal other_driver_waits
         other_driver_waits += 1
         original_wait(job, job_dir)
 
-    monkeypatch.setattr(component, "wait_while_trained_elsewhere", observe_wait)
+    monkeypatch.setattr(component.driver_owner, "wait_while_trained_elsewhere", observe_wait)
     host_b_data = tmp_path / "host-b-data"
     host_b_tasks = (tmp_path / "b-task",)
     host_b_start = component.base_start
@@ -5781,7 +5798,7 @@ def test_job_publication_uses_the_submitting_hosts_paths_under_the_driver_lock(t
             )
         )
         if held_lock is not None:
-            wait_until(lambda: component.driver_request is not None, timeout_seconds=20)
+            wait_until(lambda: component.driver_owner.driver_request is not None, timeout_seconds=20)
             before = read_json(directory / JOB_FILE)
             if mode == "fresh":
                 assert before["start"] == host_b_start and before["data"]["path"] == str(host_b_data)
@@ -5830,12 +5847,12 @@ def test_job_publication_uses_the_submitting_hosts_paths_under_the_driver_lock(t
             assert after["submitted_at_ns"] == initial_mtime_ns
         if mode == "retry":
             assert other_driver_waits == 0
-            with component.idle_driver_lock:
-                component.adopted_job_files["job-0"] = {
+            with component.driver_owner.idle_driver_lock:
+                component.driver_owner.adopted_job_files["job-0"] = {
                     **after,
                     "start": str(tmp_path / "host-c-root" / "reef-starts" / "rollout_0"),
                 }
-            component.flush_adopted_job_file("job-0", directory)
+            component.driver_owner.flush_adopted_job_file("job-0", directory)
             flushed_again = read_json(directory / JOB_FILE)
             assert flushed_again is not None
             assert flushed_again["submitted_at_ns"] == initial_mtime_ns
@@ -5856,8 +5873,8 @@ def test_failed_continued_slime_job_file_publication_keeps_idle_driver_and_retri
         component.submit(sft_job(component, "job-0"))
         status0 = finished(component, "job-0")
         assert status0.state == "finished", status0.error
-        assert component.idle_driver is not None
-        pid0 = component.idle_driver.process.pid
+        assert component.driver_owner.idle_driver is not None
+        pid0 = component.driver_owner.idle_driver.process.pid
 
         job_1 = continuing_job(component, "job-0", "job-1")
         job_1_dir = component.job_directory("job-1")
@@ -5907,8 +5924,8 @@ def test_failed_continued_slime_job_file_publication_keeps_idle_driver_and_retri
         assert after["start"] == job_1.start
         assert after["data"]["path"] == str(host_b_data)
         assert after["data"]["task_paths"] == [str(path) for path in host_b_tasks]
-        assert component.idle_driver is not None
-        assert component.idle_driver.process.pid == pid0
+        assert component.driver_owner.idle_driver is not None
+        assert component.driver_owner.idle_driver.process.pid == pid0
 
         wait_for_adoption_cleanup(component)
         assert after["parameters"] == dict(job_1.parameters)

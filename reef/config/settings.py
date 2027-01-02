@@ -775,269 +775,42 @@ class ServiceSettings:
     @property
     def server(self) -> ServerSection:
         """The server, routing, recipe, and scenario-limit settings."""
-        return ServerSection(
-            host=self.host,
-            port=self.port,
-            tokens=self.tokens,
-            allow_unauthenticated=self.allow_unauthenticated,
-            served_url=self.served_url,
-            console_origins=self.console_origins,
-            allowed_hosts=self.allowed_hosts,
-            routing_manifest=self.routing_manifest,
-            routing_deployment=self.routing_deployment,
-            recipe_sources=self.recipe_sources,
-            recipe_api_url=self.recipe_api_url,
-            recipe_harbor=self.recipe_harbor,
-            allow_implicit_scenario_creation=self.allow_implicit_scenario_creation,
-            scenario_idle_unload_s=self.scenario_idle_unload_s,
-            max_loaded_scenarios=self.max_loaded_scenarios,
-            max_scenarios=self.max_scenarios,
-            scenario_admission=self.scenario_admission,
-        )
+        return ServerSection.from_values(vars(self))
 
     @property
     def inference(self) -> InferenceSection:
         """The inference backend, engine, upstream, retry, and runtime settings."""
-        return InferenceSection(
-            inference_url=self.inference_url,
-            inference_backend=self.inference_backend,
-            tensor_parallel_size=self.tensor_parallel_size,
-            inference_num_gpus=self.inference_num_gpus,
-            inference_options=self.inference_options,
-            inference_profiles=self.inference_profiles,
-            inference_remote=self.inference_remote,
-            inference_serving=self.inference_serving,
-            inference_serving_config=self.inference_serving_config,
-            inference_max_loaded_adapters=self.inference_max_loaded_adapters,
-            inference_prefix_sharing=self.inference_prefix_sharing,
-            upstream_url=self.upstream_url,
-            upstream_api_key=self.upstream_api_key,
-            upstream_api=self.upstream_api,
-            upstream_apis=self.upstream_apis,
-            inference_timeout_s=self.inference_timeout_s,
-            inference_models=self.inference_models,
-            inference_connection_limit=self.inference_connection_limit,
-            inference_handler_factory=self.inference_handler_factory,
-            inference_handler_config=self.inference_handler_config,
-            inference_retry_initial_s=self.inference_retry_initial_s,
-            inference_retry_max_s=self.inference_retry_max_s,
-            inference_retry_timeout_s=self.inference_retry_timeout_s,
-            inference_runtime=self.inference_runtime,
-        )
+        return InferenceSection.from_values(vars(self))
 
     @property
     def training(self) -> TrainingSection:
         """The training backend, Ray, model path, and executor settings."""
-        return TrainingSection(
-            ray_address=self.ray_address,
-            ray_namespace=self.ray_namespace,
-            training_backend=self.training_backend,
-            training_ready_timeout=self.training_ready_timeout,
-            training_backend_options=self.training_backend_options,
-            train_timeout_s=self.train_timeout_s,
-            training_max_jobs=self.training_max_jobs,
-            training_settings=self.training_settings,
-            model_path=self.model_path,
-            execution_config=self.execution_config,
-        )
+        return TrainingSection.from_values(vars(self))
 
     @property
     def teacher(self) -> TeacherSection:
         """The teacher-engine settings."""
-        return TeacherSection(
-            teacher_model_path=self.teacher_model_path,
-            teacher_num_gpus=self.teacher_num_gpus,
-            teacher_port=self.teacher_port,
-            teacher_timeout=self.teacher_timeout,
-            teacher_options=self.teacher_options,
-        )
+        return TeacherSection.from_values(vars(self))
 
     @property
     def storage(self) -> StorageSection:
         """The artifact, record, data, coordination, segment, and task-file storage settings."""
-        return StorageSection(
-            artifact_backend=self.artifact_backend,
-            artifact_repository=self.artifact_repository,
-            artifact_work_dir=self.artifact_work_dir,
-            artifact_cache_dir=self.artifact_cache_dir,
-            artifact_sources=self.artifact_sources,
-            agent_record_dir=self.agent_record_dir,
-            record_backend=self.record_backend,
-            data_store=self.data_store,
-            data_database_url=self.data_database_url,
-            data_database_schema=self.data_database_schema,
-            coordination_backend=self.coordination_backend,
-            work_max_attempts=self.work_max_attempts,
-            work_retention_s=self.work_retention_s,
-            job_directory_ttl_s=self.job_directory_ttl_s,
-            job_data_writers=self.job_data_writers,
-            task_file_backend=self.task_file_backend,
-            segment_backend=self.segment_backend,
-            task_file_dir=self.task_file_dir,
-            record_database_url=self.record_database_url,
-            record_database_schema=self.record_database_schema,
-            agent_record_retention_max_bytes=self.agent_record_retention_max_bytes,
-        )
+        return StorageSection.from_values(vars(self))
 
     @property
     def data(self) -> DataSection:
         """The data-service and task-import settings."""
-        return DataSection(
-            max_task_archive_bytes=self.max_task_archive_bytes,
-            task_import_manifest=self.task_import_manifest,
-            task_import_tasks_root=self.task_import_tasks_root,
-        )
+        return DataSection.from_values(vars(self))
 
     @property
     def evaluation(self) -> EvaluationSection:
         """The evaluation-service and sandbox settings."""
-        return EvaluationSection(
-            evaluation_agent_host=self.evaluation_agent_host,
-            task_sandbox_provider=self.task_sandbox_provider,
-            harness_run_sandbox=self.harness_run_sandbox,
-            harness_agent_sandbox=self.harness_agent_sandbox,
-            recipe_round_sandbox=self.recipe_round_sandbox,
-            evaluation_max_sandboxes=self.evaluation_max_sandboxes,
-            evaluation_on_stop=self.evaluation_on_stop,
-            evaluation_finish_timeout_s=self.evaluation_finish_timeout_s,
-            evaluation_trial_observer=self.evaluation_trial_observer,
-            evaluation_task_template_builder=self.evaluation_task_template_builder,
-            evaluation_require_prepared_templates=self.evaluation_require_prepared_templates,
-            evaluation_pin_task_files=self.evaluation_pin_task_files,
-            evaluation_require_pinned_inputs=self.evaluation_require_pinned_inputs,
-        )
+        return EvaluationSection.from_values(vars(self))
 
     @property
     def observability(self) -> ObservabilitySection:
         """The observability and harness pass-through settings."""
-        return ObservabilitySection(
-            wandb_config=self.wandb_config,
-            tracing_config=self.tracing_config,
-            harness_inference_url=self.harness_inference_url,
-            harness_settings=self.harness_settings,
-        )
-
-    @classmethod
-    def from_sections(
-        cls,
-        *,
-        server: ServerSection | None = None,
-        inference: InferenceSection | None = None,
-        training: TrainingSection | None = None,
-        teacher: TeacherSection | None = None,
-        storage: StorageSection | None = None,
-        data: DataSection | None = None,
-        evaluation: EvaluationSection | None = None,
-        observability: ObservabilitySection | None = None,
-    ) -> ServiceSettings:
-        """Construct ``ServiceSettings`` from typed section dataclasses, defaulting omitted sections."""
-        srv = server if server is not None else ServerSection()
-        inf = inference if inference is not None else InferenceSection()
-        trn = training if training is not None else TrainingSection()
-        tch = teacher if teacher is not None else TeacherSection()
-        stg = storage if storage is not None else StorageSection()
-        dat = data if data is not None else DataSection()
-        evl = evaluation if evaluation is not None else EvaluationSection()
-        obs = observability if observability is not None else ObservabilitySection()
-        return cls(
-            host=srv.host,
-            port=srv.port,
-            tokens=srv.tokens,
-            allow_unauthenticated=srv.allow_unauthenticated,
-            served_url=srv.served_url,
-            harness_inference_url=obs.harness_inference_url,
-            console_origins=srv.console_origins,
-            allowed_hosts=srv.allowed_hosts,
-            routing_manifest=srv.routing_manifest,
-            routing_deployment=srv.routing_deployment,
-            ray_address=trn.ray_address,
-            ray_namespace=trn.ray_namespace,
-            inference_url=inf.inference_url,
-            inference_backend=inf.inference_backend,
-            tensor_parallel_size=inf.tensor_parallel_size,
-            inference_num_gpus=inf.inference_num_gpus,
-            inference_options=inf.inference_options,
-            inference_profiles=inf.inference_profiles,
-            inference_remote=inf.inference_remote,
-            inference_serving=inf.inference_serving,
-            inference_serving_config=inf.inference_serving_config,
-            inference_max_loaded_adapters=inf.inference_max_loaded_adapters,
-            inference_prefix_sharing=inf.inference_prefix_sharing,
-            teacher_model_path=tch.teacher_model_path,
-            teacher_num_gpus=tch.teacher_num_gpus,
-            teacher_port=tch.teacher_port,
-            teacher_timeout=tch.teacher_timeout,
-            teacher_options=tch.teacher_options,
-            training_backend=trn.training_backend,
-            training_ready_timeout=trn.training_ready_timeout,
-            training_backend_options=trn.training_backend_options,
-            upstream_url=inf.upstream_url,
-            upstream_api_key=inf.upstream_api_key,
-            upstream_api=inf.upstream_api,
-            upstream_apis=inf.upstream_apis,
-            inference_timeout_s=inf.inference_timeout_s,
-            inference_models=inf.inference_models,
-            inference_connection_limit=inf.inference_connection_limit,
-            train_timeout_s=trn.train_timeout_s,
-            training_max_jobs=trn.training_max_jobs,
-            inference_handler_factory=inf.inference_handler_factory,
-            inference_handler_config=inf.inference_handler_config,
-            inference_retry_initial_s=inf.inference_retry_initial_s,
-            inference_retry_max_s=inf.inference_retry_max_s,
-            inference_retry_timeout_s=inf.inference_retry_timeout_s,
-            artifact_backend=stg.artifact_backend,
-            artifact_repository=stg.artifact_repository,
-            artifact_work_dir=stg.artifact_work_dir,
-            artifact_cache_dir=stg.artifact_cache_dir,
-            artifact_sources=stg.artifact_sources,
-            evaluation_agent_host=evl.evaluation_agent_host,
-            task_sandbox_provider=evl.task_sandbox_provider,
-            harness_run_sandbox=evl.harness_run_sandbox,
-            harness_agent_sandbox=evl.harness_agent_sandbox,
-            recipe_round_sandbox=evl.recipe_round_sandbox,
-            evaluation_max_sandboxes=evl.evaluation_max_sandboxes,
-            evaluation_on_stop=evl.evaluation_on_stop,
-            evaluation_finish_timeout_s=evl.evaluation_finish_timeout_s,
-            evaluation_trial_observer=evl.evaluation_trial_observer,
-            evaluation_task_template_builder=evl.evaluation_task_template_builder,
-            evaluation_require_prepared_templates=evl.evaluation_require_prepared_templates,
-            evaluation_pin_task_files=evl.evaluation_pin_task_files,
-            evaluation_require_pinned_inputs=evl.evaluation_require_pinned_inputs,
-            agent_record_dir=stg.agent_record_dir,
-            record_backend=stg.record_backend,
-            data_store=stg.data_store,
-            data_database_url=stg.data_database_url,
-            data_database_schema=stg.data_database_schema,
-            coordination_backend=stg.coordination_backend,
-            work_max_attempts=stg.work_max_attempts,
-            work_retention_s=stg.work_retention_s,
-            job_directory_ttl_s=stg.job_directory_ttl_s,
-            job_data_writers=stg.job_data_writers,
-            task_file_backend=stg.task_file_backend,
-            segment_backend=stg.segment_backend,
-            task_file_dir=stg.task_file_dir,
-            max_task_archive_bytes=dat.max_task_archive_bytes,
-            recipe_sources=srv.recipe_sources,
-            recipe_api_url=srv.recipe_api_url,
-            recipe_harbor=srv.recipe_harbor,
-            task_import_manifest=dat.task_import_manifest,
-            task_import_tasks_root=dat.task_import_tasks_root,
-            record_database_url=stg.record_database_url,
-            record_database_schema=stg.record_database_schema,
-            agent_record_retention_max_bytes=stg.agent_record_retention_max_bytes,
-            allow_implicit_scenario_creation=srv.allow_implicit_scenario_creation,
-            scenario_idle_unload_s=srv.scenario_idle_unload_s,
-            max_loaded_scenarios=srv.max_loaded_scenarios,
-            max_scenarios=srv.max_scenarios,
-            scenario_admission=srv.scenario_admission,
-            wandb_config=obs.wandb_config,
-            tracing_config=obs.tracing_config,
-            training_settings=trn.training_settings,
-            harness_settings=obs.harness_settings,
-            model_path=trn.model_path,
-            inference_runtime=inf.inference_runtime,
-            execution_config=trn.execution_config,
-        )
+        return ObservabilitySection.from_values(vars(self))
 
     def __post_init__(self) -> None:
         # Constructing each typed section validates that section's invariants.
@@ -1075,7 +848,12 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
     )
 
 
+@lru_cache(maxsize=1)
+def service_setting_names() -> Mapping[str, str]:
+    return {argument.name: argument.public_name for argument in service_config_arguments()}
+
+
 def setting_name(field_name: str) -> str:
     """The public name of the setting that the field ``field_name`` of ``ServiceSettings`` declares, such as
     ``storage.work-max-attempts``, for a message. Raise ``KeyError`` for a field that declares no setting."""
-    return {argument.name: argument.public_name for argument in service_config_arguments()}[field_name]
+    return service_setting_names()[field_name]

@@ -17,6 +17,7 @@ from typing import Any
 from aiohttp import web
 from reef_client.provider_protocol import MODEL_CALL_ROUTES, SSEFrameDecoder
 
+from reef.core.cancellation import cancel_and_wait
 from reef.inference.chat_streaming import frame_ends_stream
 from reef.inference.connections import REQUEST_PROVIDER_CONNECTIONS, ProviderConnections
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact, InferenceStream
@@ -291,9 +292,7 @@ class EndpointRegistration:
                 task.cancel()
             return json_error_response(503, CLOSED_ERROR)
         finally:
-            abort_waiter.cancel()
-            with suppress(asyncio.CancelledError):
-                await abort_waiter
+            await cancel_and_wait(abort_waiter)
         if task in done:
             if task.cancelled():
                 return json_error_response(503, CLOSED_ERROR)

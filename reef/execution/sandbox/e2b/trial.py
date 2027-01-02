@@ -28,6 +28,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, override
 
@@ -197,6 +198,28 @@ class TemplateNotPreparedError(InternalError):
     prepared image and its sandbox service starts none."""
 
 
+@dataclass(frozen=True)
+class TemplatePlan:
+    """What Reef builds the template of one trial environment from, and the alias that the trial starts.
+
+    Values: ``alias`` is the final template alias. ``cpu_count`` and ``memory_mb`` are None when the task sets none,
+    and the service then uses its default. The source is either ``image``, an image reference, or ``dockerfile`` with
+    its build context ``context_directory``; the values of the other source are None. ``dockerfile`` is the text that
+    Reef builds, with each ``--chmod`` done by a ``chmod`` (``dockerfile_with_copy_modes``). It can differ from the
+    file in ``context_directory``, and building that file instead gives another image under the same alias. The text is
+    not in the ``repr``; do not log it.
+    Purpose: ``E2BTrialEnvironment.template_plan`` makes one, for the environment's own build and for a plugin that
+    prepares templates separately.
+    """
+
+    alias: str
+    cpu_count: int | None
+    memory_mb: int | None
+    image: str | None = None
+    dockerfile: str | None = field(default=None, repr=False)
+    context_directory: Path | None = None
+
+
 class E2BTrialOptions(E2BOptions):
     """The kwargs of ``E2BTrialEnvironment``: Harbor's ``E2BOptions`` and the three that ``environment_config`` adds.
 
@@ -237,6 +260,8 @@ class E2BTrialEnvironment(E2BEnvironment):
     ``sandbox_create_key(session_id)``. Each create call of the environment has this key, also after a refusal: E2B
     runs a call again after a refusal that it marks retryable, and gives the sandbox of an earlier call with the key
     to each later call. So a later call cannot make a second sandbox. No create call follows a bad request.
+
+    ``template_plan`` gives the alias, the resources and the source of the template without a call to the service.
 
     Extension points, each a method that a subclass for another E2B-compatible service overrides:
     ``template_alias_suffix``, ``_does_template_exist``, ``build_template``, ``missing_template_text``,
@@ -324,6 +349,28 @@ class E2BTrialEnvironment(E2BEnvironment):
             return COPY_MODES_TEMPLATE_SUFFIX
         return ""
 
+    @property
+    def template_plan(self) -> TemplatePlan:
+        """The template of this environment, as ``build_template`` builds it and a trial starts it.
+
+        Reading it contacts no service and needs no credentials. Each read takes the Dockerfile from the task
+        directory, so it is valid only while the caller keeps that directory. An environment with a
+        ``prepared_image`` builds and starts no template: its plan says what a build without that image would use."""
+        # Harbor leaves out a resource that the task does not set.
+        cpus = self._effective_cpus
+        cpu_count = None if cpus is None else int(cpus)
+        memory_mb = self._effective_memory_mb
+        image = self.task_env_config.docker_image
+        if image:
+            return TemplatePlan(self._template_name, cpu_count, memory_mb, image=image)
+        return TemplatePlan(
+            self._template_name,
+            cpu_count,
+            memory_mb,
+            dockerfile=dockerfile_with_copy_modes(self._environment_definition_path.read_text(), self.environment_dir),
+            context_directory=self.environment_dir,
+        )
+
     @override
     async def start(self, force_build: bool) -> None:
         self.started_at = time.monotonic()
@@ -359,7 +406,7 @@ class E2BTrialEnvironment(E2BEnvironment):
             return True
         from e2b import AsyncTemplate
 
-        return await AsyncTemplate.alias_exists(self._template_name)
+        return await AsyncTemplate.alias_exists(self.template_plan.alias)
 
     # A permanent refusal to build must reach the caller on the first attempt.
     @retry(
@@ -390,27 +437,22 @@ class E2BTrialEnvironment(E2BEnvironment):
         return f"the template {self._template_name}"
 
     async def build_template(self) -> None:
-        """Build the template of this environment with E2B's template API."""
+        """Build the template of ``template_plan`` with E2B's template API."""
         # Keep this optional SDK import inside template creation.
         from e2b import AsyncTemplate, Template
 
-        image = self.task_env_config.docker_image
-        if image:
-            template = Template().from_image(image=image)
+        plan = self.template_plan
+        if plan.image is not None:
+            template = Template().from_image(image=plan.image)
+        elif plan.dockerfile is not None:
+            template = Template(file_context_path=str(plan.context_directory)).from_dockerfile(
+                dockerfile_content_or_path=plan.dockerfile
+            )
         else:
-            dockerfile = dockerfile_with_copy_modes(
-                self._environment_definition_path.read_text(), self.environment_dir
-            )
-            template = Template(file_context_path=str(self.environment_dir)).from_dockerfile(
-                dockerfile_content_or_path=dockerfile
-            )
-        # Harbor leaves out a resource that the task does not set; None is E2B's default for both.
-        cpus = self._effective_cpus
+            raise ValueError(f"the plan of the template {plan.alias} has no source")
+        # None is E2B's default for both resources.
         await AsyncTemplate.build(
-            template=template,
-            alias=self._template_name,
-            cpu_count=None if cpus is None else int(cpus),
-            memory_mb=self._effective_memory_mb,
+            template=template, alias=plan.alias, cpu_count=plan.cpu_count, memory_mb=plan.memory_mb
         )
 
     # Retry transient failures only; each call has the session's idempotency key, so that a retry
@@ -457,7 +499,7 @@ class E2BTrialEnvironment(E2BEnvironment):
         (``start_prepared``); else from the environment's template (``create_from_template``). A create call waits
         until ``create_deadline``, a ``time.monotonic()`` time, for an earlier call with its key that still runs."""
         if self.prepared_image is None:
-            await self.create_from_template(self._template_name, create_deadline)
+            await self.create_from_template(self.template_plan.alias, create_deadline)
             return
         started_at = time.monotonic() if self.started_at is None else self.started_at
         deadline = started_at + self.task_env_config.build_timeout_sec
@@ -595,12 +637,13 @@ async def build_task_templates(environment_class: type[E2BTrialEnvironment], tas
                 task_env_config=environment_config,
             )
             # A verifier environment that is the task's environment has the task environment's template.
-            if environment._template_name in aliases:
+            alias = environment.template_plan.alias
+            if alias in aliases:
                 continue
             # Trial startup checks the same untagged alias before it builds.
             if not await environment._does_template_exist():
                 await environment._create_template()
-            aliases.append(environment._template_name)
+            aliases.append(alias)
     return aliases[0]
 
 
@@ -716,6 +759,7 @@ __all__ = [
     "TRIAL_OWNER_METADATA_KEY",
     "E2BTrialEnvironment",
     "TemplateNotPreparedError",
+    "TemplatePlan",
     "TrialSandboxClient",
     "build_task_template",
     "build_task_templates",
