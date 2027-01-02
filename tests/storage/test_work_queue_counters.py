@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 
 from reef.core.work.queue import NewWork
 from reef.protocol.base import ReefError
+from reef.storage.sql.coordination import request_receipts
 from reef.storage.sql.coordination.database import (
     RETIRED_WORK_SEQUENCE,
     SERVED_SEQUENCE,
@@ -210,7 +211,8 @@ def test_transactions_that_name_their_queues_in_opposite_orders_do_not_deadlock(
         assert numbers == list(range(1, workers * rounds + 1))
 
 
-def test_requests_of_two_queues_do_not_wait_for_each_others_expired_receipts(postgres_queue):
+def test_requests_of_two_queues_do_not_wait_for_each_others_expired_receipts(postgres_queue, monkeypatch):
+    monkeypatch.setattr(request_receipts, "PRUNE_INTERVAL", 1)
     queue, fingerprint = postgres_queue, "0" * 64
 
     def request(name: str, key: str, now: float, operation=lambda bound: {}):
