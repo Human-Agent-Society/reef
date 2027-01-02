@@ -9,7 +9,7 @@ from hypothesis import strategies as st
 torch = pytest.importorskip("torch")
 
 from reef.train.slime_backend.objectives.base import PolicyGradientWeight
-from reef.train.slime_backend.objectives.distill.objective import sum_of_weighted_sample_means
+from reef.train.slime_backend.objectives.distill.reduction import sum_of_weighted_sample_means
 from reef.train.slime_backend.objectives.score_centering.term import centering_term
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, vocab_parallel_global_lse
 

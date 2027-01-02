@@ -1,8 +1,8 @@
 """The distillation package's tensor code on CPU torch: the kernels against the pure-Python reference, and the teacher's weights.
 
 The reference (torch free) is the source of truth for the per-token
-divergences and the importance-sampling weight of
-``reef/train/slime_backend/objectives/distill/objective.py``. These tests run both on
+divergences in ``distill.objective`` and the importance-sampling weights in
+``distill.reduction``. These tests run both on
 the same inputs at tensor-parallel world size one, on CPU tensors, so they
 are cheap enough for the minimal CI gate that installs CPU torch; the
 sharded test spawns two gloo ranks on the CPU. The teacher's weights are
@@ -30,9 +30,9 @@ from reef.train.slime_backend.objectives.distill.objective import (
     chunked_token_divergence,
     restricted_divergence,
     sampled_reverse_kl,
-    sequence_importance_weight,
     token_divergence,
 )
+from reef.train.slime_backend.objectives.distill.reduction import sequence_importance_weight
 from reef.train.slime_backend.objectives.distill.teacher import (
     ACTOR_TAG,
     TEACHER_TAG,

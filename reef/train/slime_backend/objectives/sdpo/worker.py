@@ -33,14 +33,16 @@ import torch
 
 from reef.train.slime_backend.objectives.distill.algorithm import DistillAlgorithmSettings, settings_from_args
 from reef.train.slime_backend.objectives.distill.objective import (
-    batch_sample_weights,
     distill_actor_pre_train,
     distill_loss,
+    student_response_rows,
+    top_k_divergences_with_stats,
+)
+from reef.train.slime_backend.objectives.distill.reduction import (
+    batch_sample_weights,
     leave_out_first_response_tokens,
     loss_metrics,
-    student_response_rows,
     sum_of_weighted_sample_means,
-    top_k_divergences_with_stats,
     truncated_importance_weights,
 )
 from reef.train.slime_backend.objectives.distill.teacher import compute_teacher_rows, process_teacher_weights
