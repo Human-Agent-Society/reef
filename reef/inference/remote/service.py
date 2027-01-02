@@ -8,7 +8,6 @@ import json
 import logging
 import math
 import os
-import queue
 import tarfile
 import threading
 from collections.abc import Iterator, Mapping, Sequence
@@ -40,121 +39,60 @@ UPLOAD_STREAM_CHUNK_BYTES = 1024 * 1024
 
 
 class UploadAbortedError(ReefError):
-    """Raised inside the tar producer thread when the HTTP upload stops reading early."""
-
-
-class TarQueueWriter(io.RawIOBase):
-    """Buffered writer that pushes tar bytes onto a bounded queue for streaming HTTP upload.
-
-    Values: ``chunk_queue`` carries non-empty ``bytes`` chunks, ``None`` for EOF, or an ``Exception`` on failure.
-    ``stop_event`` stops a blocked ``put`` when the reader closes early. ``buffer`` accumulates up to
-    ``UPLOAD_STREAM_CHUNK_BYTES`` before flushing a chunk to ``chunk_queue``.
-    Purpose: ``TarUploadStream`` gives one ``tarfile.open(..., mode="w|")`` writer thread a sequential sink that
-    never stages a temporary ``.tar`` file on disk.
-    """
-
-    def __init__(self, chunk_queue: queue.Queue[bytes | Exception | None], stop_event: threading.Event) -> None:
-        self.chunk_queue = chunk_queue
-        self.stop_event = stop_event
-        self.buffer = bytearray()
-
-    def writable(self) -> bool:
-        return True
-
-    def write(self, data: Any) -> int:
-        view = memoryview(data)
-        if not view:
-            return 0
-        self.buffer.extend(view)
-        while len(self.buffer) >= UPLOAD_STREAM_CHUNK_BYTES:
-            chunk = bytes(self.buffer[:UPLOAD_STREAM_CHUNK_BYTES])
-            self.buffer = self.buffer[UPLOAD_STREAM_CHUNK_BYTES:]
-            self.emit(chunk)
-        return len(view)
-
-    def flush(self) -> None:
-        if self.buffer:
-            chunk = bytes(self.buffer)
-            self.buffer.clear()
-            self.emit(chunk)
-
-    def emit(self, chunk: bytes) -> None:
-        while not self.stop_event.is_set():
-            try:
-                self.chunk_queue.put(chunk, timeout=0.1)
-                return
-            except queue.Full:
-                continue
-        raise UploadAbortedError("tar upload stopped before finishing")
+    """Ends the body of an upload before its last chunk, so the component drops what it received."""
 
 
 class TarUploadStream:
-    """Stream a weight directory as a tar archive from one producer thread to an HTTP iterator.
+    """The tar archive of a weight directory, as the chunks of one HTTP upload.
 
-    Values: ``directory`` is the directory archived with ``dereference=True`` so symlinked Hugging Face cache
-    files ship their bytes. ``chunk_queue`` holds at most 8 buffered chunks between producer and consumer.
-    ``stop_event`` interrupts the producer on early close. ``producer`` is the background thread started once by
-    ``iter_chunks``.
-    Purpose: ``RemoteInferenceBackend.load_weight_files`` uploads weight directories without writing a ``.tar``
-    file on disk.
+    Values: ``directory`` is the directory to send. A symbolic link counts as the file or directory behind it, because
+    the component refuses a link that leaves its directory, and a Hugging Face snapshot directory links each file into
+    its cache. ``stopped`` is set by ``close``, from any thread.
+    Purpose: ``RemoteInferenceBackend`` uploads weight directories with it. The bytes of a file go from the file to
+    the connection in chunks of ``UPLOAD_STREAM_CHUNK_BYTES``, without a copy in between: ``tarfile`` copies them
+    several times in small blocks, which limited an upload to half the speed of a 10 Gbit/s network.
     """
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
-        self.chunk_queue: queue.Queue[bytes | Exception | None] = queue.Queue(maxsize=8)
-        self.stop_event = threading.Event()
-        self.producer: threading.Thread | None = None
-
-    def put_terminal(self, value: Exception | None) -> None:
-        while not self.stop_event.is_set():
-            try:
-                self.chunk_queue.put(value, timeout=0.1)
-                return
-            except queue.Full:
-                continue
-
-    def produce(self) -> None:
-        writer = TarQueueWriter(self.chunk_queue, self.stop_event)
-        try:
-            # A Hugging Face snapshot directory, such as the base model's, links each file into its cache: the
-            # archive holds the files themselves, since the component refuses a link that leaves its directory.
-            with tarfile.open(fileobj=writer, mode="w|", dereference=True) as tar:
-                for entry in sorted(self.directory.iterdir()):
-                    if self.stop_event.is_set():
-                        return
-                    tar.add(entry, arcname=entry.name)
-            writer.flush()
-            self.put_terminal(None)
-        except UploadAbortedError:
-            return
-        except Exception as exc:
-            self.put_terminal(exc)
+        self.stopped = threading.Event()
 
     def iter_chunks(self) -> Iterator[bytes]:
-        if self.producer is None:
-            self.producer = threading.Thread(target=self.produce, name="reef-tar-upload", daemon=True)
-            self.producer.start()
-        try:
-            while True:
-                item = self.chunk_queue.get()
-                if item is None:
-                    return
-                if isinstance(item, Exception):
-                    raise item
-                yield item
-        finally:
-            self.close()
+        """The archive in order. Raise ``UploadAbortedError`` after ``close``, and ``OSError`` for a file that cannot
+        be read or that is shorter than when its turn began."""
+        with tarfile.open(fileobj=io.BytesIO(), mode="w", dereference=True) as headers:
+            for entry in sorted(self.directory.iterdir()):
+                yield from self.entry_chunks(headers, entry)
+        yield bytes(2 * tarfile.BLOCKSIZE)
+
+    def entry_chunks(self, headers: tarfile.TarFile, path: Path) -> Iterator[bytes]:
+        """The header of ``path`` and its content: the bytes of a file, or the entries of a directory. ``headers``
+        makes the headers and holds no content."""
+        info = headers.gettarinfo(path, path.relative_to(self.directory).as_posix())
+        # A socket has no place in an archive.
+        if info is None:
+            return
+        yield info.tobuf(headers.format, headers.encoding, headers.errors)
+        if info.isdir():
+            for entry in sorted(path.iterdir()):
+                yield from self.entry_chunks(headers, entry)
+        elif info.isreg():
+            with path.open("rb", buffering=0) as file:
+                left = info.size
+                while left:
+                    if self.stopped.is_set():
+                        raise UploadAbortedError("the weight upload was closed before its end")
+                    chunk = file.read(min(UPLOAD_STREAM_CHUNK_BYTES, left))
+                    if not chunk:
+                        raise OSError(f"{path} became shorter during its upload")
+                    left -= len(chunk)
+                    yield chunk
+            if padding := -info.size % tarfile.BLOCKSIZE:
+                yield bytes(padding)
 
     def close(self) -> None:
-        self.stop_event.set()
-        while True:
-            try:
-                self.chunk_queue.get_nowait()
-            except queue.Empty:
-                break
-        if self.producer is not None and self.producer is not threading.current_thread():
-            self.producer.join()
-            self.producer = None
+        """Stop an upload that still reads; do nothing after its end."""
+        self.stopped.set()
 
 
 #: The statuses that a proxy sends when it lost the request or its answer. The component's control routes send none.

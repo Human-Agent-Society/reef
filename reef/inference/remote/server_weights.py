@@ -11,6 +11,7 @@ import threading
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from aiohttp import web
@@ -119,7 +120,10 @@ def unpack_archive(archive: StreamQueueReader, directory: Path) -> None:
             break
         head += data
     archive.remainder = memoryview(head + archive.remainder if archive.remainder else head)
-    with tarfile.open(fileobj=archive, mode="r|*") as tar:
+    # ``tarfile`` copies each block several times, and its own blocks of 10 and 16 KiB halve the speed of an upload.
+    # The type stubs of ``tarfile.open`` lack ``copybufsize``.
+    blocks: dict[str, Any] = {"bufsize": UPLOAD_CHUNK_BYTES, "copybufsize": UPLOAD_CHUNK_BYTES}
+    with tarfile.open(fileobj=archive, mode="r|*", **blocks) as tar:
         tar.extractall(directory, filter="data")
 
 
