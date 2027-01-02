@@ -634,8 +634,14 @@ class LocalJobComponent(TrainingComponent):
                     self.unwritten_results[job_id] = result
                 # A job of a closed component did not end: a restart resumes it.
                 if not self.closed and result is not None and not (directory / RESULT_FILE).exists():
-                    # A failed read of the checkpoints retries as a failed write does: the job itself ended.
-                    metrics = {**self.progress_metrics(directory), **result["metrics"]}
+                    try:
+                        progress = self.progress_metrics(directory)
+                    except (ValueError, TypeError, LookupError, AttributeError):
+                        # A corrupt checkpoint list costs the job this metric, not its result or the later jobs. An
+                        # OSError goes on to the caller, which tries again as it does for a failed write.
+                        logger.exception("%s could not count the steps of job %s", self.facts.name, job_id)
+                        progress = {}
+                    metrics = {**progress, **result["metrics"]}
                     write_json(directory / RESULT_FILE, {**result, "metrics": metrics})
                 self.unwritten_results.pop(job_id, None)
                 self.active_jobs.discard(job_id)

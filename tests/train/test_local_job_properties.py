@@ -166,6 +166,33 @@ def test_every_ended_job_reports_its_trained_steps_however_it_ends(sample_job, s
         assert worker.runs == ["a"] and not failures
 
 
+class CorruptsItsList(GatedComponent):
+    """A job with ``{"corrupt": true}`` leaves a checkpoint list that no reader takes, then ends."""
+
+    def run(self, job, directory):
+        if job.parameters.get("corrupt"):
+            (directory / CHECKPOINTS_FILE).write_text(self.content, encoding="utf-8")
+            if job.parameters.get("fail"):
+                raise RuntimeError("boom")
+            return {"loss": 1.0}
+        return super().run(job, directory)
+
+
+@pytest.mark.parametrize("content", ["{", "[]", "{}", '{"checkpoints": [{}]}'])
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_corrupt_checkpoint_list_keeps_the_result_and_the_next_job_still_runs(tmp_path, content, fail):
+    with closing(CorruptsItsList(tmp_path)) as worker:
+        worker.content = content
+        worker.start_jobs()
+        worker.submit(training_job("a", corrupt=True, fail=fail))
+        worker.submit(training_job("b"))
+        wait_ended(worker, "b")
+        result = read_json(tmp_path / "a" / RESULT_FILE)
+        assert result["metrics"] == ({} if fail else {"loss": 1.0})
+        assert result["state"] == ("failed" if fail else "finished")
+        assert worker.status("b").metrics["trained_steps"] == 1
+
+
 @pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(
