@@ -140,11 +140,11 @@ class AttemptLog:
             lines = self.take_batch(force=force)
             if not lines:
                 return
-            unsent, error = self.send_batch(lines)
+            unsent, error, can_retry = self.send_batch(lines)
             if error is None:
                 with self.lock:
                     self.clear_backoff_locked()
-            elif isinstance(error, (WorkConflictError, *self.queue.unavailable_errors)):
+            elif can_retry:
                 self.retry_or_drop(unsent, error)
             else:
                 self.drop_batch(unsent)
@@ -178,34 +178,41 @@ class AttemptLog:
         else:
             FLUSHER.discard(self)
 
-    def send_batch(self, lines: list[WorkLogLine]) -> tuple[list[WorkLogLine], Exception | None]:
+    def send_batch(self, lines: list[WorkLogLine]) -> tuple[list[WorkLogLine], Exception | None, bool]:
         """Append ``lines`` to the queue's log, numbered after its last stored line. Return the lines that it did not
-        take, as they are numbered now, and the error; no lines and None on success."""
+        take, as they are numbered now, the error, and whether another try can help; no lines and None on success.
+
+        A conflict of the append can pass, but one of the read cannot: the task was replaced."""
         try:
             if self.needs_resync:
                 lines = self.reconcile(lines)
-            if lines:
-                try:
-                    self.append(lines)
-                except WorkConflictError as conflict:
-                    rebased = self.reconcile(lines)
-                    if rebased is lines:
-                        return lines, conflict
+            conflict = self.append(lines)
+            if conflict is not None:
+                rebased = self.reconcile(lines)
+                if rebased is not lines:
                     lines = rebased
-                    if lines:
-                        self.append(lines)
+                    conflict = self.append(lines)
+        except self.queue.unavailable_errors as error:
+            return lines, error, True
         except Exception as error:
-            return lines, error
-        return [], None
+            return lines, error, False
+        return ([], None, False) if conflict is None else (lines, conflict, True)
 
-    def append(self, lines: list[WorkLogLine]) -> None:
-        self.queue.logs.append(
-            self.item.queue,
-            self.item.id,
-            self.item.attempt_count,
-            lines,
-            created_sequence=self.item.created_sequence,
-        )
+    def append(self, lines: list[WorkLogLine]) -> WorkConflictError | None:
+        """Append ``lines``, if any, and return the conflict with the stored lines, if any."""
+        if not lines:
+            return None
+        try:
+            self.queue.logs.append(
+                self.item.queue,
+                self.item.id,
+                self.item.attempt_count,
+                lines,
+                created_sequence=self.item.created_sequence,
+            )
+        except WorkConflictError as conflict:
+            return conflict
+        return None
 
     def reconcile(self, lines: list[WorkLogLine]) -> list[WorkLogLine]:
         """Number ``lines`` and the pending ones after the last stored line. Return ``lines`` itself when its numbers
