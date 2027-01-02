@@ -31,7 +31,7 @@ from reef.storage.coordination.work_queue import (
     WorkLeaseLostError,
 )
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
+from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from tests.support.serving import serve_payload, take_inference_owner
@@ -383,60 +383,44 @@ def test_endpoint_calls_outlive_routes_and_cleanup_failures_respect_the_stop_dea
 
 
 @pytest.mark.integration
-def test_withdrawal_waits_for_rechecked_admission_and_cleanup_observes_the_last_call(open_coordination, monkeypatch):
+def test_cleanup_waits_for_the_last_call_admitted_before_the_withdrawal(open_coordination):
     stores = open_coordination()
     lease = stores.lease.acquire("control", now=0)
     table = stores.served
     served = ServedArtifact("a", "http://engine", "model")
     table.write(ScenarioModel("s"), served, control_lease_number=lease.number)
-    inserting, release, withdrawing, withdrawn = (threading.Event() for _ in range(4))
-
-    def before_insert(conn, cursor, statement, params, context, many):
-        if context.isinsert and context.compiled.statement.table.name == "serving_request":
-            inserting.set()
-            assert release.wait(10)
-
-    def withdraw():
-        withdrawing.set()
-        table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=1)
-        withdrawn.set()
-
-    # Consume the first locking SELECT to model a binding replaced during admission.
-    def miss_old_row(conn, clause, multiparams, params, execution_options, result):
-        assert result.fetchone() is not None
-
-    engine = table.database.engine
-    with monkeypatch.context() as patch:
-        patch.setattr(type(table.database), "locks_rows", True)
-        sqlalchemy.event.listen(engine, "after_execute", miss_old_row, once=True)
-        try:
-            admitted = table.begin_request("s", served)
-            assert admitted and table.has_requests(served)
-        finally:
-            sqlalchemy.event.remove(engine, "after_execute", miss_old_row)
-    sqlalchemy.event.listen(engine, "before_cursor_execute", before_insert)
-    try:
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            admission = executor.submit(table.begin_request, "s", served)
-            try:
-                assert inserting.wait(5)
-                retirement = executor.submit(withdraw)
-                assert withdrawing.wait(5)
-                assert not withdrawn.wait(0.05)
-            finally:
-                release.set()
-            concurrent = admission.result(5)
-            assert concurrent and admitted != concurrent
-            retirement.result(5)
-    finally:
-        sqlalchemy.event.remove(engine, "before_cursor_execute", before_insert)
+    first, last = table.begin_request("s", served), table.begin_request("s", served)
+    assert first and last and first != last
+    table.request("s", WITHDRAWAL, control_lease_number=lease.number, stop_delay_seconds=10, now=1)
     stop = ScheduledStop(served, 11)
     assert table.due_stops(11) == (stop,)
     assert table.has_requests(served) and table.begin_request("s", served) is None
-    table.end_request(admitted)
+    table.end_request(first)
     assert table.has_requests(served) and table.due_or_idle_stops(10) == ()
-    table.end_request(concurrent)
+    table.end_request(last)
     assert not table.has_requests(served) and table.due_or_idle_stops(10) == (stop,)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("replaced", [True, False])
+def test_an_admission_waits_for_a_publication_that_deletes_its_route(postgres_config, replaced):
+    """It finds a route that the publication put in the place of the deleted one, and is refused without one."""
+    url, schema = postgres_config
+    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as executor:
+        table = SQLServedModels(SQLWorkQueue(database), SQLControlLease(database))
+        served = ServedArtifact("a", "http://engine", "model")
+        routes, route = database.tables.served_model, {"scenario": "s", "name": "", **served.to_json()}
+        with database.connection(write=True) as connection:
+            connection.execute(sqlalchemy.insert(routes).values(**route))
+        with database.connection(write=True) as connection:
+            connection.execute(sqlalchemy.delete(routes))
+            if replaced:
+                connection.execute(sqlalchemy.insert(routes).values(**route))
+            admission = executor.submit(table.begin_request, "s", served)
+            with pytest.raises(TimeoutError):
+                admission.result(0.2)
+        assert (admission.result(10) is not None) == replaced
+        assert table.has_requests(served) == replaced
 
 
 @pytest.mark.integration

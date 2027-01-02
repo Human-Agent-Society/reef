@@ -10,9 +10,23 @@ import uuid
 from collections.abc import Collection, Mapping, Sequence
 from typing import cast
 
-from sqlalchemy import ColumnElement, and_, delete, exists, insert, not_, or_, select
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    String,
+    and_,
+    bindparam,
+    delete,
+    exists,
+    insert,
+    literal_column,
+    not_,
+    or_,
+    select,
+)
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.sql.dml import ReturningInsert
 
 from reef.core.messages import EmptyMessage
 from reef.core.serving import ServedArtifact
@@ -35,9 +49,10 @@ from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
 from reef.storage.coordination.served_models import ControlLeaseConflictError, ServedModelsWriter, ServingRequests
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import SERVED_SEQUENCE, SequenceCounter
+from reef.storage.sql.coordination.database import COMMIT_BEFORE_FLUSH, SERVED_SEQUENCE, SequenceCounter
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import item_from_row
+from reef.storage.sql.postgres_engine import FLUSH_AFTER
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 logger = logging.getLogger(__name__)
@@ -65,40 +80,58 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         self.tables = self.database.tables
 
     def begin_request(self, scenario: str, served: ServedArtifact, *, require_artifact: bool = True) -> str | None:
-        table = self.tables.served_model
-        binding = (
-            select(table.c.name)
-            .where(
-                table.c.scenario == scenario,
-                table.c.url == served.url,
-                table.c.model_name == served.model_name,
-            )
-            .limit(1)
-        )
+        calls = self.tables.serving_request
+
+        def build() -> ReturningInsert[str]:
+            table = self.tables.served_model
+            conditions = [
+                table.c.scenario == bindparam("call_scenario"),
+                table.c.url == bindparam("call_url"),
+                table.c.model_name == bindparam("call_model"),
+            ]
+            if require_artifact:
+                conditions.append(table.c.artifact_id == bindparam("call_artifact"))
+            binding = select(bindparam("call_id", type_=String), table.c.url, table.c.model_name).where(*conditions)
+            binding = binding.limit(literal_column("1", Integer))
+            if self.database.locks_rows:
+                # PostgreSQL's shared row lock orders admission against withdrawal (DELETE). SQLite
+                # serializes writes. Neither holds a connection during inference.
+                binding = binding.with_for_update(read=True)
+            return insert(calls).from_select(["id", "url", "model_name"], binding).returning(calls.c.id)
+
+        admit = self.database.statements.get(("begin request", require_artifact), build)
+        bound = {
+            "call_id": uuid.uuid4().hex,
+            "call_scenario": scenario,
+            "call_url": served.url,
+            "call_model": served.model_name,
+        }
         if require_artifact:
-            binding = binding.where(table.c.artifact_id == served.artifact_id)
-        # PostgreSQL's shared row lock orders admission against withdrawal (DELETE). SQLite
-        # serializes writes. Neither holds a connection during inference.
-        with self.database.connection(write=True) as connection:
-            locked = binding.with_for_update(read=True)
-            row = connection.execute(locked).first()
-            if row is None and self.database.locks_rows:
-                # PostgreSQL can wait for a DELETE and miss the replacement row inserted by the same
-                # publication. Lock the replacement on a fresh snapshot before refusing the call.
-                row = connection.execute(locked).first()
-            if row is None:
-                return None
-            request_id = uuid.uuid4().hex
-            connection.execute(
-                insert(self.tables.serving_request).values(id=request_id, url=served.url, model_name=served.model_name)
-            )
-            return request_id
+            bound["call_artifact"] = served.artifact_id
+        # PostgreSQL can wait for a DELETE and miss the replacement row inserted by the same publication. It looks again
+        # on a fresh snapshot before it refuses the call.
+        for _ in range(2 if self.database.locks_rows else 1):
+            with self.database.connection(write=not self.database.commits_statements) as connection:
+                admitted = connection.execute(admit, bound, execution_options=FLUSH_AFTER).scalar()
+            if admitted is not None:
+                return admitted
+        return None
 
     def end_request(self, request_id: str) -> None:
         table = self.tables.serving_request
         try:
-            with self.database.connection(write=True) as connection:
-                connection.execute(delete(table).where(table.c.id == request_id))
+            with self.database.connection(write=not self.database.commits_statements) as connection:
+                end = self.database.statements.get(
+                    ("end request",),
+                    lambda: (
+                        delete(table)
+                        .where(table.c.id == bindparam("call_id"))
+                        .returning(*([COMMIT_BEFORE_FLUSH] if self.database.releases_before_flush else [table.c.id]))
+                    ),
+                )
+                connection.execute(end, {"call_id": request_id})
+                # A call that a crash brings back ends at the stop deadline, as one of a replica that crashed.
+                self.database.forgo_disk(connection)
         except (SQLAlchemyError, ReefError, OSError):
             # A failed cleanup must not turn a completed request or evaluation into a retry.
             logger.warning("Could not release an inference call. The stop deadline still applies.")
