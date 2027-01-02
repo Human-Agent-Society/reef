@@ -260,6 +260,9 @@ The model
 - The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe the model of each
   scenario. A model of another type trains when ``training.options`` sets its layout, ``swiglu`` and
   ``normalization``. Otherwise its job fails.
+- A job whose ``options`` turn on ``entropy-coef``, ``kl-coef``, ``use-kl-loss`` or ``use-tis`` is refused when its
+  objective does not train that term. ``slime_dataset`` trains ``kl-coef`` only with an ``advantage-estimator`` that reads
+  it, such as ``reinforce_plus_plus``: with ``grpo``, ``gspo`` and ``cispo``, set ``use-kl-loss`` and ``kl-loss-coef``.
 - A job with a KL term (``kl-coef`` other than 0, or ``use-kl-loss``) takes its model as the reference model, unless
   ``training.options`` names ``ref-load``.
 
