@@ -11,10 +11,10 @@ The history is one directory::
 
 The runs are the score cache. A run of the same tree, task, repeat
 and evaluation context runs again only when the earlier one failed (the
-environment could not run it) or passed its time limit; the latest other one
-is the cached one. A slow model can also cause a timeout, so its 0 counts only
-beside a run of the same job, which met the same model (``run_pairs`` of the
-evaluator).
+environment could not run it), passed its time limit or left output that Reef
+cannot read; the latest other one is the cached one. A slow model or a full disk
+can also cause these two, so their 0 counts only beside a run of the same job,
+which met the same model and disk (``run_pairs`` of the evaluator).
 Methods read the history. Only the harness backend writes it, from the
 training thread. The history keeps what happened, also in a job that did not
 commit (its method, its evaluation or its commit failed): such a job runs
@@ -37,7 +37,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Self
 
-from reef.evaluation.harness.scoring import TIMEOUT_STAGE, FailureObservation, ScoredRun
+from reef.evaluation.harness.scoring import OUTPUT_STAGE, TIMEOUT_STAGE, FailureObservation, ScoredRun
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.durable_files import append_line
@@ -176,8 +176,10 @@ class RunRecord:
 
     @property
     def is_reusable(self) -> bool:
-        """Whether a later job can take this run's score: it did not fail, and did not pass its time limit."""
-        return not self.score.is_failed and (self.failure is None or self.failure.stage != TIMEOUT_STAGE)
+        """Whether a later job can take this run's score: it did not fail, pass its time limit or leave unreadable output."""
+        return not self.score.is_failed and (
+            self.failure is None or self.failure.stage not in (TIMEOUT_STAGE, OUTPUT_STAGE)
+        )
 
     def to_json(self) -> dict[str, Any]:
         """The JSONL row of this record; ``from_json`` reads it back as an equal record."""

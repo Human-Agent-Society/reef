@@ -132,6 +132,30 @@ def test_a_start_ends_its_engine_when_the_serving_work_must_stop(
         runtime.shutdown()
 
 
+@pytest.mark.integration
+def test_a_stop_ends_a_worker_that_no_longer_descends_from_the_engine(tmp_path: Path) -> None:
+    """The worker's parent ended and its environment is empty, so only the group of the engine still names it."""
+    worker = tmp_path / "worker"
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        f"subprocess.run(['sh', '-c', 'env -i sleep 120 & echo $! > {worker}.new; mv {worker}.new {worker}'])\n"
+        "time.sleep(120)\n"
+    )
+    runtime, _ = engine_runtime(tmp_path, script)
+    stop = threading.Event()
+    stopper = threading.Thread(target=lambda: (wait_until(worker.exists), stop.set()))
+    stopper.start()
+    try:
+        with serving_work(stop, redeploy=False), pytest.raises(StartupStoppedError):
+            runtime.endpoint_model_name("first", str(tmp_path))
+        pid = int(worker.read_text())
+        wait_until(lambda: not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE)
+    finally:
+        stop.set()
+        stopper.join()
+        runtime.shutdown()
+
+
 def health_ok(runtime: LocalEngineRuntime) -> bool:
     try:
         with urllib.request.urlopen(runtime.health_url, timeout=5) as response:

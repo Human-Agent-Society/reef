@@ -1,7 +1,12 @@
 """Stores and policy shared by the data operations of a deployment."""
 
+import tempfile
 import time
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from reef.core.errors import ServiceUnavailableError
 from reef.core.work.queue import OPEN_STATES
@@ -21,6 +26,23 @@ class DataStoreUnavailableError(ServiceUnavailableError):
     retryable = False
 
 
+class TemporaryDirectories(ABC):
+    """Where the files of an upload, download, import or export are while it runs."""
+
+    @abstractmethod
+    def directory(self) -> AbstractContextManager[Path]:
+        """A new empty directory that is removed when the block ends."""
+
+
+class SystemTemporaryDirectories(TemporaryDirectories):
+    """Directories in the system's temporary directory. Those of a killed process stay."""
+
+    @contextmanager
+    def directory(self) -> Iterator[Path]:
+        with tempfile.TemporaryDirectory(prefix="reef-data-") as directory:
+            yield Path(directory)
+
+
 @dataclass(frozen=True)
 class DataAccess:
     """What the data writes and reads use of a process.
@@ -28,7 +50,8 @@ class DataAccess:
     Values: ``store`` is the deployment's data store, or None for a deployment without one; ``queue`` is the work
     queue that carries the data syncs and transfers; ``scenarios`` checks the scenarios that the items name;
     ``trained_modalities`` is what the deployment's weight jobs can train on, or None without weight training
-    (``reef.control.scenario.live_objects.trained_modalities``).
+    (``reef.control.scenario.live_objects.trained_modalities``); ``temporary`` holds the
+    files of uploads, downloads, imports and exports while they run.
 
     Purpose: assembly supplies one value per deployment to data routes, evaluation admission and data workers.
     """
@@ -37,6 +60,7 @@ class DataAccess:
     queue: WorkQueue
     scenarios: ScenarioUses
     trained_modalities: frozenset[str] | None = None
+    temporary: TemporaryDirectories = field(default_factory=SystemTemporaryDirectories)
 
     def require_store(self) -> DataStore:
         """The data store; ``DataStoreUnavailableError`` for a deployment without one."""

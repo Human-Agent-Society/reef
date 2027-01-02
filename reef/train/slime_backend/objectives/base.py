@@ -105,7 +105,7 @@ import math
 import re
 from abc import ABC, abstractmethod
 from argparse import Namespace
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -183,6 +183,10 @@ WORKER_FUNCTION_ARGUMENTS: Mapping[str, str] = MappingProxyType(
 OPTION_TYPES: Mapping[str, type] = MappingProxyType({"bool": bool, "int": int, "float": float, "str": str})
 #: The form of a reference to a worker function: ``package.module:function``, a function at module level.
 WORKER_FUNCTION_REFERENCE = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*:[A-Za-z_]\w*")
+
+#: The Slime options of a job that add a term to its loss or its advantages, or a weight to them. Each one is off at 0
+#: or false, and an algorithm with a loss of its own ignores the ones that it does not read.
+LOSS_TERM_OPTIONS = frozenset({"entropy-coef", "kl-coef", "use-kl-loss", "use-tis"})
 
 #: The attributes that the older form of a class set, with what a class sets in their place. A class that sets one
 #: of them is refused when Python defines it, so that the attribute is not ignored without a word.
@@ -279,6 +283,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     advantages: Literal["required", "forbidden", "optional"] = "optional"
     forbidden_advantages_message: str | None = None
     allows_slime_advantage_computation: bool = False
+    #: The options of ``LOSS_TERM_OPTIONS`` that the loss and the advantages read; None does not say.
+    loss_terms: ClassVar[frozenset[str] | None] = None
 
     # --- the algorithm's options ---
     settings_type: ClassVar[type | None] = None
@@ -593,6 +599,14 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
         results = resolve(actor_group.async_train(rollout_id, rollout_data_refs))
         return TrainResult(worker_results=list(results or ()))
 
+    def trained_loss_terms(self, args: Namespace) -> frozenset[str] | None:
+        """The options of ``LOSS_TERM_OPTIONS`` that change the training of the algorithm with ``args``.
+
+        A job that turns on another one is refused (:meth:`check_job_options`). None: the algorithm does not say, and
+        Reef refuses nothing. Default: ``loss_terms``.
+        """
+        return self.loss_terms
+
     def rollout_metrics(self, rollout_data: dict[str, Any]) -> dict[str, Any]:
         """Return telemetry metrics after training. Default: none."""
         return {}
@@ -633,6 +647,24 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
             raise TypeError(f"{self.loss_family} algorithm config must be {self.settings_type.__name__}")
 
     # --- template methods (do not override) ---
+
+    def check_job_options(self, options: Iterable[str], args: Namespace) -> None:
+        """Raise ``ValueError`` when a job sets a term in ``options`` that the algorithm does not train.
+
+        ``options`` are the names of the Slime flags that the job sets, without ``--``, and ``args`` the parsed
+        arguments of its workers. An option that turns its term off, such as ``entropy-coef: 0``, passes.
+        """
+        trained = self.trained_loss_terms(args)
+        if trained is None:
+            return
+        ignored = sorted(
+            name for name in LOSS_TERM_OPTIONS.intersection(options) - trained if getattr(args, name.replace("-", "_"))
+        )
+        if ignored:
+            raise ValueError(
+                f"loss family {self.loss_family!r} does not train with {', '.join(ignored)}, so the job would ignore "
+                "it: remove it from the job's options"
+            )
 
     def validate_backend_args(self, args: Namespace) -> None:
         source = f"loss family {self.loss_family}"

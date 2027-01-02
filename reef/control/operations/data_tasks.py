@@ -5,7 +5,6 @@ Shared item helpers and scenario-use checks live in ``reef.control.operations.da
 
 from __future__ import annotations
 
-import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -36,8 +35,8 @@ def create_task_items(
 
     Raise ``ValueError`` for an archive that ``unpack_task_archive`` refuses, and as ``create_task_directories``.
     """
-    with tempfile.TemporaryDirectory(prefix="reef-task-items-") as work:
-        directories = unpack_task_archive(archive, Path(work))
+    with data.temporary.directory() as work:
+        directories = unpack_task_archive(archive, work)
         return create_task_directories(data, owner, directories, metadata, set_instances=set_instances)
 
 
@@ -89,8 +88,8 @@ def replace_task_item(
     that is not named ``item_id`` or that Harbor cannot load, and for an item of another kind. Nothing changes then.
     ``expected_digest`` is as in ``replace_task_files``.
     """
-    with tempfile.TemporaryDirectory(prefix="reef-task-replace-") as work:
-        directories = unpack_task_archive(archive, Path(work))
+    with data.temporary.directory() as work:
+        directories = unpack_task_archive(archive, work)
         if len(directories) != 1:
             raise ValueError(f"a task replace holds one task directory, not {len(directories)}")
         (directory,) = directories

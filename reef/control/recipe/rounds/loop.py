@@ -270,7 +270,8 @@ class RoundLoop(IntervalWorker):
             # First of all, so that no later step that stops leaves the attempt without its output.
             rounds.write_output(record, result.output)
         if result is None or result.error is not None:
-            error = "the round's trial failed" if result is None else result.error
+            # An item without a result says why it ended, such as that no worker can receive it.
+            error = (item.error or "the round's trial failed") if result is None else result.error
             self.retry(current, run, manifest, runs, rounds, record, str(error))
             return
         self.decide(current, run, manifest, runs, rounds, record, result)

@@ -12,11 +12,12 @@ one skill from the failing traces.
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.training_request import TrainingRequest
@@ -203,6 +204,7 @@ PROSE = st.lists(
 
 
 @pytest.mark.property
+@settings(deadline=None)
 @given(before=PROSE, after=PROSE, delivers=st.booleans())
 @example(before="The handler `async () => {}` is empty.", after="", delivers=False)
 @example(before="[", after="]", delivers=False)
@@ -223,6 +225,13 @@ def test_a_plan_after_a_bracket_in_prose_is_read() -> None:
     plan = json.dumps([{"step": "play a sound", "needs_tool": True}, {"step": "edit", "needs_tool": False}])
     for reply in (plan, f"As the files say [1], {{}}:\n{plan}", f"{plan}\nSee [2].", f'{{"steps": {plan}}}'):
         assert reefine_answer.tool_steps(Model(plan=reply), "r", "f") == ["play a sound"]
+
+
+def test_long_data_of_the_request_itself_stays_in_the_prompt() -> None:
+    for separators in ((",", ":"), (", ", ": ")):
+        for key in ("sequence", "data", "result"):
+            text = json.dumps({key: "ACGT" * 300, "unit": "base"}, separators=separators)
+            assert reefine_formatting.media_in_short(text) == text
 
 
 def test_an_answer_whose_review_failed_does_not_replace_a_reviewed_one() -> None:
@@ -325,6 +334,60 @@ def test_the_request_prompt_is_told_the_machine_the_change_runs_on() -> None:
 
 #: One failing report: the request as served, its score and the reporter's feedback.
 FAILING = recorded_trajectory("a1", {"messages": [{"role": "user", "content": "[csv] median"}]}, 0.0, "wrong row")
+
+
+#: How each provider form holds the base64 text of a file.
+MEDIA_FORMS = {
+    "chat": lambda data: {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
+    "responses": lambda data: {"type": "input_image", "image_url": f"data:image/png;base64,{data}"},
+    "messages": lambda data: {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": data},
+    },
+    "audio": lambda data: {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
+    "file": lambda data: {"type": "file", "file": {"file_data": f"data:application/pdf;name=a.pdf;base64,{data}"}},
+    "generated": lambda data: {"type": "image_generation_call", "result": data},
+}
+
+
+@pytest.mark.property
+@given(
+    form=st.sampled_from(sorted(MEDIA_FORMS)),
+    size=st.integers(3000, 30000),
+    text=st.text(max_size=20),
+    deep=st.booleans(),
+)
+@example(form="chat", size=3000, text="what is this?", deep=False)
+def test_a_file_in_a_trace_reaches_the_prompt_as_its_type_and_size(
+    form: str, size: int, text: str, deep: bool
+) -> None:
+    data = base64.b64encode(bytes(size)).decode()
+    part = MEDIA_FORMS[form](data)
+    parts = [{"type": "text", "text": text}, {"type": "tool_result", "content": [part]} if deep else part]
+    payload = {"model": "m", "messages": [{"role": "user", "content": parts}, {"role": "assistant", "content": text}]}
+    shown = reefine_formatting.media_in_short(payload)
+    assert "AAAA" not in json.dumps(shown) and len(json.dumps(shown)) < 1000
+    assert abs(int(json.dumps(shown).split(" bytes, not shown]")[0].rsplit(" ", 1)[1]) - size) <= 2
+    # The words around a file in a text stay.
+    assert reefine_formatting.media_in_short(f"see data:image/png;base64,{data}\nIs the label left?").split("]") == [
+        f"see [image/png, {len(data) * 3 // 4} bytes, not shown",
+        "\nIs the label left?",
+    ]
+    # The arguments of a tool call are no file, whatever their names are.
+    call = {"type": "tool_use", "input": {"format": "csv", "data": "1,2"}, "name": text}
+    assert reefine_formatting.media_in_short(call) == call
+    assert shown["messages"][0]["content"][0] == parts[0] and shown["messages"][1] == payload["messages"][1]
+
+
+@pytest.mark.parametrize("form", [*sorted(MEDIA_FORMS), "document"])
+def test_a_file_in_a_failing_request_does_not_fill_the_prompt(tmp_path: Path, form: str) -> None:
+    data = "AAAA" * 100_000
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+    part = pdf if form == "document" else MEDIA_FORMS[form](data)
+    content = [{"type": "text", "text": "read it"}, part]
+    sample = recorded_trajectory("a1", {"messages": [{"role": "user", "content": content}]}, 0.0, "wrong")
+    prompt = reefine_formatting.failures_section(step_workspace(tmp_path, samples=(sample,)).traces())
+    assert "read it" in prompt and ", 300000 bytes, not shown]" in prompt and len(prompt) < 2000
 
 
 def test_a_request_step_publishes_the_answer_with_its_design_and_review_in_plain_text(tmp_path: Path) -> None:

@@ -22,12 +22,16 @@ original value exactly, so ``provider_payload(atif_call(P))`` equals ``P``.
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.training.images import image_path
+
+#: The types of a content part that is text.
+TEXT_TYPES = ("text", "input_text", "output_text")
 
 #: The providers whose payload shapes this module knows.
 OPENAI_CHAT = "openai-chat"
@@ -137,7 +141,7 @@ def atif_message(content: Any) -> str | list[dict[str, Any]]:
         return canonical_json(content)
     parts: list[dict[str, Any]] = []
     for part in content:
-        if isinstance(part, Mapping) and part.get("type") in ("text", "input_text", "output_text"):
+        if isinstance(part, Mapping) and part.get("type") in TEXT_TYPES:
             parts.append({"type": "text", "text": str(part.get("text", ""))})
             continue
         image = image_path(part) if isinstance(part, Mapping) else None
@@ -448,6 +452,108 @@ ELEMENTS = {
 RENDER = {OPENAI_CHAT: openai_chat_message, ANTHROPIC: anthropic_message, OPENAI_RESPONSES: openai_responses_item}
 
 
+# --- What an ATIF form leaves out ----------------------------------------------------------------------------------
+
+#: The Responses items that ``openai_responses_elements`` reads. An item without a type is a message.
+READ_ITEMS = (None, "message", "function_call", "function_call_output", "reasoning")
+
+
+def chat_content_left_out(message: Mapping[str, Any], separator: str) -> dict[str, JsonValue]:
+    left: dict[str, JsonValue] = {}
+    role = message.get("role")
+    if role not in ("user", "assistant", "system", "developer", "tool"):
+        left["role"] = role
+    # Engines read the name of a speaker. Some clients name the tool of a result, which its call ID already says.
+    names = ("function_call", "refusal") if role == "tool" else ("name", "function_call", "refusal")
+    left.update({name: message[name] for name in names if message.get(name)})
+    calls = message.get("tool_calls")
+    custom = [
+        call.get("custom")
+        for call in (calls if isinstance(calls, list) else ())
+        if isinstance(call, Mapping) and call.get("custom")
+    ]
+    if custom:
+        left["custom_calls"] = custom
+    return left
+
+
+#: The order of the blocks of a Messages message as ``anthropic_elements`` gives them. Any other block comes third.
+BLOCK_ORDER = {"tool_result": 0, "thinking": 1, "redacted_thinking": 1, "tool_use": 3}
+
+
+def anthropic_content_left_out(message: Mapping[str, Any], separator: str) -> dict[str, JsonValue]:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return {}
+    blocks = [block if isinstance(block, Mapping) else {} for block in content]
+    left: dict[str, JsonValue] = {}
+    failed = [str(b.get("tool_use_id")) for b in blocks if b.get("type") == "tool_result" and b.get("is_error")]
+    if failed:
+        left["failed"] = list(failed)
+    redacted = [b.get("data") for b in blocks if b.get("type") == "redacted_thinking"]
+    if redacted:
+        left["redacted_thinking"] = redacted
+    # A client can drop an empty text block, or split a text, when it resends a message. So texts beside each other count
+    # as one, and its length tells where the other blocks stand between the texts.
+    ranks: list[int] = []
+    order: list[JsonValue] = []
+    shown = [block for block in blocks if block.get("type") != "text" or block.get("text")]
+    for is_text, run in itertools.groupby(shown, lambda block: block.get("type") == "text"):
+        kinds = [BLOCK_ORDER.get(str(block.get("type")), 2) for block in ([{}] if is_text else run)]
+        ranks += kinds
+        order += [{"text": len(separator.join(str(block["text"]) for block in run))}] if is_text else kinds
+    if ranks != sorted(ranks):
+        left["order"] = order
+    return left
+
+
+def joined_text(output: JsonValue, separator: str) -> JsonValue:
+    """The output of a tool as one string, when its parts hold text alone."""
+    texts = [
+        part["text"]
+        for part in (output if isinstance(output, list) else ())
+        if isinstance(part, Mapping)
+        and part.keys() == {"type", "text"}
+        and part["type"] in TEXT_TYPES
+        and isinstance(part["text"], str)
+    ]
+    if isinstance(output, list) and len(texts) == len(output):
+        return separator.join(texts)
+    return output
+
+
+def openai_responses_content_left_out(item: Mapping[str, Any], separator: str) -> dict[str, JsonValue]:
+    kind = item.get("type")
+    if kind == "reasoning":
+        # The ATIF form holds the summary, or nothing of a reasoning item without one.
+        hidden = ("content", "encrypted_content")
+        return {} if item.get("summary") else {name: item[name] for name in hidden if item.get(name)}
+    if kind in READ_ITEMS and (kind is not None or "role" in item):
+        return {}
+    # A client can leave out the ID and the status that the provider gave an item. A reference is its ID alone.
+    names = ("status",) if kind in (None, "item_reference") else ("id", "status")
+    left = {name: value for name, value in item.items() if name not in names and value is not None}
+    if "output" in left:
+        left["output"] = joined_text(left["output"], separator)
+    return left
+
+
+LEFT_OUT = {
+    OPENAI_CHAT: chat_content_left_out,
+    ANTHROPIC: anthropic_content_left_out,
+    OPENAI_RESPONSES: openai_responses_content_left_out,
+}
+
+
+def content_left_out(message: Mapping[str, Any], provider: str, separator: str = "") -> dict[str, JsonValue]:
+    """What a model can read in ``message`` but its ATIF elements (``ELEMENTS``) do not hold, such as the input of a
+    custom tool call, the error mark of a tool result or the order of mixed blocks. Empty when they hold everything.
+
+    Another spelling of one message, such as ``cache_control``, an item's ``id`` or a null field, is not part of it. Nor
+    is the place where a text is split into parts, which ``separator`` joins."""
+    return LEFT_OUT[provider](message, separator)
+
+
 def message_entry(message: Any, provider: str, *, copied: bool) -> list[dict[str, Any]]:
     """The ATIF elements of one provider message, with the patch that restores the message exactly."""
     elements = ELEMENTS[provider](message, copied=copied) if isinstance(message, Mapping) else [step("user", "")]
@@ -583,6 +689,7 @@ __all__ = [
     "arguments_value",
     "atif_agent",
     "atif_message",
+    "content_left_out",
     "message_entry",
     "patch_of",
     "patched",

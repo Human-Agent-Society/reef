@@ -132,5 +132,6 @@ Set both variables before you start Reef. ``REEF_TRACING_AUTHORIZATION`` holds t
      - The ``service.name`` of the spans.
 
 - Traces connect inference, feedback and the commits that used each record.
+- The span of a model call has a ``reef.tag.<name>`` attribute for each ``x-reef-tag-<name>`` header of the call.
 - Traces include the request messages, replies and feedback. Use a backend that you trust to store that content.
 - When an export fails, Reef logs it and continues to accept records.

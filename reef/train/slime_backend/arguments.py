@@ -125,9 +125,16 @@ def slime_arguments(settings: Mapping[str, Any]) -> list[str]:
     family. The serving engines are the inference section's, and a job's driver adds ``--rollout-num-gpus=0`` to a
     job that rolls nothing out. The options are ``slime_options(settings)``.
     """
-    return native_arguments(slime_options(settings))
+    options = slime_options(settings)
+    arguments = native_arguments(options)
+    # A false option leaves no argument, so the arguments alone cannot show that the deployment turned the cache off.
+    return arguments if HOST_CACHE_OPTION in options else [*arguments, OPTIONAL_HOST_CACHE_FLAG]
 
 
+#: The Slime option that keeps the KV cache of the rollout engines in host memory too.
+HOST_CACHE_OPTION = "sglang-enable-hierarchical-cache"
+#: Reef's argument for a deployment that leaves ``HOST_CACHE_OPTION`` to Reef (``preflight.share_host_cache_memory``).
+OPTIONAL_HOST_CACHE_FLAG = "--reef-optional-host-cache"
 #: The Slime option that starts no rollout engine, for a job that rolls nothing out.
 NO_ROLLOUT_ENGINES = "--rollout-num-gpus=0"
 #: The values that the Reef server's one parse of the deployment's Slime arguments gives the flags that Slime

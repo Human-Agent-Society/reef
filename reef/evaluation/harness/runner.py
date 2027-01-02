@@ -25,6 +25,7 @@ from threading import Lock
 
 from reef.core.closing import CloseErrors
 from reef.evaluation.harness.scoring import (
+    OUTPUT_STAGE,
     TIMEOUT_STAGE,
     FailureObservation,
     ScoredRun,
@@ -48,7 +49,14 @@ from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, Proces
 from reef.execution.sandbox.process import RUN_OWNER_LEASE, ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.runs.run import TaskResult, TaskRunError, TaskTimeoutError, keep_trajectory, run_task
+from reef.harness.runs.run import (
+    TaskOutputError,
+    TaskResult,
+    TaskRunError,
+    TaskTimeoutError,
+    keep_trajectory,
+    run_task,
+)
 from reef.harness.runs.trajectory import (
     TrajectoryError,
     failed_trial_error,
@@ -186,6 +194,8 @@ class TaskEvaluationWorker:
         """Score one run; a failed score marks a run that the environment could not run.
 
         A run that started and passed its time limit scores 0: it gave no answer in the time that the task allows.
+        A run that left a log or files that Reef cannot read also scores 0: its own processes wrote them, so a run
+        cannot take a 0 back with them.
 
         The failure observation keeps the stage and the cause that the
         exception would otherwise discard. A native turn that ended on an
@@ -220,6 +230,8 @@ class TaskEvaluationWorker:
                     raise RuntimeError("evaluation worker was cancelled") from error
                 if isinstance(error, TaskTimeoutError):
                     score, stage = RolloutScore.scored(0.0), TIMEOUT_STAGE
+                elif isinstance(error, TaskOutputError):
+                    score, stage = RolloutScore.scored(0.0), OUTPUT_STAGE
                 else:
                     score, stage = RolloutScore.failed(), "launch"
                 scored = ScoredRun(score, FailureObservation(task=task, stage=stage, cause=str(error)))
@@ -264,7 +276,9 @@ class TaskEvaluationWorker:
                 agents,
                 path,
             )
-        trial_error = failed_trial_error(result.trajectory)
+        # Only the runner of a task directory writes this row itself. Any other log is the agent's own, and the agent
+        # could void its 0 with such a row.
+        trial_error = failed_trial_error(result.trajectory) if self.descriptor.takes_task_directory else ""
         if trial_error:
             # The trial never ran (the image did not build, the agent could not
             # start): the environment did not run it, so it counts for neither side.

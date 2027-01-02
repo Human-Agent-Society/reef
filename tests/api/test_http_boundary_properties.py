@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 
@@ -14,11 +16,14 @@ from hypothesis import strategies as st
 from reef.control.api.routes.data import archive_response
 from reef.control.api.routes.evaluations import register_rollout_reads
 from reef.control.api.routes.scenarios import register_scenario_changes
+from reef.control.data_access import DataAccess
 from reef.control.operations.data_sets import restore_items
 from reef.control.operations.data_transfer import ItemArchive
 from reef.core.errors import InternalError
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.web import service_application
+from reef.deploy.server.startup import StagedDirectories
+from reef.storage.staging import STAGING_DIRECTORY
 
 pytestmark = pytest.mark.property
 
@@ -87,7 +92,7 @@ def test_head_and_download_agree_on_both_routes_across_repeated_reads(payload):
         return ItemArchive(file, "file", "application/octet-stream", "0" * 64)
 
     async def download(request):
-        return await archive_response(request, archive)
+        return await archive_response(request, data, archive)
 
     async def run():
         app = service_application()
@@ -113,7 +118,10 @@ def test_head_and_download_agree_on_both_routes_across_repeated_reads(payload):
                 else:
                     assert len(calls) > before
 
-    asyncio.run(run())
+    with TemporaryDirectory() as work_dir:
+        data = DataAccess(None, None, None, temporary=StagedDirectories(Path(work_dir)))
+        asyncio.run(run())
+        assert not list((Path(work_dir) / STAGING_DIRECTORY).iterdir())
 
 
 @settings(deadline=None, max_examples=6)

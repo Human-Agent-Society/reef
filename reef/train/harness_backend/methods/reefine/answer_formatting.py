@@ -42,6 +42,14 @@ REVIEW_ITEMS = 20
 #: How many answers a request may get: the first, then one more each time the review finds the last one short.
 REQUEST_ATTEMPTS = 3
 
+#: A data: URI whose content is base64, with its media type and that content.
+DATA_URI = re.compile(r"data:([\w.+/-]*)(?:;[^;:,\s]*)*;base64,([\w+/=-]*)")
+#: The same content in the JSON text that a trajectory keeps of a part that is no text and no image: the data of an audio
+#: or a document part, or the result of an image call. Its keys are in order, so the key after it tells what it is.
+MEDIA_IN_JSON = re.compile(
+    r'"data":"(?P<data>[\w+/=-]+)"(?=,"(?:format|media_type)":")'
+    r'|"result":"(?P<result>[\w+/=-]+)"(?=,(?:"status":"\w*",)?"type":"image_generation_call")'
+)
 #: Where a JSON array or object can start.
 JSON_OPENING = re.compile(r"[\[{]")
 #: A shell variable name: what an env item's check (else its name) must be, and what an extension reads.
@@ -472,16 +480,49 @@ def undeclared_env(patch: TreePatch, requires: Sequence[Mapping[str, Any]], layo
     return found
 
 
+def media_in_short(value: JsonValue) -> JsonValue:
+    """``value``, a provider payload, with each file that it holds as base64 replaced by its type and size. A model
+    reads no image from that text, and one screenshot can fill its whole context."""
+    if isinstance(value, str):
+        text = DATA_URI.sub(lambda uri: file_in_short(uri[1], len(uri[2])), value)
+        return MEDIA_IN_JSON.sub(media_in_json_in_short, text)
+    if isinstance(value, list):
+        return [media_in_short(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    short = {key: media_in_short(item) for key, item in value.items()}
+    # The forms beside a data: URI: Anthropic's source, OpenAI's audio, and the image that a Responses tool made.
+    data, audio, result = value.get("data"), value.get("input_audio"), value.get("result")
+    if value.get("type") == "base64" and isinstance(data, str):
+        short["data"] = file_in_short(str(value.get("media_type")), len(data))
+    elif isinstance(audio, dict) and isinstance(sound := audio.get("data"), str):
+        short["input_audio"] = {**audio, "data": file_in_short(str(audio.get("format")), len(sound))}
+    elif value.get("type") == "image_generation_call" and isinstance(result, str):
+        short["result"] = file_in_short("image", len(result))
+    return short
+
+
+def media_in_json_in_short(found: re.Match[str]) -> str:
+    """The key and the short value of one ``MEDIA_IN_JSON``."""
+    key = found.lastgroup or "data"
+    return f'"{key}":"{file_in_short("", len(found[key]))}"'
+
+
+def file_in_short(kind: str, characters: int) -> str:
+    """What a prompt shows for a file of ``characters`` characters of base64."""
+    return f"[{kind or 'file'}, {characters * 3 // 4} bytes, not shown]"
+
+
 def failures_text(traces: Sequence[Trace]) -> str:
     """The job's traces as a prompt reads them: one object per trace with the request as served (the trace's last
     captured exchange; the task of a run, whose trace has no trajectory), the trace's score and its feedback
-    verbatim (``null`` where there is none)."""
+    verbatim (``null`` where there is none). A file in the request is named, not shown (``media_in_short``)."""
     # A trace holds the request as served, the reported score and the feedback. This function only writes the three as
     # prompt text, for a run that the backend rolled out too.
     views = []
     for trace in traces:
         document = trace.trajectory()
-        served = trace.task if document is None else recorded_payload(TrajectorySample(document))
+        served = trace.task if document is None else media_in_short(dict(recorded_payload(TrajectorySample(document))))
         views.append({"request": served, "score": trace.score, "feedback": trace.feedback})
     return json.dumps(views, indent=2, default=str)
 
