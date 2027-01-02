@@ -848,7 +848,12 @@ def service_config_arguments() -> tuple[ConfigArgument, ...]:
     )
 
 
+@lru_cache(maxsize=1)
+def service_setting_names() -> Mapping[str, str]:
+    return {argument.name: argument.public_name for argument in service_config_arguments()}
+
+
 def setting_name(field_name: str) -> str:
     """The public name of the setting that the field ``field_name`` of ``ServiceSettings`` declares, such as
     ``storage.work-max-attempts``, for a message. Raise ``KeyError`` for a field that declares no setting."""
-    return {argument.name: argument.public_name for argument in service_config_arguments()}[field_name]
+    return service_setting_names()[field_name]
