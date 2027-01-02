@@ -463,6 +463,14 @@ def chat_content_left_out(message: Mapping[str, Any]) -> dict[str, JsonValue]:
     # Engines read the name of a speaker. Some clients name the tool of a result, which its call ID already says.
     names = ("function_call", "refusal") if role == "tool" else ("name", "function_call", "refusal")
     left.update({name: message[name] for name in names if message.get(name)})
+    calls = message.get("tool_calls")
+    custom = [
+        call.get("custom")
+        for call in (calls if isinstance(calls, list) else ())
+        if isinstance(call, Mapping) and call.get("custom")
+    ]
+    if custom:
+        left["custom_calls"] = custom
     return left
 
 

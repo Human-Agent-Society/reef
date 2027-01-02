@@ -513,6 +513,7 @@ def read_differently(marker: str) -> list[tuple[str, JsonValue]]:
     """Messages, each with the field of its conversation, that a model reads as different ones for each ``marker``."""
     text = {"type": "text", "text": "a"}
     result = {"type": "tool_result", "tool_use_id": "t", "content": "x"}
+    custom = {"id": "c", "type": "custom", "custom": {"name": "apply_patch", "input": marker}}
     blocks: list[JsonValue] = [text, result] if marker == "b" else [result, text]
     return [
         ("input", {"type": "custom_tool_call", "call_id": "c", "name": "apply_patch", "input": marker}),
@@ -532,6 +533,7 @@ def read_differently(marker: str) -> list[tuple[str, JsonValue]]:
         ("system", {"role": "user", "content": [{**result, "is_error": marker == "b"}]}),
         ("system", {"role": "user", "content": blocks}),
         ("system", {"role": "assistant", "content": [{"type": "redacted_thinking", "data": marker}]}),
+        ("messages", {"role": "assistant", "content": None, "tool_calls": [custom]}),
     ]
 
 
@@ -585,6 +587,7 @@ def test_a_cache_mark_in_a_block_of_any_type_does_not_split_a_conversation() -> 
 )
 @example(kind=1, other="tests failed")
 @example(kind=14, other="a")
+@example(kind=17, other="a")
 def test_requests_link_as_one_exactly_when_a_model_reads_the_same(kind: int, other: str) -> None:
     """Codex sends ``apply_patch`` calls and results as items that have no ATIF form. Two attempts that differed in them
     alone counted as one request sent twice, and the second one was read back with the content of the first."""
