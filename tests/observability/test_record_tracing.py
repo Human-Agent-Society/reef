@@ -19,6 +19,7 @@ from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
 from reef.core import threads
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.http.wire import RequestHeaders, with_request_tags
 from reef.core.snapshot import SnapshotRef
 from reef.inference.api.streaming import stream_record
 from reef.observability.factory import build_record_observer
@@ -830,3 +831,31 @@ def test_stream_token_usage_skips_delta_chunks_without_json_loads(monkeypatch) -
         usage = open_telemetry.stream_token_usage("".join(chunks[:count] + chunks[-2:]))
         assert usage == {"input_tokens": 42, "output_tokens": 17}
         assert len(read) - before <= 2, count
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    sent=st.dictionaries(
+        st.from_regex(r"[a-z][a-z0-9_-]{0,8}", fullmatch=True), st.text("ab 1é", max_size=6), max_size=3
+    ),
+    body=st.one_of(
+        st.none(), st.dictionaries(st.sampled_from(["run", "step"]), st.one_of(st.integers(), st.text("xy")))
+    ),
+)
+@example(sent={"run": "7"}, body=None)
+def test_a_trace_carries_the_tags_that_the_request_headers_set(
+    sent: dict[str, str], body: dict[str, str | int] | None
+) -> None:
+    """Reef stores the tags of the headers as an object, and the traces read only a list."""
+    pytest.importorskip("opentelemetry.sdk")
+    payload = {"model": "m", "messages": [], **({} if body is None else {"metadata": {"tags": body}})}
+    headers = RequestHeaders("s", RequestType.INFERENCE, tags=sent)
+    observer, exporter = observer_and_exporter()
+
+    observer.record_accepted(AgentRecord("r", "s", RequestType.INFERENCE, with_request_tags(payload, headers), 1.0))
+
+    attributes = finished_spans(observer, exporter)["chat m"].attributes
+    kept = {name: tag for name, tag in {**(body or {}), **sent}.items() if isinstance(tag, str)}
+    assert {name: tag for name, tag in attributes.items() if name.startswith("reef.tag")} == {
+        f"reef.tag.{name}": tag for name, tag in kept.items()
+    }

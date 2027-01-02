@@ -321,9 +321,7 @@ class OpenTelemetryRecordObserver(RecordObserver):
         }
         if item.artifact_id is not None:
             attributes["reef.artifact_id"] = item.artifact_id
-        tags = _tags(item.payload)
-        if tags:
-            attributes["reef.tags"] = tags
+        attributes.update(tag_attributes(item.payload))
         parent: SpanContext | None = None
         links: list[Link] = []
         kind = SpanKind.INTERNAL
@@ -507,12 +505,17 @@ def commit_artifact_attributes(commit: CommitRecord) -> dict[str, AttributeValue
     return attributes
 
 
-def _tags(payload: Mapping[str, Any]) -> list[str]:
+def tag_attributes(payload: Mapping[str, Any]) -> dict[str, AttributeValue]:
+    """The tags of a record as span attributes. Reef stores the ``x-reef-tag-<name>`` headers as an object, which gives
+    a ``reef.tag.<name>`` for each text in it. A list that the client's body sends gives one ``reef.tags``."""
     metadata = payload.get("metadata")
     tags = metadata.get("tags") if isinstance(metadata, Mapping) else None
+    if isinstance(tags, Mapping):
+        return {f"reef.tag.{name}": tag for name, tag in tags.items() if isinstance(tag, str)}
     if isinstance(tags, str) or not isinstance(tags, Sequence):
-        return []
-    return [tag for tag in tags if isinstance(tag, str)]
+        return {}
+    texts = [tag for tag in tags if isinstance(tag, str)]
+    return {"reef.tags": texts} if texts else {}
 
 
 def stream_token_usage(body: str) -> dict[str, int]:
