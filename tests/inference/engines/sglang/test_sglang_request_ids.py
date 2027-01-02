@@ -19,7 +19,7 @@ def sent_id(client_id: str | None) -> str:
     """The engine's ID of a request. SGLang 0.5.21 makes one for a request without."""
     request = {} if client_id is None else {"rid": client_id}
     payload = SGLangGenerateClient().payload(request, [1], {}, stream=False)
-    return payload.get("rid") or uuid4().hex
+    return payload["rid"] if payload.get("rid") is not None else uuid4().hex
 
 
 @given(CLIENT_IDS, st.lists(CLIENT_IDS, min_size=1, max_size=20))
