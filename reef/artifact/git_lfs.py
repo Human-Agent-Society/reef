@@ -30,6 +30,7 @@ from reef.artifact.backend import ArtifactBackend, RepositoryBackend, Repository
 from reef.artifact.composite import link_or_copy
 from reef.artifact.git_client import COMMIT_SHA, GitClient, RefUpdate
 from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout, trim_checkouts
+from reef.artifact.git_lfs_clone import git_fsync_config, local_directory, remove_workspace
 from reef.artifact.git_lfs_contents import (
     CONTENT_DIRECTORY,
     DISCARDED_SUFFIX,
@@ -43,24 +44,10 @@ from reef.artifact.git_lfs_contents import (
     token_config,
 )
 from reef.artifact.git_lfs_local import file_state, fsync_local_refs, fsync_tree
-from reef.artifact.git_lfs_workspace import (
-    HUB_REFS,
-    LFS_ATTRIBUTES,
-    REEF_REFS,
-    REF_LAYOUTS,
-    GitWorkspace,
-    LocalLFSObjects,
-    RefLayout,
-    encoded_scenario,
-    git_fsync_config,
-    local_directory,
-    read_remote_refs,
-    removal,
-    remove_workspace,
-    same_file,
-    text_change,
-    tree_change,
-)
+from reef.artifact.git_lfs_objects import LFS_ATTRIBUTES, LocalLFSObjects
+from reef.artifact.git_lfs_refs import HUB_REFS, REEF_REFS, REF_LAYOUTS, RefLayout, encoded_scenario, read_remote_refs
+from reef.artifact.git_lfs_tree import removal, same_file, text_change, tree_change
+from reef.artifact.git_lfs_workspace import GitWorkspace
 from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef

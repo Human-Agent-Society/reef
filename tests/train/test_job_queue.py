@@ -23,8 +23,8 @@ from reef.artifact.artifact import Artifact, ArtifactError, ArtifactPublicationE
 from reef.artifact.backend import ArtifactBackend, StoredFiles
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
+from reef.artifact.git_lfs_clone import remove_workspace
 from reef.artifact.git_lfs_contents import GitLFSContents
-from reef.artifact.git_lfs_workspace import remove_workspace
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.data_access import maintain_training_data
 from reef.control.scenario.live_objects import DeploymentChecks
