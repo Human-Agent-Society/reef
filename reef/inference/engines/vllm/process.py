@@ -1,8 +1,8 @@
 """The native vLLM server process owned by one engine actor.
 
-The server stays in the engine actor's own process group so the deployment's
-process guard retires it with the actor if the actor dies; only its own
-shutdown walks the process tree.
+The server stays in the engine actor's own process group. If the actor dies,
+Ray (2.57 or later) kills that group, so the server and its engine cores free
+the GPU. Only the server's own shutdown walks the process tree.
 """
 
 from __future__ import annotations
