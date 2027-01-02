@@ -132,7 +132,10 @@ class ServeSession(Session):
         # seq continues where the file ends: a reader wants one contiguous sequence per file across turns.
         written = 0
         if path.is_file():
-            written = sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+            # Each physical JSONL record gets one sequence number. Unicode separators
+            # inside JSON strings belong to the message, even when the log is reopened.
+            with path.open(encoding="utf-8") as records:
+                written = sum(1 for line in records if line.strip())
         super().__init__(path)
         self._seq = written
         self._sink = sink

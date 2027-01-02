@@ -212,8 +212,10 @@ class HeadWatch:
                 logger.warning("Could not record the failed poll, retrying in %s seconds: %s", delay, exc)
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="reef-native-poll", daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self._run, name="reef-native-poll", daemon=True)
+        thread.start()
+        # Only a started thread can be joined when the server unwinds a failed startup.
+        self._thread = thread
 
     def stop(self) -> None:
         self._stop.set()
