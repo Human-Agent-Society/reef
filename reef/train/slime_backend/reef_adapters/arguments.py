@@ -142,6 +142,8 @@ class SlimeArguments(Namespace):
     sglang_context_length: int | None
     # SGLang's KV cache in host memory, and the share of the node's free memory that each engine takes for it.
     sglang_enable_hierarchical_cache: bool = False
+    # Slime's file of several models or engine groups, or None for engines of one size.
+    sglang_config: str | None = None
     sglang_hicache_host_memory_fraction: float
     sglang_router_ip: str
     sglang_router_port: int

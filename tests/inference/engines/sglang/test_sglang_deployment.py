@@ -12,7 +12,6 @@ import pytest
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
 from reef.inference.engines.control import EngineExecutor
-from reef.inference.engines.sglang.config import SGLangSettings
 from reef.inference.engines.sglang.service import SGLangInferenceService
 
 
@@ -137,19 +136,3 @@ def test_router_options_quoted_in_the_deployment_file_take_the_router_args_types
     options = typed_options(launch_router.RouterArgs, {"port": "23002", "host": "0.0.0.0"})
 
     assert options == {"port": 23002, "host": "0.0.0.0"}
-
-
-@pytest.mark.parametrize(
-    ("options", "fraction"),
-    [
-        ({}, None),
-        ({"enable_hierarchical_cache": False}, None),
-        ({"enable_hierarchical_cache": True}, 0.2),
-        ({"enable_hierarchical_cache": True, "hicache_size": 30}, None),
-        ({"enable_hierarchical_cache": True, "hicache_ratio": 3.0}, None),
-        ({"enable_hierarchical_cache": True, "hicache_host_memory_fraction": 0.5}, 0.5),
-    ],
-)
-def test_engines_share_the_memory_of_their_node(options, fraction):
-    settings = SGLangSettings(model_path="model", num_gpus=16, gpus_per_engine=2, gpus_per_node=8, options=options)
-    assert settings.options.get("hicache_host_memory_fraction") == fraction

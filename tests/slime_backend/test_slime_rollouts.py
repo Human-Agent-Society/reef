@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from contextlib import closing
+from functools import partial
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,6 +41,7 @@ from reef.harness.harbor.terminus import ContextEndedTerminus2
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
+from reef.train.slime_backend.engine_chat import PromptReuse
 from reef.train.slime_backend.generated_results import GeneratedResults
 from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -235,6 +237,7 @@ def test_a_mixed_group_isolates_every_failure_and_preserves_only_verifier_scores
             "sandbox_capacity": 1,
             "verifier_failed": 1,
         },
+        "reusable_prompt_tokens": 0,
         "recomputed_prompt_share": None,
     }
     raw = [json.loads(line) for line in (tmp_path / "job" / TASK_ROLLOUTS_FILE).read_text().splitlines()]
@@ -749,6 +752,7 @@ def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_m
         "failed_rollouts": failed,
         "failed_by_cause": {"harness_error": unscored, "provider_credit": 2 * unscored, "verifier_failed": unscored},
         "scored_share": (success + unassembled) / total,
+        "reusable_prompt_tokens": 0,
         "recomputed_prompt_share": None,
     }
     assert list(metrics["failed_by_cause"]) == ["harness_error", "provider_credit", "verifier_failed"]
@@ -933,12 +937,13 @@ def test_a_job_reports_the_share_of_repeated_prompts_that_the_engines_computed_a
     worse = TaskRolloutResult("token", "add", 1, 1.0, True, "", reusable_tokens=100, recomputed_tokens=40)
     append_rollout_row(tmp_path, worse.to_record())
     assert GeneratedResults(tmp_path, source).final_metrics()["recomputed_prompt_share"] == 0.2
-    assert "20% of the agents' repeated prompts" in caplog.text and "sglang-enable-hierarchical-cache" in caplog.text
+    assert "20% of 500 repeated prompt tokens" in caplog.text and "sglang-enable-hierarchical-cache" in caplog.text
     with pytest.raises(ValueError, match="reusable"):
         TaskRolloutResult("token", "add", 0, 1.0, True, "", reusable_tokens=1, recomputed_tokens=2)
 
 
-def test_a_rollout_keeps_what_its_engine_computed_again(tmp_path) -> None:
+def test_a_rollout_keeps_what_its_engine_computed_again(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(slime_rollouts, "PromptReuse", partial(PromptReuse, block=1))
     source = source_of(tmp_path)
     chat = Chat((200, {**GENERATED, "meta_info": {**GENERATED["meta_info"], "cached_tokens": 3}}))
     with closing(

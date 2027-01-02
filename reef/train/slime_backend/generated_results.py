@@ -70,10 +70,11 @@ class GeneratedResults:
         share = metrics["recomputed_prompt_share"]
         if share is not None and share > RECOMPUTED_SHARE_WARNING:
             logger.warning(
-                "The engines computed %.0f%% of the agents' repeated prompts again, because their KV cache could not "
-                "hold the conversations of agents that wait for a tool. Set sglang-enable-hierarchical-cache in the "
-                "component's options to keep them in the node's memory.",
+                "The engines computed %.0f%% of %d repeated prompt tokens again. Mostly their KV cache is too small for "
+                "the conversations of agents that wait for a tool. Then set sglang-enable-hierarchical-cache in the "
+                "component's options to keep them in the host's memory.",
                 100 * share,
+                metrics["reusable_prompt_tokens"],
             )
         return metrics
 

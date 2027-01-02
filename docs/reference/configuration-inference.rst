@@ -245,8 +245,12 @@ cache and compute it again at the next call. SGLang's option ``enable-hierarchic
 memory instead. Set it under ``inference.options``, or as ``sglang-enable-hierarchical-cache`` for Slime's rollout
 engines. It is off by default, because it pins that memory and SGLang does not support it for every model.
 
-- Without a size, Reef gives the engines of one host together up to 80% of its free memory, and each at most twice its
-  GPU cache. ``hicache-size`` sets the gigabytes of each engine, and ``hicache-ratio`` the multiple of its GPU cache.
+- Without a size, each engine takes the share of the host's free memory that matches its share of the host's GPUs: all
+  engines together at most 75%, and each at most twice its GPU cache. SGLang first keeps 10 GiB free. An engine fails to
+  start when less is free. ``hicache-size`` sets the gigabytes of each engine, and ``hicache-ratio`` the multiple of its
+  GPU cache.
+- Containers that share one host's memory without a memory limit of their own do not see each other's engines. Set
+  ``hicache-size`` there.
 - Size it for all open conversations: agents at once, times the tokens of a conversation, times the KV bytes of a token.
   For Qwen3-4B, which has 147 kB per token, 10,000 tokens take 1.5 GB.
 - SGLang reserves the memory when it starts, which took 39 seconds for 24 GB.

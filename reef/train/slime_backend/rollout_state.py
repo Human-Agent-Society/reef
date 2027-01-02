@@ -863,8 +863,9 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
     ``multi_row_rollouts`` those with more than one row.
     ``failed_rollouts`` counts the rollouts with no reward, ``failed_by_cause`` counts those unscored rollouts by
     ``result.cause`` (or ``OTHER_FAILURE_CAUSE`` when None) sorted by cause name, and ``scored_share`` is the share
-    of the rollouts that have a reward, or None when no rollout ended. ``recomputed_prompt_share`` is the share of the
-    agents' repeated prompt tokens that the engines computed again (``PromptReuse``), or None when no call counts.
+    of the rollouts that have a reward, or None when no rollout ended. ``reusable_prompt_tokens`` counts the prompt
+    tokens that the engines had computed for the agent before, and ``recomputed_prompt_share`` is the share of them that
+    the engines computed again (``PromptReuse``), or None when there are none.
     """
     rewards: dict[str, list[float]] = {name: [] for name in task_names}
     cause_counts: Counter[str] = Counter()
@@ -885,5 +886,6 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
         "failed_rollouts": failed,
         "failed_by_cause": dict(sorted(cause_counts.items())),
         "scored_share": (len(results) - failed) / len(results) if results else None,
+        "reusable_prompt_tokens": reusable,
         "recomputed_prompt_share": sum(r.recomputed_tokens for r in results) / reusable if reusable else None,
     }

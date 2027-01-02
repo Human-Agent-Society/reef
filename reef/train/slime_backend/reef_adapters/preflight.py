@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction
+from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction, host_gpu_count
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
@@ -175,8 +175,10 @@ def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> N
         and args.sglang_enable_hierarchical_cache
         and all(option_values(arguments, flag) is None for flag in sizes)
     ):
+        # The groups of ``sglang_config`` can have engines of any size, and one fraction holds for all of them.
+        smallest = args.rollout_num_gpus_per_engine if args.sglang_config is None else 1
         args.sglang_hicache_host_memory_fraction = host_cache_fraction(
-            args.rollout_num_gpus, args.rollout_num_gpus_per_engine, args.num_gpus_per_node
+            smallest, host_gpu_count(args.num_gpus_per_node)
         )
 
 

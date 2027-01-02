@@ -14,8 +14,8 @@ from hypothesis import strategies as st
 
 pytest.importorskip("torch")
 
+from reef.train.slime_backend.reef_adapters import preflight
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.slime_backend.reef_adapters.preflight import share_host_cache_memory
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
     REEF_BEFORE_TRAIN_STEP_HOOK_PATH,
     REEF_MEGATRON_INIT_PATH,
@@ -607,21 +607,27 @@ def test_preflight_and_actor_overrides_require_transport_for_effective_weight_mo
 
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize(
-    ("gpus", "per_engine", "per_node", "engines"), [(3, 1, 8, 3), (8, 2, 8, 4), (16, 1, 8, 8), (16, 16, 8, 1)]
+    ("per_engine", "host", "config", "share"),
+    [(1, 8, None, 1 / 8), (2, 8, None, 1 / 4), (16, 8, None, 1), (4, 8, "x.yaml", 1 / 8)],
 )
-def test_rollout_engines_share_the_memory_of_their_node(enabled, gpus, per_engine, per_node, engines) -> None:
+def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
+    monkeypatch, enabled, per_engine, host, config, share
+) -> None:
+    monkeypatch.setattr(preflight, "host_gpu_count", lambda at_least: max(at_least, host))
+
     def fraction(*arguments: str) -> float:
         args = SlimeArguments(
-            rollout_num_gpus=gpus,
+            rollout_num_gpus=8,
             rollout_num_gpus_per_engine=per_engine,
-            num_gpus_per_node=per_node,
+            num_gpus_per_node=4,
             sglang_enable_hierarchical_cache=enabled,
             sglang_hicache_host_memory_fraction=0.5,
+            sglang_config=config,
         )
-        share_host_cache_memory(args, arguments)
+        preflight.share_host_cache_memory(args, arguments)
         return args.sglang_hicache_host_memory_fraction
 
-    assert fraction("--lr", "1") == (0.8 / engines if enabled else 0.5)
+    assert fraction("--lr", "1") == (0.75 * share if enabled else 0.5)
     # A size that the deployment writes stays.
     assert fraction("--sglang-hicache-size", "30") == 0.5
     assert fraction("--sglang-hicache-ratio=3") == 0.5
