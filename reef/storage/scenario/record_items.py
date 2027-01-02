@@ -676,7 +676,9 @@ class ItemRecordStore(RecordStore):
             if item.kind == "record" and scenario in item.scenarios
         }
         unnamed = [record_id for record_id, artifact_id in found.items() if artifact_id is None]
-        return found | super().artifact_ids(scenario, unnamed)
+        named = {record_id: artifact_id for record_id, artifact_id in found.items() if artifact_id is not None}
+        # The records can be deleted between the two reads, so only the second one says which unnamed records are kept.
+        return named | super().artifact_ids(scenario, unnamed)
 
     def replay(self, scenario: str, *, offset: int = 0, limit: int | None = None) -> tuple[AgentRecord, ...]:
         if offset < 0 or (limit is not None and limit < 0):

@@ -182,6 +182,19 @@ def test_a_scenario_reads_and_retries_its_records_as_record_items(item_records):
     assert item_records.last_sequence("math") == item_records.read_for_audit("math", "report").sequence
 
 
+def test_a_record_that_is_deleted_while_its_artifact_is_read_has_no_entry(item_records, monkeypatch):
+    for item in (conversation("call-1", 1), conversation("call-2", 2)):
+        item_records.append(item)
+    read_many = item_records.read_many
+
+    def after_a_delete(scenario, record_ids):
+        item_records.data.delete("acme", "math/call-1")
+        return read_many(scenario, record_ids)
+
+    monkeypatch.setattr(item_records, "read_many", after_a_delete)
+    assert item_records.artifact_ids("math", ["call-1", "call-2"]) == {"call-2": None}
+
+
 def test_a_read_of_many_records_gives_what_a_read_of_each_gives(item_records):
     data = item_records.data
     first_call = conversation("call-1", 1)
