@@ -90,4 +90,6 @@ PIPELINES = {
 
 def full_encode(tokenizer) -> TokenizerChatTemplate:
     """The template of ``tokenizer`` without a prompt encoder."""
-    return TokenizerChatTemplate(tokenizer, shared_encoder=TemplateEncoder(None))
+    shared_encoder = TemplateEncoder(tokenizer)
+    shared_encoder.encoder = None
+    return TokenizerChatTemplate(tokenizer, shared_encoder=shared_encoder)

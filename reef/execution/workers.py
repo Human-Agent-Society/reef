@@ -281,8 +281,12 @@ class IntervalWorker(ServiceWorker):
                 self.run_round()
             except Exception:
                 logging.getLogger(type(self).__module__).exception(self.round_error)
-            self.woken.wait(self.interval_seconds)
+            self.wait_for_round()
             self.woken.clear()
+
+    def wait_for_round(self) -> None:
+        """Wait between two rounds: until ``woken`` is set, at most the interval."""
+        self.woken.wait(self.interval_seconds)
 
 
 class WorkerStoppedError(InternalError):

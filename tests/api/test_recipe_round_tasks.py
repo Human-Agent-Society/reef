@@ -219,8 +219,8 @@ def test_the_same_request_finishes_a_call_that_stopped(
             raise RuntimeError("the call stopped here")
 
         target, name = {
-            "join": (store, "create" if given == "archive" else "join_set"),
-            "hold": (ItemSets, "hold"),
+            "join": (store, "create") if given == "archive" else (store.task_holds, "hold_tasks"),
+            "hold": (ItemSets, "hold" if given == "archive" else "hold_in"),
             "stored_set": (store.stored_sets, "create"),
         }[stop]
         with monkeypatch.context() as patch:
@@ -297,6 +297,31 @@ def test_src_reaches_no_held_out_task_and_the_tests_reach_each_used_one(tmp_path
 
         for number, item_id in enumerate(("seed", "held-out", "both", "marked", made["tasks"]["own"])):
             assert await opened.files(item_id, tmp_path / f"tests-{number}", phase="tests") is not None
+
+    with_round(tmp_path, check)
+
+
+@pytest.mark.parametrize("split, other", [("train", "eval"), ("eval", "train")])
+def test_a_task_that_another_instance_held_after_the_check_stays_in_its_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: str, other: str
+) -> None:
+    async def check(opened: Round) -> None:
+        store = opened.dispatcher.data.store
+        candidate = (await opened.register(key="candidate", archive=packed(tmp_path, "one")))["tasks"]["one"]
+        checked = recipe_tasks.check_one_split
+
+        def then_held_by_another_instance(*arguments: object) -> None:
+            checked(*arguments)
+            store.holds.hold("s", "s", "benchmark", "of-another", other)
+            store.join_set("s", "benchmark", "of-another", [candidate])
+
+        with monkeypatch.context() as patch:
+            patch.setattr(recipe_tasks, "check_one_split", then_held_by_another_instance)
+            await opened.register(400, key="k", split=split, tasks=[candidate])
+        assert store.uses.splits("s", "s", [candidate]) == {candidate: {other}}
+        assert [hold.name for hold in store.holds.of_scenario("s", "s")] == ["of-another"]
+        # The request gives the same answer again, and the other request goes on.
+        await opened.register(400, key="k", split=split, tasks=[candidate])
 
     with_round(tmp_path, check)
 

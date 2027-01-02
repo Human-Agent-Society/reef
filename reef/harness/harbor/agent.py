@@ -67,7 +67,7 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import COMMAND_FILE
-from reef.harness.harbor.shared_agent import LINK_SHARED_AGENT
+from reef.harness.harbor.shared_agent import LINK_GIT_AGENT, LINK_NPM_AGENT
 from reef.harness.harbor.uv_runtime import (
     glibc_version,
     python_pip_platform,
@@ -566,7 +566,13 @@ class AdapterAgent(BridgedAgent):
         (``git_agent_bundle``), and uploads the standalone Python for that platform (``relay_python_archive``), so the
         container needs no git, no download tool, and no name resolution. Skips all work if the container image
         already holds the matching pre-baked runtime manifest.
+
+        With ``shared_agent``, the container only links to the files that the Docker host prepared once.
         """
+        if self.shared_agent:
+            linked = await environment.exec(command=LINK_GIT_AGENT, user="root")
+            if linked.return_code == 0:
+                return
         if await self.has_prebaked_runtime(environment):
             return
         musl = (await environment.exec(command=MUSL_CHECK)).return_code == 0
@@ -622,7 +628,7 @@ class AdapterAgent(BridgedAgent):
         With ``shared_agent``, all of this happened once on the Docker host, and the container only links to the result.
         """
         if self.shared_agent:
-            linked = await environment.exec(command=LINK_SHARED_AGENT, user="root")
+            linked = await environment.exec(command=LINK_NPM_AGENT, user="root")
             if linked.return_code == 0:
                 return
         if await self.has_prebaked_runtime(environment):

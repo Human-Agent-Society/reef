@@ -98,6 +98,10 @@ config:
     defaults:
       # security.tirith_enabled downloads a scanner binary from GitHub at
       # boot, and the scanner blocks a command it cannot resolve;
+      # security.allow_lazy_installs lets each start install packages that
+      # hermes only looks for, such as edge-tts and boto3, with pip: a run
+      # waits about 16 s for them without a package index, and with one it
+      # gets whatever versions that index has. A tree can turn it on;
       # title_generation is one extra model call per run; the memory
       # and skill nudges spawn a background review agent, which makes model
       # calls and writes skills into the tree; the curator writes its state
@@ -112,6 +116,7 @@ config:
       memory:
         nudge_interval: 0
       security:
+        allow_lazy_installs: false
         tirith_enabled: false
       sessions:
         write_json_snapshots: true

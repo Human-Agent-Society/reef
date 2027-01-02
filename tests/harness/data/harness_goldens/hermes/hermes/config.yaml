@@ -15,6 +15,7 @@ plugins:
       granted_capabilities:
       - tools.override
 security:
+  allow_lazy_installs: false
   tirith_enabled: false
 sessions:
   write_json_snapshots: true

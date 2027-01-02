@@ -589,7 +589,8 @@ def test_hermes_render_steps_emit_the_config_the_plugin_grants_and_skill_frontma
     assert files["hermes/.env"] == "OPENAI_API_KEY=k-1\n"
     assert config_yaml["agent"] == {"max_turns": 40}
     # The defaults that keep a run hermetic and single request, and the commands root beside the run home.
-    assert config_yaml["security"] == {"tirith_enabled": False} and "approval" not in config_yaml
+    assert config_yaml["security"] == {"allow_lazy_installs": False, "tirith_enabled": False}
+    assert "approval" not in config_yaml
     assert config_yaml["auxiliary"] == {"title_generation": {"enabled": False}}
     assert config_yaml["memory"] == {"nudge_interval": 0} and config_yaml["sessions"] == {"write_json_snapshots": True}
     # No background review or curator writes skills into the rendered tree.
@@ -613,6 +614,9 @@ def test_hermes_locks_refuse_a_config_that_breaks_the_run() -> None:
         render(config({"security": {"tirith_enabled": True}}), HERMES)
     with pytest.raises(RenderError, match=r"on auxiliary\.title_generation\.enabled in"):
         render(config({"auxiliary": {"title_generation": {"enabled": True}}}), HERMES)
+    # A tree whose plugin needs one of hermes's optional packages may still ask for the install.
+    installs = render(config({"security": {"allow_lazy_installs": True}}), HERMES)["hermes/config.yaml"]
+    assert yaml.safe_load(installs)["security"] == {"allow_lazy_installs": True, "tirith_enabled": False}
     with pytest.raises(RenderError, match=r"on sessions\.write_json_snapshots in"):
         render(config({"sessions": {"write_json_snapshots": False}}), HERMES)
     with pytest.raises(RenderError, match=r"on memory\.nudge_interval in"):

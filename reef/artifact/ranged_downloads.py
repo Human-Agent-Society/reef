@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 from reef.artifact import range_worker
-from reef.core.errors import ReefError
+from reef.protocol.base import ReefError
 
 #: Most processes of one download, and the connections that each keeps busy.
 WORKER_COUNT = 4
@@ -273,8 +273,11 @@ def download_files(
         # Each worker has a thread from the start, so the files that wait for their parts cannot take them all.
         with ThreadPoolExecutor(count + HASH_THREAD_COUNT, thread_name_prefix="reef-ranged-download") as pool:
             try:
-                running = [pool.submit(download.drive, worker) for worker in download.workers]
-                running += [pool.submit(download.verify, position) for position in hashed]
+                try:
+                    running = [pool.submit(download.drive, worker) for worker in download.workers]
+                    running += [pool.submit(download.verify, position) for position in hashed]
+                except RuntimeError as exc:
+                    raise RangedDownloadError("a thread of the download did not start") from exc
                 while wait(running, CHECK_SECONDS).not_done:
                     check()
             except BaseException as exc:

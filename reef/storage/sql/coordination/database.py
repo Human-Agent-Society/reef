@@ -13,6 +13,12 @@ On PostgreSQL, a change of one item is one statement, which takes the next numbe
 not change since an earlier read without a lock. So the queue waits for that statement only, and not for the reads and
 the client. A number whose statement wrote nothing belongs to no change: readers must accept gaps.
 
+There the queue does not wait for the disk either. A commit that holds a queue's counter frees it once the commit is in
+the log of the database in memory (``COMMIT_BEFORE_FLUSH``), so other connections can see a change that a crash still
+undoes. Nobody may act on such a change outside this database, so each ``connection`` of ``PostgresCoordinationDatabase``
+ends with ``FLUSH_LOG``, before its caller gets an answer: a writer knows that its change stays, and a reader that what it
+saw stays. The flush of one connection covers all commits before it, so many changes share one.
+
 A transaction takes its locks in one order, so no two wait for each other: the counters of its queues by name, the
 rows of work items, the served counter, and then the control lease.
 
@@ -38,20 +44,23 @@ from sqlalchemy import (
     ColumnElement,
     Executable,
     MetaData,
+    String,
     bindparam,
     create_engine,
     delete,
     func,
     insert,
+    literal_column,
     select,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import InternalError, NotSupportedError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.pool import NullPool
 from sqlalchemy.schema import CreateIndex, CreateSchema
+from sqlalchemy.sql.dml import ReturningUpdate
 
 from reef.protocol.base import ReefError
 from reef.storage.coordination.clock import HostClock
@@ -63,7 +72,7 @@ from reef.storage.sql.coordination.schema import (
     backlog_view_query,
     coordination_tables,
 )
-from reef.storage.sql.postgres_engine import postgres_engine
+from reef.storage.sql.postgres_engine import FlushingConnection, postgres_engine
 from reef.storage.sql.setup import (
     advisory_lock_key,
     advisory_lock_namespace_of,
@@ -71,6 +80,19 @@ from reef.storage.sql.setup import (
     optimize_sqlite,
     postgres_url,
     validate_postgres_schema,
+)
+
+#: In the statement that takes a queue's counter on PostgreSQL: this transaction commits without a wait for the disk.
+COMMIT_BEFORE_FLUSH: ColumnElement[str] = literal_column("set_config('synchronous_commit', 'off', true)", String)
+
+#: Wait until every commit that an earlier statement of the connection could see is on disk. It is a commit of its own,
+#: with the ``synchronous_commit`` of the server, and only a transaction that wrote to the log waits at its commit: hence
+#: the message, which nothing reads. A log that is on disk already needs none, but this cannot tell that a synchronous
+#: standby has it too. The message of a statement, or of a COMMIT, takes it along (``postgres_engine``).
+FLUSH_LOG = (
+    "SELECT CASE WHEN pg_current_wal_insert_lsn() > pg_current_wal_flush_lsn() "
+    "OR current_setting('synchronous_standby_names') <> '' "
+    "THEN pg_logical_emit_message(true, 'reef', '') END"
 )
 
 logger = logging.getLogger(__name__)
@@ -139,6 +161,18 @@ class CoordinationDatabase(CoordinationResource):
         connections write. Then a change of one item can hold its counter for one statement only."""
         return False
 
+    @property
+    def releases_before_flush(self) -> bool:
+        """Whether the commit of a queue's change frees its counter before the change is on disk. Then each
+        ``connection`` waits for the disk at its end."""
+        return False
+
+    def step_counter(self) -> ReturningUpdate[int]:
+        """The statement that locks the counter of the queue ``step_queue`` and takes its next number, ``value``."""
+        table = self.tables.queue_sequence
+        step = update(table).where(table.c.queue == bindparam("step_queue")).values(value=table.c.value + 1)
+        return step.returning(table.c.value, *([COMMIT_BEFORE_FLUSH] if self.releases_before_flush else []))
+
     def current_time(self) -> float:
         """The time that the work items of this database are compared with, in seconds since the epoch. The default is
         this process's clock, for a database that one host uses."""
@@ -147,6 +181,10 @@ class CoordinationDatabase(CoordinationResource):
     def moment(self, now: float | None) -> float:
         """``now``, or ``current_time`` when it is None."""
         return self.current_time() if now is None else float(now)
+
+    def forgo_disk(self, connection: Connection) -> None:
+        """Let ``connection`` end without the wait that makes what it read stay after a crash. The default has none."""
+        return
 
     @contextmanager
     def write_queues(self, queues: Collection[str]) -> Iterator[tuple[Connection, QueueCounters]]:
@@ -254,16 +292,7 @@ class QueueCounters:
         self.connection = connection
         self.table = database.tables.queue_sequence
         self.sequence = database.tables.sequence
-        table = self.table
-        self.step_statement = database.statement(
-            ("step counter",),
-            lambda: (
-                update(table)
-                .where(table.c.queue == bindparam("step_queue"))
-                .values(value=table.c.value + 1)
-                .returning(table.c.value)
-            ),
-        )
+        self.step_statement = database.statement(("step counter",), database.step_counter)
         # One order for all transactions: two that need the same two queues cannot wait for each other. The step
         # comes with the lock, so that a transaction with one change, the usual one, needs no other statement.
         self.stored = {queue: self.step(queue) for queue in sorted(set(queues))}
@@ -502,6 +531,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     (``current_time``). ``clock_engine`` gives the connection of each sample after the first: a new one, outside the pool
     of ``engine``. ``clock_lock`` is held while a thread takes a sample, so at most one runs. ``next_sample_at`` is the
     earliest time of this process's monotonic clock for the next sample, ``SAMPLE_RETRY_SECONDS`` after the last attempt.
+    ``flush_log`` is ``FLUSH_LOG``, or None on a server that cannot run it (``can_flush_log``).
     ``advisory_lock_namespace`` scopes the advisory lock keys (``advisory_lock_namespace_of``).
     """
 
@@ -516,8 +546,9 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         metadata = MetaData(schema=schema)
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
-            self.engine: Engine | None = postgres_engine(postgres_url(database_url))
             self.clock_engine = create_engine(postgres_url(database_url), poolclass=NullPool, hide_parameters=True)
+            self.flush_log = FLUSH_LOG if self.can_flush_log() else None
+            self.engine: Engine | None = postgres_engine(postgres_url(database_url), flush_log=self.flush_log)
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
         key = advisory_lock_key("reef-coordination-schema", namespace=self.advisory_lock_namespace)
@@ -539,6 +570,17 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
             self.close()
             raise
 
+    def can_flush_log(self) -> bool:
+        """Whether the server has the functions of ``FLUSH_LOG``. A service that is compatible with PostgreSQL but has
+        another log can refuse them: there each commit waits for the disk, and holds its queue until then."""
+        with self.clock_engine.connect() as connection:
+            try:
+                connection.exec_driver_sql(FLUSH_LOG)
+            except (NotSupportedError, ProgrammingError, InternalError) as error:
+                logger.warning("the coordination database keeps a queue locked while it writes to disk: %s", error)
+                return False
+        return True
+
     @property
     def locks_rows(self) -> bool:
         return True
@@ -546,6 +588,10 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     @property
     def commits_statements(self) -> bool:
         return True
+
+    @property
+    def releases_before_flush(self) -> bool:
+        return self.flush_log is not None
 
     def current_time(self) -> float:
         """The database server's time by the last sample. When the next sample is due, a thread takes it, and no caller
@@ -584,17 +630,43 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
         if self.engine is None:
             raise ReefError("the coordination database is closed")
-        if write:
-            with self.engine.begin() as connection:
-                yield connection
-            return
         # Independent READ COMMITTED lookups already see one snapshot per statement. Keep explicit snapshots
         # for read transactions that must see a consistent generation across their statements.
         isolation = "REPEATABLE READ" if repeatable_read else "AUTOCOMMIT"
-        with self.engine.connect() as raw:
-            connection = raw.execution_options(isolation_level=isolation, postgresql_readonly=repeatable_read)
-            with connection.begin():
-                yield connection
+        options = {} if write else {"isolation_level": isolation, "postgresql_readonly": repeatable_read}
+        with self.engine.connect().execution_options(**options) as connection:
+            try:
+                with connection.begin():
+                    yield connection
+            except (ReefError, ValueError):
+                # A refusal is an answer too, and can come from a change that is not on disk yet.
+                self.wait_for_disk(connection)
+                raise
+            self.wait_for_disk(connection)
+
+    @contextmanager
+    def read(self) -> Iterator[Connection]:
+        with self.connection() as connection:
+            yield connection.execution_options(flush="with")
+
+    @contextmanager
+    def refusals_on_disk(self) -> Iterator[None]:
+        """For a transaction of another engine that reads the tables of this database: what a refusal was decided from is
+        on disk when it leaves the context. A commit that writes waits for the disk itself."""
+        try:
+            yield
+        except (ReefError, ValueError):
+            with self.read() as connection:
+                connection.exec_driver_sql("SELECT 1")
+            raise
+
+    def forgo_disk(self, connection: Connection) -> None:
+        cast(FlushingConnection, connection.connection.driver_connection).reads_unflushed = False
+
+    def wait_for_disk(self, connection: Connection) -> None:
+        """Wait until all that ``connection`` read and committed is on disk, unless its last message did that."""
+        if cast(FlushingConnection, connection.connection.driver_connection).reads_unflushed:
+            connection.execution_options(isolation_level="AUTOCOMMIT", flush="with").exec_driver_sql("SELECT 1")
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return column.collate("C")

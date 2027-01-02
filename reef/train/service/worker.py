@@ -89,7 +89,7 @@ from typing import cast
 from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
-from reef.core.training_jobs import TrainingAttempt
+from reef.core.training_jobs import JobStatus, TrainingAttempt
 from reef.core.work.jobs import (
     ArchiveCheckPayload,
     CheckResult,
@@ -137,6 +137,8 @@ logger = logging.getLogger(__name__)
 
 #: How long a refused job can occupy a training slot for the sake of collecting final records.
 REFUSAL_STOP_SECONDS = 5.0
+#: The seconds between two looks at the status of a running job. One look reads two small files.
+STATUS_LOOK_SECONDS = 0.05
 
 
 class TrainingStopWorker(IntervalWorker):
@@ -526,7 +528,7 @@ class TrainingJobWorker(QueueWorker):
                             JOBS_QUEUE, item.id, FAILED_METRICS_KEY, cast(JsonValue, dict(status.metrics)), lease=item
                         )
                     raise ItemFailedError(status.error or "the job failed")
-                if self.stopped.wait(self.poll_seconds):
+                if self.wait_for_news(status):
                     raise WorkerStoppedError
                 # Control can cancel the job (a deleted scenario, a new training start): stop at the next poll.
                 if lease_lost.is_set():
@@ -535,6 +537,18 @@ class TrainingJobWorker(QueueWorker):
         except WorkLeaseLostError:
             self.check_lost_runs(item)
             raise
+
+    def wait_for_news(self, status: JobStatus) -> bool:
+        """Wait until the component reports another status than ``status``, which it reported last, or this worker
+        stops, at most ``poll_seconds``. Return whether the worker stops. Another process can save a checkpoint, so
+        only a look at the component's files finds it."""
+        deadline = time.monotonic() + self.poll_seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self.stopped.wait(min(remaining, STATUS_LOOK_SECONDS)):
+                return True
+            if self.component.status(status.job_id) != status:
+                return False
+        return self.stopped.is_set()
 
     def finish_item(self, item: WorkItem, result: Mapping[str, JsonValue]) -> None:
         """Record the job's success. If the attempt is lost first, check its local run (``check_lost_runs``)."""

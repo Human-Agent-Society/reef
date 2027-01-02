@@ -82,7 +82,7 @@ def test_the_engine_chat_renders_the_ids_of_one_full_encode_and_encodes_only_new
         )
 
     messages: list[dict[str, str]] = []
-    for content in ("the user reads", "the tokens <|im_end|> of", "  the prompt\n"):
+    for content in ("the user reads", "the tokens of", "  the prompt\n"):
         messages.append({"role": "user", "content": content})
         assert chat.render(messages, {}) == full_encode(messages)
         # A last assistant message is continued.

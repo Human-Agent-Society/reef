@@ -76,8 +76,17 @@ class SQLJobLocks(JobLocks):
 
     @contextmanager
     def hold(self, job_id: str) -> Iterator[WorkItem | None]:
-        with self.rows.database.connection(write=True) as connection:
-            yield self.rows.row(connection, JOBS_QUEUE, job_id, lock=True)
+        database = self.rows.database
+        while True:
+            # The caller acts on the item outside the database while it holds the lock, so the item must be on disk by then.
+            # The end of a read waits for that, and the lock must find the same item.
+            with database.read() as connection:
+                read = self.rows.row(connection, JOBS_QUEUE, job_id)
+            with database.connection(write=True) as connection:
+                item = self.rows.row(connection, JOBS_QUEUE, job_id, lock=True)
+                if item == read:
+                    yield item
+                    return
 
 
 __all__ = ["SQLJobLocks", "SQLJobRecords"]

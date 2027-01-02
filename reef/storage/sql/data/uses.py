@@ -154,18 +154,24 @@ class SQLItemUses(ItemUses):
 
     def splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
         check_owner(owner)
+        with self.database.transaction(read_only=True) as connection:
+            return self.splits_in(connection, owner, scenario, item_ids)
+
+    def splits_in(
+        self, connection: Connection, owner: str, scenario: str, item_ids: Sequence[str]
+    ) -> dict[str, frozenset[str]]:
+        """``splits`` in the caller's transaction on ``connection``."""
         items, uses = self.database.items_table, self.database.uses_table
         found: dict[str, set[str]] = {}
-        with self.database.transaction(read_only=True) as connection:
-            for batch in batched(dict.fromkeys(item_ids), MAX_QUERY_LIMIT):
-                # The sequences of the items find the uses in ``data_item_use_by_item``. The index of the uses on
-                # ``item_id`` has the collation of the database, which is slow for a long list (``item_id_in``).
-                sequences = select(items.c.sequence).where(items.c.owner == owner, self.database.has_id_in(batch))
-                statement = select(uses.c.item_id, uses.c.split).where(
-                    uses.c.owner == owner, uses.c.scenario == scenario, uses.c.item_sequence.in_(sequences)
-                )
-                for row in connection.execute(statement):
-                    found.setdefault(row.item_id, set()).add(row.split)
+        for batch in batched(dict.fromkeys(item_ids), MAX_QUERY_LIMIT):
+            # The sequences of the items find the uses in ``data_item_use_by_item``. The index of the uses on
+            # ``item_id`` has the collation of the database, which is slow for a long list (``item_id_in``).
+            sequences = select(items.c.sequence).where(items.c.owner == owner, self.database.has_id_in(batch))
+            statement = select(uses.c.item_id, uses.c.split).where(
+                uses.c.owner == owner, uses.c.scenario == scenario, uses.c.item_sequence.in_(sequences)
+            )
+            for row in connection.execute(statement):
+                found.setdefault(row.item_id, set()).add(row.split)
         return {item_id: frozenset(splits) for item_id, splits in found.items()}
 
     def set_members(self, owner: str, scenario: str, sets: Sequence[tuple[str, str | None]]) -> SetMembers:

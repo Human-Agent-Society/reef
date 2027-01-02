@@ -26,7 +26,7 @@ from reef.core.work.inference import SERVE_KIND_CONTRACT, SERVING_KIND, SERVING_
 from reef.core.work.recipe_rounds import RECIPE_ROUNDS_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, CheckMetadata
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
-from reef.execution.workers import IntervalWorker
+from reef.execution.workers import IntervalWorker, QueueWorkerStop
 from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.artifact_items import request_artifact_copy
@@ -202,8 +202,12 @@ class ScenarioWork(StoreChanges):
             self.local_workers.wake(current)
 
 
+#: The queues whose changes wake training.
+TRAINING_WAKE_QUEUES = (JOBS_QUEUE, CHECKS_QUEUE, TRAINING_REQUESTS_QUEUE, SERVING_QUEUE)
+
+
 class StoreChangesWatcher(IntervalWorker):
-    """Reads the work queues for changes that other processes make.
+    """Reads the work queues for the changes that the workers of this and of other processes make.
 
     Values: ``registry`` holds the loaded scenarios; ``queue`` is the work queue; ``changes`` is called for each
     change; ``round_loop`` is the worker that decides recipe rounds, which a trial's result wakes; ``interval_seconds``
@@ -233,11 +237,20 @@ class StoreChangesWatcher(IntervalWorker):
         self.queue = queue
         self.changes = changes
         self.round_loop = round_loop
+        # A wake or a stop also ends the wait for an announcement.
+        self.woken = QueueWorkerStop(queue, JOBS_QUEUE)
+        self.seen: dict[str, int] = {}
         self.jobs_sequence = 0
         self.checks_sequence = 0
         self.rounds_sequence = 0
         self.request_sequence = 0
         self.serving_sequence = 0
+
+    def wait_for_round(self) -> None:
+        """Wait for a change that a worker of this process announced since the last round began. The interval finds the
+        changes of other processes."""
+        if not self.woken.is_set():
+            self.queue.arrivals.wait_beyond(self.seen, self.interval_seconds)
 
     def run_round(self) -> None:
         """One round: report the scenarios whose jobs saved a checkpoint or ended, then those with new training
@@ -247,6 +260,7 @@ class StoreChangesWatcher(IntervalWorker):
 
         A sequence advances only after its report returns, so a report that raises comes again next round.
         """
+        self.seen = self.queue.arrivals.counts(TRAINING_WAKE_QUEUES)
         self.changes.reconcile_data()
         self.changes.retry_owner_copies()
         while changed := self.queue.read_changes(JOBS_QUEUE, self.jobs_sequence):
