@@ -25,6 +25,7 @@ from reef.control.recipe.sources import (
     source_digest,
     unpack_source,
 )
+from reef.core.limited_archive import ArchiveLimitError, open_limited_tar
 from reef.core.recipe_rounds.manifest import RecipeManifestError, read_recipe_manifest
 from tests.support.recipe_sources import tar_gz
 
@@ -181,7 +182,7 @@ def source_with_maps(regions: int, files: int) -> bytes:
 @example(7500, 1)
 def test_the_sparse_maps_of_a_source_share_one_limit(regions: int, files: int) -> None:
     source = source_with_maps(regions, files)
-    kept = files * regions * 120
+    kept = files * regions * 128
     with tempfile.TemporaryDirectory() as directory:
         tracemalloc.start()
         try:
@@ -194,6 +195,42 @@ def test_the_sparse_maps_of_a_source_share_one_limit(regions: int, files: int) -
         finally:
             tracemalloc.stop()
         assert most < 20 << 20
+
+
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["size", "map", "uid"]), st.integers(-(2**70), 2**70) | st.sampled_from([0, 1, 10**4000])
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+@example([("size", 1 << 40), ("size", -(1 << 40))])
+@example([("map", 10**4000)])
+@example([("uid", 10**4000)])
+def test_the_numbers_in_the_headers_of_a_source_stay_within_its_limits(headers: list[tuple[str, int]]) -> None:
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w:gz", format=tarfile.PAX_FORMAT) as archive:
+        for number, (field, value) in enumerate(headers):
+            member = tarfile.TarInfo(f"f{number}")
+            size, region = (value if field == "size" else 0), (value if field == "map" else 0)
+            member.pax_headers = {"GNU.sparse.size": str(size), "GNU.sparse.map": f"{region},0"}
+            if field == "uid":
+                member.pax_headers = {"uid": str(value)}
+            archive.addfile(member)
+    packed.seek(0)
+    limit = 1 << 20
+    sizes = [value for field, value in headers if field != "uid"]
+    valid = all(0 <= value <= limit for value in sizes) and sum(v for f, v in headers if f == "size") <= limit
+    with (
+        contextlib.nullcontext() if valid else pytest.raises(ArchiveLimitError),
+        open_limited_tar(packed, max_bytes=limit, max_members=10) as (_, members),
+    ):
+        assert all(0 <= member.uid <= limit and 0 <= member.size <= limit for member in members)
+        assert sum(member.size for member in members) <= limit
 
 
 def test_a_source_holds_as_many_entries_as_its_limit_says(tmp_path: Path) -> None:

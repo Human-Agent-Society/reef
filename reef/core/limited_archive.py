@@ -8,6 +8,7 @@ import sys
 import tarfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from itertools import chain
 from typing import BinaryIO
 
 from reef.protocol.base import ReefError
@@ -20,8 +21,8 @@ MAX_GLOBAL_RECORDS = 16
 MAX_NAME_CHARS = 4096
 #: The most memory that names and sparse maps take, as an average of the members that an archive may have.
 MAX_KEPT_BYTES_PER_MEMBER = 512
-#: What CPython takes for one region of a sparse file: a tuple of two integers in a list.
-SPARSE_REGION_BYTES = 120
+#: What CPython takes for one region of a sparse file: a tuple of two integers below 2**60 in a list.
+SPARSE_REGION_BYTES = 128
 
 
 class ArchiveLimitError(ReefError, ValueError):
@@ -77,7 +78,7 @@ def open_limited_tar(
         unpacked.header_bytes = MAX_MEMBER_HEADER_BYTES
         with tarfile.open(fileobj=unpacked, mode="r:") as archive:
             members: list[tarfile.TarInfo] = []
-            kept_bytes = 0
+            kept_bytes = file_bytes = 0
             for member in archive:
                 if len(archive.pax_headers) > MAX_GLOBAL_RECORDS:
                     raise ArchiveLimitError(f"the archive has more than {MAX_GLOBAL_RECORDS} global header records")
@@ -85,15 +86,22 @@ def open_limited_tar(
                     raise ArchiveLimitError(f"the archive has more than {max_members} entries")
                 if len(member.name) > MAX_NAME_CHARS or len(member.linkname) > MAX_NAME_CHARS:
                     raise ArchiveLimitError(f"a name in the archive has more than {MAX_NAME_CHARS} characters")
-                # tarfile keeps each member until the end, so keep its names without the rest of its headers.
-                member.pax_headers, member.uname, member.gname = {}, "", ""
+                # An extended header can hold any integer: a negative one, or one of thousands of digits.
+                regions = member.sparse or ()
+                numbers = (member.size, *chain.from_iterable(regions))
+                if min(numbers) < 0:
+                    raise ArchiveLimitError("the archive has a negative size")
+                unpacked.check_end(max(numbers))
+                # A sparse file takes less of the stream than of the disk.
+                file_bytes += member.size if member.isfile() else 0
+                unpacked.check_end(file_bytes)
+                # tarfile keeps each member until the end, so keep its names and its data without its other headers.
+                member.pax_headers, member.uname, member.gname, member.uid, member.gid = {}, "", "", 0, 0
                 kept_bytes += sys.getsizeof(member.name) + sys.getsizeof(member.linkname)
-                kept_bytes += len(member.sparse or ()) * SPARSE_REGION_BYTES
+                kept_bytes += len(regions) * SPARSE_REGION_BYTES
                 if kept_bytes > max_members * MAX_KEPT_BYTES_PER_MEMBER:
                     raise ArchiveLimitError("the names and sparse maps of the archive take too much memory")
                 members.append(member)
                 unpacked.header_bytes = MAX_MEMBER_HEADER_BYTES
             unpacked.header_bytes = None
-            # A sparse file takes less of the stream than of the disk.
-            unpacked.check_end(sum(member.size for member in members if member.isfile()))
             yield archive, members
