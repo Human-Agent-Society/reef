@@ -38,13 +38,13 @@ from reef.train.slime_backend.reef_adapters.preflight import (
     validate_slime_args,
     validate_training_worker_environment,
 )
-from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     MEGATRON_TRACKER,
     is_optimizer_state_loaded,
     latest_megatron_iteration,
     megatron_iteration_path,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
 
 logger = logging.getLogger(__name__)
 #: Held while Slime parses: the parser reads ``sys.argv``, which ``parse_slime_args`` replaces, and the Reef server

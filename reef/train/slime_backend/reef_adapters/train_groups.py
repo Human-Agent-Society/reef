@@ -19,7 +19,7 @@ from reef.execution.lifecycle import release_after_failure
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.executors.config import slime_executor_class
 from reef.train.slime_backend.reef_adapters.preflight import validate_update_weight_transport
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     MEGATRON_TRACKER,
     is_optimizer_state_loaded,
     latest_megatron_iteration,

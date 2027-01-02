@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from reef.storage.durable_files import mkdir_durable, write_text
-from reef.train.slime_backend.reef_adapters.training_job.storage import pending_scheduler_path, saved_progress
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import pending_scheduler_path, saved_progress
 
 #: Schedule-bound keys included in Megatron's ``param_group_identifier_keys``.
 OPTIMIZER_BOUND_KEYS = ("max_lr", "min_lr", "start_wd", "end_wd")

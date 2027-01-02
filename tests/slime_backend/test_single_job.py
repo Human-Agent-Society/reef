@@ -13,7 +13,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.train.slime_backend import single_job
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     MEGATRON_TRACKER,
     checkpoint_record_path,
     megatron_iteration_path,
@@ -99,7 +99,7 @@ def test_the_runner_of_a_job_starts_engines_only_for_a_job_that_rolls_out(
 @pytest.mark.integration
 def test_a_test_records_a_saved_rollout_and_asks_whether_a_job_continues_it(tmp_path: Path) -> None:
     from reef.testing.slime import complete_rollout, continues_rollout
-    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorageError
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import CheckpointStorageError
 
     save = SaveRoot.of_options(str(tmp_path / "hf" / "{rollout_id}"), str(tmp_path / "megatron"))
     assert (save.root, save.megatron_root) == (tmp_path.resolve(), (tmp_path / "megatron").resolve())
@@ -148,7 +148,7 @@ def test_custom_export_path_controls_both_publication_and_restart(tmp_path: Path
     save = SaveRoot.of_options(template, str(tmp_path / "megatron"))
     save.megatron_checkpoint(3).mkdir(parents=True)
     (save.megatron_checkpoint(3) / "weights.distcp").write_bytes(b"weights")
-    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorageError
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import CheckpointStorageError
 
     with pytest.raises(CheckpointStorageError):
         complete_rollout(save, 3, "a-job", export_template=template)
@@ -184,7 +184,8 @@ def test_weights_only_progress_round_trips_separately_from_weights(rollout, samp
         # A native iteration can exist before the driver records a complete recovery pair.
         with pytest.raises(ValueError, match="published"):
             source.schedule_progress(rollout)
-        from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
+        from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+        from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 
         storage = CheckpointStorage(
             RetentionSettings(),

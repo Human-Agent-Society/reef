@@ -11,7 +11,8 @@ from types import SimpleNamespace
 
 from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.reef_adapters.startup import check_start_in_save_root
-from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 from reef.train.slime_backend.single_job import SaveRoot
 
 #: The disk that ``continues_rollout`` gives the storage check: empty, and large enough for any test.

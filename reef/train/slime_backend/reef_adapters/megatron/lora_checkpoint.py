@@ -17,7 +17,10 @@ import torch.distributed as dist
 from reef.artifact.peft import ADAPTER_CONFIG, ADAPTER_METADATA, adapter_metadata_text, file_sha256
 from reef.train.slime_backend.reef_adapters.megatron.hf_export import MegatronToHfWeightIterator
 from reef.train.slime_backend.reef_adapters.megatron.lora import build_sglang_lora_config, is_lora_weight_name
-from reef.train.slime_backend.reef_adapters.training_job.storage import HF_COMPLETE_MARKER, hf_export_marker_payload
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
+    HF_COMPLETE_MARKER,
+    hf_export_marker_payload,
+)
 
 ADAPTER_WEIGHTS_FILE = "adapter_model.safetensors"
 #: Files that change when the tokenizer or chat template changes. They belong

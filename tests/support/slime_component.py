@@ -17,11 +17,9 @@ from reef.core.training_jobs import JobStatus
 from reef.train.component import TrainingComponent
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
-    CheckpointStorage,
-    RetentionSettings,
-    write_hf_export_marker,
-)
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import write_hf_export_marker
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 
 
 class FakeTrainGroup:

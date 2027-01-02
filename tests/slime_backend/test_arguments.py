@@ -475,7 +475,7 @@ def test_critic_storage_and_parser_agree_on_valid_save_intervals(interval, criti
     with TemporaryDirectory() as directory:
         tmp_path = Path(directory)
         from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
-        from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
+        from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
 
         args = SlimeArguments(
             save_hf=str(tmp_path / "hf" / "{rollout_id}"),

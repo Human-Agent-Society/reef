@@ -31,7 +31,7 @@ from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import explicit_flag_names
 from reef.train.slime_backend.reef_adapters.startup import loss_family_arguments, prepare_slime_arguments
-from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
 from reef.train.slime_backend.settings import TEACHER_OPTIONS, SlimeSettings
 
 OptionValue = bool | int | float | str | list["OptionValue"] | dict[str, "OptionValue"] | None

@@ -460,7 +460,7 @@ def test_create_train_groups_does_not_leak_actor_default_override_into_critic_wi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from reef.storage.durable_files import write_json
-    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import checkpoint_record_path
 
     critic_save = tmp_path / "megatron-critic"
     (critic_save / "iter_0000003").mkdir(parents=True)

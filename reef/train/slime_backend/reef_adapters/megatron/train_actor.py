@@ -57,7 +57,7 @@ from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
     save_scheduler_progress,
 )
 from reef.train.slime_backend.reef_adapters.preflight import validate_training_worker_environment
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     HF_COMPLETE_MARKER,
     CheckpointStorageError,
     sync_hf_export_dir,

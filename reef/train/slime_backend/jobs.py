@@ -40,7 +40,7 @@ from reef.train.slime_backend.objectives.loss_families import (
 )
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
-from reef.train.slime_backend.reef_adapters.training_job.storage import latest_megatron_iteration
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import latest_megatron_iteration
 from reef.train.slime_backend.rollouts import check_task_job_options
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name

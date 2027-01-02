@@ -28,13 +28,13 @@ from reef.train.slime_backend.checkpoints import (
     published_export_directory,
     write_published_start,
 )
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
-    CheckpointStorage,
+from reef.train.slime_backend.reef_adapters.training_job.catalog import same_checkpoint_state
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     CheckpointStorageError,
     hf_export_complete,
     recovered_start_path,
-    same_checkpoint_state,
 )
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 
 logger = logging.getLogger(__name__)
 CheckpointPublisher = Callable[[str, SavedCheckpoint], None]
