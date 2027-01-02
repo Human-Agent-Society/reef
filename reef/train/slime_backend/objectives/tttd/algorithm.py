@@ -45,6 +45,7 @@ class TttdAlgorithm(SlimeAlgorithm):
     loss_type = "custom_loss"
     # The loss reads one advantage for each rollout, which ``prepare_job`` gives.
     advantages = "required"
+    loss_terms = frozenset({"kl-coef"})
     # Slime's advantage pass stays on: it computes the frozen-base log-probabilities and then calls
     # ``tttd_advantages``, which adds the KL penalty.
     allows_slime_advantage_computation = True
