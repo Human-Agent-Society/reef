@@ -630,12 +630,15 @@ def test_streaming_weight_upload_stages_no_tar_and_stops_when_closed(component, 
     assert len(loaded_events) == 1
 
     # Closed before its end, the archive stops: the component must not take a part of it for the whole.
-    stream = TarUploadStream(weights)
-    chunks = stream.iter_chunks()
-    assert next(chunks)
-    stream.close()
-    with pytest.raises(UploadAbortedError):
-        list(chunks)
+    (weights / "empty").mkdir()
+    (weights / "empty" / "file").touch()
+    for sent in range(len(list(TarUploadStream(weights).iter_chunks()))):
+        stream = TarUploadStream(weights)
+        chunks = stream.iter_chunks()
+        assert len(list(itertools.islice(chunks, sent))) == sent
+        stream.close()
+        with pytest.raises(UploadAbortedError):
+            list(chunks)
 
 
 def test_a_compressed_weight_stream_unpacks_when_its_first_chunk_is_short(tmp_path):

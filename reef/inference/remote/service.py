@@ -10,7 +10,8 @@ import math
 import os
 import tarfile
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlencode
@@ -57,9 +58,16 @@ class TarUploadStream:
         self.directory = directory
         self.stopped = threading.Event()
 
-    def iter_chunks(self) -> Iterator[bytes]:
+    def iter_chunks(self) -> Generator[bytes, None, None]:
         """The archive in order. Raise ``UploadAbortedError`` after ``close``, and ``OSError`` for a file that cannot
         be read or that is shorter than when its turn began."""
+        with closing(self.archive_chunks()) as chunks:
+            for chunk in chunks:
+                if self.stopped.is_set():
+                    raise UploadAbortedError("the weight upload was closed before its end")
+                yield chunk
+
+    def archive_chunks(self) -> Generator[bytes, None, None]:
         with tarfile.open(fileobj=io.BytesIO(), mode="w", dereference=True) as headers:
             for entry in sorted(self.directory.iterdir()):
                 yield from self.entry_chunks(headers, entry)
@@ -80,8 +88,6 @@ class TarUploadStream:
             with path.open("rb", buffering=0) as file:
                 left = info.size
                 while left:
-                    if self.stopped.is_set():
-                        raise UploadAbortedError("the weight upload was closed before its end")
                     chunk = file.read(min(UPLOAD_STREAM_CHUNK_BYTES, left))
                     if not chunk:
                         raise OSError(f"{path} became shorter during its upload")
@@ -233,7 +239,7 @@ class StagedUpload(StagedWeightLoad):
         self.thread.start()
         self.sent.wait()
 
-    def body(self) -> Iterator[bytes]:
+    def body(self) -> Generator[bytes, None, None]:
         yield from self.stream.iter_chunks()
         self.sent.set()
         self.decided.wait()
@@ -243,7 +249,9 @@ class StagedUpload(StagedWeightLoad):
     def run(self) -> None:
         query = remote.weight_query("full", None, self.runtime_load_id)
         try:
-            self.backend.control.call(*remote.WEIGHTS, upload_stream=self.body(), query=query)
+            # The error of a failed request refers to the body, which would keep its file open.
+            with closing(self.body()) as body:
+                self.backend.control.call(*remote.WEIGHTS, upload_stream=body, query=query)
         except Exception as exc:
             self.error = exc
         finally:
@@ -372,7 +380,8 @@ class RemoteInferenceBackend(InferenceBackend):
         else:
             stream = TarUploadStream(files.path)
             try:
-                self.control.call(*remote.WEIGHTS, upload_stream=stream.iter_chunks(), query=query)
+                with closing(stream.iter_chunks()) as chunks:
+                    self.control.call(*remote.WEIGHTS, upload_stream=chunks, query=query)
             finally:
                 stream.close()
         if files.layout == "full":
