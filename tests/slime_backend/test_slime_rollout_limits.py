@@ -10,6 +10,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from tests.support.polling import WAIT_SECONDS
+
 
 def load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -106,7 +108,7 @@ def test_distributed_errors_do_not_replay_locally_and_both_paths_have_a_deadline
         with pytest.raises(TimeoutError):
             await http.post("https://engine/generate", {})
 
-    asyncio.run(asyncio.wait_for(run(), timeout=2))
+    asyncio.run(asyncio.wait_for(run(), timeout=WAIT_SECONDS))
     assert events == ["remote", "waiting", "waiting"]
 
 
@@ -170,7 +172,7 @@ def test_an_exhausted_filter_fails_and_the_next_rollout_starts_fresh(rollout, as
         assert len(batch.samples) == 3
         assert all(group[0].index >= 2 for group in batch.samples)
 
-    asyncio.run(asyncio.wait_for(run(), timeout=5))
+    asyncio.run(asyncio.wait_for(run(), timeout=WAIT_SECONDS))
 
 
 @pytest.mark.integration
@@ -204,7 +206,7 @@ def test_a_failed_generation_cancels_its_siblings_before_the_next_rollout(rollou
         assert cancelled == [1]
         assert not state.pendings and not state.aborted and state.remaining_batch_size == 0
 
-    asyncio.run(asyncio.wait_for(run(), timeout=5))
+    asyncio.run(asyncio.wait_for(run(), timeout=WAIT_SECONDS))
 
 
 @pytest.mark.integration
@@ -245,4 +247,4 @@ def test_a_failed_server_abort_drains_unfinished_groups_before_reusing_the_manag
         batch, _ = await module.generate_rollout_async(state.args, 2, source)
         assert [group[0].index for group in batch.samples] == [0]
 
-    asyncio.run(asyncio.wait_for(run(), timeout=5))
+    asyncio.run(asyncio.wait_for(run(), timeout=WAIT_SECONDS))

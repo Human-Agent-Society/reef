@@ -27,7 +27,7 @@ from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
-from tests.support.polling import wait_until
+from tests.support.polling import WAIT_SECONDS, wait_until
 
 
 class RefusingHandler(InferenceHandler):
@@ -663,7 +663,7 @@ def test_ending_a_rollout_at_each_wait_boundary_releases_admission_before_the_ne
         assert runtime.inference_admission_status == IDLE
 
     async def run():
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(WAIT_SECONDS):
             await end_at("before", False)
             for phase in ("route", "admission", "retry admission", "backoff"):
                 for cancel in (False, True):
@@ -685,10 +685,10 @@ def test_late_admission_cannot_restart_a_retry_after_either_deadline(short_waits
         runtime.handler = handler = ScriptedHandler(failure, REPLY)
         endpoint = ArtifactEndpoint(runtime, ARTIFACT)
         task = asyncio.create_task(endpoint.answer(PATH, dict(CHAT)))
-        await asyncio.wait_for(runtime.waiting.wait(), timeout=5)
+        await asyncio.wait_for(runtime.waiting.wait(), timeout=WAIT_SECONDS)
         offset = 45.0
         runtime.admitted.set()
-        status, body = await asyncio.wait_for(task, timeout=5)
+        status, body = await asyncio.wait_for(task, timeout=WAIT_SECONDS)
         assert isinstance(body, Mapping)
         assert status == failure.status and body["error"]["message"] == str(failure)
         assert body["error"].get("code") == ("rate_limit" if status == 429 else None)

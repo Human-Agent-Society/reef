@@ -35,6 +35,7 @@ from reef.routing.preview import (
     RoutingPreviewClient,
 )
 from reef.routing.selection import READINESS_TEXT
+from tests.support.polling import WAIT_SECONDS
 
 ACTIVE = "a" * 64
 TOKEN = "selection-token-value"
@@ -329,7 +330,7 @@ def test_concurrent_previews_match_each_request_to_its_decision_across_a_full_bu
             in_flight += 1
             if in_flight == concurrency:
                 all_arrived.set()
-            await asyncio.wait_for(release.wait(), timeout=5.0)
+            await asyncio.wait_for(release.wait(), timeout=WAIT_SECONDS)
 
             index = int(json.loads(data)["messages"][0]["content"])
             rule, target = ("teacher_requested", "shared-teacher") if index % 2 else ("default", "chat-student")
@@ -344,9 +345,9 @@ def test_concurrent_previews_match_each_request_to_its_decision_across_a_full_bu
                 for index in range(concurrency)
             ]
             try:
-                await asyncio.wait_for(all_arrived.wait(), timeout=5.0)
+                await asyncio.wait_for(all_arrived.wait(), timeout=WAIT_SECONDS)
                 release.set()
-                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=WAIT_SECONDS)
             except BaseException:
                 release.set()
                 for task in tasks:
@@ -697,7 +698,7 @@ def test_a_timeout_and_an_explicit_cancel_both_retire_the_connection_and_allow_a
             arrived.clear()
             disconnected.clear()
             task = asyncio.create_task(client.select(ROUTING, CHAT, request_payload()))
-            await asyncio.wait_for(arrived.wait(), 5)
+            await asyncio.wait_for(arrived.wait(), WAIT_SECONDS)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -1023,7 +1024,7 @@ def test_a_cancelled_builder_drains_before_the_same_payload_can_be_reused(cancel
                 payload = request_payload("before")
                 task = asyncio.create_task(client.select(ROUTING, CHAT, payload))
                 try:
-                    await asyncio.wait_for(entered.wait(), 5)
+                    await asyncio.wait_for(entered.wait(), WAIT_SECONDS)
                     for _ in range(cancellations):
                         task.cancel()
                         await asyncio.sleep(0)

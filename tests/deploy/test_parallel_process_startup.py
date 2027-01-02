@@ -30,7 +30,7 @@ def service(name, marker, **options):
                 f"Path({str(marker)!r}).write_text(os.environ.get('PEER_URL', 'started')); time.sleep(120)"
             ),
         ],
-        "ready": f"test -f {marker}",
+        "ready": f"test -s {marker}",
         "ready_timeout": 60,
         **options,
     }
