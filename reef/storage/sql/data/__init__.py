@@ -1,7 +1,7 @@
 """The SQL implementation of the data store (``reef.storage.data``).
 
-- ``schema`` defines the data store's tables and indexes (``data_tables``), and the steps that upgrade them
-  (``DATA_SCHEMA_STEPS``).
+- ``tables`` defines the current tables and indexes (``data_tables``) and the matching query expressions.
+- ``schema`` defines the ordered upgrades of earlier versions (``DATA_SCHEMA_STEPS``).
 - ``database`` holds the database of the store (``SQLDataDatabase``): its tables, its transactions and the hooks of
   each SQL database, and the row reads and segment writes that the operations share.
 - ``store`` holds the data store (``SQLDataStore``), which gives each operation of ``DataStore`` to the object of

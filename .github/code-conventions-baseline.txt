@@ -129,7 +129,6 @@ any-annotation|reef/train/slime_backend/reef_adapters/train_groups.py|2
 any-annotation|reef/train/slime_backend/reef_adapters/worker_hooks.py|9
 any-annotation|reef/train/slime_backend/resources.py|1
 any-annotation|reef/train/slime_backend/rollout_group.py|2
-any-annotation|reef/train/slime_backend/rollout_state.py|1
 any-annotation|reef/train/slime_backend/rollouts.py|2
 any-annotation|reef/train/slime_backend/runner.py|2
 any-annotation|reef/train/slime_backend/vocab_parallel.py|17
@@ -166,10 +165,10 @@ broad-except|recipes/tttd/examples/tttd/harness/search.py|1
 broad-except|reef/control/api/app.py|2
 broad-except|reef/control/dispatcher.py|3
 broad-except|reef/control/dispatcher_lifecycle.py|4
-broad-except|reef/control/evaluations/activations.py|3
-broad-except|reef/control/evaluations/artifact_evaluations.py|1
-broad-except|reef/control/evaluations/automatic.py|7
-broad-except|reef/control/evaluations/results.py|6
+broad-except|reef/control/evaluations/activation/activations.py|3
+broad-except|reef/control/evaluations/service.py|1
+broad-except|reef/control/evaluations/activation/automatic.py|7
+broad-except|reef/control/evaluations/settlement/results.py|6
 broad-except|reef/control/operational_metrics.py|1
 broad-except|reef/control/operations/recipe_actions.py|1
 broad-except|reef/control/recipe/rounds/loop.py|1

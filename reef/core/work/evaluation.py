@@ -43,7 +43,7 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     ServeArtifactRequest,
 )
-from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind, is_finite_time
+from reef.core.work.queue import ATTEMPT_DEADLINE, NewWork, QueueContract, WorkItem, WorkKind, is_finite_time
 from reef.core.work.recipe_rounds import (
     ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
@@ -820,6 +820,9 @@ EVALUATIONS_CONTRACT = QueueContract(
         "provider's request without consuming a retry. Defaults to 0.",
         SANDBOX_STOP_RECORD_METADATA: "provider record used to stop the attempt's sandboxes and confirm "
         "they are gone before the rollout runs again. Null or absent when no stop is pending.",
+        ATTEMPT_DEADLINE: "on a template item, {attempt, at}: the Unix time at which its attempt fails when the "
+        "templates are not ready, and the number of that attempt among those that count, from 1. The evaluation "
+        "worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.",
     },
 )
 

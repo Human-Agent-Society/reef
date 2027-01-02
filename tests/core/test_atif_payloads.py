@@ -225,7 +225,7 @@ def test_fallback_record_is_distinguishable_from_an_empty_reply() -> None:
             "step_id": 1,
             "source": "agent",
             "message": "",
-            "extra": {"reef": {"patch": {"~": {"text_available": {"=": False}}}}},
+            "extra": {"reef": {"patch": {"~": {"text_available": {"=": False}}}, "agent_record_id": "fb"}},
         }
     ]
     assert trajectory["extra"]["reef"]["records"][0]["payload"]["raw_record"] == raw

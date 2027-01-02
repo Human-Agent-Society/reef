@@ -96,11 +96,16 @@ def patched(rendered: Any, patch: Mapping[str, Any] | None) -> Any:
     raise ValueError(f"unknown patch {patch!r}")
 
 
-def element_patch(element: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """The patch that an element, an agent fragment or a call keeps in ``extra.reef.patch``, if any."""
+def reef_extension(element: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The object ``extra.reef`` of an ATIF document, step or agent fragment, or ``{}`` when it has none."""
     extra = element.get("extra")
     reef = extra.get("reef") if isinstance(extra, Mapping) else None
-    return reef.get("patch") if isinstance(reef, Mapping) else None
+    return reef if isinstance(reef, Mapping) else {}
+
+
+def element_patch(element: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The patch that an element, an agent fragment or a call keeps in ``extra.reef.patch``, if any."""
+    return reef_extension(element).get("patch")
 
 
 def with_patch(element: dict[str, Any], patch: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -583,5 +588,6 @@ __all__ = [
     "patched",
     "provider_message",
     "provider_tools",
+    "reef_extension",
     "reply_messages",
 ]

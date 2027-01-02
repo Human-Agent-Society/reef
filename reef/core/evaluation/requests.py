@@ -7,11 +7,12 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
 from reef.core.evaluation.collection import EvaluationCollection
+from reef.core.labels import check_labels
 from reef.protocol.samples import FILES_DIGEST_PATTERN
 
 #: The name that an evaluation's ``sandbox`` had before the deployment's ``sandbox`` section. A queued rollout can
@@ -333,6 +334,8 @@ class ArtifactEvaluationSettings:
     Optional ``expected_inputs_digest`` binds the eligible tasks and collection before sampling. A policy carries
     this condition to each automatic start. Optional ``expected_collection_revision`` binds the full ordered
     collection and requires the eval split to hold all its tasks before sampling.
+    ``labels`` are labels that ``check_labels`` accepts. Each evaluation that these settings start stores them, and
+    they change nothing else in it.
     Purpose: a client's evaluation request is these settings and an artifact ID, and a scenario keeps settings to
     evaluate each new artifact with; ``request`` makes the request of one artifact.
     """
@@ -354,8 +357,10 @@ class ArtifactEvaluationSettings:
     benchmark: str | None = None
     expected_inputs_digest: str | None = None
     expected_collection_revision: str | None = None
+    labels: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "labels", check_labels(self.labels))
         if self.expected_collection_revision is not None:
             if self.collection is None:
                 raise ValueError("expected_collection_revision requires a collection")
@@ -467,6 +472,9 @@ class ArtifactEvaluationSettings:
             encoded["stop_when_decided"] = True
         if self.benchmark is not None:
             encoded["benchmark"] = self.benchmark
+        if self.labels:
+            # An older Reef refuses settings with a field that it does not know.
+            encoded["labels"] = dict(self.labels)
         return encoded
 
     @classmethod
@@ -497,13 +505,14 @@ class ArtifactEvaluationSettings:
             "benchmark",
             "expected_inputs_digest",
             "expected_collection_revision",
+            "labels",
         }
         unknown = sorted(set(value) - known)
         if unknown:
             raise ValueError(f"artifact evaluation settings take no {unknown}; they take {sorted(known)}")
-        for field in ("expected_inputs_digest", "expected_collection_revision"):
-            if field in value and value[field] is None:
-                raise ValueError(f"omit {field} instead of sending null")
+        for condition in ("expected_inputs_digest", "expected_collection_revision"):
+            if condition in value and value[condition] is None:
+                raise ValueError(f"omit {condition} instead of sending null")
         task_names = value.get("task_names", [])
         if not isinstance(task_names, list):
             raise ValueError("task_names is a list of task names")
@@ -525,6 +534,7 @@ class ArtifactEvaluationSettings:
             value.get("benchmark"),
             value.get("expected_inputs_digest"),
             value.get("expected_collection_revision"),
+            value.get("labels", {}),
         )
 
 

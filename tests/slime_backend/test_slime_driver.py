@@ -206,7 +206,11 @@ def test_driver_checkpoints_survive_restart_and_resume_only_from_a_valid_start(p
         # The driver started from the deployment's settings, with the checkpoint paths of the scenario's save root.
         driver_settings = component.save_root_settings(scenario_save_root(component.root, "s"))
         assert driver_settings.arguments[: len(SETTINGS.arguments)] == SETTINGS.arguments
-        assert status.metrics == {"arguments": list(driver_settings.arguments), "driver_started": 1}
+        assert status.metrics == {
+            "trained_steps": 2,
+            "arguments": list(driver_settings.arguments),
+            "driver_started": 1,
+        }
         directory = component.job_directory("job-0")
         assert read_json(directory / DRIVER_FILE) == settings_to_json(driver_settings)
         # The next job continues the rollout that the driver saved; the startup weights load only on a first start.
@@ -599,8 +603,8 @@ def test_job_logs_and_checkpoints_stay_isolated_across_dataset_reload_and_scenar
                     assert other.job_id.strip() not in log
         uptime, later = (status.metrics["driver_uptime_s"] for status in (initial, continuation))
         assert 0 <= uptime < later
-        assert initial.metrics == {"rollout_id": 0, "driver_started": 1, "driver_uptime_s": uptime}
-        assert continuation.metrics == {"rollout_id": 1, "driver_uptime_s": later}
+        assert initial.metrics == {"trained_steps": 2, "rollout_id": 0, "driver_started": 1, "driver_uptime_s": uptime}
+        assert continuation.metrics == {"trained_steps": 2, "rollout_id": 1, "driver_uptime_s": later}
     events = driver_events(reusing)
     process_id, other_id = events[0][0], events[-1][0]
     assert process_id != other_id
@@ -5127,6 +5131,7 @@ class Workers:
             dynamic_sampling_filter_path=None,
             rollout_top_p=1.0,
             use_rollout_routing_replay=False,
+            log_passrate=False,
             use_score_centering=False,
             compute_advantages_and_returns=False,
             use_rollout_logprobs=False,
@@ -5826,6 +5831,7 @@ def test_job_publication_uses_the_submitting_hosts_paths_under_the_driver_lock(t
         status = component.status("job-0")
         assert status.state == "finished", status.error
         assert status.metrics == {
+            "trained_steps": 0,
             "data_path": str(host_b_data),
             "task_paths": [str(path) for path in host_b_tasks],
             "start": host_b_start,

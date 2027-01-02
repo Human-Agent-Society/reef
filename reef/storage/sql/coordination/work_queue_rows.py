@@ -24,6 +24,7 @@ from reef.protocol.base import ReefError, canonical_json, require_integer
 from reef.storage.coordination.work_queue import (
     PrefixChanges,
     QueueOutcomes,
+    ScenarioPages,
     WorkQueue,
     check_id_prefix,
     check_page,
@@ -134,7 +135,7 @@ class SQLWorkPart:
     database: CoordinationDatabase
 
 
-class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes):
+class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
     """Read work items and update individual rows in one coordination database.
 
     The concrete queue binds ``database`` to its coordination database and ``table`` to
@@ -372,6 +373,31 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes):
         query = select(self.table).where(*conditions).order_by(self.table.c.created_sequence.desc()).limit(limit)
         with self.database.read() as connection:
             return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
+
+    @queue_operation
+    def scenarios_page(
+        self,
+        queue: str,
+        scenarios: Collection[str],
+        *,
+        state: str | None = None,
+        before_sequence: int | None = None,
+        limit: int = 50,
+    ) -> tuple[WorkItem, ...]:
+        check_page(state, before_sequence, limit)
+        columns = self.table.c
+        conditions = [columns.queue == queue]
+        if state is not None:
+            conditions.append(columns.state == state)
+        if before_sequence is not None:
+            conditions.append(columns.created_sequence < before_sequence)
+        newest = select(self.table).where(*conditions).order_by(columns.created_sequence.desc()).limit(limit)
+        rows: list[RowMapping] = []
+        with self.database.connection(repeatable_read=True) as connection:
+            for batch in batches(dict.fromkeys(scenarios)):
+                rows.extend(connection.execute(newest.where(columns.scenario.in_(batch))).mappings())
+        rows.sort(key=lambda row: row["created_sequence"], reverse=True)
+        return tuple(item_from_row(row) for row in rows[:limit])
 
     @queue_operation
     def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:

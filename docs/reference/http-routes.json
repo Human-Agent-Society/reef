@@ -359,6 +359,13 @@
     "credentials": []
   },
   {
+    "operation": "evaluations.get_start",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/evaluation-starts/{start_id}",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "evaluations.get_capabilities",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/evaluation-capabilities",
@@ -711,6 +718,13 @@
     "operation": "scenario_files.get_job",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/jobs/{job_id}",
+    "access": "read",
+    "credentials": []
+  },
+  {
+    "operation": "scenario_files.get_owner_jobs",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/jobs",
     "access": "read",
     "credentials": []
   },

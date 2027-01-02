@@ -23,8 +23,9 @@ def check_labels(labels: object) -> dict[str, str]:
     character, line or paragraph separator, or surrogate (Unicode categories Cc, Zl, Zp and Cs). The check changes no
     name and no value.
 
-    Purpose: control checks the labels of a request with it before it stores them. A read of a stored object does not,
-    so a later Reef can raise these limits while an older one still reads the objects.
+    Purpose: control checks the labels of a request with it before it stores them. A read of a stored evaluation or
+    recipe run does not, so a later Reef can raise these limits while an older one still reads them. A read of a
+    scenario's ``artifact_evaluation`` settings does, as it checks their other fields.
     """
     if not isinstance(labels, Mapping):
         raise ValueError("labels must be an object of strings")

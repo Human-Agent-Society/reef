@@ -13,7 +13,7 @@ from hypothesis import strategies as st
 from sqlalchemy.schema import DropTable
 
 from reef.control.assembly import assemble_dispatcher
-from reef.control.evaluation_progress import evaluation_stop_reason
+from reef.control.evaluations.progress import evaluation_stop_reason
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import validate_component_name
 from reef.core.errors import ScenarioDeletedError
@@ -26,6 +26,7 @@ from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import task_partition
 from reef.storage.data.items import NewItem
 from reef.storage.scenario.evaluations import (
+    AcceptedStart,
     EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
@@ -358,6 +359,8 @@ def test_the_start_reservation_and_work_share_the_evaluation_transaction(storage
             evaluations.create(evaluation_id="e2", **parameters)
         assert evaluations.read("e2") is None
         assert other.evaluations.read_started(start.start_id, start.fingerprint) is None
+        assert evaluations.find_start("start-1") == AcceptedStart("start-1", "e1", pending=True)
+        assert other.evaluations.find_start("start-1") is None
         assert evaluations.start_ids(["e1", "e2"]) == {"e1": "start-1"}
         assert other.evaluations.start_ids(["e1"]) == {}
         separate_start = replace(start, first_work_json='{"scenario": "other"}')
@@ -368,6 +371,8 @@ def test_the_start_reservation_and_work_share_the_evaluation_transaction(storage
         assert other.evaluations.read("e1").request.task_digests is None
         evaluations.complete_start("e1")
         assert evaluations.pending_starts() == ()
+        assert evaluations.find_start("start-1") == AcceptedStart("start-1", "e1", pending=False)
+        assert other.evaluations.find_start("start-1") == AcceptedStart("start-1", "e1", pending=True)
         assert evaluations.read_started(start.start_id, start.fingerprint) == (created, None)
         assert other.evaluations.read_started(start.start_id, start.fingerprint) == (
             separate,

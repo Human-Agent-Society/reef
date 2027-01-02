@@ -35,7 +35,7 @@ import pytest
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.evaluations.admission import ModelNotReadyError
+from reef.control.evaluations.admission.admission import ModelNotReadyError
 from reef.control.operations import recipe_evaluations
 from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.recipe.rounds.loop import RoundLoop

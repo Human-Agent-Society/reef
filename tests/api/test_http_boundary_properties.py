@@ -1,6 +1,7 @@
 """Exercise the public service at its request and response boundaries."""
 
 import asyncio
+from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
 
@@ -155,7 +156,13 @@ def test_disconnected_update_is_applied_once_and_a_second_request_still_complete
         return {}
 
     async def run():
-        dispatcher = SimpleNamespace(serving=SimpleNamespace(set_served=serve))
+        current = SimpleNamespace(
+            artifact_catalog=SimpleNamespace(served_beside=dict), commits=SimpleNamespace(lock=nullcontext())
+        )
+        dispatcher = SimpleNamespace(
+            serving=SimpleNamespace(set_served=serve, check_served=lambda *args, **options: None),
+            lifecycle=SimpleNamespace(access=SimpleNamespace(locked=lambda name: nullcontext(current))),
+        )
         app = service_application()
         register_scenario_changes(
             app,

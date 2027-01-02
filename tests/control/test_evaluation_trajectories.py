@@ -1,4 +1,4 @@
-"""Reading the kept model calls of an evaluation rollout as trajectories (``evaluation_trajectories``)."""
+"""Reading the kept model calls of an evaluation rollout as trajectories (``reads.trajectories``)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.control.evaluation_trajectories import (
+from reef.control.evaluations.reads.trajectories import (
     READ_CALLS,
     StoredCalls,
     attempt_trajectories,
