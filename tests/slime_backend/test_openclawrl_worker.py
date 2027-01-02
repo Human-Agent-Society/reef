@@ -12,6 +12,7 @@ import importlib
 import sys
 from argparse import Namespace
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from itertools import product
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -568,6 +569,65 @@ def test_the_teacher_pass_fills_the_batch_that_each_subset_mode_distils(
     assert loss.item() == pytest.approx(wanted_loss.item(), rel=1e-4, abs=1e-5)
     for name in DISTILLATION_METRICS:
         assert metrics[name].item() == pytest.approx(wanted_metrics[name].item(), rel=1e-4, abs=1e-5), name
+
+
+@pytest.mark.property
+@given(
+    last_stage=st.booleans(),
+    subset_mode=st.sampled_from(SUBSET_MODES),
+    budget=st.integers(8, 64),
+    samples=st.lists(st.tuples(st.integers(1, 5), st.integers(1, 3)), min_size=1, max_size=5),
+)
+@example(last_stage=False, subset_mode="student", budget=64, samples=[(1, 1)])
+@hypothesis_settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_each_pipeline_stage_runs_the_same_passes_and_can_read_its_micro_batches(
+    worker: ModuleType,
+    teacher: ModuleType,
+    last_stage: bool,
+    subset_mode: str,
+    budget: int,
+    samples: list[tuple[int, int]],
+) -> None:
+    """Slime gives the rows of a forward pass to the last stage only, but each stage must take part in each pass."""
+    actor = FakeActor()
+    actor.args = Namespace(
+        seq_length=32, max_tokens_per_gpu=budget, rollout_temperature=1.0, openclawrl_subset_mode=subset_mode,
+        openclawrl_topk=TOP_K, log_probs_chunk_size=-1,
+    )  # fmt: skip
+    actor.weights_backuper.backup("openclaw_teacher")
+    actor.train_step(4.0)
+    batch: dict[str, list] = {
+        "tokens": [torch.arange(1, length + 2) for length, _ in samples],
+        "response_lengths": [length for length, _ in samples],
+        "loss_masks": [torch.ones(length) for length, _ in samples],
+        "teacher_tokens_cand": [
+            [[9] * (k + 1) + list(range(1, length + 2)) for k in range(count)] for length, count in samples
+        ],
+    }
+    passes: list[int] = []
+
+    def logits_of(packed: torch.Tensor) -> torch.Tensor:
+        return torch.outer(packed.float(), torch.arange(1, VOCAB_SIZE + 1).float()).sin()
+
+    score = forward_with(logits_of, passes)
+
+    def stage_forward(callback, args, model, iterators, num_microbatches):
+        if last_stage:
+            return score(callback, args, model, iterators, num_microbatches)
+        passes.append(len(iterators[0].data["tokens"]))
+        return {}
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(teacher, "forward_only", stage_forward)
+        patch.setattr(sys.modules["slime.backends.megatron_utils.model"], "forward_only", stage_forward)
+        patch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=lambda _name: nullcontext()))
+        worker.openclawrl_actor_pre_train(actor, batch)
+
+    assert passes == [len(samples), sum(count for _, count in samples)]
+    assert actor.active == "actor" and (actor.model["w"] == 5).all()
+    # Slime's iterator indexes each key that the batch has, on every stage.
+    assert all(len(rows) == len(samples) for rows in batch.values())
+    assert ("topk_indices" in batch) == ("prm_teacher_topk_log_probs_cand" in batch) == last_stage
 
 
 @pytest.mark.property
