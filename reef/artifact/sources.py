@@ -173,14 +173,14 @@ class DirectorySource(DirectoryFiles, SourceFiles):
                 os.chmod(target, stat.S_IMODE(target.stat().st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
 
     def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
-        """Copy just the chosen files. Each digest covers the staged bytes, and a second read of the source must give
-        it again, so that a file that a writer changes during the copy is refused."""
+        """Copy just the chosen files. Each digest covers the staged bytes. After the last copy, a second read of every
+        file must give its digest again, so that the staged files are those of one moment."""
         digests = {}
         for path in paths:
             with self.file(path).open("rb") as file:
                 digests[path] = write_hashed(iter(partial(file.read, HASH_CHUNK_BYTES), b""), directory / path)
-            if self.sha256(path) != digests[path]:
-                raise SourceChangedError("source changed during staging")
+        if any(self.sha256(path) != digest for path, digest in digests.items()):
+            raise SourceChangedError("source changed during staging")
         return digests
 
 

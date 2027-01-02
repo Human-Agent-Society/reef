@@ -3,7 +3,7 @@
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -91,18 +91,18 @@ def test_staging_s3_files_requires_the_etag_listed_for_each_key(first, second, r
 def test_staging_a_directory_copies_the_chosen_files_only_and_refuses_one_that_changes(contents, data):
     from hashlib import sha256
 
-    from reef.artifact.sources import DirectorySource, SourceChangedError
+    from reef.artifact.sources import DirectorySource, SourceChangedError, write_hashed
 
     chosen = data.draw(st.lists(st.sampled_from(sorted(contents)), unique=True))
+    # A writer replaces ``changed`` right after the copy of ``copied``, which is that file or a later one.
     changed = data.draw(st.sampled_from([None, *chosen]))
+    copied = None if changed is None else data.draw(st.sampled_from(chosen[chosen.index(changed) :]))
 
-    class ChangingSource(DirectorySource):
-        """A directory whose file ``changed`` a writer replaces right after its copy."""
-
-        def sha256(self, path):
-            if path == changed:
-                (self.directory / path).write_bytes(contents[path] + b"more")
-            return super().sha256(path)
+    def write_then_change(chunks, target):
+        digest = write_hashed(chunks, target)
+        if copied is not None and target == folder / copied:
+            (source / changed).write_bytes(contents[changed] + b"more")
+        return digest
 
     with TemporaryDirectory() as root:
         source, folder = Path(root) / "source", Path(root) / "staged"
@@ -110,12 +110,13 @@ def test_staging_a_directory_copies_the_chosen_files_only_and_refuses_one_that_c
         for path, value in contents.items():
             (source / path).parent.mkdir(parents=True, exist_ok=True)
             (source / path).write_bytes(value)
-        files = ChangingSource(source, source_version="", link=False)
-        if changed is not None:
-            with pytest.raises(SourceChangedError):
-                files.stage_files(folder, chosen)
-            return
-        digests = files.stage_files(folder, chosen)
+        files = DirectorySource(source, source_version="", link=False)
+        with patch("reef.artifact.sources.write_hashed", write_then_change):
+            if changed is not None:
+                with pytest.raises(SourceChangedError):
+                    files.stage_files(folder, chosen)
+                return
+            digests = files.stage_files(folder, chosen)
         staged = {
             path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()
         }
