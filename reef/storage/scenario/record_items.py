@@ -65,7 +65,7 @@ from reef.storage.data.item_kinds import (
 from reef.storage.data.items import ItemConflictError, NewItem, ScenarioArchivedError, StoredItem
 from reef.storage.data.metadata import group_value, record_source
 from reef.storage.data.queries import ItemFilter
-from reef.storage.data.store import DataStore
+from reef.storage.data.store import DataStore, RolloutTrajectoryReads
 from reef.storage.scenario.observer import RecordObserver, notify_accepted
 from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore, StoredRecord
 
@@ -313,11 +313,24 @@ def evaluation_trajectory_item(scenario: str, evaluation_id: str, trajectory: Ev
 
 
 def evaluation_trajectory_items(
-    data: DataStore, owner: str, scenario: str, evaluation_id: str, *, content: bool
+    data: DataStore,
+    owner: str,
+    scenario: str,
+    evaluation_id: str,
+    *,
+    content: bool,
+    rollout: tuple[int, int] | None = None,
 ) -> Iterator[StoredItem]:
-    """The trajectory items that the verifiers of evaluation ``evaluation_id`` of ``scenario`` wrote, in sequence
-    order, a page at a time (``evaluation_trajectory_item``)."""
+    """Verifier files in sequence order. A rollout hint lets stores narrow a metadata read.
+    Always validate the location before using a candidate, including on stores without the hint."""
     after = 0
+    if rollout is not None and not content and isinstance(data, RolloutTrajectoryReads):
+        while True:
+            page = data.rollout_trajectory_metadata(owner, scenario, evaluation_id, *rollout, after=after)
+            yield from page
+            if len(page) < MAX_QUERY_LIMIT:
+                return
+            after = page[-1].sequence
     trajectories = ItemFilter(kind="trajectory", group=("evaluation_id", evaluation_id))
     while page := data.query(owner, trajectories, after=after, content=content):
         yield from (item for item in page if item.item_id.startswith(f"{scenario}/") and "evaluation" in item.metadata)

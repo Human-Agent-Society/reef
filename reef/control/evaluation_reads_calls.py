@@ -64,7 +64,9 @@ def verifier_files(
             matches, key=lambda item: (item.metadata["evaluation"]["attempt"], item.metadata["evaluation"]["index"])
         )
 
-    metadata = evaluation_trajectory_items(data, owner, scenario, evaluation_id, content=False)
+    metadata = evaluation_trajectory_items(
+        data, owner, scenario, evaluation_id, content=False, rollout=(task_index, repeat)
+    )
     matched = _matching(metadata)
     if not matched:
         return []
