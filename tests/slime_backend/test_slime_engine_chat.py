@@ -12,7 +12,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
+from reef.train.slime_backend.engine_chat import EngineChat, EngineReply, PromptReuse, TrialEngineChat
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollouts import (
     rollout_context_tokens,
@@ -335,3 +335,48 @@ def test_the_engine_chat_answers_each_call_with_its_status(path, payload, answer
     chat.reply = (200, GENERATED)
     repaired, reply = trial.answer("/v1/chat/completions", CHAT)
     assert repaired == 200 and reply["training"]["tokens"][-2:] == [7, 8]
+
+
+@pytest.mark.property
+@given(
+    st.lists(
+        st.tuples(
+            st.integers(0, 4),  # new prompt tokens
+            st.integers(1, 3),  # sampled tokens
+            st.integers(0, 40),  # tokens that the engine still holds, before its real limit
+            st.sampled_from(["1", "2"]),
+            st.booleans(),  # the agent rewrites its history
+        ),
+        max_size=8,
+    )
+)
+def test_reuse_counts_exactly_the_repeated_tokens_that_the_engine_did_not_hold(calls) -> None:
+    """Against a model of an engine that holds the KV of every token it read, up to some eviction."""
+    reuse, held, held_version, unique = PromptReuse(), [], None, iter(range(10**6))
+    reusable = recomputed = 0
+    for added, sampled, kept, version, rewritten in calls:
+        shared = held[: len(held) // 2] if rewritten else held
+        prompt = [*shared, *(next(unique) for _ in range(added + 1))]
+        cached = min(kept, len(shared)) if version == held_version else 0
+        if version == held_version:
+            reusable += len(shared)
+            recomputed += len(shared) - cached
+        tokens = [next(unique) for _ in range(sampled)]
+        reuse.add(prompt, EngineReply("", tokens, [0.0] * sampled, "stop", [], (version,), cached))
+        # The last sampled token has no KV yet.
+        held, held_version = [*prompt, *tokens][:-1], version
+    assert (reuse.reusable_tokens, reuse.recomputed_tokens) == (reusable, recomputed)
+
+
+@pytest.mark.parametrize("meta", [{}, {"cached_tokens": None}, {"cached_tokens": True}, {"cached_tokens": 3}])
+def test_a_trial_counts_reuse_only_from_an_engine_that_reports_it(meta) -> None:
+    chat = Chat((200, {**GENERATED, "meta_info": {**GENERATED["meta_info"], **meta}}))
+    trial = TrialEngineChat(chat, {})
+    messages = CHAT["messages"]
+    assert trial.answer("/v1/chat/completions", {"messages": messages})[0] == 200
+    assert trial.reuse.reusable_tokens == 0
+    later = [*messages, {"role": "assistant", "content": "done"}, {"role": "user", "content": "more"}]
+    assert trial.answer("/v1/chat/completions", {"messages": later})[0] == 200
+    # The engine read 1, 2, 3 and 7, and sampled 8 last. It still holds the first three.
+    expected = (4, 1) if meta.get("cached_tokens") == 3 else (0, 0)
+    assert (trial.reuse.reusable_tokens, trial.reuse.recomputed_tokens) == expected

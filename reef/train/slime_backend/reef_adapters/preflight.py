@@ -8,9 +8,11 @@ again before it builds the model.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction
+from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -163,6 +165,19 @@ def configure_rollout_runtime(args: SlimeArguments) -> None:
     """Declare Reef's per-sample columns through Slime's payload hook."""
     configured = tuple(args.custom_rollout_data_keys or ())
     args.custom_rollout_data_keys = tuple(dict.fromkeys((*configured, *REEF_ROLLOUT_DATA_KEYS)))
+
+
+def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> None:
+    """Divide a node's memory among its rollout engines when they keep KV there and ``arguments`` give no size."""
+    sizes = (f"--sglang-{name.replace('_', '-')}" for name in HOST_CACHE_SIZES)
+    if (
+        args.rollout_num_gpus
+        and args.sglang_enable_hierarchical_cache
+        and all(option_values(arguments, flag) is None for flag in sizes)
+    ):
+        args.sglang_hicache_host_memory_fraction = host_cache_fraction(
+            args.rollout_num_gpus, args.rollout_num_gpus_per_engine, args.num_gpus_per_node
+        )
 
 
 def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | None) -> None:

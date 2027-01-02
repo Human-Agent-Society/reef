@@ -697,6 +697,8 @@ class TaskRolloutResult:
     records written before ``cause`` existed); an assembled rollout always has ``cause`` None.
     ``rows`` is a positive int, the Slime samples of the rollout (``RolloutFields.rows``): 1 for a rollout that does
     not train, and for a record written before ``rows`` existed.
+    ``reusable_tokens`` and ``recomputed_tokens`` are those of the rollout's ``PromptReuse``, and 0 for a record
+    written before they existed.
     Purpose: ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
     Slime rollout, enforce ``max_failed_fraction``, and report ``rollout_rewards`` and ``failed_by_cause``.
     """
@@ -709,8 +711,12 @@ class TaskRolloutResult:
     error: str
     cause: str | None = None
     rows: int = 1
+    reusable_tokens: int = 0
+    recomputed_tokens: int = 0
 
     def __post_init__(self) -> None:
+        if not 0 <= self.recomputed_tokens <= self.reusable_tokens:
+            raise ValueError("a rollout recomputes from 0 to all of its reusable tokens")
         if isinstance(self.rows, bool) or not isinstance(self.rows, int) or self.rows < 1:
             raise ValueError("a rollout has a positive number of rows")
         if not self.assembled and self.rows != 1:
@@ -725,9 +731,9 @@ class TaskRolloutResult:
             raise ValueError(f"cause must be one of {ROLLOUT_FAILURE_CAUSES} or None, got {self.cause!r}")
 
     def to_record(self) -> dict[str, Any]:
-        """This value as the JSON object of one line of ``TASK_ROLLOUTS_FILE``. ``cause`` and ``rows`` are left out at
-        their defaults, so an earlier Reef reads the line."""
-        defaults = {"cause": None, "rows": 1}
+        """This value as the JSON object of one line of ``TASK_ROLLOUTS_FILE``. Each field with a default is left
+        out at that default, so an earlier Reef reads the line."""
+        defaults = {"cause": None, "rows": 1, "reusable_tokens": 0, "recomputed_tokens": 0}
         return {name: value for name, value in asdict(self).items() if name not in defaults or value != defaults[name]}
 
 
@@ -857,7 +863,8 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
     ``multi_row_rollouts`` those with more than one row.
     ``failed_rollouts`` counts the rollouts with no reward, ``failed_by_cause`` counts those unscored rollouts by
     ``result.cause`` (or ``OTHER_FAILURE_CAUSE`` when None) sorted by cause name, and ``scored_share`` is the share
-    of the rollouts that have a reward, or None when no rollout ended.
+    of the rollouts that have a reward, or None when no rollout ended. ``recomputed_prompt_share`` is the share of the
+    agents' repeated prompt tokens that the engines computed again (``PromptReuse``), or None when no call counts.
     """
     rewards: dict[str, list[float]] = {name: [] for name in task_names}
     cause_counts: Counter[str] = Counter()
@@ -868,6 +875,7 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
             cause_counts[result.cause or OTHER_FAILURE_CAUSE] += 1
     samples = sum(result.assembled for result in results)
     failed = sum(result.reward is None for result in results)
+    reusable = sum(result.reusable_tokens for result in results)
     return {
         "rollout_rewards": rewards,
         "rollout_samples": samples,
@@ -877,4 +885,5 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
         "failed_rollouts": failed,
         "failed_by_cause": dict(sorted(cause_counts.items())),
         "scored_share": (len(results) - failed) / len(results) if results else None,
+        "recomputed_prompt_share": sum(r.recomputed_tokens for r in results) / reusable if reusable else None,
     }

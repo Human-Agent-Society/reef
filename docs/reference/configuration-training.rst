@@ -440,6 +440,13 @@ objective whose ``rollout_unit`` is ``"attempt"`` or ``"comparison_set"``. With 
 rows can train in separate steps. Each further row repeats prompt tokens, which costs training time. The job metrics
 ``rollout_rows`` and ``multi_row_rollouts`` count the rows, and the rollouts with more than one.
 
+**Waiting agents.** While an agent runs a tool, its conversation stays in the KV cache of an engine only as long as there
+is room. After that the engine computes the whole conversation again at the agent's next call. The job metric
+``recomputed_prompt_share`` is the share of the repeated prompt tokens that this happened to, without the calls after a
+weight update, which always clears the cache. Above 0.15 the job also logs a warning. Then set
+``sglang-enable-hierarchical-cache`` in the component's options, which keeps the conversations in the host's memory
+(`Keep conversations in host memory <configuration-inference.rst#keep-conversations-in-host-memory>`__).
+
 **On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys
 except ``max_weights_age``, and these:
 

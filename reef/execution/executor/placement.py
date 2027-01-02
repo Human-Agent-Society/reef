@@ -5,7 +5,8 @@ workers on the ordered bundles. Bundles are ordered by node address and
 device id, so a tensor-parallel engine or a Megatron group always lands on
 contiguous devices of one node. Training and serving never share a bundle.
 ``DeploymentResources`` is the allocation that a training or inference
-component starts and closes.
+component starts and closes. ``host_cache_fraction`` divides a node's memory
+among the engines placed on it.
 
 Ray is imported lazily so the base installation stays CPU-only.
 """
@@ -23,6 +24,16 @@ logger = logging.getLogger(__name__)
 
 #: How often a reservation that cannot be placed yet logs the cluster's GPU counts.
 WAIT_LOG_INTERVAL_S = 30.0
+#: The SGLang ``ServerArgs`` fields that size SGLang's KV cache in host memory. Without them, each engine takes up to
+#: ``HOST_CACHE_FRACTION`` of the memory that its node has free, as if it were the only one.
+HOST_CACHE_SIZES = ("hicache_size", "hicache_ratio", "hicache_host_memory_fraction")
+HOST_CACHE_FRACTION = 0.8
+
+
+def host_cache_fraction(num_gpus: int, gpus_per_engine: int, gpus_per_node: int) -> float:
+    """The ``hicache_host_memory_fraction`` of each of a deployment's engines, so that those of one node, which start at
+    the same time, together take ``HOST_CACHE_FRACTION`` of its free memory. Each argument is a positive int."""
+    return HOST_CACHE_FRACTION / max(min(num_gpus, gpus_per_node) // gpus_per_engine, 1)
 
 
 class GpuBundles(NamedTuple):

@@ -14,8 +14,8 @@ import urllib.error
 import urllib.request
 import uuid
 from bisect import bisect_left
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE, ReefError
@@ -62,6 +62,7 @@ class EngineReply:
     Values: ``tokens`` and ``log_probs`` have one entry per response token. ``heads`` is None, or the top log-probs of
     each token (``recorded_heads``). ``finish`` is ``stop``, ``length`` or ``abort``. ``weight_versions`` holds the
     distinct engine weight versions that sampled the tokens, oldest first; it is empty when the engines gave none.
+    ``cached_tokens`` counts the prompt tokens whose KV the engines still held, or is None when they did not say.
     Purpose: ``EngineChat.sample`` makes it from one engine answer, or from several when a weight update interrupted
     the call, and ``EngineChat.answer`` turns it into a chat completion.
     """
@@ -72,6 +73,38 @@ class EngineReply:
     finish: str
     heads: tuple[list[list[int]], list[list[float]]] | None
     weight_versions: tuple[str, ...]
+    cached_tokens: int | None = None
+
+
+@dataclass
+class PromptReuse:
+    """How much of one agent's conversation the engines computed again, over its calls.
+
+    Values: ``reusable_tokens`` counts the prompt tokens that repeat the agent's previous prompt and reply, which the
+    engines could have kept, and ``recomputed_tokens``, from 0 to ``reusable_tokens``, those whose KV they no longer
+    held. A call counts only when its weights also sampled the previous call, because a weight update always clears the
+    KV, and only when the engines gave their version and ``cached_tokens``.
+    Purpose: each ``TrialEngineChat`` keeps one, and ``HarborRolloutSession`` adds it to the rollout's result.
+    """
+
+    reusable_tokens: int = 0
+    recomputed_tokens: int = 0
+    #: The prompt and reply of the previous call, and the weights that sampled them. Its last token is left out,
+    #: because an engine computes the KV of a token only when it samples the next one.
+    held: list[int] = field(default_factory=list)
+    held_version: str | None = None
+
+    def add(self, prompt: list[int], reply: EngineReply) -> None:
+        version = reply.weight_versions[0] if len(reply.weight_versions) == 1 else None
+        if version is not None and version == self.held_version and reply.cached_tokens is not None:
+            repeated = next(
+                (index for index, (new, old) in enumerate(zip(prompt, self.held, strict=False)) if new != old),
+                min(len(prompt), len(self.held)),
+            )
+            self.reusable_tokens += repeated
+            self.recomputed_tokens += max(repeated - reply.cached_tokens, 0)
+        self.held = [*prompt, *reply.tokens][:-1]
+        self.held_version = version
 
 
 class EngineCallError(ReefError):
@@ -91,10 +124,13 @@ class TrialEngineChat(RolloutChat):
     by the rollout manager cannot change model calls already assigned to this trial. ``context_refused`` is True
     exactly when the call that this trial answered last got the context refusal of ``context_refusal``, whose error
     ``code`` is ``CONTEXT_LENGTH_EXCEEDED_CODE``; it is False before the first call. For an agent that makes its calls
-    one after another, as Terminus 2 does, the call answered last is the rollout's last call.
+    one after another, as Terminus 2 does, the call answered last is the rollout's last call. ``reuse``, a new
+    one without an argument, counts the conversation that the engines computed again.
     """
 
-    def __init__(self, chat: EngineChat, sampling_params: Mapping[str, JsonValue]) -> None:
+    def __init__(
+        self, chat: EngineChat, sampling_params: Mapping[str, JsonValue], reuse: PromptReuse | None = None
+    ) -> None:
         if not isinstance(chat, EngineChat) or not isinstance(sampling_params, Mapping):
             raise TypeError("A trial chat needs an engine chat and a mapping of sampler options.")
         if any(not isinstance(name, str) or not name for name in sampling_params):
@@ -107,11 +143,22 @@ class TrialEngineChat(RolloutChat):
         self.routing_key = uuid.uuid4().hex
         self.sampling_json = json.dumps(dict(sampling_params), allow_nan=False)
         self.context_refused = False
+        self.reuse = PromptReuse() if reuse is None else reuse
+        # An agent can make calls at the same time.
+        self.reuse_lock = threading.Lock()
+
+    def count_reuse(self, prompt: list[int], reply: EngineReply) -> None:
+        with self.reuse_lock:
+            self.reuse.add(prompt, reply)
 
     def answer(self, path: str, payload: Any) -> tuple[int, Mapping[str, Any]]:
         """Forward the request to the shared engine with this trial's recorded sampler options."""
         status, body = self.chat.answer(
-            path, payload, sampling_params=json.loads(self.sampling_json), routing_key=self.routing_key
+            path,
+            payload,
+            sampling_params=json.loads(self.sampling_json),
+            routing_key=self.routing_key,
+            sampled=self.count_reuse,
         )
         self.context_refused = status == 400 and body["error"].get("code") == CONTEXT_LENGTH_EXCEEDED_CODE
         return status, body
@@ -247,7 +294,9 @@ class EngineChat(RolloutChat):
         *,
         sampling_params: Mapping[str, Any] | None = None,
         routing_key: str | None = None,
+        sampled: Callable[[list[int], EngineReply], None] | None = None,
     ) -> tuple[int, Mapping[str, Any]]:
+        """Answer one call. ``sampled``, when given, gets the prompt and the reply of a call that the engines sampled."""
         if path != CHAT_COMPLETIONS_PATH:
             return 404, {"error": {"message": f"no route {path}"}}
         trial = dict(sampling_params or {})
@@ -284,6 +333,8 @@ class EngineChat(RolloutChat):
             reply = self.sample(prompt, sampling, routing_key=routing_key)
         except EngineCallError as exc:
             return exc.status, exc.body
+        if sampled is not None:
+            sampled(prompt, reply)
         tokens, heads = reply.tokens, reply.heads
         message = {"role": "assistant", "content": reply.text}
         # As in chat_request, a null option has the same default as an absent one.
@@ -363,9 +414,15 @@ class EngineChat(RolloutChat):
             heads = recorded_heads(answer, len(tokens), self.topk_logprobs) if self.topk_logprobs else None
         except ValueError as exc:
             raise EngineCallError(502, {"error": {"message": f"the rollout engines failed: {exc}"}}) from exc
-        version = answer["meta_info"].get("weight_version")
+        version, cached = (answer["meta_info"].get(name) for name in ("weight_version", "cached_tokens"))
         return EngineReply(
-            answer["text"], tokens, log_probs, finish, heads, () if version is None else (str(version),)
+            answer["text"],
+            tokens,
+            log_probs,
+            finish,
+            heads,
+            () if version is None else (str(version),),
+            cached if type(cached) is int and cached >= 0 else None,
         )
 
     def joined(self, parts: list[EngineReply], sampling: Mapping[str, Any]) -> EngineReply:
@@ -405,6 +462,7 @@ class EngineChat(RolloutChat):
             finish,
             heads,
             tuple(dict.fromkeys(version for part in parts for version in part.weight_versions)),
+            parts[0].cached_tokens,
         )
 
 

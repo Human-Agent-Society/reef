@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from reef.execution.executor.base import Executor
+from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction
 from reef.inference.engines.control import EngineDescription, EngineSettings
 from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cache_supported
 from reef.inference.engines.sglang.plugin import REEF_SGLANG_PLUGIN_ENV
@@ -23,7 +24,9 @@ class SGLangSettings(EngineSettings):
     ``gpus_per_engine``, and ``gpus_per_engine`` is at most ``gpus_per_node``.
     ``options`` holds SGLang ``ServerArgs`` fields by their underscore names;
     construction sets ``incremental_streaming_output`` to true and gives
-    ``disable_radix_cache`` a value. ``router_port`` is the port the router
+    ``disable_radix_cache`` a value. With ``enable_hierarchical_cache`` and no
+    size for it, construction also sets ``hicache_host_memory_fraction``
+    (``host_cache_fraction``). ``router_port`` is the port the router
     binds, or ``None`` for a probed one. ``pause_mode`` is ``in_place`` or
     ``retract``. Both timeouts are positive seconds.
     Purpose: the serving assembly writes the value (``serving_engine_config``);
@@ -67,6 +70,10 @@ class SGLangSettings(EngineSettings):
             raise ValueError("SGLang inference requires a whole number of engines")
         if self.gpus_per_engine > self.gpus_per_node:
             raise ValueError("an SGLang engine must fit on one node")
+        if options.get("enable_hierarchical_cache") and all(options.get(name) is None for name in HOST_CACHE_SIZES):
+            options["hicache_host_memory_fraction"] = host_cache_fraction(
+                self.num_gpus, self.gpus_per_engine, self.gpus_per_node
+            )
         if self.request_timeout <= 0 or self.startup_timeout <= 0:
             raise ValueError("SGLang timeouts must be positive")
 
