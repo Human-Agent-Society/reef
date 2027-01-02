@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.core.errors import ConfigError
+from reef.core.limited_gzip import LimitedGzipFile, UnpackedSizeError
 from reef.core.plugin_references import PluginConfigError
 from reef.core.plugins import Plugin
 from reef.protocol.base import ReefError
@@ -34,6 +35,11 @@ MAX_SOURCE_BYTES = 5 * 1024 * 1024
 #: The most bytes of the files of one unpacked source, and the most entries.
 MAX_UNPACKED_BYTES = 64 * 1024 * 1024
 MAX_SOURCE_ENTRIES = 10_000
+#: The most bytes of its tar headers, which are in memory while it unpacks. An entry takes 512 bytes, or about 1,536 with
+#: a long name.
+MAX_SOURCE_HEADER_BYTES = 32 * 1024 * 1024
+#: The most bytes of the tar stream: the files, each with its padding to 512 bytes, and the headers.
+MAX_SOURCE_STREAM_BYTES = MAX_UNPACKED_BYTES + MAX_SOURCE_HEADER_BYTES
 #: A source's name: the SHA-256 of its bytes, as 64 lowercase hexadecimal digits.
 SOURCE_DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 #: The errors of a write that the names in a source cause on every machine: a name that is too long, a name that is both
@@ -77,23 +83,29 @@ def unpack_source(data: bytes, directory: Path) -> None:
     """Unpack the source ``data`` into ``directory``, an empty directory.
 
     Only regular files and directories unpack, each inside ``directory`` (``tarfile``'s ``data`` filter), at most
-    ``MAX_SOURCE_ENTRIES`` entries and ``MAX_UNPACKED_BYTES`` of files. ``RecipeSourceError`` for anything else, such
+    ``MAX_SOURCE_ENTRIES`` entries, ``MAX_UNPACKED_BYTES`` of files and ``MAX_SOURCE_HEADER_BYTES`` of headers. ``RecipeSourceError`` for anything else, such
     as a link, a device, a path out of the directory, names that no directory can hold, or bytes that are no
     ``tar.gz``. An ``OSError`` says nothing about the source: this machine could not write it, such as on a full
     disk, and the same source can unpack later.
     """
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-            members = archive.getmembers()
-            if len(members) > MAX_SOURCE_ENTRIES:
-                raise RecipeSourceError(f"a recipe source holds at most {MAX_SOURCE_ENTRIES} entries")
+        with (
+            LimitedGzipFile(io.BytesIO(data), MAX_SOURCE_STREAM_BYTES, MAX_SOURCE_HEADER_BYTES) as unpacked,
+            tarfile.open(fileobj=unpacked, mode="r:") as archive,
+        ):
+            members: list[tarfile.TarInfo] = []
+            for member in archive:
+                if len(members) == MAX_SOURCE_ENTRIES:
+                    raise RecipeSourceError(f"a recipe source holds at most {MAX_SOURCE_ENTRIES} entries")
+                members.append(member)
+            unpacked.end_headers()
             if sum(member.size for member in members if member.isfile()) > MAX_UNPACKED_BYTES:
                 raise RecipeSourceError(f"the files of a recipe source are at most {MAX_UNPACKED_BYTES} bytes")
             for member in members:
                 if not (member.isfile() or member.isdir()):
                     raise RecipeSourceError(f"recipe source entry {member.name!r} is not a file or a directory")
             archive.extractall(directory, members=members, filter="data")
-    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile, UnpackedSizeError) as exc:
         raise RecipeSourceError(f"the recipe source does not unpack: {exc}") from exc
     except OSError as exc:
         if exc.errno not in UNUSABLE_NAME_ERRNOS:
