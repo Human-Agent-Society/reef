@@ -33,7 +33,7 @@ from reef.storage.scenario.records import RecordRetention
 
 logger = logging.getLogger(__name__)
 
-#: The seconds between two tries to preload the scenarios that found no free load slot.
+#: The seconds between two tries to preload the scenarios that have not loaded.
 PRELOAD_RETRY_SECONDS = 30.0
 
 
