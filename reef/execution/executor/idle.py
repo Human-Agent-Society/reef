@@ -49,8 +49,8 @@ def run_on_idle_workers(
                 rank = idle.popleft()
                 try:
                     pending = executor.rpc(rank, method, args=arguments, non_block=True)
-                except ExecutorFailedError as error:
-                    errors[position] = error
+                except ExecutorFailedError as failure:
+                    errors[position] = failure
                     waiting.clear()
                     break
                 running[threads.submit(copy_context().run, pending.result)] = rank, position
