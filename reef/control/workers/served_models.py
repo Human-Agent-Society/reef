@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -21,6 +22,7 @@ from reef.core.work.inference import (
     automatic_retry_count,
 )
 from reef.core.work.queue import WorkItem
+from reef.execution.standby import standby
 from reef.execution.workers import IntervalWorker, check_grace_seconds
 from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
@@ -59,17 +61,18 @@ def wait_for_control_lease(
     """Take the control lease for ``instance_id``, waiting while another instance holds a lease that has not
     expired; return the state. ``poll_seconds`` is the time between tries, a third of the lease by default."""
     interval = lease.lease_seconds / 3 if poll_seconds is None else poll_seconds
-    reported = False
-    while (state := lease.acquire(instance_id)) is None:
-        if not reported:
-            holder = lease.current()
-            logger.info(
-                "standby: control instance %s waits for the control lease held by %s",
-                instance_id,
-                None if holder is None else holder.instance_id,
-            )
-            reported = True
-        time.sleep(interval)
+    state = lease.acquire(instance_id)
+    if state is None:
+        holder = lease.current()
+        logger.info(
+            "standby: control instance %s waits for the control lease held by %s",
+            instance_id,
+            None if holder is None else holder.instance_id,
+        )
+        with standby(os.environ):
+            while state is None:
+                time.sleep(interval)
+                state = lease.acquire(instance_id)
     logger.info("control instance %s holds the control lease, number %d", instance_id, state.number)
     return state
 

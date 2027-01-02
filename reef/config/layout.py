@@ -81,7 +81,7 @@ class DeploymentSettings:
             (
                 "Readiness deadline of the Reef server in seconds; with Slime or Reef's serving "
                 "engines it is at least training.ready-timeout. When set, it is also the deadline of "
-                "a standalone local engine."
+                "a standalone local engine. The time that control waits as a standby does not count."
             ),
             path=("ready_timeout",),
             public_path=("reef", "ready_timeout"),
