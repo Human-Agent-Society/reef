@@ -64,9 +64,8 @@ def parse_settings(
         value = _argument_value(config, argument)
         if value is not None:
             supplied[argument.name] = value
-    values = parse_config_values(
-        tuple(dataclasses.replace(argument, required=False) for argument in arguments), supplied, environ=os.environ
-    )
+    optional = tuple(dataclasses.replace(arg, required=False) if arg.required else arg for arg in arguments)
+    values = parse_config_values(optional, supplied, environ=os.environ)
     return values, tuple(argument for argument in arguments if argument.name in supplied)
 
 
