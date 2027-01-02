@@ -480,7 +480,9 @@ class ItemWrites:
         changes: Mapping[str, ListChange],
         *,
         expected_revisions: Mapping[str, int] | None = None,
+        connection: Connection | None = None,
     ) -> tuple[StoredItem, ...]:
+        """With ``connection``, write in the caller's transaction on it, which has the locks of ``patch_items``."""
         if not changes:
             raise ValueError("a change of lists names at least one key")
         # The patch names each value of a changed set key, so that the transaction locks the scenarios that hold
@@ -492,6 +494,7 @@ class ItemWrites:
             named,
             lambda metadata: changed_lists(metadata, changes),
             expected_revisions=expected_revisions,
+            transaction=None if connection is None else nullcontext(connection),
         )
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
@@ -506,6 +509,7 @@ class ItemWrites:
         patch_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
         *,
         expected_revisions: Mapping[str, int] | None = None,
+        transaction: AbstractContextManager[Connection] | None = None,
     ) -> tuple[StoredItem, ...]:
         """Apply to each item the patch that ``patch_of`` gives for its metadata, read under the item's lock, in one
         transaction. ``patch`` names the scenarios that these patches change, and has a key of ``SET_KEYS`` when they
@@ -514,7 +518,7 @@ class ItemWrites:
 
         The transaction locks only the scenarios whose uses can change: those that ``patch`` names in ``scenarios``,
         and those that hold a set that an item joins or leaves. A use that does not change keeps its row and its
-        sequence, so a write of it needs no lock of its scenario."""
+        sequence, so a write of it needs no lock of its scenario. ``transaction`` is None for a new transaction."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
         checked_revisions = (
@@ -522,7 +526,7 @@ class ItemWrites:
         )
         if not unique_ids:
             return ()
-        with self.database.transaction() as connection:
+        with self.database.transaction() if transaction is None else transaction as connection:
             # A new use gets its sequence here, so that a reader's cursor of use sequences misses none (RFC #1219).
             scenarios = patch.get("scenarios") if isinstance(patch, Mapping) else None
             marked = set(scenarios) if isinstance(scenarios, Mapping) else set()

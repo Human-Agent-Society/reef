@@ -1,0 +1,125 @@
+"""The writes of trajectories and of their sets that a data store can offer as one operation (``TrajectoryWrites``)."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+
+from reef.core.work.data import MAX_ITEMS_PER_CREATE, check_owner
+from reef.storage.data.items import NewItem, StoredItem
+from reef.storage.data.metadata import ListChange, changed_lists, check_item_id
+from reef.storage.data.sets import SET_KEYS, check_expected_instances
+from reef.storage.data.task_collections import check_names
+
+#: The metadata key that lists the sets of a trajectory.
+TRAJECTORY_SETS_KEY = SET_KEYS["trajectory_set"]
+
+
+class TrajectoryWrites(ABC):
+    """The writes of a data store that change trajectories and their sets in one transaction
+    (``DataStore.trajectory_writes``, RFC #1519).
+
+    Every operation names one owner, and reads and writes only the items of that owner. A store that lacks the
+    interface has None there, so a caller checks for it before it changes anything, and never falls back to several
+    separate writes without saying so.
+    """
+
+    @abstractmethod
+    def publish(
+        self,
+        owner: str,
+        sets: Sequence[str],
+        items: Sequence[NewItem],
+        add_ids: Sequence[str],
+        retire_ids: Sequence[str],
+        *,
+        expected_instance_ids: Mapping[str, Mapping[str, str]] | None = None,
+    ) -> tuple[StoredItem, ...]:
+        """Change which trajectories are in the trajectory sets ``sets``, all or none, and return the items of
+        ``items`` in the order given, without content.
+
+        - ``items`` are stored as ``DataStore.create`` stores them, and join ``sets``. An item whose ID the owner
+          stores with the same digest keeps its other sets and its metadata, and joins ``sets`` too.
+        - ``add_ids`` name stored trajectories, which join ``sets``.
+        - ``retire_ids`` name trajectories that leave ``sets``. One that leaves its last set moves to the deleted
+          items, also when a scenario uses it directly. Its deleted item keeps its sets, so a restore puts it back in
+          them. An ID that names no item, or an item in none of ``sets``, changes nothing.
+
+        A reader sees the sets before the call or after it. The call changes only the memberships in ``sets``, so a
+        concurrent change of another trajectory or another set is kept, in either order. A scenario that holds one of
+        ``sets`` uses each trajectory that joins it from then on, and no longer uses one that left through that set.
+        After a lost reply, the caller can send the same call again: when no other write came between, it changes
+        nothing.
+
+        ``expected_instance_ids`` is None, or the ``instance_id`` that the caller read for some of ``sets``, as in
+        ``DataStore.create``. A stored set that is absent or was deleted and created again refuses the write.
+
+        Raises:
+            ValueError: ``check_publication`` refuses the arguments, an item of ``items`` breaks the rules of
+                ``DataStore.create``, or ``add_ids`` or ``retire_ids`` names an item that is not a trajectory.
+            ItemConflictError: the owner stores an ID of ``items`` with another digest.
+            ItemNotFoundError: the owner stores no item for an ID of ``add_ids``.
+            SetRevisionConflictError: a set of ``expected_instance_ids`` does not have that instance.
+        """
+
+
+@dataclass(frozen=True)
+class TrajectoryPublication:
+    """The checked arguments of ``TrajectoryWrites.publish``.
+
+    Values: ``sets`` has at least one name, all distinct. ``items`` are trajectories whose ``trajectory_sets`` include
+    ``sets``. ``add_ids`` and ``retire_ids`` are item IDs. No ID occurs twice in the three together, which hold 1 to
+    ``MAX_ITEMS_PER_CREATE`` trajectories. ``expected_instance_ids`` maps each set kind and set name to an instance
+    ID, and is empty when the caller expects none.
+
+    Purpose: ``check_publication`` makes it, so that each store checks a publication in the same way.
+    """
+
+    sets: tuple[str, ...]
+    items: tuple[NewItem, ...]
+    add_ids: tuple[str, ...]
+    retire_ids: tuple[str, ...]
+    expected_instance_ids: Mapping[str, Mapping[str, str]]
+
+
+def check_publication(
+    owner: str,
+    sets: Sequence[str],
+    items: Sequence[NewItem],
+    add_ids: Sequence[str],
+    retire_ids: Sequence[str],
+    expected_instance_ids: Mapping[str, Mapping[str, str]] | None,
+) -> TrajectoryPublication:
+    """The arguments of ``TrajectoryWrites.publish`` as a ``TrajectoryPublication``, with ``sets`` added to the
+    metadata of each item. Raise ``ValueError`` for an invalid owner, ID or set name, no set, an item that is not a
+    trajectory, an ID given twice, no trajectory or more than ``MAX_ITEMS_PER_CREATE``, or an expected instance of a
+    set that is not in ``sets``."""
+    check_owner(owner)
+    names = check_names(sets, "the sets of a publication")
+    if not names:
+        raise ValueError("a publication names at least one trajectory set")
+    added = check_names(add_ids, "add_ids")
+    retired = check_names(retire_ids, "retire_ids")
+    ids = [check_item_id(item_id) for item_id in (*(item.item_id for item in items), *added, *retired)]
+    if not 1 <= len(ids) <= MAX_ITEMS_PER_CREATE:
+        raise ValueError(f"a publication holds 1 to {MAX_ITEMS_PER_CREATE} trajectories")
+    if len(set(ids)) != len(ids):
+        raise ValueError("a publication names each trajectory once, in items, add_ids or retire_ids")
+    join = {TRAJECTORY_SETS_KEY: ListChange(added=names)}
+    joined = []
+    for item in items:
+        if item.metadata.get("kind") != "trajectory":
+            raise ValueError(f"item {item.item_id!r} of a publication is not a trajectory")
+        joined.append(replace(item, metadata={**item.metadata, **changed_lists(item.metadata, join)}))
+    expected = (
+        {}
+        if expected_instance_ids is None
+        else check_expected_instances(
+            expected_instance_ids, [{"kind": "trajectory", TRAJECTORY_SETS_KEY: list(names)}]
+        )
+    )
+    return TrajectoryPublication(names, tuple(joined), added, retired, expected)
+
+
+__all__ = ["TRAJECTORY_SETS_KEY", "TrajectoryPublication", "TrajectoryWrites", "check_publication"]

@@ -1,0 +1,238 @@
+"""The optional writes of trajectories and their sets in one transaction (``TrajectoryWrites``, RFC #1519)."""
+
+from __future__ import annotations
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import pytest
+
+from reef.core.work.data import MAX_ITEMS_PER_CREATE
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
+from reef.storage.data.local_tasks import LocalTaskFileStore
+from reef.storage.data.queries import ItemFilter
+from reef.storage.data.sets import SetRevisionConflictError
+from reef.storage.data.store import DataStore
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
+
+
+def trajectory(item_id: str, text: str = "hi", **metadata) -> NewItem:
+    content = {
+        "schema_version": "ATIF-v1.4",
+        "agent": {"name": "fixture"},
+        "steps": [{"step_id": 1, "message": text}],
+    }
+    return NewItem(item_id, content, {"kind": "trajectory", **metadata})
+
+
+@pytest.fixture(params=["sqlite-memory", "sqlite", "postgres"])
+def open_store(request, tmp_path):
+    """Open the store again over the same data, except in memory, where each call gives the one store."""
+    with closing(LocalTaskFileStore(tmp_path / "task-files")) as task_files:
+        if request.param == "postgres":
+            url, schema = request.getfixturevalue("postgres_config")
+            yield lambda: PostgresDataStore(url, task_files, schema=schema)
+        elif request.param == "sqlite":
+            yield lambda: SQLiteDataStore(tmp_path / "data", task_files)
+        else:
+            memory = SQLiteDataStore(None, task_files)
+            yield lambda: memory
+
+
+@pytest.fixture
+def store(open_store):
+    with closing(open_store()) as opened:
+        yield opened
+
+
+def members(store: DataStore, name: str = "s") -> set[str]:
+    return {item.item_id for item in store.query("acme", ItemFilter(trajectory_set=name), content=False)}
+
+
+def state(store: DataStore) -> list[tuple]:
+    """Everything that a write without an effect leaves as it is."""
+    items = store.query("acme", ItemFilter())
+    uses = store.uses.page("acme", "coding", kinds=("trajectory",))
+    return [
+        *((item.item_id, item.sequence, item.digest, item.metadata, item.metadata_revision) for item in items),
+        *((use.sequence, use.item.item_id) for use in uses),
+        *((deleted.item.item_id, deleted.deleted_at) for deleted in store.deleted_items.page("acme")),
+    ]
+
+
+@pytest.mark.parametrize("replace_first", [True, False])
+def test_a_replacement_and_an_addition_keep_each_others_change_in_both_orders(store, replace_first):
+    store.create("acme", [trajectory(name, trajectory_sets=["s"]) for name in ("a", "b")])
+    store.holds.hold("acme", "coding", "trajectory_set", "s", "train")
+
+    def replace() -> None:
+        store.trajectory_writes.publish("acme", ["s"], [trajectory("c")], [], ["a"])
+
+    def add() -> None:
+        store.trajectory_writes.publish("acme", ["s"], [trajectory("d")], [], [])
+
+    writes = [replace, add] if replace_first else [add, replace]
+    for write in writes:
+        write()
+    assert members(store) == {"b", "c", "d"}
+    after = state(store)
+    for write in writes:
+        write()
+    assert state(store) == after
+
+
+def test_concurrent_publications_of_one_set_all_stay(open_store):
+    with closing(open_store()) as first, closing(open_store()) as second:
+        first.create("acme", [trajectory(f"old-{number}", trajectory_sets=["s", "other"]) for number in range(12)])
+        start = threading.Barrier(4)
+
+        def publish(worker: int) -> None:
+            writes = (first, second)[worker % 2].trajectory_writes
+            start.wait(60)
+            for number in range(worker, 12, 4):
+                writes.publish("acme", ["s"], [trajectory(f"new-{number}")], [], [f"old-{number}"])
+
+        with ThreadPoolExecutor(4) as pool:
+            for job in [pool.submit(publish, worker) for worker in range(4)]:
+                job.result(timeout=60)
+        assert members(first) == {f"new-{number}" for number in range(12)}
+        assert members(first, "other") == {f"old-{number}" for number in range(12)}
+
+
+def test_a_retired_trajectory_leaves_only_the_named_sets_and_one_without_a_set_can_be_restored(store):
+    store.create(
+        "acme",
+        [
+            trajectory("only", trajectory_sets=["s"], scenarios={"direct": "train"}),
+            trajectory("shared", trajectory_sets=["s", "other"]),
+            trajectory("elsewhere", trajectory_sets=["other"]),
+            trajectory("loose"),
+        ],
+    )
+    store.holds.hold("acme", "coding", "trajectory_set", "s", "train")
+    retired = ["only", "shared", "elsewhere", "loose", "never-stored"]
+    assert store.trajectory_writes.publish("acme", ["s"], [], [], retired) == ()
+    assert members(store) == set()
+    assert members(store, "other") == {"shared", "elsewhere"}
+    assert store.uses.page("acme", "coding", kinds=("trajectory",)) == ()
+    assert store.read("acme", "loose") is not None
+    assert [deleted.item.item_id for deleted in store.deleted_items.page("acme")] == ["only"]
+    store.deleted_items.restore("acme", ["only"])
+    assert members(store) == {"only"}
+    assert store.uses.splits("acme", "direct", ["only"]) == {"only": frozenset({"train"})}
+
+
+def test_new_and_stored_trajectories_join_every_named_set_and_keep_their_others(store):
+    store.create("acme", [trajectory("stored", trajectory_sets=["other"]), trajectory("again", note="kept")])
+    store.holds.hold("acme", "coding", "trajectory_set", "t", "train")
+    result = store.trajectory_writes.publish(
+        "acme", ["s", "t"], [trajectory("new", trajectory_sets=["own", "t"]), trajectory("again")], ["stored"], []
+    )
+    assert [(item.item_id, item.metadata["trajectory_sets"]) for item in result] == [
+        ("new", ["own", "t", "s"]),
+        ("again", ["s", "t"]),
+    ]
+    assert members(store) == members(store, "t") == {"new", "again", "stored"}
+    assert members(store, "other") == {"stored"}
+    assert store.read("acme", "again").metadata["note"] == "kept"
+    used = store.uses.page("acme", "coding", kinds=("trajectory",))
+    assert {use.item.item_id for use in used} == {"new", "again", "stored"}
+
+
+def test_a_refused_publication_changes_nothing(store, tmp_path):
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "task.toml").write_text("[metadata]\n")
+    (task / "instruction.md").write_text("hi\n")
+    store.create("acme", [trajectory("a", trajectory_sets=["s"]), NewItem("task", task, {"kind": "task"})])
+    store.create("other", [trajectory("theirs")])
+    before = state(store)
+    publish = store.trajectory_writes.publish
+    with pytest.raises(ItemConflictError):
+        publish("acme", ["s"], [trajectory("new"), trajectory("a", "changed")], [], [])
+    for missing in ("missing", "theirs"):
+        with pytest.raises(ItemNotFoundError, match=missing):
+            publish("acme", ["s"], [trajectory("new")], [missing], ["a"])
+    for added, retired in ((["task"], ["a"]), ([], ["a", "task"])):
+        with pytest.raises(ValueError, match="'task' is a task item"):
+            publish("acme", ["s"], [trajectory("new")], added, retired)
+    assert state(store) == before
+
+
+def test_a_failure_in_the_last_step_rolls_the_whole_publication_back(store, monkeypatch):
+    store.create("acme", [trajectory("a", trajectory_sets=["s"]), trajectory("b")])
+    before = state(store)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("the delete failed")
+
+    monkeypatch.setattr(store.deleted_items, "delete_rows", fail)
+    with pytest.raises(RuntimeError, match="the delete failed"):
+        store.trajectory_writes.publish("acme", ["s"], [trajectory("new")], ["b"], ["a"])
+    assert state(store) == before
+
+
+def test_a_recreated_set_refuses_a_publication_that_expects_the_earlier_one(store):
+    made, _ = store.stored_sets.create("acme", "trajectory_set", name="s")
+    store.stored_sets.delete("acme", "trajectory_set", "s")
+    again, _ = store.stored_sets.create("acme", "trajectory_set", name="s")
+    store.create("acme", [trajectory("a", trajectory_sets=["s"])])
+    before = state(store)
+    for items in ([trajectory("new")], []):
+        with pytest.raises(SetRevisionConflictError):
+            store.trajectory_writes.publish(
+                "acme", ["s"], items, [], ["a"], expected_instance_ids={"trajectory_set": {"s": made.instance_id}}
+            )
+    assert state(store) == before
+    store.trajectory_writes.publish(
+        "acme",
+        ["s"],
+        [trajectory("new")],
+        [],
+        ["a"],
+        expected_instance_ids={"trajectory_set": {"s": again.instance_id}},
+    )
+    assert members(store) == {"new"}
+
+
+@pytest.mark.parametrize(
+    ("sets", "items", "add_ids", "retire_ids", "expected", "reason"),
+    [
+        ([], [trajectory("a")], [], [], None, "at least one trajectory set"),
+        ("s", [trajectory("a")], [], [], None, "the sets of a publication"),
+        (["s"], [], [], [], None, "1 to"),
+        (["s"], [], [str(number) for number in range(MAX_ITEMS_PER_CREATE)], ["one-more"], None, "1 to"),
+        (["s"], [trajectory("a")], [], ["a"], None, "once"),
+        (["s"], [], ["a"], ["a"], None, "once"),
+        (["s"], [NewItem("a", {}, {"kind": "record"})], [], [], None, "not a trajectory"),
+        (["s"], [trajectory("a")], [], [], {"trajectory_set": {"other": "1"}}, "other"),
+    ],
+)
+def test_publication_arguments_are_checked(store, sets, items, add_ids, retire_ids, expected, reason):
+    with pytest.raises(ValueError, match=reason):
+        store.trajectory_writes.publish("acme", sets, items, add_ids, retire_ids, expected_instance_ids=expected)
+    assert state(store) == []
+
+
+def test_a_store_without_the_interface_says_so():
+    assert DataStore.trajectory_writes is None
+
+
+def test_a_reader_sees_the_set_before_or_after_a_publication(open_store, monkeypatch):
+    with closing(open_store()) as writer, closing(open_store()) as reader:
+        if isinstance(writer, SQLiteDataStore) and writer.in_memory:
+            pytest.skip("the in-memory store runs one operation at a time")
+        writer.create("acme", [trajectory("a", trajectory_sets=["s"])])
+        delete_rows = writer.deleted_items.delete_rows
+        seen = []
+
+        def read_before_delete(*args, **kwargs):
+            # The new item is written, and the old one is not deleted yet. Another store handle reads beside it.
+            seen.append(members(reader))
+            return delete_rows(*args, **kwargs)
+
+        monkeypatch.setattr(writer.deleted_items, "delete_rows", read_before_delete)
+        writer.trajectory_writes.publish("acme", ["s"], [trajectory("b")], [], ["a"])
+        assert seen == [{"a"}]
+        assert members(reader) == {"b"}

@@ -2123,6 +2123,23 @@ The deployment file names it in the mapping form, beside records on PostgreSQL
 - Reef has no guide page for a storage class of your own. The base class and its docstrings are the contract.
 - Google Cloud has no built-in integration. AWS has the S3 reader and writer only.
 
+Change trajectory sets in one transaction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``DataStore.trajectory_writes`` is a ``TrajectoryWrites`` from ``reef.plugins.data_store``, or None when the store
+lacks it (RFC #1519). SQLite and PostgreSQL have it. Check for None before you change anything.
+
+``publish(owner, sets, items, add_ids, retire_ids)`` changes which trajectories are in the trajectory sets ``sets``:
+new items and the stored items of ``add_ids`` join them, and the items of ``retire_ids`` leave them. All of it
+commits, or none. A reader sees the sets before the call or after it.
+
+- Only memberships in ``sets`` change. A concurrent change of another trajectory or another set is kept.
+- An item that leaves its last set moves to the deleted items, also when a scenario uses it directly. A restore puts
+  it back in its sets.
+- After a lost reply, send the same call again. When no other write came between, it changes nothing.
+- One call names 1 to ``MAX_ITEMS_PER_CREATE`` trajectories. The caller chooses them and checks permissions.
+- ``expected_instance_ids`` refuses the write when a set was deleted and created again.
+
 Publish trajectories under a work claim
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
