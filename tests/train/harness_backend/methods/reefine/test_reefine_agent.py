@@ -387,6 +387,33 @@ def test_repairing_a_link_restores_exactly_the_permitted_changes(tmp_path) -> No
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("linked", ["skills/say/SKILL.md", "skills/say"])
+@pytest.mark.parametrize("reader", ["candidate", "tree"])
+def test_an_entry_that_becomes_a_link_while_it_is_read_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str, reader: str
+) -> None:
+    """The agent can write in its tree during a check, so the entry that Reef opens can differ from the one it listed."""
+    workspace, services = agent_step(tmp_path, ModelBindings(served=ModelBinding(base_url="http://m", model="m")))
+    run = AgentRun(workspace, services, TREE, agent_of(tmp_path / "pi"))
+    other = tmp_path / "other"
+    for root, text in ((workspace.harness, "Say it."), (other, "Other.")):
+        (root / "skills" / "say").mkdir(parents=True)
+        (root / "skills" / "say" / "SKILL.md").write_text(text)
+    is_file = Path.is_file
+
+    def swapped_after(path: Path) -> bool:
+        found = is_file(path)
+        if path == workspace.harness / "skills/say/SKILL.md" and not (workspace.harness / linked).is_symlink():
+            (workspace.harness / linked).rename(tmp_path / "moved")
+            (workspace.harness / linked).symlink_to(other / linked)
+        return found
+
+    monkeypatch.setattr(Path, "is_file", swapped_after)
+    with pytest.raises(ValueError, match="regular file"):
+        run.read() if reader == "candidate" else workspace.tree()
+
+
+@pytest.mark.integration
 def test_install_artifacts_and_unreadable_subtrees_do_not_change_the_candidate(tmp_path, monkeypatch) -> None:
     """One stray file does not cost the request: a binary off the layout and the node_modules/ of an npm install,
     its .bin links included, are left out and named, the directory once. A file a request may write must be text."""
@@ -548,6 +575,31 @@ def test_trial_log_distinguishes_head_timeout_driver_failure_and_refused_edit(tm
         ]
     finally:
         gateway.stop()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("linked", ["trial-result.json", "sessions"])
+def test_a_trial_does_not_read_its_report_through_a_link(tmp_path, monkeypatch, linked) -> None:
+    """The code under trial writes the directory of the report, and the agent reads the result."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "trial-result.json").write_text('{"passed": true, "text": "kept apart"}')
+
+    def launch(*args, root, **kwargs):
+        if linked == "sessions":
+            (root / "sessions").symlink_to(outside)
+        else:
+            (root / "sessions").mkdir()
+            (root / "sessions" / linked).symlink_to(outside / linked)
+        return ProcessOutcome(0, "", ""), []
+
+    monkeypatch.setattr(reefine_agent, "launch_pi", launch)
+    run, gateway = gateway_run(tmp_path, timeout_s=100)
+    try:
+        result = run.trial("", trial_script({"steps": [{"prompt": "hello", "expect": {"model_called": True}}]}))
+    finally:
+        gateway.stop()
+    assert not result["passed"] and "kept apart" not in json.dumps(result)
 
 
 class ThreeCalls(JobCalls):

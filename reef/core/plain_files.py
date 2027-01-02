@@ -11,8 +11,10 @@ import errno
 import os
 import shutil
 import stat
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 #: The most directories between the top of a copied tree and a file in it.
 MAX_TREE_DEPTH = 100
@@ -47,6 +49,30 @@ def read_plain_text(path: Path, *, errors: str = "strict") -> str | None:
         return file.read()
 
 
+def read_plain_bytes_below(directory: Path, relative: str) -> bytes | None:
+    """The bytes of the regular file at ``relative`` below ``directory``, or None when it is missing or is no regular
+    file. A link at any part of ``relative`` is not followed, also one that takes the place of a directory meanwhile."""
+    *parents, name = PurePosixPath(relative).parts
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parents:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno in NO_PLAIN_FILE:
+                    return None
+                raise
+            os.close(parent)
+            parent = child
+        descriptor = open_plain(name, parent)
+    finally:
+        os.close(parent)
+    if descriptor is None:
+        return None
+    with os.fdopen(descriptor, "rb") as file:
+        return file.read()
+
+
 def write_new_text(path: Path, text: str) -> None:
     """Write ``text`` to a new file ``path``, in place of the entry that has this name."""
     path.unlink(missing_ok=True)
@@ -78,6 +104,13 @@ def write_new_text_below(root: Path, relative: PurePosixPath, text: str) -> None
         os.close(directory)
 
 
+def raise_unless_gone(error: OSError) -> None:
+    """Raise the ``error`` of a directory that could not be listed, such as a full descriptor table. One that another
+    program took away, replaced or closed meanwhile is no directory to copy."""
+    if error.errno not in NO_PLAIN_FILE and error.errno != errno.EACCES:
+        raise error
+
+
 def copy_plain_tree(source: Path, target: Path, *, keep_links: bool = False) -> None:
     """Copy the directories and the regular files below ``source`` to the new directory ``target``, with their times,
     and with ``keep_links`` the links as links.
@@ -88,7 +121,7 @@ def copy_plain_tree(source: Path, target: Path, *, keep_links: bool = False) -> 
     if source.is_symlink() or not source.is_dir():
         return
     directories: list[tuple[Path, os.stat_result]] = []
-    for directory, below, names, dir_fd in os.fwalk(source, follow_symlinks=False):
+    for directory, below, names, dir_fd in os.fwalk(source, onerror=raise_unless_gone, follow_symlinks=False):
         place = Path(directory).relative_to(source)
         copied = target / place
         with skip_long_path():
@@ -133,4 +166,92 @@ def skip_long_path() -> Iterator[None]:
             raise
 
 
-__all__ = ["copy_plain_tree", "open_plain", "read_plain_text", "write_new_text"]
+def remove_any_tree(root: Path) -> None:
+    """Remove the directory ``root``, whatever its permissions are and however deep it is.
+
+    ``shutil.rmtree`` enters one directory within another, so a deep enough tree stops it. This moves each directory up
+    to ``root`` before it enters it.
+    """
+    root.chmod(stat.S_IRWXU)
+    waiting = [root]
+    while waiting:
+        directory = waiting.pop()
+        with os.scandir(directory) as entries:
+            for entry in list(entries):
+                if entry.is_dir(follow_symlinks=False):
+                    # The move of a directory also writes its entry for the one above.
+                    os.chmod(entry.path, stat.S_IRWXU)
+                    moved = root / f"reef-removed-{uuid4().hex}"
+                    os.rename(entry.path, moved)
+                    waiting.append(moved)
+                else:
+                    os.unlink(entry.path)
+        if directory != root:
+            directory.rmdir()
+    root.rmdir()
+
+
+def unlock_entries(directory: Path) -> None:
+    """Give the owner of ``directory`` access to it, and to what ``copy_plain_tree`` copies of it: to enter each
+    directory, and to read each regular file. A link is not followed. An unreadable file with another hard link outside
+    ``directory`` keeps its rights, and its name below ``directory`` goes away."""
+    directory.chmod(stat.S_IRWXU)
+    closed: dict[tuple[int, int], list[Path]] = {}
+    status: dict[tuple[int, int], os.stat_result] = {}
+    for parent, below, names, dir_fd in os.fwalk(directory, onerror=raise_unless_gone, follow_symlinks=False):
+        if len(Path(parent).relative_to(directory).parts) >= MAX_TREE_DEPTH:
+            below.clear()
+        for name in [*below, *names]:
+            entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISDIR(entry.st_mode):
+                os.chmod(name, stat.S_IRWXU, dir_fd=dir_fd)
+            elif stat.S_ISREG(entry.st_mode) and not entry.st_mode & stat.S_IRUSR:
+                file = (entry.st_dev, entry.st_ino)
+                closed.setdefault(file, []).append(Path(parent) / name)
+                status[file] = entry
+    for file, paths in closed.items():
+        for path in paths:
+            with skip_long_path():
+                if status[file].st_nlink == len(paths):
+                    path.chmod(stat.S_IMODE(status[file].st_mode) | stat.S_IRUSR)
+                else:
+                    path.unlink()
+
+
+def keep_plain_files(directory: Path) -> None:
+    """Replace ``directory`` by a copy that holds only its directories and regular files (``copy_plain_tree``), once
+    the program that wrote there has ended. What this host then reads or writes below ``directory`` stays there.
+
+    The copy also parts a hard link from the file that it shares. A ``directory`` that is missing, is a link or is no
+    directory becomes an empty one. Each directory gets the access rights of a new one."""
+    with tempfile.TemporaryDirectory(prefix=".plain-", dir=directory.parent) as temporary:
+        copied = Path(temporary) / "copied"
+        if directory.is_dir() and not directory.is_symlink():
+            unlock_entries(directory)
+        copy_plain_tree(directory, copied)
+        copied.mkdir(exist_ok=True)
+        if not os.path.lexists(directory):
+            copied.rename(directory)
+            return
+        # No automatic cleanup holds the only copy of the files, so a failure never loses them.
+        backup = Path(tempfile.mkdtemp(prefix=".replaced-", dir=directory.parent))
+        replaced = backup / "replaced"
+        directory.rename(replaced)
+        try:
+            copied.rename(directory)
+        except OSError:
+            replaced.rename(directory)
+            backup.rmdir()
+            raise
+        remove_any_tree(backup)
+
+
+__all__ = [
+    "copy_plain_tree",
+    "keep_plain_files",
+    "open_plain",
+    "read_plain_bytes_below",
+    "read_plain_text",
+    "remove_any_tree",
+    "write_new_text",
+]
