@@ -100,6 +100,8 @@ class SlimeArguments(Namespace):
     ckpt_step: int | None
     reef_startup_scheduler_samples: int | None = None
     reef_executor_backend: str
+    reef_optional_host_cache: bool = False
+    rollout_external: bool = False
     reef_train_executor_options: dict[str, object]
     # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.
     train_env_vars: dict[str, str]

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import types
 from collections.abc import Mapping
 from typing import Any, Union, get_args, get_origin, get_type_hints
+
+from reef.execution.executor.placement import OPTIONAL_HOST_CACHE_ENV
+
+logger = logging.getLogger(__name__)
 
 
 def scalar_type(hint: object) -> type | None:
@@ -59,18 +64,40 @@ def typed_options(args_type: type, options: Mapping[str, Any]) -> dict[str, Any]
     return typed
 
 
-def _run_engine(options: dict[str, Any]) -> None:
+def resolved_server_args(options: dict[str, Any], *, optional_host_cache: bool) -> Any:
+    """SGLang's ``ServerArgs`` for ``options``.
+
+    With ``optional_host_cache`` they are resolved, without the KV cache in host memory when SGLang refuses it for this
+    model. A refusal for another reason comes again when the engine starts.
+    """
+    from sglang.srt.server_args import ServerArgs
+
+    args = ServerArgs(**options)
+    if optional_host_cache:
+        try:
+            args.resolve_once()
+        except (ValueError, NotImplementedError) as refusal:
+            logger.warning("This engine keeps its KV cache in GPU memory only: %s", refusal)
+            return ServerArgs(**{**options, "enable_hierarchical_cache": False})
+    return args
+
+
+def _run_engine(options: dict[str, Any], optional_host_cache: bool) -> None:
     # The inference allocator must not inherit training's expandable segments.
     os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
     os.environ.pop("PYTORCH_ALLOC_CONF", None)
+    os.environ[OPTIONAL_HOST_CACHE_ENV] = str(int(optional_host_cache))
     from sglang.srt.entrypoints.http_server import launch_server
-    from sglang.srt.server_args import ServerArgs
 
-    launch_server(ServerArgs(**options))
+    launch_server(resolved_server_args(options, optional_host_cache=optional_host_cache))
 
 
-def launch_engine(options: dict[str, Any]) -> Any:
-    process = multiprocessing.get_context("spawn").Process(target=_run_engine, args=(options,))
+def launch_engine(options: dict[str, Any], *, optional_host_cache: bool = False) -> Any:
+    """Start SGLang with the ``ServerArgs`` fields ``options`` in a process of its own.
+
+    ``optional_host_cache`` lets it start without ``enable_hierarchical_cache`` where SGLang cannot build that cache.
+    """
+    process = multiprocessing.get_context("spawn").Process(target=_run_engine, args=(options, optional_host_cache))
     process.start()
     return process
 

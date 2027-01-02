@@ -11,7 +11,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction, host_gpu_count
+from reef.execution.executor.placement import (
+    DEFAULT_HOST_CACHE_FRACTION,
+    HOST_CACHE_FRACTION,
+    HOST_CACHE_SIZES,
+    host_cache_by_default,
+    host_cache_fraction,
+    host_gpu_count,
+)
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
@@ -173,7 +180,26 @@ def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> N
     Each group of ``sglang_config`` can turn that cache on for itself, and the share does nothing for engines without it.
 
     A size comes from ``arguments``, or from Slime's ``--custom-config-path`` file, which only the parsed value shows.
+    With ``reef_optional_host_cache`` the engines keep KV there by default. ``reef_optional_host_cache`` then stays true
+    only where this default applies: not with an option that excludes it, nor for engines or trainers that move their
+    own state to host memory, nor with ``sglang_config``, whose groups can hold any option.
     """
+    if args.reef_optional_host_cache:
+        options = {
+            name.removeprefix("sglang_"): value for name, value in vars(args).items() if name.startswith("sglang_")
+        }
+        # Slime gives every option a value, so an option that is off looks like one that is not set.
+        if not options.get("enable_hierarchical_cache"):
+            options.pop("enable_hierarchical_cache", None)
+        args.reef_optional_host_cache = (
+            bool(args.rollout_num_gpus)
+            and not (args.colocate or args.offload_rollout or args.offload_train)
+            and args.sglang_config is None
+            and not args.rollout_external
+            and host_cache_by_default(options)
+        )
+        args.sglang_enable_hierarchical_cache |= args.reef_optional_host_cache
+    total = DEFAULT_HOST_CACHE_FRACTION if args.reef_optional_host_cache else HOST_CACHE_FRACTION
     flags = (f"--sglang-{name.replace('_', '-')}" for name in HOST_CACHE_SIZES)
     if (
         args.rollout_num_gpus
@@ -183,7 +209,7 @@ def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> N
         # The groups of ``sglang_config`` can have engines of any size, and one fraction holds for all of them.
         smallest = args.rollout_num_gpus_per_engine if args.sglang_config is None else 1
         args.sglang_hicache_host_memory_fraction = host_cache_fraction(
-            smallest, host_gpu_count(args.num_gpus_per_node)
+            smallest, host_gpu_count(args.num_gpus_per_node), total
         )
 
 

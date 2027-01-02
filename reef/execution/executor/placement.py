@@ -17,6 +17,7 @@ import logging
 import socket
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -34,6 +35,26 @@ HOST_CACHE_SIZES = {"hicache_size": 0, "hicache_ratio": None, "hicache_host_memo
 #: and exits, also while the memory of one dead engine is not free yet: for an engine with the share ``s``, they take at
 #: most ``0.75 + 0.75 * s * (1 - 0.75 * s)``, which is at most 1.
 HOST_CACHE_FRACTION = 0.75
+#: The same share for the engines whose deployment did not ask for a cache in host memory. Reef turns it on for them,
+#: so at least half of the free memory stays for what else runs on the host.
+DEFAULT_HOST_CACHE_FRACTION = 0.5
+#: ``1`` in an engine's environment when Reef, and not the deployment, turned on ``enable_hierarchical_cache``: the
+#: engine then starts without that cache where SGLang cannot build it (``reef.inference.engines.sglang.plugin``).
+OPTIONAL_HOST_CACHE_ENV = "SGLANG_REEF_OPTIONAL_HOST_CACHE"
+#: The SGLang ``ServerArgs`` fields that exclude ``enable_hierarchical_cache``, or choose another place for the KV, when
+#: they are set. ``enable_memory_saver`` marks engines that share their GPUs with a trainer, which then keeps its own
+#: state in host memory.
+HOST_CACHE_CONFLICTS = (
+    "disable_radix_cache",
+    "enable_memory_saver",
+    "enable_lmcache",
+    "enable_flexkv",
+    "enable_unified_cache_external_linker",
+    "enable_int8_mamba_checkpoint",
+    "radix_cache_backend",
+    "dllm_algorithm",
+    "hicache_storage_backend",
+)
 NVIDIA_GPUS = Path("/proc/driver/nvidia/gpus")
 
 
@@ -45,11 +66,26 @@ def host_gpu_count(at_least: int, gpus: Path = NVIDIA_GPUS) -> int:
         return at_least
 
 
-def host_cache_fraction(gpus_per_engine: int, host_gpus: int) -> float:
-    """The ``hicache_host_memory_fraction`` of an engine: the part of ``HOST_CACHE_FRACTION`` for its share of the
-    host's GPUs. Engines hold GPUs of their own, so the fractions of a host's engines add up to at most
-    ``HOST_CACHE_FRACTION``, whichever group, size or deployment they belong to. Each argument is a positive int."""
-    return HOST_CACHE_FRACTION * min(gpus_per_engine / host_gpus, 1)
+def host_cache_fraction(gpus_per_engine: int, host_gpus: int, total: float = HOST_CACHE_FRACTION) -> float:
+    """The ``hicache_host_memory_fraction`` of an engine: the part of ``total`` for its share of the host's GPUs.
+
+    Engines hold GPUs of their own, so the fractions of a host's engines add up to at most the largest ``total`` among
+    them, whichever group, size or deployment they belong to. ``gpus_per_engine`` and ``host_gpus`` are positive, and
+    ``total`` is at most ``HOST_CACHE_FRACTION``.
+    """
+    return total * min(gpus_per_engine / host_gpus, 1)
+
+
+def host_cache_by_default(options: Mapping[str, Any]) -> bool:
+    """Whether Reef turns on the KV cache in host memory for an engine with these ``ServerArgs`` fields: the deployment
+    set no option of that cache, and none that excludes it. ``None`` and ``False`` in ``HOST_CACHE_CONFLICTS`` and the
+    values of ``HOST_CACHE_SIZES`` count as not set."""
+    return (
+        "enable_hierarchical_cache" not in options
+        and all(options.get(name, unset) in (unset, None) for name, unset in HOST_CACHE_SIZES.items())
+        and not any(options.get(name) for name in HOST_CACHE_CONFLICTS)
+        and options.get("disaggregation_mode") in (None, "null")
+    )
 
 
 class GpuBundles(NamedTuple):

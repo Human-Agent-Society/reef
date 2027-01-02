@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
@@ -30,8 +31,10 @@ from reef.inference.engines.sglang.lora_schema import adapter_scoped_prefix_cach
 from reef.inference.engines.sglang.plugin import (
     REEF_SGLANG_PLUGIN_ENV,
     install_colocated_retract_offload,
+    install_optional_host_cache,
     install_runtime_load_id_updates,
 )
+from reef.inference.engines.sglang.process import resolved_server_args
 
 
 @contextmanager
@@ -693,7 +696,9 @@ def test_disk_adapters_load_and_unload_by_wire_name_without_the_distributed_sche
 @pytest.mark.parametrize(
     ("options", "fraction"),
     [
-        ({}, None),
+        ({}, 0.5 / 4),
+        ({"enable_lmcache": True}, None),
+        ({"hicache_size": 30}, None),
         ({"enable_hierarchical_cache": False}, None),
         ({"enable_hierarchical_cache": True}, 0.75 / 4),
         ({"enable_hierarchical_cache": True, "hicache_size": 30}, None),
@@ -707,6 +712,106 @@ def test_an_engine_gets_the_share_of_host_memory_of_its_gpus(monkeypatch, option
     module = types.SimpleNamespace(ServerArgs=type("ServerArgs", (), {"__struct_fields__": fields}))
     monkeypatch.setitem(sys.modules, "sglang.srt.server_args", module)
     monkeypatch.setattr(engine_module, "host_gpu_count", lambda at_least: max(at_least, 8))
-    config = SGLangSettings("model", 2, 2, 2, options=options)
+    config = SGLangSettings("model", 2, 2, 2, options=options, pause_mode="retract")
     sent = ReefSGLangEngine(config, 0)._server_options("10.0.0.1:5000", 30000, None, "::1")
     assert sent.get("hicache_host_memory_fraction") == fraction
+    assert bool(sent.get("enable_hierarchical_cache")) is options.get(
+        "enable_hierarchical_cache", fraction is not None
+    )
+    # Without prefix sharing there is no conversation to keep.
+    shares_nothing = ReefSGLangEngine(SGLangSettings("model", 2, 2, 2), 0)
+    assert "enable_hierarchical_cache" not in shares_nothing._server_options("10.0.0.1:5000", 30000, None, "::1")
+
+
+@pytest.mark.parametrize("optional", [True, False])
+@pytest.mark.parametrize("supported", [True, False])
+def test_a_model_without_the_host_cache_starts_only_where_the_cache_is_optional(monkeypatch, optional, supported):
+    class ServerArgs:
+        def __init__(self, **options):
+            self.options = options
+
+        def resolve_once(self):
+            if self.options["enable_hierarchical_cache"] and not supported:
+                raise ValueError("this model does not support hierarchical cache")
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", types.SimpleNamespace(ServerArgs=ServerArgs))
+    options = {"model_path": "model", "enable_hierarchical_cache": True}
+    args = resolved_server_args(options, optional_host_cache=optional)
+    # Where the deployment asked for the cache, SGLang's own refusal stops the start.
+    assert args.options == {"model_path": "model", "enable_hierarchical_cache": supported or not optional}
+
+
+def start_rank(outcome: str, *, enabled: bool, every_rank_built: bool) -> SimpleNamespace:
+    """Start one rank's scheduler with Reef's hooks, in the order of SGLang's own start. ``outcome`` says what its
+    build with the host cache does."""
+    rank = SimpleNamespace(builds=[], released=0, overrides={}, counter="set", reported=[])
+
+    def release() -> None:
+        rank.released += 1
+
+    def build_kv_cache(*, enable_hierarchical_cache, tp_worker):
+        rank.builds.append(enable_hierarchical_cache)
+        if enable_hierarchical_cache and outcome == "refused":
+            raise RuntimeError("cudaHostRegister failed")
+        controller = object() if enable_hierarchical_cache and outcome == "built" else None
+        return SimpleNamespace(tree_cache=SimpleNamespace(cache_controller=controller, release_host_resources=release))
+
+    def agree(succeeded: bool) -> bool:
+        rank.reported.append(succeeded)
+        return every_rank_built
+
+    pool = SimpleNamespace(register_layer_transfer_counter=lambda _: None)
+    worker = SimpleNamespace(
+        get_memory_pool=lambda: (None, SimpleNamespace(get_kvcache=lambda: pool)),
+        register_hicache_layer_transfer_counter=lambda counter: setattr(rank, "counter", counter),
+    )
+    builder: Any = types.ModuleType("sglang.srt.mem_cache.kv_cache_builder")
+    build_kv_cache.__module__ = builder.__name__
+    builder.build_kv_cache = build_kv_cache
+
+    class Scheduler:
+        def __init__(self):
+            self.enable_hierarchical_cache = self.enable_decode_hicache = enabled
+            self.init_model_worker()
+            built = builder.build_kv_cache(enable_hierarchical_cache=self.enable_hierarchical_cache, tp_worker=worker)
+            self.tree_cache = built.tree_cache
+
+        def init_model_worker(self):
+            pass
+
+    Scheduler.__module__, Scheduler.__qualname__ = "sglang.srt.managers.scheduler", "Scheduler"
+    context = SimpleNamespace(override=lambda source, **fields: rank.overrides.update(fields))
+    with pytest.MonkeyPatch.context() as patch:
+        sglang = sglang_classes(patch)
+        vars(sys.modules[Scheduler.__module__])["Scheduler"] = Scheduler
+        vars(sys.modules["sglang.srt.runtime_context"])["get_context"] = lambda: context
+        patch.setitem(sys.modules, "sglang.srt.mem_cache", types.ModuleType("sglang.srt.mem_cache"))
+        patch.setitem(sys.modules, builder.__name__, builder)
+        patch.setattr(sglang_plugin, "ranks_agree", agree)
+        install_optional_host_cache()
+        sglang.HookRegistry.apply_hooks()
+        rank.scheduler = Scheduler()
+    return rank
+
+
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    outcomes=st.lists(st.sampled_from(["built", "refused", "no host memory used"]), min_size=1, max_size=4),
+    enabled=st.booleans(),
+)
+@example(outcomes=["built", "refused"], enabled=True)
+def test_every_rank_keeps_the_host_cache_or_none_does(outcomes: list[str], enabled: bool) -> None:
+    every_rank_built = set(outcomes) == {"built"}
+    keeps, falls_back = enabled and every_rank_built, enabled and not every_rank_built
+    for outcome in outcomes:
+        rank = start_rank(outcome, enabled=enabled, every_rank_built=every_rank_built)
+        scheduler = rank.scheduler
+        assert rank.reported == [outcome == "built"] * enabled
+        assert scheduler.enable_hierarchical_cache is scheduler.enable_decode_hicache is keeps
+        assert (scheduler.tree_cache.cache_controller is not None) is keeps
+        assert rank.builds == ([True, False] if falls_back else [enabled])
+        # A rank that built its part gives the memory back when another rank could not.
+        assert rank.released == int(falls_back and outcome == "built")
+        assert rank.overrides == ({"enable_hierarchical_cache": False} if falls_back else {})
+        assert rank.counter == (None if falls_back else "set")

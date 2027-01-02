@@ -635,3 +635,41 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
     assert fraction("--sglang-hicache-host-memory-fraction=0.8") == 0.8
     assert fraction(sglang_hicache_size=30) == fraction(sglang_hicache_ratio=3.0) == 0.8
     assert fraction(sglang_hicache_host_memory_fraction=0.05) == 0.05
+
+
+@pytest.mark.parametrize(
+    ("job", "by_default"),
+    [
+        ({}, True),
+        ({"rollout_num_gpus": 0}, False),
+        ({"colocate": True}, False),
+        ({"offload_train": True}, False),
+        ({"offload_rollout": True}, False),
+        ({"rollout_external": True}, False),
+        ({"sglang_config": "x.yaml"}, False),
+        ({"sglang_disable_radix_cache": True}, False),
+        ({"sglang_hicache_size": 30}, False),
+    ],
+)
+def test_rollout_engines_keep_conversations_in_host_memory_unless_the_job_needs_it(
+    monkeypatch, job, by_default
+) -> None:
+    """The deployment left the cache to Reef. Trainers that share the GPUs keep their own state in that memory."""
+    monkeypatch.setattr(preflight, "host_gpu_count", lambda at_least: at_least)
+    values = {
+        "rollout_num_gpus": 4,
+        "rollout_num_gpus_per_engine": 1,
+        "num_gpus_per_node": 4,
+        "colocate": False,
+        "offload_train": False,
+        "offload_rollout": False,
+        "sglang_config": None,
+        "sglang_disable_radix_cache": False,
+        "reef_optional_host_cache": True,
+        **job,
+    }
+    args = SlimeArguments(**values)
+    preflight.share_host_cache_memory(args, ())
+    assert args.reef_optional_host_cache is args.sglang_enable_hierarchical_cache is by_default
+    if by_default:
+        assert args.sglang_hicache_host_memory_fraction == 0.5 / 4
