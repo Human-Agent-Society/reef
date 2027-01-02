@@ -131,8 +131,10 @@ def copy_plain_tree(source: Path, target: Path) -> None:
 
 def unlock_entries(directory: Path) -> None:
     """Give the owner of ``directory`` access to it, to each directory below it, and to read each regular file there.
-    A link is not followed. A file with a second hard link keeps its rights, since the other one may be elsewhere."""
+    A link is not followed. An unreadable file with another hard link outside ``directory`` keeps its rights, and its
+    name below ``directory`` goes away."""
     directory.chmod(0o700)
+    closed: dict[tuple[int, int], list[Path]] = {}
     for parent, directories, files in os.walk(directory):
         for name in directories:
             child = Path(parent) / name
@@ -141,8 +143,15 @@ def unlock_entries(directory: Path) -> None:
         for name in files:
             child = Path(parent) / name
             status = child.lstat()
-            if stat.S_ISREG(status.st_mode) and status.st_nlink == 1 and not status.st_mode & stat.S_IRUSR:
-                child.chmod(stat.S_IMODE(status.st_mode) | stat.S_IRUSR)
+            if stat.S_ISREG(status.st_mode) and not status.st_mode & stat.S_IRUSR:
+                closed.setdefault((status.st_dev, status.st_ino), []).append(child)
+    for names in closed.values():
+        status = names[0].lstat()
+        if status.st_nlink == len(names):
+            names[0].chmod(stat.S_IMODE(status.st_mode) | stat.S_IRUSR)
+            continue
+        for name in names:
+            name.unlink()
 
 
 def keep_plain_files(directory: Path) -> None:

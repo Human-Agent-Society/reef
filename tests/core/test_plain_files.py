@@ -153,6 +153,8 @@ ENTRY_KINDS = (
     "broken link",
     "directory link",
     "hard link",
+    "closed hard link",
+    "second name",
     "pipe",
 )
 
@@ -165,13 +167,17 @@ ENTRY_KINDS = (
 @example(entries=[(["a"], "closed directory"), (["a", "b"], "link")])
 @example(entries=[(["a"], "hard link")])
 @example(entries=[(["a"], "closed directory"), (["a", "b"], "closed file")])
+@example(entries=[(["a"], "closed file"), (["b"], "second name")])
+@example(entries=[(["a"], "closed hard link"), (["b"], "closed hard link")])
 def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[tuple[list[str], str]]) -> None:
     with tempfile.TemporaryDirectory() as temporary:
-        outside, directory = Path(temporary) / "outside", Path(temporary) / "directory"
+        base = Path(temporary).resolve()
+        outside, directory = base / "outside", base / "directory"
         outside.mkdir()
         directory.mkdir()
         (outside / "file").write_text("outside", encoding="utf-8")
-        files, closed = {}, []
+        (outside / "closed").write_text("outside", encoding="utf-8")
+        files, closed = {}, [outside / "closed"]
         for parts, kind in entries:
             path = directory.joinpath(*parts)
             if os.path.lexists(path) or any(not parent.is_dir() or parent.is_symlink() for parent in path.parents):
@@ -186,6 +192,13 @@ def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[
             elif kind == "hard link":
                 os.link(outside / "file", path)
                 files[path] = "outside"
+            elif kind == "closed hard link":
+                os.link(outside / "closed", path)
+            elif kind == "second name":
+                if files:
+                    first = next(iter(files))
+                    os.link(first, path)
+                    files[path] = files[first]
             elif kind == "pipe":
                 os.mkfifo(path)
             else:
@@ -201,8 +214,10 @@ def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[
         for name in "abc":
             if not (directory / name).is_dir():
                 (directory / name).write_text("reef", encoding="utf-8")
-        assert [path.read_text(encoding="utf-8") for path in outside.iterdir()] == ["outside"]
-        assert sorted(path.name for path in Path(temporary).iterdir()) == ["directory", "outside"]
+        assert (outside / "closed").stat().st_mode & 0o777 == 0
+        (outside / "closed").chmod(0o600)
+        assert [path.read_text(encoding="utf-8") for path in outside.iterdir()] == ["outside"] * 2
+        assert sorted(path.name for path in base.iterdir()) == ["directory", "outside"]
 
 
 @pytest.mark.integration
