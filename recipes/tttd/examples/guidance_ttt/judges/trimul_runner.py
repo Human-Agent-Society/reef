@@ -95,7 +95,12 @@ def run_mode(
 ) -> EvaluationModeResult:
     cases_path = workspace / f"{mode}_cases.txt"
     cases_path.write_text(build_case_file(cases), encoding="utf-8")
-    with tempfile.TemporaryFile(mode="w+") as output:
+    # The evaluator writes to files, not to pipes: a pipe ends only when each process that inherited it has ended.
+    with (
+        tempfile.TemporaryFile(mode="w+") as output,
+        tempfile.TemporaryFile(mode="w+", errors="replace") as stdout_file,
+        tempfile.TemporaryFile(mode="w+", errors="replace") as stderr_file,
+    ):
         pipe_write = output.fileno()
         env = dict(subprocess_env or os.environ)
         env["POPCORN_FD"] = str(pipe_write)
@@ -107,15 +112,12 @@ def run_mode(
             cwd=workspace,
             env=env,
             pass_fds=[pipe_write],
-            text=True,
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=stdout_file,
+            stderr=stderr_file,
             start_new_session=True,
         ) as process:
             try:
-                stdout, stderr = process.communicate(timeout=max(1, int(timeout_s)))
-                returncode = process.returncode
+                returncode = process.wait(timeout=max(1, int(timeout_s)))
             except subprocess.TimeoutExpired:
                 timeout_message = f"official {mode} evaluation timed out after {timeout_s}s"
             finally:
@@ -123,10 +125,9 @@ def run_mode(
                 # the next candidates.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
-            if timeout_message:
-                stdout, stderr = process.communicate()
-        output.seek(0)
-        popcorn_output = output.read()
+        for file in (output, stdout_file, stderr_file):
+            file.seek(0)
+        popcorn_output, stdout, stderr = output.read(), stdout_file.read(), stderr_file.read()
     elapsed_s = time.monotonic() - started_at
     result = parse_popcorn_output(popcorn_output)
     return {
