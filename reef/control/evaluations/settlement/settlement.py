@@ -140,14 +140,15 @@ def plan_settlement(
     # queue does not hold below the highest held one of its run (the task on e2b, else the evaluation) was
     # added and lost. Retention keeps the items of an evaluation that has not ended, so only a store that
     # lost items gets here. The evaluation fails rather than run the rollout again (issue #1888).
-    offsets: dict[int, list[int]] = {}
+    run_length = per_task if request.sandbox == "e2b" else max(total, 1)
+    held: Counter[int] = Counter()
+    highest: dict[int, int] = {}
     for item in items:
         index, repeat = item_position(item.id)[1:]
-        if request.sandbox == "e2b":
-            offsets.setdefault(index, []).append(repeat)
-        else:
-            offsets.setdefault(0, []).append(index * per_task + repeat)
-    if any(max(held) + 1 != len(held) for held in offsets.values()):
+        run, offset = (index, repeat) if request.sandbox == "e2b" else (0, index * per_task + repeat)
+        held[run] += 1
+        highest[run] = max(offset, highest.get(run, 0))
+    if any(offset + 1 != held[run] for run, offset in highest.items()):
         return EvaluationFailure(ROLLOUTS_LOST_ERROR, "rollouts_lost", ROLLOUTS_LOST_ERROR)
     stop = early_stop(request, rule, items, templates)
     if stop is not None:
@@ -160,9 +161,12 @@ def plan_settlement(
         0,
     )
     # Each rollout has a fixed ID, so two settles at once add it once. The rollouts to add are those that the
-    # queue does not hold, in task and repeat order.
-    held = {item_position(item.id)[1:] for item in items}
-    missing = tuple(position for position in range(total) if divmod(position, per_task) not in held)
+    # queue does not hold, in task and repeat order: the end of each run, because no rollout below it is lost.
+    missing = tuple(
+        position
+        for run, start in enumerate(range(0, total, run_length))
+        for position in range(start + held[run], start + run_length)
+    )
     waiting = () if cancelled or unstarted_at_stop else missing
     retry_waiting = tuple(item for item in items if rollout_waits(item))
     if waiting or retry_waiting or not all(item.final for item in items):
