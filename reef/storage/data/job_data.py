@@ -53,7 +53,7 @@ import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -480,8 +480,11 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
         batches.batch_written(index)
 
     with staged_job_data(directory) as staged:
-        with (staged / SAMPLES_FILE).open("wb") as lines_file:
-            ordered_job_reads(batches.batch_count, workers, lambda index: encode_batch(batches, index), write)
+        count = batches.batch_count
+        encoded = ordered_job_reads(count, workers, lambda index: encode_batch(batches, index))
+        with (staged / SAMPLES_FILE).open("wb") as lines_file, closing(encoded):
+            for index in range(count):
+                write(index, next(encoded))
         written = WrittenJobData(
             digest.hexdigest(),
             sample_count,
