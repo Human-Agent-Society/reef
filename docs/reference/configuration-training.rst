@@ -357,6 +357,8 @@ engines in the deployment file (``serve.yaml``):
      options:
        colocate: true
        rollout-num-gpus-per-engine: 1
+       use-dynamic-batch-size: true
+       max-tokens-per-gpu: 4096
 
 Give the training its tasks and the objective ``slime_dataset``, in ``src`` of the recipe:
 
@@ -425,8 +427,9 @@ Set the optimizer and learning-rate flags in ``options`` too.
 **Training rows.** A rollout trains as one row while each prompt of its model calls extends the calls before it. A
 prompt that does not, such as one whose chat template drops earlier thinking or whose history the agent compacted,
 starts another row with its full prompt. So every sampled token trains once, after the prompt that its sampler read. The
-rows of one rollout share its score and advantage, count as one rollout in the loss, and train in one optimizer step. Each
-further row repeats prompt tokens, which costs training time. The job metrics ``rollout_rows`` and
+rows of one rollout share its score and advantage, count as one rollout in the loss, and train in one optimizer step. On
+Tinker, an objective of your own needs the ``rollout_unit`` ``"attempt"`` for that single step. Each further row
+repeats prompt tokens, which costs training time. The job metrics ``rollout_rows`` and
 ``multi_row_rollouts`` count the rows, and the rollouts with more than one.
 
 **On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys and
@@ -493,7 +496,8 @@ Sampling and chat
   reply. The text then matches the tokens that train.
 - The text of a reply has no special tokens, also with ``rollout-skip-special-tokens: false``. The chat template puts
   the end-of-turn token back in the next prompt, so that token still trains. An earlier reply with another special
-  token, such as ``<|endoftext|>`` at its end, differs from its form in the next prompt. That reply does not train.
+  token, such as ``<|endoftext|>`` at its end, differs from its form in the next prompt, which then starts another
+  training row.
 - Set the chat template defaults with ``apply-chat-template-kwargs``. An agent can override single keys.
 
 Scores and excluded rollouts
