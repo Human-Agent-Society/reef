@@ -171,7 +171,6 @@ class ProcessWorker:
                 cwd=interpolate_config(self.config, process["cwd"]) if process.get("cwd") else None,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
-                start_new_session=os.name == "posix",
                 **({"pass_fds": inherited} if inherited else {}),
             )
         except OSError as exc:
@@ -191,9 +190,7 @@ class ProcessWorker:
         self._pid_file(name).write_text(str(proc.pid))
 
     def _spawn(self, command: Sequence[str], **options: Any) -> subprocess.Popen[bytes]:
-        proc = subprocess.Popen(command, **options)
-        self.guard.add(proc.pid)
-        return proc
+        return self.guard.spawn(command, **options)
 
     def start(self) -> None:
         for process in self.processes:
@@ -437,6 +434,7 @@ class RayProcessWorker(ProcessWorker):
                     *command,
                 ],
                 pass_fds=(read_fd,),
+                start_new_session=True,
                 **options,
             )
         except BaseException:

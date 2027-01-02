@@ -120,12 +120,9 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         logger.info("starting the local engine for model %s: %s", model, " ".join(command))
         token = uuid.uuid4().hex
         # In a group of its own, which the guard stops when this process ends without ``shutdown``.
-        process = subprocess.Popen(
-            command,
-            env={**os.environ, ENGINE_PROCESS_TOKEN_ENV: token, PRESERVE_ENVIRON_ENV: "1"},
-            start_new_session=True,
+        process = self.guard.spawn(
+            command, env={**os.environ, ENGINE_PROCESS_TOKEN_ENV: token, PRESERVE_ENVIRON_ENV: "1"}
         )
-        self.guard.add(process.pid)
         # Known from its start, so that ``shutdown`` also stops an engine that is not ready yet.
         self.process, self.process_token = process, token
         deadline = time.monotonic() + self.ready_timeout_seconds
@@ -154,9 +151,9 @@ class LocalEngineRuntime(InferenceProxyRuntime):
     def stop_engine(
         self, process: subprocess.Popen[bytes], token: str | None, *, timeout: float = STOP_TIMEOUT_SECONDS
     ) -> None:
-        """Stop ``process`` and its descendants; until they are gone, the guard keeps their group."""
+        """Stop ``process`` and its descendants, and then a process of its group that no longer descends from it."""
         stop_process(process, token=token, timeout=timeout)
-        self.guard.remove(process.pid)
+        self.guard.stop(process.pid, timeout)
         self.process, self.process_token = None, None
 
     def shutdown(self) -> None:

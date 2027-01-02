@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
@@ -42,8 +43,7 @@ guard = GroupGuard()
 members = []
 for stubborn, forks, taken_back in groups:
     command = [sys.executable, "-c", MEMBER, str(stubborn), str(forks), str(directory)]
-    member = subprocess.Popen(command, start_new_session=True)
-    guard.add(member.pid)
+    member = guard.spawn(command)
     members.append(member.pid)
     if taken_back:
         guard.remove(member.pid)
@@ -111,8 +111,7 @@ def test_a_group_that_ignores_the_stop_is_killed_after_the_grace(tmp_path: Path)
 def test_an_owner_that_ends_in_order_leaves_no_guard() -> None:
     guard = GroupGuard()
     guard.close()
-    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True) as member:
-        guard.add(member.pid)
+    with guard.spawn([sys.executable, "-c", "import time; time.sleep(120)"]) as member:
         process = guard.process
         assert process is not None
         member.kill()
@@ -120,4 +119,27 @@ def test_an_owner_that_ends_in_order_leaves_no_guard() -> None:
         guard.remove(member.pid)
         guard.close()
         assert process.returncode == 0
+        guard.close()
+
+
+def test_a_guard_that_cannot_start_leaves_no_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started = tmp_path / "started"
+    guard = GroupGuard()
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "missing"))
+    with pytest.raises(FileNotFoundError):
+        guard.spawn(["touch", str(started)])
+    assert not started.exists()
+
+
+def test_a_stop_ends_what_is_left_of_a_group_whose_leader_is_gone() -> None:
+    guard = GroupGuard()
+    try:
+        # The member that stays ignores SIGTERM, and nothing ties it to the leader but the group.
+        script = "trap '' TERM; (exec sleep 120) & exit 0"
+        with guard.spawn(["sh", "-c", script]) as leader:
+            leader.wait()
+            assert is_running(leader.pid)
+            guard.stop(leader.pid, 0.2)
+            wait_until(lambda: not is_running(leader.pid))
+    finally:
         guard.close()

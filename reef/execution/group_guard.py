@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from typing import IO
 
 #: How long a group may take to stop, the same time that ``reef serve`` gives it.
@@ -31,7 +32,8 @@ CHECK_SECONDS = 0.05
 
 
 class GroupGuard:
-    """The owner's side of the guard: ``add`` a group after its start, and ``remove`` it once it is gone.
+    """The owner's side of the guard: ``spawn`` a process as the leader of a group, and ``remove`` the group once it is
+    gone, or ``stop`` what is left of it.
 
     The guard starts with the first group. On a system without process groups, it does nothing. ``close`` ends the
     guard; it then stops the groups that are left, as after a death of the owner. ``lock`` keeps the lines and the life
@@ -44,23 +46,50 @@ class GroupGuard:
         #: The write end of the guard's pipe, which only this process holds; None before the guard starts.
         self.commands: IO[bytes] | None = None
 
-    def add(self, group: int) -> None:
-        """Stop ``group`` when this process ends before it removes the group."""
+    def spawn(
+        self,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        stdout: IO[str] | int | None = None,
+        stderr: int | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> subprocess.Popen[bytes]:
+        """Start ``command`` with these options of ``Popen`` in a session of its own; its group stops when this process
+        ends before it removes the group."""
         if os.name != "posix":
-            return
+            return subprocess.Popen(command, env=env, cwd=cwd, stdout=stdout, stderr=stderr)
         with self.lock:
+            # The guard starts first: when it cannot start, there is no process yet that nothing would stop.
             if self.commands is None:
                 # -S and -E: the guard needs the standard library only, whatever the environment of the owner adds.
                 self.process = subprocess.Popen(
                     [sys.executable, "-E", "-S", __file__], stdin=subprocess.PIPE, start_new_session=True
                 )
                 self.commands = self.process.stdin
-            self.tell(f"+{group}\n")
+            process = subprocess.Popen(
+                command,
+                env=env,
+                cwd=cwd,
+                stdout=stdout,
+                stderr=stderr,
+                pass_fds=pass_fds,
+                start_new_session=True,
+            )
+            self.tell(f"+{process.pid}\n")
+        return process
 
     def remove(self, group: int) -> None:
         """Forget ``group``, which is gone: the system can give its number to another one."""
         with self.lock:
             self.tell(f"-{group}\n")
+
+    def stop(self, group: int, grace_seconds: float) -> None:
+        """Stop what is left of ``group``, with SIGKILL after ``grace_seconds``, and forget it."""
+        if os.name == "posix":
+            stop_groups({group}, grace_seconds)
+        self.remove(group)
 
     def tell(self, line: str) -> None:
         """Write ``line`` to the guard, if one runs. The caller holds ``lock``."""
