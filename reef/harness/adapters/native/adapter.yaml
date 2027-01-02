@@ -36,6 +36,9 @@ model:
 run:
   task:
     argv: ["-p", "{task}"]
+    # reef-native reads the instruction from stdin when -p has none: it would take "--help" for an option, and Linux
+    # refuses an argument over 128 KiB.
+    stdin: true
 # The config files the agent reads, with the defaults Reef merges first and the checks the merged
 # file must pass. A tree's config/<target>.json merges into one of them. The defaults and checks
 # are optional: a new adapter can start with the paths alone.

@@ -31,7 +31,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -55,6 +55,12 @@ class TaskRunError(ReefError):
 
 class TrajectoryKeepError(ReefError):
     """The run completed but its trajectory could not be kept, so the step has no record of it."""
+
+
+#: The file under an agent's home that holds its standard input.
+STDIN_FILE = "reef-stdin.txt"
+#: What a shell exits with when it cannot run a command, or does not find it.
+SHELL_LAUNCH_FAILURES = (126, 127)
 
 
 @dataclass(frozen=True)
@@ -151,6 +157,20 @@ def headless_argv(
     return [binary, *(token.replace("{root}", str(root)).replace("{task}", task) for token in template)]
 
 
+def headless_command(
+    descriptor: AdapterDescriptor, binary: str, instruction: str, root: Path
+) -> tuple[list[str], str | None]:
+    """The arguments and the standard input that give ``instruction`` to the agent, as ``launch_agent`` takes them.
+
+    An agent that reads its task from stdin (``task_on_stdin``) gets it there: pi takes an argument that starts with
+    "-" or "@" for an option or a file, and Linux refuses an argument over 128 KiB.
+    """
+    if not descriptor.task_on_stdin:
+        return headless_argv(descriptor, binary, instruction, root), None
+    without_task = replace(descriptor, argv=tuple(token for token in descriptor.argv if token != "{task}"))
+    return headless_argv(without_task, binary, "", root), instruction
+
+
 def write_rendered(descriptor: AdapterDescriptor, files: Mapping[str, str], directory: Path, root: str) -> None:
     """Write the rendered ``files`` under ``directory``, with ``{root}`` in each config file as ``root``.
 
@@ -179,6 +199,7 @@ def launch_agent(
     home: Path,
     cwd: Path,
     timeout: float,
+    stdin: str | None = None,
     writable: Sequence[Path] = (),
     readonly: Sequence[Path] = (),
 ) -> ProcessOutcome:
@@ -189,9 +210,15 @@ def launch_agent(
     ``{root}`` as ``home``, and stay read-only; the descriptor's state
     directories under ``home`` (``writable_paths``) and ``writable`` stay
     writable, and ``readonly`` names more paths the process only reads.
+    ``stdin`` is the process's standard input, which is empty without it.
     Raises ``ProgramTimeoutError`` as the executor does, and ``ProgramLaunchError``
     when a file cannot be written or the process cannot start.
     """
+    if stdin is not None:
+        # A shell opens the input where the process runs, so this works in every executor: bwrap's own standard input
+        # holds the environment, and a cloud sandbox has the run root's files but no pipe from here.
+        files = {**files, STDIN_FILE: stdin}
+        argv = ["/bin/sh", "-c", 'exec "$@" <"$0"', str(home.absolute() / STDIN_FILE), *argv]
     write_rendered(descriptor, files, home, str(home))
     state = tuple(home / PurePosixPath(relative) for relative in descriptor.writable_paths)
     try:
@@ -200,7 +227,7 @@ def launch_agent(
             path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ProgramLaunchError(f"cannot prepare writable run state: {exc}") from exc
-    return execute(
+    outcome = execute(
         executor,
         list(argv),
         root=root,
@@ -210,6 +237,9 @@ def launch_agent(
         writable_paths=(*state, *writable),
         readonly_paths=(*(home / PurePosixPath(relative) for relative in files), *readonly),
     )
+    if stdin is not None and outcome.exit_code in SHELL_LAUNCH_FAILURES and not outcome.stdout:
+        raise ProgramLaunchError(f"could not run harness binary: {outcome.stderr.strip()}")
+    return outcome
 
 
 def read_session(descriptor: AdapterDescriptor, home: Path) -> list[Mapping[str, Any]]:
@@ -282,16 +312,25 @@ def run_task(
                 value = os.environ.get(key) or default.replace("{home}", str(Path.home()))
                 if value:
                     env[key] = value
-        argv = headless_argv(descriptor, binary or descriptor.binary, task, root)
+        argv, stdin = headless_command(descriptor, binary or descriptor.binary, task, root)
         try:
             outcome = launch_agent(
-                descriptor, executor, argv, files, env, root=root, home=root, cwd=root / "workspace", timeout=timeout
+                descriptor,
+                executor,
+                argv,
+                files,
+                env,
+                root=root,
+                home=root,
+                cwd=root / "workspace",
+                timeout=timeout,
+                stdin=stdin,
             )
         except (ProgramLaunchError, ProgramTimeoutError) as exc:
             raise TaskRunError(str(exc)) from exc
         with session_copy(root / descriptor.trajectory_path) as sessions:
             trajectory = reader(sessions)
-        written = {str(PurePosixPath(relative)) for relative in files}
+        written = {STDIN_FILE, *(str(PurePosixPath(relative)) for relative in files)}
         residue = tuple(
             sorted(
                 relative

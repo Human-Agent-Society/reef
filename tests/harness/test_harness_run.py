@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.run import TaskRunError, read_session, remove_run_root, run_task
@@ -39,7 +41,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 assert args[:3] == ["--mode", "json", "-p"], args
-prompt = args[-1]
+prompt = sys.stdin.buffer.read().decode()
 agent_dir = Path(os.environ["PI_CODING_AGENT_DIR"])
 session_dir = Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
 session_dir.mkdir(parents=True, exist_ok=True)
@@ -86,7 +88,7 @@ import json, os, sqlite3, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-assert args[:3] == ["run", "--format", "json"] and "--auto" in args and args[-2] == "--", args
+assert args[:3] == ["run", "--format", "json"] and args[3:] == ["--auto", "--"], args
 config_dir = Path(os.environ["OPENCODE_CONFIG_DIR"])
 config = json.loads((config_dir / "opencode.json").read_text())
 assert config["autoupdate"] is False and config["share"] == "disabled", config
@@ -99,7 +101,7 @@ database.execute("PRAGMA journal_mode=WAL")
 database.executescript(OPENCODE_TABLES)
 shell = {"status": "completed", "input": {"command": "echo reef-ok"}, "output": "reef-ok\\n"}
 turns = [
-    ("msg_01", {"role": "user", "agent": "build"}, [{"type": "text", "text": args[-1]}]),
+    ("msg_01", {"role": "user", "agent": "build"}, [{"type": "text", "text": sys.stdin.read()}]),
     (
         "msg_02",
         {"parentID": "msg_01", "role": "assistant", "agent": "build", "finish": "tool-calls"},
@@ -320,6 +322,21 @@ def test_claude_run_passes_the_instruction_after_end_of_options(tmp_path: Path, 
     result = run_task(get_adapter("claude"), files, instruction, binary=fake_binary(tmp_path, CLAUDE_FAKE))
     assert result.exit_code == 0
     assert [event["prompt"] for event in result.trajectory] == [instruction]
+
+
+@settings(max_examples=20, deadline=None)
+@given(st.text(st.characters(codec="utf-8"), min_size=1))
+@example("- Fix the failing test.\n- Keep the API.")
+@example("--help")
+@example("@alice reported a crash in app.py.")
+@example("x" * 200_000)
+def test_pi_run_gives_any_instruction_unchanged(instruction: str) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        binary = fake_binary(Path(directory), PI_FAKE)
+        result = run_task(get_adapter("pi"), pi_files(), instruction, binary=binary)
+
+    assert [event["prompt"] for event in result.trajectory[1:]] == [instruction]
+    assert result.residue == ()
 
 
 def test_missing_binary_raises_run_error(tmp_path: Path) -> None:
