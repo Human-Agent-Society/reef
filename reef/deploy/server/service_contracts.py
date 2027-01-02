@@ -93,8 +93,9 @@ SERVICES: tuple[ServiceContract, ...] = (
         ),
         lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
         scaling=(
-            "One active instance and any number of standbys. A standby takes over within 10 seconds after a normal "
-            "stop, and after a crash when the 30-second control lease runs out."
+            "One active instance and any number of standbys. A standby takes over within a second after a normal "
+            "stop. After a crash it waits until the 30-second control lease runs out, except on SQLite, where it "
+            "takes over at once."
         ),
     ),
     ServiceContract(
