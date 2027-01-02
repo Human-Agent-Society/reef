@@ -13,7 +13,8 @@ from typing import Any
 import pytest
 
 from reef.artifact.backend import DefaultStart
-from reef.artifact.components import ComponentSpec, TextFileTree
+from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
+from reef.artifact.files import ArtifactFiles
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
@@ -291,6 +292,19 @@ def component_files(scenario: Scenario, ref: SnapshotRef) -> dict[str, str]:
         component: (TextFileTree().read_files(head.component(component)) or {})[f"{component}.txt"]
         for component in (WEIGHTS, HARNESS)
     }
+
+
+class HarnessText(ArtifactLayout):
+    """A harness layout of one ``harness.txt``."""
+
+    def check(self, files: ArtifactFiles) -> None:
+        if files.paths() != (f"{HARNESS}.txt",):
+            raise ValueError(f"a harness artifact holds only {HARNESS}.txt")
+
+
+#: The harness component of a deployment whose harness takes imports in the layout ``HarnessText``; its weights
+#: take none.
+IMPORTING_HARNESS = ComponentSpec(files=TextFileTree(), layout=HarnessText())
 
 
 def _dispatcher(

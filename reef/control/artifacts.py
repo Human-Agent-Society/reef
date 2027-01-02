@@ -164,16 +164,20 @@ class ArtifactOperations:
         another owner before the store or at the commit, raise ``ResourceConflictError``: the item does not belong to
         the scenario's owner. Before the store, nothing is written then.
 
-        On each of these errors the call discards the content that it stored. A discard that fails is logged, and the
-        content stays until the scenario is deleted (``StoredContents.discard_all``).
+        On each of these errors the call discards the content that it stored. When the discard fails, or the process
+        ends before it, the next control instance that loads the scenario discards the content
+        (``TemporaryContents.discard_abandoned``).
         """
         with self.registry.lock_for(scenario):
             changes = self.registry.require(scenario).artifact_changes
             # An owner change before the store refuses the import before it writes the former owner's files.
             self.check_item_owner(scenario, item_owner)
+        directory = changes.check_import(imported, component)
+        with self.registry.lock_for(scenario):
+            stored = self.registry.require(scenario).artifact_changes.name_import(imported)
         try:
-            stored = changes.store_import(imported, component)
             try:
+                changes.store_import(stored, directory)
                 with self.registry.lock_for(scenario):
                     current = self.registry.require(scenario)
                     self.check_item_owner(scenario, item_owner)
@@ -181,7 +185,11 @@ class ArtifactOperations:
                         stored, component, source=source, parent_artifact_id=parent_artifact_id
                     )
             finally:
-                changes.discard_import(stored)
+                if changes.discard_import(stored):
+                    with self.registry.lock_for(scenario):
+                        loaded = self.registry.get_optional(scenario)
+                        if loaded is not None:
+                            loaded.artifact_changes.forget_import(stored)
         except (ArtifactError, OSError, ScenarioNotFoundError, ScenarioDeletedError) as exc:
             # A delete can remove the local state of the artifact store under the store, which then fails.
             if self.discard_deleted_content(scenario):
