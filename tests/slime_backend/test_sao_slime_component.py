@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
@@ -321,7 +321,6 @@ def test_sao_timeline_tracks_last_critic_values_actor_warmup_and_checkpoint_cade
 def test_fresh_sao_workers_replay_only_the_remaining_critic_and_actor_updates(
     tmp_path, sao_stacks, monkeypatch, interval, warmup
 ):
-    from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
     from reef.train.slime_backend.single_job import SaveRoot
 
     data = JobData(
@@ -339,16 +338,8 @@ def test_fresh_sao_workers_replay_only_the_remaining_critic_and_actor_updates(
         stack = sao_stacks(path, critic_only_steps=warmup)
         root = SaveRoot(path, stack.component.storage.megatron_root)
         start = root.write_base_start(schedule_progress=progress)
-        save = stack.actor.save_model
-
-        def checkpoint(rollout_id, force_sync):
-            samples = progress["scheduler_samples"] if progress else 0
-            save_scheduler_progress(
-                root.megatron_root, rollout_id, samples + 2 * interval * len(stack.actor.train_calls)
-            )
-            save(rollout_id, force_sync)
-
-        monkeypatch.setattr(stack.actor, "save_model", checkpoint)
+        samples = progress["scheduler_samples"] if progress else 0
+        stack.actor.scheduler_samples = lambda: samples + 2 * interval * len(stack.actor.train_calls)
         monkeypatch.setattr(stack.component, "stopping", lambda _: offset + interval * len(stack.actor.saved) == stop)
         options = {"objective": SAO, "resume_step": offset, "save_interval": interval}
         job = TrainingJob("job", "slime", str(start), job_data_ref(data), options, scenario="s")
@@ -447,6 +438,8 @@ def test_preparing_a_critic_separates_actor_and_critic_lambda():
 
 
 @pytest.mark.property
+# The first example imports the critic's modules, which can take longer than Hypothesis's limit.
+@settings(deadline=None)
 @given(
     untied=st.booleans(),
     pipeline_stages=st.integers(1, 4),

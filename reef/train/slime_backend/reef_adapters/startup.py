@@ -42,8 +42,9 @@ from reef.train.slime_backend.reef_adapters.preflight import (
 from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     MEGATRON_TRACKER,
     is_optimizer_state_loaded,
-    latest_megatron_iteration,
+    latest_saved_rollout,
     megatron_iteration_path,
+    start_export,
 )
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
 
@@ -268,10 +269,17 @@ def check_start_in_save_root(save: Path, rollout_id: int | None, load_optimizer_
     if rollout_id is None:
         if load_optimizer_state:
             raise ValueError("the startup weights hold no optimizer state; set load_optimizer_state to false or null")
-        if latest_megatron_iteration(save) is not None:
+        if latest_saved_rollout(save) is not None:
             raise ValueError(
                 "the workers load the startup weights only before the first saved rollout; train from a saved "
                 "rollout, or create the scenario again"
+            )
+        return False
+    if start_export(save, rollout_id) is not None:
+        if load_optimizer_state:
+            raise ValueError(
+                f"load_optimizer_state is true, but the Megatron save of rollout {rollout_id} in {save} was lost: "
+                "only its weights remain"
             )
         return False
     if not megatron_iteration_path(save, rollout_id).is_dir():
@@ -290,6 +298,8 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
     optimizer state, and the next rollout is ``rollout_id + 1`` (``--start-rollout-id``), from which the runner
     reads the rollout that its workers hold. The startup weights, on a first start, keep what Slime's parse chose.
     Call it after ``prepare_checkpoint_storage``, which pins ``args.save`` to the storage's Megatron root.
+    A rollout whose Megatron save was lost loads its Hugging Face export instead (``start_export``,
+    ``load_start_export``). Its RNG state and optimizer state are gone.
     ``ValueError``: ``check_start_checkpoint`` refuses.
     """
     is_loaded = check_start_checkpoint(args, rollout_id, load_optimizer_state)
@@ -299,6 +309,8 @@ def load_start_checkpoint(args: SlimeArguments, rollout_id: int | None, load_opt
         return
     args.load = args.save
     args.ckpt_step = rollout_id
+    export = start_export(Path(args.save), rollout_id)
+    args.reef_start_export = None if export is None else str(export)
     # Slime's parse sees a first start when the --load that it gets holds no checkpoint, as in the driver of a job
     # in a scenario's save root: it sets --start-rollout-id 0, --no-load-rng and --finetune, which loads the
     # weights as iteration 0 without the optimizer state. A saved rollout resumes, as in Slime's own resume.

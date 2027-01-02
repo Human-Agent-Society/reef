@@ -28,6 +28,7 @@ from reef.train.slime_backend.reef_adapters.training_job.catalog import (
     validate_identity,
 )
 from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
+    EXPORT_ONLY,
     MEGATRON_TRACKER,
     SCHEDULER_SAMPLES,
     CheckpointStorageError,
@@ -36,6 +37,7 @@ from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import
     hf_export_complete,
     latest_megatron_iteration,
     pending_scheduler_path,
+    read_scheduler_count,
     saved_progress,
 )
 from reef.train.slime_backend.reef_adapters.training_job.recovery import (
@@ -568,6 +570,9 @@ class CheckpointStorage:
                     int(record["bytes"]), record.get("reward"), None if step is None else (record["job_id"], step)
                 )
         protected = {*active_rollouts, *self._tracker_rollouts()}
+        if records:
+            # The tracker does not name an export whose Megatron save was lost.
+            protected.add(max(int(record["rollout_id"]) for record in records))
         source_paths = {path for path in (self.source_hf, self._source_megatron_checkpoint) if path is not None}
         protected.update(
             rollout_id
@@ -665,6 +670,11 @@ class CheckpointStorage:
         assets = recover_intent(self.catalog, self.jobs_root, intent)
         if assets is None:
             return
+        if len(assets) == 1:
+            self.complete_export(intent, assets[0])
+            # The second look finds the record, and ends the save.
+            self.reconcile_intent(intent)
+            return
         self.complete(
             intent["job_id"],
             intent["rollout_id"],
@@ -676,6 +686,29 @@ class CheckpointStorage:
         )
         self.intent_path.unlink(missing_ok=True)
         fsync_dir(self.meta_root)
+
+    def complete_export(self, intent: Mapping[str, Any], export: Path) -> None:
+        """Record the export of ``intent`` as the whole checkpoint of a rollout whose Megatron save was lost."""
+        rollout_id = intent["rollout_id"]
+        samples = read_scheduler_count(pending_scheduler_path(self.megatron_root, rollout_id))
+        if samples is None:
+            raise CheckpointStorageError(f"the export of rollout {rollout_id} has no scheduler sample count")
+        write_json(
+            self._record_path(rollout_id),
+            {
+                "version": 1,
+                "status": "COMPLETE",
+                "job_id": intent["job_id"],
+                "rollout_id": rollout_id,
+                "bytes": self._measure(export),
+                "assets": [str(export.relative_to(self.root))],
+                EXPORT_ONLY: True,
+                "reward": intent["reward"],
+                "has_optimizer_state": False,
+                "scheduler_samples": {self.megatron_root.name: samples},
+                "schedule_state": intent["schedule_state"],
+            },
+        )
 
     def _finish_delete(self, record: Mapping[str, Any]) -> None:
         self.catalog.validate_record(record, deleting=True)

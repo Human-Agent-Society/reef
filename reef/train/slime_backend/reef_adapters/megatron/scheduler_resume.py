@@ -235,6 +235,38 @@ def aligned_optimizer_load(args: object) -> Iterator[None]:
         setattr(slime_model, loader_attr, original_load)
 
 
+@contextmanager
+def load_start_export(args: object) -> Iterator[None]:
+    """Load ``reef_start_export``, the Hugging Face export of ``--ckpt-step``, in place of its lost Megatron checkpoint.
+
+    The load reports the rollout as a Megatron checkpoint does, so every reader of ``--load`` and ``--ckpt-step`` sees
+    a resume. Loads of other checkpoints, such as a reference model, stay as they are.
+    """
+    export, root = getattr(args, "reef_start_export", None), getattr(args, "load", None)
+    if export is None:
+        yield
+        return
+    from slime.backends.megatron_utils import model as slime_model
+    from slime.backends.megatron_utils.checkpoint import _load_checkpoint_hf
+
+    loader_attr = "load_checkpoint"
+    original_load: Callable[..., object] = getattr(slime_model, loader_attr)
+
+    def load(
+        ddp_model: object, optimizer: object, opt_param_scheduler: object, checkpointing_context: object
+    ) -> object:
+        if getattr(args, "load", None) != root:
+            return original_load(ddp_model, optimizer, opt_param_scheduler, checkpointing_context)
+        _load_checkpoint_hf(ddp_model=ddp_model, optimizer=optimizer, args=args, load_path=export)
+        return getattr(args, "ckpt_step", None), 0
+
+    setattr(slime_model, loader_attr, load)
+    try:
+        yield
+    finally:
+        setattr(slime_model, loader_attr, original_load)
+
+
 def save_scheduler_progress(root: Path, rollout_id: int, count: int) -> None:
     """Write before rank zero enters Megatron's save and publishes its iteration tracker."""
     if type(count) is not int or count < 0:

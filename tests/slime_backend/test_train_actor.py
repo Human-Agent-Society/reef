@@ -609,6 +609,48 @@ def test_adapter_reexport_retries_without_resaving_megatron(monkeypatch, tmp_pat
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("offload_train", [False, True])
+def test_an_export_is_complete_with_its_progress_before_the_megatron_save(monkeypatch, tmp_path, offload_train):
+    module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(module, "megatron_lora_enabled", lambda _args: False)
+    events = []
+    samples = tmp_path / ".reef-retention" / "megatron-4.samples"
+    export = tmp_path / "hf" / "4"
+
+    def save(rollout_id, *_state):
+        assert samples.read_text() == "49\n" and (export / ".reef-complete").is_file()
+        events.append("megatron")
+
+    def save_hf(args, path, model):
+        path.mkdir(parents=True)
+        events.append("export")
+
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.model", save=save)
+    _stub_module(monkeypatch, "slime.backends.megatron_utils.hf_checkpoint_saver", save_hf_model_to_path=save_hf)
+    actor = object.__new__(module.ReefMegatronTrainRayActor)
+    actor.args = types.SimpleNamespace(
+        debug_rollout_only=False,
+        offload_train=offload_train,
+        async_save=False,
+        rank=0,
+        save=str(tmp_path / "megatron"),
+        save_hf=str(tmp_path / "hf" / "{rollout_id}"),
+    )
+    actor.role, actor.model, actor.optimizer = "actor", None, None
+    actor.opt_param_scheduler = types.SimpleNamespace(num_steps=49)
+    actor.wake_up = lambda: events.append("wake_up")
+    actor.sleep = lambda: events.append("sleep")
+
+    actor.export_version(4)
+    actor.save_training_state(4)
+
+    assert events == (
+        ["wake_up", "export", "sleep", "wake_up", "megatron", "sleep"] if offload_train else ["export", "megatron"]
+    )
+    assert _StubTimer.started == ["save_model"]
+
+
+@pytest.mark.integration
 def test_worker_environment_recovery_checks_each_offload_transition(monkeypatch) -> None:
     # The variable reaches only the worker, as from the raylet of an external cluster; the service never saw it.
     module = _load_train_actor(monkeypatch)

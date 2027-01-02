@@ -96,6 +96,7 @@ def recover_interrupted_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, st
         megatron_lora_rank=0,
         use_critic=with_critic,
         critic_save=args.critic_save,
+        reef_load_optimizer_state=True,
     )
     try:
         job = TrainingJob(

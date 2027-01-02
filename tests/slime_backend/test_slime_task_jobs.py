@@ -478,6 +478,9 @@ def test_recovering_tasks_retry_catalog_publication_without_retraining_or_losing
         raise OSError("checkpoint catalog unavailable")
 
     restarted = Stack(tmp_path, start_rollout_id=1, loss_family=FAMILY, rollout_group=group, storage=stack.storage)
+    for worker in (stack, restarted):
+        # Jobs that require the optimizer state report a checkpoint only after its catalog write.
+        worker.component.args.reef_load_optimizer_state = True
     with closing(restarted.component):
         with monkeypatch.context() as failure:
             failure.setattr(stack.storage, "complete", interrupt)

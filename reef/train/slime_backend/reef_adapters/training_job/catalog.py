@@ -15,6 +15,7 @@ from typing import Any
 
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
+    EXPORT_ONLY,
     INTENT_FILE,
     RECORDS_DIRECTORY,
     CheckpointStorageError,
@@ -243,7 +244,18 @@ class CheckpointCatalog:
             raise CheckpointStorageError("cannot delete a checkpoint pending publication")
         if deleting != (record["status"] == "DELETING"):
             raise CheckpointStorageError("checkpoint record status mismatch")
-        if not deleting and any(
-            path.is_symlink() or not path.is_dir() for path in self.pair_paths(int(record["rollout_id"]))
-        ):
+        assets: tuple[Path, ...] = self.pair_paths(int(record["rollout_id"]))
+        if EXPORT_ONLY in record:
+            counts = record.get("scheduler_samples")
+            if (
+                record[EXPORT_ONLY] is not True
+                or not isinstance(counts, Mapping)
+                or set(counts) != {self.megatron_root.name}
+                or type(counts[self.megatron_root.name]) is not int
+                or record.get("has_optimizer_state") is not False
+                or record.get("assets") != [str(assets[0].relative_to(self.root))]
+            ):
+                raise CheckpointStorageError("checkpoint record has an invalid export-only checkpoint")
+            assets = assets[:1]
+        if not deleting and any(path.is_symlink() or not path.is_dir() for path in assets):
             raise CheckpointStorageError("checkpoint record has missing or symlinked asset")

@@ -16,13 +16,15 @@ from pathlib import Path
 from typing import Any
 
 from reef.storage.durable_files import fsync_dir, write_text
-from reef.train.local_jobs import RESULT_FILE
+from reef.train.local_jobs import RESULT_FILE, saved_checkpoints
+from reef.train.slime_backend.checkpoints import rollout_start_name
 from reef.train.slime_backend.reef_adapters.training_job.catalog import (
     CheckpointCatalog,
     publication_step,
     same_save,
 )
 from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
+    EXPORT_ONLY,
     MEGATRON_TRACKER,
     CheckpointStorageError,
     hf_export_complete,
@@ -154,6 +156,14 @@ def is_owner_terminal(jobs_root: Path | None, job_id: str) -> bool:
     return jobs_root is not None and (jobs_root / job_id / RESULT_FILE).exists()
 
 
+def is_rollout_reported(jobs_root: Path | None, job_id: str, rollout_id: int) -> bool:
+    """Whether the job ``job_id`` reported the checkpoint of ``rollout_id``, which Reef can then already serve."""
+    return jobs_root is not None and any(
+        Path(checkpoint.path).name == rollout_start_name(rollout_id)
+        for checkpoint in saved_checkpoints(jobs_root / job_id)
+    )
+
+
 def discard_terminal_intent(
     catalog: CheckpointCatalog,
     job_id: str,
@@ -249,7 +259,12 @@ def terminal_intent_clears_tracker(catalog: CheckpointCatalog, jobs_root: Path |
         intent = catalog.read_pending_intent()
     except (CheckpointStorageError, OSError, ValueError):
         return False
-    if intent is None or intent["rollout_id"] != tracker or not is_owner_terminal(jobs_root, intent["job_id"]):
+    if (
+        intent is None
+        or intent["rollout_id"] != tracker
+        or not is_owner_terminal(jobs_root, intent["job_id"])
+        or is_rollout_reported(jobs_root, intent["job_id"], tracker)
+    ):
         return False
     if publication_step(intent) is not None and hf_export_complete(catalog.pair_paths(tracker)[0], tracker):
         return False
@@ -271,11 +286,14 @@ def recover_intent(
     """Reconcile an interrupted save recorded in ``saving.json`` across the three crash states.
 
     Case 1 (actor tracker did not advance): remove partial HF, staging, actor, critic, and staged scheduler files
-    and unlink the intent so the next driver retrains ``rollout_id``.
+    and unlink the intent so the next driver retrains ``rollout_id``. When the job already reported the export
+    (``is_rollout_reported``), Reef can serve it: remove only the partial actor and critic, and return the export
+    alone so the caller can commit it as the checkpoint. When ``jobs_root`` is unset, leave a complete export pending.
     Case 2 (actor tracker advanced and HF export is complete): remove any uncommitted critic directory (without
     fabricating stale critic weights) and staging leftovers. When ``jobs_root`` is unset, leave the intent pending
     so preflight neither discards nor prematurely publishes an abandoned save. When the owning job has a terminal
-    result file and requested no publication, discard the HF and native assets and restore affected trackers.
+    result file, requested no publication and did not report the rollout, discard the HF and native assets and
+    restore affected trackers.
     Otherwise return the complete assets so the caller can commit the original metadata.
     Case 3 (actor tracker advanced and HF export is missing or incomplete): remove incomplete HF, staging, and
     uncommitted critic directories. When the caller supplied ``jobs_root`` (after confirming prior worker
@@ -294,8 +312,11 @@ def recover_intent(
             raise CheckpointStorageError(f"unsafe Megatron tracker in {iteration.parent}")
     record = catalog.completed_record(job_id, rollout_id)
     if record is not None:
-        if not same_save(record, intent):
+        # The intent of a lost Megatron save still promises the optimizer state.
+        promised = {**intent, "has_optimizer_state": False} if EXPORT_ONLY in record else intent
+        if not same_save(record, promised):
             raise CheckpointStorageError("published checkpoint disagrees with the save intent")
+        pending_scheduler_path(actor_path.parent, rollout_id).unlink(missing_ok=True)
         remove_hf_staging(hf_path, rollout_id, job_id)
         catalog.intent_path.unlink(missing_ok=True)
         fsync_dir(catalog.meta_root)
@@ -315,6 +336,19 @@ def recover_intent(
                     f"critic tracker in {critic_path.parent} advanced to {critic_tracker} "
                     f"without actor rollout {rollout_id}"
                 )
+        reported = is_rollout_reported(jobs_root, job_id, rollout_id)
+        if (reported or jobs_root is None) and hf_export_complete(hf_path, rollout_id):
+            if not reported:
+                return None
+            for path in (actor_path, *critic_paths):
+                remove_asset_durable(path, tombstone_path(path, rollout_id, job_id))
+            logger.warning(
+                "the Megatron save of rollout %d of job %s was lost after its export was reported: the export is its "
+                "checkpoint, and the next workers start Adam again",
+                rollout_id,
+                job_id,
+            )
+            return (hf_path,)
         remove_hf_staging(hf_path, rollout_id, job_id)
         for path in (hf_path, actor_path, *critic_paths):
             remove_asset_durable(path, tombstone_path(path, rollout_id, job_id))
@@ -336,7 +370,11 @@ def recover_intent(
         # abandoning an export for which the caller requested durable publication.
         if jobs_root is None:
             return None
-        if publication_step(intent) is None and is_owner_terminal(jobs_root, job_id):
+        if (
+            publication_step(intent) is None
+            and is_owner_terminal(jobs_root, job_id)
+            and not is_rollout_reported(jobs_root, job_id, rollout_id)
+        ):
             logger.warning(
                 "discarding abandoned Case-2 save for rollout %d of terminal job %s",
                 rollout_id,

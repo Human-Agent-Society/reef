@@ -79,7 +79,9 @@ def openclawrl_actor_init(actor: Any) -> None:
     """
     from slime.backends.megatron_utils.checkpoint import _is_megatron_checkpoint
 
-    if not (actor.args.load and _is_megatron_checkpoint(actor.args.load)):
+    # A resume names its rollout. It can load the rollout's export, before the save root has a Megatron checkpoint.
+    resumed = getattr(actor.args, "ckpt_step", None) is not None
+    if not resumed and not (actor.args.load and _is_megatron_checkpoint(actor.args.load)):
         actor.weights_backuper.backup("openclaw_teacher")
         return
     base = getattr(actor.args, "hf_checkpoint", None)

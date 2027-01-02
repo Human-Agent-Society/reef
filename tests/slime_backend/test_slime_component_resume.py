@@ -248,7 +248,7 @@ def test_a_driver_loads_the_selected_checkpoint_without_reusing_later_rollout_id
 def test_recovery_prefers_confirmed_updates_to_input_steps_after_a_native_save(rows, updates):
     with fresh_workspace() as (tmp_path, stacks), pytest.MonkeyPatch.context() as monkeypatch:
         updates = min(rows, updates)
-        stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": updates}])
+        stack = stacks(tmp_path, rank_metrics=[{"_reef_optimizer_updates": updates}], reef_load_optimizer_state=True)
         job = TrainingJob(
             "job-0",
             "slime",
@@ -457,7 +457,6 @@ def test_resuming_the_last_input_step_requires_and_advances_the_original_recipe(
 @example(size=4, last=3, skip={1, 3})
 def test_fresh_workers_match_uninterrupted_training_including_skipped_partial_steps(size, last, skip):
     with fresh_workspace() as (tmp_path, stacks), pytest.MonkeyPatch.context() as monkeypatch:
-        from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
         from reef.train.slime_backend.single_job import SaveRoot
 
         lengths = [size] * 3 + [min(size, last)]
@@ -469,7 +468,6 @@ def test_fresh_workers_match_uninterrupted_training_including_skipped_partial_st
             start = root.write_base_start(schedule_progress=progress)
             samples = SlimeStart.read(start).scheduler_samples or 0
             train = stack.group.async_train
-            save = stack.group.save_model
 
             def train_step(*args, **kwargs):
                 nonlocal samples
@@ -480,12 +478,8 @@ def test_fresh_workers_match_uninterrupted_training_including_skipped_partial_st
                 samples += size * applied
                 return train(*args, **kwargs)
 
-            def checkpoint(rollout_id, force_sync):
-                save_scheduler_progress(root.megatron_root, rollout_id, samples)
-                save(rollout_id, force_sync)
-
+            stack.group.scheduler_samples = lambda: samples
             monkeypatch.setattr(stack.group, "async_train", train_step)
-            monkeypatch.setattr(stack.group, "save_model", checkpoint)
             monkeypatch.setattr(stack.component, "stopping", lambda directory: offset + len(stack.group.saved) == stop)
             options = {
                 **parameters("sft", WARMUP),

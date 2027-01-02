@@ -34,6 +34,9 @@ SCHEDULER_SAMPLES = "reef_scheduler_samples.txt"
 RECORDS_DIRECTORY = Path(".reef-retention", "records")
 #: Pre-save intent journal written before workers start writing checkpoints for a rollout.
 INTENT_FILE = Path(".reef-retention", "saving.json")
+#: True in the record of a rollout whose Megatron save was lost after the job reported its export. The export is then
+#: the whole checkpoint: ``assets`` names it alone, and ``scheduler_samples`` has the actor's count.
+EXPORT_ONLY = "export_only"
 #: Marker written inside an HF export directory only after all files finish writing.
 HF_COMPLETE_MARKER = ".reef-complete"
 
@@ -52,6 +55,16 @@ def latest_megatron_iteration(megatron_root: Path) -> int | None:
         return int((megatron_root / MEGATRON_TRACKER).read_text(encoding="utf-8").strip())
     except (FileNotFoundError, ValueError):
         return None
+
+
+def latest_saved_rollout(megatron_root: Path) -> int | None:
+    """The newest rollout that Megatron's tracker or a storage record names, or ``None`` before the first one.
+
+    The tracker does not name a rollout whose Megatron save was lost after its export was reported (``start_export``).
+    """
+    recorded = (int(path.stem) for path in (megatron_root.parent / RECORDS_DIRECTORY).glob("*.json"))
+    latest = latest_megatron_iteration(megatron_root)
+    return max((*recorded, *(() if latest is None else (latest,))), default=None)
 
 
 def megatron_iteration_path(megatron_root: Path, rollout_id: int) -> Path:
@@ -87,6 +100,8 @@ def saved_progress(root: Path, rollout_id: int) -> tuple[int | None, dict[str, A
     if any(item.is_symlink() for item in (directory, path, record_path, pending.parent, pending)):
         raise ValueError(f"unsafe scheduler sample count: {path}")
     record = read_json(record_path) or {}
+    if EXPORT_ONLY in record:
+        return record["scheduler_samples"].get(root.name), record
     # Read the staged file first. If the driver already moved it, read its final location.
     count = None if record else read_scheduler_count(pending)
     if count is None:
@@ -284,6 +299,29 @@ def is_optimizer_state_loaded(megatron_root: Path, rollout_id: int, load_optimiz
     if load_optimizer_state is None:
         return bool(has_optimizer_state)
     return load_optimizer_state
+
+
+def start_export(megatron_root: Path, rollout_id: int) -> Path | None:
+    """The Hugging Face export that workers load to continue rollout ``rollout_id`` when its Megatron save was lost,
+    or ``None`` for a rollout that the actor's Megatron root ``megatron_root`` holds or that has no such export.
+
+    A job reports an export before it writes the Megatron checkpoint. When the save stops in between, recovery
+    records the export as the checkpoint (``EXPORT_ONLY``). Before that recovery, the save intent still names both.
+    """
+    root = megatron_root.parent
+    record = read_json(checkpoint_record_path(root, rollout_id))
+    if record is not None:
+        return root / record["assets"][0] if record.get("status") == "COMPLETE" and EXPORT_ONLY in record else None
+    intent = read_json(root / INTENT_FILE)
+    if (
+        intent is None
+        or intent.get("rollout_id") != rollout_id
+        or not isinstance(intent.get("assets"), list)
+        or latest_megatron_iteration(megatron_root) == rollout_id
+    ):
+        return None
+    export = root / str(intent["assets"][0])
+    return export if hf_export_complete(export, rollout_id) else None
 
 
 def critic_checkpoint_due(rollout_id: int, interval: int) -> bool:

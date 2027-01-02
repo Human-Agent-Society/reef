@@ -100,6 +100,7 @@ class SlimeArguments(Namespace):
     moe_router_enable_expert_bias: bool = False
     ckpt_step: int | None
     reef_startup_scheduler_samples: int | None = None
+    reef_start_export: str | None = None
     reef_executor_backend: str
     reef_optional_host_cache: bool = False
     rollout_external: bool = False
