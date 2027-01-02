@@ -21,7 +21,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from http.client import HTTPMessage
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -39,7 +39,7 @@ from reef_client.serve import (
 from reef_client.upstream import UpstreamPool
 
 from reef.core.errors import InternalError, inference_aborted
-from reef.execution.sandbox.relay import read_request_body
+from reef.execution.sandbox.relay import CallServer, read_request_body
 from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PREFIX
 
 #: URL prefix used by ``SharedCaptureProxy`` to isolate concurrent trials on one listening socket.
@@ -229,7 +229,7 @@ class TaggedStore(CaptureStore):
             return super().clear()
 
 
-class CaptureProxyServer(ThreadingHTTPServer):
+class CaptureProxyServer(CallServer):
     """The proxy's HTTP server, quiet when a client resets a connection.
 
     An agent that drops a kept alive connection with a reset, as hermes does

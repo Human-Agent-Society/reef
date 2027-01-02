@@ -20,7 +20,12 @@ from reef.storage.sql.coordination.database import (
     PostgresCoordinationDatabase,
     SQLiteCoordinationDatabase,
 )
-from reef.storage.sql.coordination.request_receipts import WorkRequestConflictError, request_transaction, signing_key
+from reef.storage.sql.coordination.request_receipts import (
+    PRUNE_LIMIT,
+    WorkRequestConflictError,
+    request_transaction,
+    signing_key,
+)
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from tests.support.work_queue import job
 
@@ -278,7 +283,7 @@ def test_queue_request_prunes_expired_receipts_in_bounded_batches(open_coordinat
     )
     with queue.database.read() as connection:
         remaining = connection.execute(sqlalchemy.select(sqlalchemy.func.count()).select_from(table)).scalar_one()
-    assert remaining == 205 - 100 + 1
+    assert remaining == 205 - PRUNE_LIMIT + 1
     assert request_transaction(
         queue,
         "worker",

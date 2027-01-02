@@ -24,8 +24,9 @@ from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import StoredEvaluation
 
-#: The most evaluations whose rollouts ``EvaluationWork.running_rollouts`` keeps, in the order of their last read.
-RUNNING_ROLLOUTS_KEPT = 16
+#: The most snapshots that ``EvaluationWork.running_snapshot`` keeps, in the order of their last read: one for the
+#: rollouts of an evaluation, and one for its templates on e2b.
+RUNNING_ROLLOUTS_KEPT = 32
 
 
 @dataclass
@@ -41,7 +42,7 @@ class EvaluationWork:
 
     def __init__(self, queue: WorkQueue) -> None:
         self.queue = queue
-        self.running_rollouts_kept: OrderedDict[tuple[str, str], tuple[int, RunningRollouts]] = OrderedDict()
+        self.running_rollouts_kept: OrderedDict[tuple[str, str, str], tuple[int, RunningRollouts]] = OrderedDict()
         self.running_rollouts_lock = threading.Lock()
 
     def rollouts(
@@ -81,6 +82,11 @@ class EvaluationWork:
         """Return the current rollout items in task and repeat order."""
         return tuple(self.running_snapshot(evaluation_id, scenario).items.values())
 
+    def running_templates(self, evaluation_id: str, scenario: str) -> dict[int, WorkItem]:
+        """``templates(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended."""
+        items = self.running_snapshot(evaluation_id, scenario, TASK_TEMPLATE_KIND).items
+        return {item_position(item_id)[1]: item for item_id, item in items.items()}
+
     def running_progress(self, scenario: str, stored: StoredEvaluation, now: float) -> dict[str, JsonValue] | None:
         """Reuse aggregation only for the exact snapshot returned by the change feed.
 
@@ -97,22 +103,28 @@ class EvaluationWork:
         # Callers may edit nested score levels and benchmark dictionaries.
         return deepcopy(counts.view(stored, now))
 
-    def running_snapshot(self, evaluation_id: str, scenario: str) -> RunningRollouts:
-        """``rollouts(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended, whose status a
-        client reads again and again while few of its rollouts change.
+    def running_snapshot(
+        self, evaluation_id: str, scenario: str, kind: str = EVALUATION_ROLLOUT_KIND
+    ) -> RunningRollouts:
+        """``rollouts(evaluation_id, scenario, payload=False)``, or the templates with ``TASK_TEMPLATE_KIND``, for an
+        evaluation that has not ended. A client reads its status, and a settle its rollouts, again and again while few
+        of them change.
 
-        The reader keeps the items of the last read of each of ``RUNNING_ROLLOUTS_KEPT`` evaluations
+        The reader keeps the items of the last ``RUNNING_ROLLOUTS_KEPT`` reads of different sets
         (``running_rollouts_kept``: the ``after_sequence`` of its next read, and the items by ID in task and
         repeat order). A read asks the queue only for the items that changed since (``WorkQueue.prefix_changes``).
         When the queue then counts another number of items than the reader holds, an item was removed, and the
         reader reads them all again (``PrefixChanges``). ``forget_rollouts`` drops what it keeps of an evaluation."""
-        key = (scenario, evaluation_id)
+        key = (scenario, evaluation_id, kind)
         with self.running_rollouts_lock:
             sequence, snapshot = self.running_rollouts_kept.get(key, (0, RunningRollouts({})))
         kept = snapshot.items
-        prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+        if kind == EVALUATION_ROLLOUT_KIND:
+            prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+        else:
+            prefix = template_item_id(evaluation_id, 0).rsplit(":", 1)[0] + ":"
         changes = self.queue.prefix_changes(
-            EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+            EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=kind, id_prefix=prefix
         )
         if changes.items:
             # A new dict: another thread may read ``kept`` now.
@@ -125,7 +137,8 @@ class EvaluationWork:
         if len(items) != changes.count:
             # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
             # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
-            items = {item.id: item for item in self.rollouts(evaluation_id, scenario, payload=False)}
+            found = self.queue.items(EVALUATIONS_QUEUE, scenario=scenario, kind=kind, id_prefix=prefix, payload=False)
+            items = {item.id: item for item in sorted(found, key=lambda item: item_position(item.id)[1:])}
         if items is not kept:
             snapshot = RunningRollouts(items)
         with self.running_rollouts_lock:
@@ -138,9 +151,10 @@ class EvaluationWork:
         return snapshot
 
     def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
-        """Drop the rollouts that ``running_rollouts`` keeps of an evaluation, such as one that ended."""
+        """Drop what ``running_snapshot`` keeps of an evaluation, such as one that ended."""
         with self.running_rollouts_lock:
-            self.running_rollouts_kept.pop((scenario, evaluation_id), None)
+            for kind in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
+                self.running_rollouts_kept.pop((scenario, evaluation_id, kind), None)
 
     def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
         """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has

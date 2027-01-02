@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 from itertools import takewhile
 from typing import Any
 
@@ -16,6 +16,7 @@ from sqlalchemy import (
     ColumnElement,
     Float,
     FromClause,
+    Integer,
     Select,
     String,
     Subquery,
@@ -35,6 +36,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.dml import ReturningUpdate
 
 from reef.core.work.queue import ATTEMPT_STARTED_AT, HELD_STATES, OPEN_STATES, RUN_SCOPE, WorkItem
 from reef.protocol.base import canonical_json, require_text
@@ -48,6 +50,10 @@ CANDIDATES = 32
 
 #: A literal, as in the condition of the indexes of the fair groups, so that both databases use these indexes.
 QUEUED = literal_column("'queued'", String)
+
+#: Limits are literals too. PostgreSQL cannot know the number of a parameter, so it takes a plan that is the same for all
+#: calls to be a slow one, and plans each call anew: that takes ten times as long as the query.
+ONE = literal_column("1", Integer)
 
 #: How often a claim looks without a lock before it looks under the lock.
 UNLOCKED_CLAIMS = 3
@@ -73,16 +79,23 @@ class ClaimRequest:
 
 def assignment(row: RowMapping, moment: float, run_scope: str | None) -> dict[str, object]:
     """The metadata and the start time of the item ``row`` when its next attempt starts at ``moment``."""
-    attempt = row["attempt_count"] + 1
-    metadata = json.loads(row["metadata_json"])
+    prior_ran = row["attempt_count"] > row["stopped_attempt_count"]
+    started_at = row["started_at"] if (row["started_at"] is not None and prior_ran) else moment
+    metadata_json = assigned_metadata(row["metadata_json"], row["attempt_count"] + 1, moment, run_scope)
+    return {"metadata_json": metadata_json, "started_at": started_at}
+
+
+@lru_cache(maxsize=CANDIDATES)
+def assigned_metadata(metadata_json: str, attempt: int, moment: float, run_scope: str | None) -> str:
+    """The metadata ``metadata_json`` with the start of ``attempt``. Most items of one look have the same metadata, so
+    the cache makes it once for them."""
+    metadata = json.loads(metadata_json)
     metadata[ATTEMPT_STARTED_AT] = {"attempt": attempt, "at": moment}
     if run_scope is not None:
         metadata[RUN_SCOPE] = {"attempt": attempt, "scope": run_scope}
     else:
         metadata.pop(RUN_SCOPE, None)
-    prior_ran = row["attempt_count"] > row["stopped_attempt_count"]
-    started_at = row["started_at"] if (row["started_at"] is not None and prior_ran) else moment
-    return {"metadata_json": canonical_json(metadata), "started_at": started_at}
+    return canonical_json(metadata)
 
 
 class SQLWorkClaims(SQLWorkPart):
@@ -92,8 +105,7 @@ class SQLWorkClaims(SQLWorkPart):
     ``database`` and ``table`` are its database and its item table. ``ready`` is the SQL condition of an item that waits for no more than a worker,
     and ``takeable`` adds the queue and the kinds of one look. ``take`` claims the oldest such item under the
     counter of its queue, with a fair order between groups when the caller asks for one. ``next_ids`` and ``backlog`` read
-    without the counter. ``statements`` keeps the query of each form of a claim (its fair group, whether it names items,
-    and whether it holds the counter), because to build one takes longer than to run it.
+    without the counter.
 
     Purpose: ``SQLWorkQueue.claims``.
     """
@@ -103,7 +115,6 @@ class SQLWorkClaims(SQLWorkPart):
         self.rows = rows
         self.database = rows.database
         self.table = rows.table
-        self.statements: dict[tuple[FairGroup | None, bool, bool], Select[tuple[object, ...]]] = {}
 
     @cached_property
     def ready(self) -> ColumnElement[bool]:
@@ -121,11 +132,12 @@ class SQLWorkClaims(SQLWorkPart):
             self.ready,
         )
 
-    @cached_property
-    def any_takeable(self) -> Select[tuple[str]]:
-        """The query of a look for an item. Each idle worker runs it several times a second, and to build it takes
-        longer than to run it."""
-        return select(self.table.c.item_id).where(*self.takeable).limit(1)
+    def any_takeable(self, named: bool) -> Select[tuple[str]]:
+        """The query of a look for an item, one of ``look_named`` when ``named``."""
+        return self.database.statement(
+            ("any takeable", named),
+            lambda: select(self.table.c.item_id).where(*self.takeable, *self.chosen(named)).limit(ONE),
+        )
 
     def next_ids(
         self,
@@ -259,21 +271,23 @@ class SQLWorkClaims(SQLWorkPart):
 
     def candidates(self, claim: ClaimRequest) -> Select[tuple[object, ...]]:
         """The first ``CANDIDATES`` items that ``claim`` can take, in the order in which successive claims take them."""
-        form = (claim.fair_group, claim.item_ids is not None, False)
-        if form not in self.statements:
-            self.statements[form] = self.in_order(*form[:2], select(*self.offered_columns), CANDIDATES)
-        return self.statements[form]
+        form = (claim.fair_group, claim.item_ids is not None)
+        return self.database.statement(
+            ("claim candidates", *form), lambda: self.in_order(*form, select(*self.offered_columns), CANDIDATES)
+        )
 
     def first(self, claim: ClaimRequest) -> Select[tuple[object, ...]]:
         """The first item that ``claim`` can take, for a transaction that holds the counter."""
-        form = (claim.fair_group, claim.item_ids is not None, True)
-        if form not in self.statements:
+        form = (claim.fair_group, claim.item_ids is not None)
+
+        def build() -> Select[tuple[object, ...]]:
             item = self.table
             # SQLite has one writer. PostgreSQL skips an item that a statement without the counter locked.
             locks = self.database.locks_rows
-            query = self.in_order(*form[:2], select(item), CANDIDATES if locks else 1).limit(1)
-            self.statements[form] = query.with_for_update(skip_locked=True, of=item) if locks else query
-        return self.statements[form]
+            query = self.in_order(*form, select(item), CANDIDATES if locks else 1).limit(ONE)
+            return query.with_for_update(skip_locked=True, of=item) if locks else query
+
+        return self.database.statement(("claim first", *form), build)
 
     @cached_property
     def offered_columns(self) -> list[ColumnElement[Any]]:
@@ -302,7 +316,7 @@ class SQLWorkClaims(SQLWorkPart):
         item = self.table
         if fair_group is None:
             conditions = (*self.takeable, *self.chosen(named))
-            return query.where(*conditions).order_by(queue_order(item)).limit(count)
+            return query.where(*conditions).order_by(queue_order(item)).limit(literal_column(str(count), Integer))
         held = self.held_counts(fair_group)
         waiting = self.waiting(fair_group, named, held, count)
         place = func.row_number().over(partition_by=waiting.c.group_key, order_by=waiting.c.turn)
@@ -311,7 +325,7 @@ class SQLWorkClaims(SQLWorkPart):
             select(waiting.c.queue, waiting.c.item_id, level.label("level"), waiting.c.turn)
             .select_from(waiting.outerjoin(held, held.c.group_key == waiting.c.group_key))
             .order_by(level, waiting.c.turn)
-            .limit(count)
+            .limit(literal_column(str(count), Integer))
             .subquery("first")
         )
         found = and_(item.c.queue == first.c.queue, item.c.item_id == first.c.item_id)
@@ -343,7 +357,7 @@ class SQLWorkClaims(SQLWorkPart):
             select(heads.c.group_key)
             .select_from(heads.outerjoin(held, held.c.group_key == heads.c.group_key))
             .order_by(func.coalesce(held.c.active_count, 0), heads.c.turn)
-            .limit(count)
+            .limit(literal_column(str(count), Integer))
             .subquery("best")
         )
         return self.first_of_each(best, fair_group, count).subquery("waiting")
@@ -360,7 +374,7 @@ class SQLWorkClaims(SQLWorkPart):
             .where(*self.takeable, *self.chosen(False), item.c.state == QUEUED)
             .where(self.group_of(item, fair_group) == groups.c.group_key)
             .order_by(turn)
-            .limit(count)
+            .limit(literal_column(str(count), Integer))
             .correlate(groups)
         )
         if self.database.locks_rows:
@@ -382,15 +396,33 @@ class SQLWorkClaims(SQLWorkPart):
         takes the next number, and with it the lock of the counter, before it locks an item. It assigns nothing when it
         waited for the counter longer than ``MAX_CLAIM_WAIT``: a deadline of the attempt counts from ``moment``.
         """
-        item = self.table
-        step = self.rows.next_number(claim.queue)
         assigned = [assignment(row, moment, claim.run_scope) for row in rows]
+        bound = {
+            "step_queue": claim.queue,
+            "claim_queue": claim.queue,
+            "claim_moment": moment,
+            "claim_worker": claim.worker_id,
+            "claim_lease": moment + self.work_queue.lease_seconds,
+            "offered_ids": [row["item_id"] for row in rows],
+            "offered_sequences": [row["changed_sequence"] for row in rows],
+            "offered_metadata": [entry["metadata_json"] for entry in assigned],
+            "offered_starts": [entry["started_at"] for entry in assigned],
+        }
+        timed = claim.now is None
+        taken = self.database.statement(("claim candidate", timed), lambda: self.claim_statement(timed))
+        found = connection.execute(taken, bound).mappings().first()
+        return None if found is None else item_from_row(found)
+
+    def claim_statement(self, timed: bool) -> ReturningUpdate[tuple[object, ...]]:
+        """The statement of ``claim_candidate``. ``timed`` adds the limit of the wait for the counter."""
+        item = self.table
+        step = self.rows.next_number()
         offered = (
             func.unnest(
-                bindparam("offered_ids", [row["item_id"] for row in rows], ARRAY(Text)),
-                bindparam("offered_sequences", [row["changed_sequence"] for row in rows], ARRAY(BigInteger)),
-                bindparam("offered_metadata", [entry["metadata_json"] for entry in assigned], ARRAY(Text)),
-                bindparam("offered_starts", [entry["started_at"] for entry in assigned], ARRAY(Float)),
+                bindparam("offered_ids", type_=ARRAY(Text)),
+                bindparam("offered_sequences", type_=ARRAY(BigInteger)),
+                bindparam("offered_metadata", type_=ARRAY(Text)),
+                bindparam("offered_starts", type_=ARRAY(Float)),
             )
             .table_valued(
                 column("item_id", Text),
@@ -402,23 +434,25 @@ class SQLWorkClaims(SQLWorkPart):
             )
             .render_derived()
         )
+        claim_queue = bindparam("claim_queue", type_=Text)
+        claim_moment = bindparam("claim_moment", type_=Float)
         unlocked = (
             select(offered.c.item_id, offered.c.metadata_json, offered.c.started_at)
             .join_from(offered, item, item.c.item_id == offered.c.item_id)
             # The condition on ``step`` makes the database take the counter before this lock.
             .where(
                 step.c.value > 0,
-                item.c.queue == claim.queue,
+                item.c.queue == claim_queue,
                 item.c.changed_sequence == offered.c.changed_sequence,
             )
             .order_by(offered.c.position)
-            .limit(1)
+            .limit(ONE)
             .with_for_update(skip_locked=True, of=item)
             .correlate(step)
         )
-        if claim.now is None:
-            # The server's clock, which ``moment`` estimates, read after the wait for ``step``.
-            waited = cast(extract("epoch", func.clock_timestamp()), Float) - moment
+        if timed:
+            # The server's clock, which ``claim_moment`` estimates, read after the wait for ``step``.
+            waited = cast(extract("epoch", func.clock_timestamp()), Float) - claim_moment
             unlocked = unlocked.where(waited <= MAX_CLAIM_WAIT)
         first = unlocked.lateral("first")
         pick = (
@@ -426,15 +460,15 @@ class SQLWorkClaims(SQLWorkPart):
             .select_from(step.join(first, true()))
             .cte("pick")
         )
-        taken = (
+        return (
             update(item)
-            .where(item.c.queue == claim.queue, item.c.item_id == pick.c.item_id)
+            .where(item.c.queue == claim_queue, item.c.item_id == pick.c.item_id)
             .values(
                 changed_sequence=pick.c.value,
-                changed_at=moment,
+                changed_at=claim_moment,
                 state="assigned",
-                worker_id=claim.worker_id,
-                lease_expires_at=moment + self.work_queue.lease_seconds,
+                worker_id=bindparam("claim_worker"),
+                lease_expires_at=bindparam("claim_lease"),
                 attempt_count=item.c.attempt_count + 1,
                 metadata_json=pick.c.metadata_json,
                 started_at=pick.c.started_at,
@@ -442,18 +476,17 @@ class SQLWorkClaims(SQLWorkPart):
             )
             .returning(*item.c)
         )
-        found = connection.execute(taken).mappings().first()
-        return None if found is None else item_from_row(found)
 
     def take_locked(self, claim: ClaimRequest) -> WorkItem | None:
         """Claim the first item of ``claim`` under the lock of the counter, which no other change can pass."""
-        chosen = self.chosen(claim.item_ids is not None)
-        # Most looks find nothing: read first, so that an idle worker takes no write lock. The write runs the query
+        # Most looks find nothing: read first, so that an idle worker takes no write lock. In ``transaction`` the lock is
+        # already held. The write runs the query
         # again, so an item that another worker took meanwhile is not taken twice.
-        with self.database.read() as connection:
-            look = self.look(claim, self.database.moment(claim.now))
-            if connection.execute(self.any_takeable.where(*chosen), look).first() is None:
-                return None
+        if self.database.open_queues is None:
+            with self.database.read() as connection:
+                look = self.look(claim, self.database.moment(claim.now))
+                if connection.execute(self.any_takeable(claim.item_ids is not None), look).first() is None:
+                    return None
         with self.database.write_queues((claim.queue,)) as (connection, counters):
             # The wait for the counter can be longer than a lease, which starts now.
             moment = self.database.moment(claim.now)

@@ -56,6 +56,17 @@ LEFT_CHECK_SECONDS = 0.5
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
 
 
+class CallServer(ThreadingHTTPServer):
+    """An HTTP server for calls that arrive many at a time, with a thread for each connection.
+
+    The standard library lets 5 connections wait to be accepted. Linux then drops or resets the next ones, so a call
+    of a busy agent waits for seconds, and the reply that a reset connection carries is lost.
+    """
+
+    #: The kernel lowers this to its own limit (``net.core.somaxconn``).
+    request_queue_size = 1024
+
+
 class ReplyReader(ABC):
     """Decode the binary frames of one ``POST /reply/<id>`` as they arrive, without waiting for its end.
 
@@ -629,9 +640,8 @@ def main() -> None:
     except ValueError as exc:
         parser.error(str(exc))
     relay = Relay(Path(args.secret_file).read_text(encoding="utf-8").strip(), answer_seconds=answer_seconds)
-    local = ThreadingHTTPServer((args.address, args.port), relay.local_handler())
-    tunnel = ThreadingHTTPServer((args.tunnel_host, args.tunnel_port), relay.tunnel_handler())
-    local.daemon_threads = tunnel.daemon_threads = True
+    local = CallServer((args.address, args.port), relay.local_handler())
+    tunnel = CallServer((args.tunnel_host, args.tunnel_port), relay.tunnel_handler())
     threading.Thread(target=local.serve_forever, daemon=True).start()
     # Port 0 binds a free port: the line names the bound ports.
     print(f"relay ready port={local.server_address[1]} tunnel-port={tunnel.server_address[1]}", flush=True)
