@@ -254,6 +254,12 @@ class SQLDataDatabase(ABC):
         whose snapshot can then name a file that is gone (``read_rows``). Reclamation rechecks the catalog before it
         deletes a file."""
 
+    def reserve_sequences(self, connection: Connection, item_ids: Sequence[str]) -> dict[str, int]:
+        """The sequences for new items with the different IDs ``item_ids``, in the order of ``item_ids``, by item ID in
+        the order in which the transaction must insert them. Empty when it can insert them in the order given: always
+        in a store whose transactions already run one at a time."""
+        return {}
+
     @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         """Insert the ``data_item`` rows ``values``, at least one, each with its own ID, unless the owner has its ID already;
