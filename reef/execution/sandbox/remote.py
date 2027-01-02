@@ -408,7 +408,11 @@ class RemoteExecutor(ProgramExecutor):
                 readonly_paths=readonly_paths,
             )
         finally:
-            session.close()
+            # The program's own end is the outcome. A sandbox that the provider did not stop ends at its timeout.
+            try:
+                session.close()
+            except ProgramLaunchError as exc:
+                logger.warning("%s: %s", exc, exc.__cause__)
 
 
 class RemoteSession(ProgramExecutor):
