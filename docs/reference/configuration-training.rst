@@ -427,8 +427,10 @@ Set the optimizer and learning-rate flags in ``options`` too.
 **Training rows.** A rollout trains as one row while each prompt of its model calls extends the calls before it. A
 prompt that does not, such as one whose chat template drops earlier thinking or whose history the agent compacted,
 starts another row with its full prompt. So every sampled token trains once, after the prompt that its sampler read. The
-rows of one rollout share its score and advantage, count as one rollout in the loss, and train in one optimizer step. On
-Tinker, an objective of your own needs the ``rollout_unit`` ``"attempt"`` for that single step. Each further row
+exception is a prompt that drops tokens within ``scaffold_tolerance``: the row continues and keeps those tokens, which
+the later sampler did not read. The rows of one rollout share its score and advantage, count as one rollout in the loss,
+and train in one optimizer step. On Tinker, the single step needs an objective whose ``rollout_unit`` is ``"attempt"``
+or ``"comparison_set"``. With ``"sample"``, which ``sft`` uses, the rows can train in separate steps. Each further row
 repeats prompt tokens, which costs training time. The job metrics ``rollout_rows`` and
 ``multi_row_rollouts`` count the rows, and the rollouts with more than one.
 
