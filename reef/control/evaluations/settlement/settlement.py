@@ -24,6 +24,7 @@ from reef.control.evaluations.progress import (
     rollout_result,
     rollout_waits,
 )
+from reef.control.evaluations.work import RunningRollouts
 from reef.core.activation import ActivationRule
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -93,7 +94,6 @@ def plan_prefix(stored: StoredEvaluation, counts: Mapping[str, tuple[int, str, b
     """Return whether a worker started and which offsets to admit, or None to inspect individual rows."""
     request = stored.request
     per_task = request.rollouts_per_task
-    evaluation_id = stored.evaluation_id
     if not counts or "failed" in counts or any(marked for _, _, marked in counts.values()):
         return None
     held = sum(count for count, _, _ in counts.values())
@@ -106,14 +106,43 @@ def plan_prefix(stored: StoredEvaluation, counts: Mapping[str, tuple[int, str, b
     if request.stop_when_decided and finished > 0:
         return None
     started = bool(counts.keys() & {"assigned", "running"})
+    largest = max(largest for _, largest, _ in counts.values())
+    return admitted_prefix(stored, held, active, largest, started)
+
+
+def plan_snapshot(stored: StoredEvaluation, snapshot: RunningRollouts) -> tuple[bool, range] | None:
+    """As ``plan_prefix``, from the counted parts of a snapshot, which also say how many rollouts have no score."""
+    request = stored.request
+    parts = snapshot.parts
+    held = len(snapshot.items)
+    ended = parts["scored"] + parts["unscored"]
+    if not held or parts["marked"]:
+        return None
+    limit = request.max_failed_fraction
+    total = len(request.task_names) * request.rollouts_per_task
+    if limit is not None and ended >= min(FAILURE_CHECK_ROLLOUTS, total) and parts["unscored"] > limit * ended:
+        return None
+    if request.stop_when_decided and ended:
+        return None
+    return admitted_prefix(stored, held, held - ended, next(reversed(snapshot.items)), parts["held"] > 0)
+
+
+def admitted_prefix(
+    stored: StoredEvaluation, held: int, active: int, largest: str, started: bool
+) -> tuple[bool, range] | None:
+    """The answer of ``plan_prefix`` when no ended rollout stops the evaluation. The queue holds ``held`` rollouts up
+    to the one with the ID ``largest``, of which ``active`` have not ended, and ``started`` says that a worker holds
+    one."""
+    request = stored.request
+    per_task = request.rollouts_per_task
+    evaluation_id = stored.evaluation_id
+    total = len(request.task_names) * per_task
     if held == total and active and (request.sandbox != "e2b" or started or stored.state == "running"):
         return started, range(0)
     if held == total or request.sandbox == "e2b":
         return None
     # A retained prefix has exactly one item per position through the largest ID.
-    if held > total or max(largest for _, largest, _ in counts.values()) != rollout_item_id(
-        evaluation_id, *divmod(held - 1, per_task)
-    ):
+    if held > total or largest != rollout_item_id(evaluation_id, *divmod(held - 1, per_task)):
         return None
     free = total - held if request.max_concurrent_rollouts is None else request.max_concurrent_rollouts - active
     positions = range(held, min(total, held + free))
@@ -140,14 +169,15 @@ def plan_settlement(
     # queue does not hold below the highest held one of its run (the task on e2b, else the evaluation) was
     # added and lost. Retention keeps the items of an evaluation that has not ended, so only a store that
     # lost items gets here. The evaluation fails rather than run the rollout again (issue #1888).
-    offsets: dict[int, list[int]] = {}
+    run_length = per_task if request.sandbox == "e2b" else max(total, 1)
+    held: Counter[int] = Counter()
+    highest: dict[int, int] = {}
     for item in items:
         index, repeat = item_position(item.id)[1:]
-        if request.sandbox == "e2b":
-            offsets.setdefault(index, []).append(repeat)
-        else:
-            offsets.setdefault(0, []).append(index * per_task + repeat)
-    if any(max(held) + 1 != len(held) for held in offsets.values()):
+        run, offset = (index, repeat) if request.sandbox == "e2b" else (0, index * per_task + repeat)
+        held[run] += 1
+        highest[run] = max(offset, highest.get(run, 0))
+    if any(offset + 1 != held[run] for run, offset in highest.items()):
         return EvaluationFailure(ROLLOUTS_LOST_ERROR, "rollouts_lost", ROLLOUTS_LOST_ERROR)
     stop = early_stop(request, rule, items, templates)
     if stop is not None:
@@ -160,9 +190,12 @@ def plan_settlement(
         0,
     )
     # Each rollout has a fixed ID, so two settles at once add it once. The rollouts to add are those that the
-    # queue does not hold, in task and repeat order.
-    held = {item_position(item.id)[1:] for item in items}
-    missing = tuple(position for position in range(total) if divmod(position, per_task) not in held)
+    # queue does not hold, in task and repeat order: the end of each run, because no rollout below it is lost.
+    missing = tuple(
+        position
+        for run, start in enumerate(range(0, total, run_length))
+        for position in range(start + held[run], start + run_length)
+    )
     waiting = () if cancelled or unstarted_at_stop else missing
     retry_waiting = tuple(item for item in items if rollout_waits(item))
     if waiting or retry_waiting or not all(item.final for item in items):

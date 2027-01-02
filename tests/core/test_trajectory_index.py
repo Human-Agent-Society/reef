@@ -26,11 +26,12 @@ from reef.core.trajectory.index import (
     call_key,
     conversations,
     kept_bytes,
+    linked_form,
     sha256_text,
     trajectory_calls,
     value_bytes,
 )
-from reef.core.trajectory.payloads import OPENAI_CHAT
+from reef.core.trajectory.payloads import ANTHROPIC, OPENAI_CHAT, OPENAI_RESPONSES
 from reef.protocol.base import JsonValue
 from reef.protocol.records import AgentRecord, RequestType
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -703,3 +704,37 @@ def test_requests_link_as_one_exactly_when_a_model_reads_the_same(kind: int, oth
                 store.create("o", [item])
             contents = [store.read("o", item.item_id).content for item in items]
     assert [content["payload"] for content in contents if isinstance(content, dict)] == [payloads[0], payloads[2]]
+
+
+@settings(deadline=None)
+@given(
+    parts=st.lists(st.text("ab é", min_size=1, max_size=3), min_size=1, max_size=4),
+    other=st.text("ab é\n", max_size=8),
+    separator=st.sampled_from(["", "\n"]),
+)
+@example(parts=["a", "b"], other="ab", separator="")
+@example(parts=["a", "b"], other="a\nb", separator="\n")
+def test_the_place_where_a_text_is_split_does_not_count(parts: list[str], other: str, separator: str) -> None:
+    """Neither in the output of a custom tool nor beside another block of a Messages message."""
+
+    def output(texts: list[str]) -> JsonValue:
+        content: JsonValue = [{"type": "input_text", "text": text} for text in texts]
+        return {"type": "custom_tool_call_output", "call_id": "c", "output": content}
+
+    def after_a_call(texts: list[str]) -> JsonValue:
+        call: JsonValue = {"type": "tool_use", "id": "t", "name": "f", "input": {}}
+        return {"role": "assistant", "content": [call, *({"type": "text", "text": text} for text in texts)]}
+
+    joined = separator.join(parts)
+    for provider, message in ((OPENAI_RESPONSES, output), (ANTHROPIC, after_a_call)):
+        form = linked_form(message(parts), provider, separator=separator)
+        assert form == linked_form(message([joined]), provider, separator=separator)
+        assert (form == linked_form(message([other]), provider, separator=separator)) == (joined == other)
+
+
+def test_a_tool_output_part_of_an_unknown_type_is_not_read_as_text() -> None:
+    forms = [
+        linked_form({"type": "custom_tool_call_output", "call_id": "c", "output": output}, OPENAI_RESPONSES)
+        for output in ("a", [{"type": "input_text", "text": "a"}], [{"type": "warning", "text": "a"}])
+    ]
+    assert forms[0] == forms[1] != forms[2]

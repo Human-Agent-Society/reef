@@ -104,7 +104,7 @@ def test_ray_service_publishes_address_and_passes_it_to_local_consumer(tmp_path,
                     "-c",
                     f"import os,time; from pathlib import Path; Path({str(output)!r}).write_text(os.environ['PRM_URL']); time.sleep(120)",
                 ],
-                "ready": f"test -f {output}",
+                "ready": f"test -s {output}",
             },
         ]
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import shlex
 import socket
 from collections.abc import Mapping
 from pathlib import Path
@@ -39,7 +40,7 @@ class BridgedContainer(RecordingEnvironment):
         if "client.py" not in command or command.endswith(" ready"):
             return SimpleNamespace(return_code=0, stdout="", stderr="")
         self.exchanges.append(command)
-        if command.endswith(".json"):
+        if " c1 " in command:
             self.answered.set()
         await asyncio.sleep(0.01)
         return SimpleNamespace(return_code=0, stdout=self.calls.pop() if self.calls else "", stderr="")
@@ -54,7 +55,13 @@ def bridge_agent(tmp_path: Path, port: int = 8901) -> AdapterAgent:
     return AdapterAgent(tmp_path / "logs", bridge_port=port, **kwargs)
 
 
-def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its_command_runs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("is_uploaded", [False, True])
+def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its_command_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_uploaded: bool
+) -> None:
+    if is_uploaded:
+        monkeypatch.setattr("reef.harness.harbor.agent.INLINE_ANSWER_BYTES", 100)
+
     async def model(request: web.Request) -> web.Response:
         return web.json_response({"answer": (await request.json())["question"]}, headers={"X-Model": "m"})
 
@@ -80,11 +87,13 @@ def test_a_bridged_agent_answers_the_relayed_calls_from_the_proxy_port_while_its
     relay = next(command for command in container.commands if "relay.py" in command)
     assert "--tunnel-port 47811 --tunnel-host 127.0.0.1" in relay
     assert container.uploads["/tmp/reef-relay/relay.py"].startswith('"""The relay a remote sandbox')
-    piece = json.loads(container.uploads["/tmp/reef-relay/replies/c1.json"])
+    (reply,) = [shlex.split(command)[-1] for command in container.exchanges if " c1 " in command]
+    assert (reply == "/tmp/reef-relay/replies/c1.json") == is_uploaded
+    assert (reply in container.uploads) == is_uploaded
+    piece = json.loads(container.uploads[reply] if is_uploaded else reply)
     assert (piece["status"], piece["end"], piece["sequence"]) == (200, True, 0)
     assert json.loads(base64.b64decode(piece["data"])) == {"answer": "42?"}
     assert piece["headers"]["X-Model"] == "m"
-    assert any(command.endswith("c1 /tmp/reef-relay/replies/c1.json") for command in container.exchanges)
 
 
 def test_the_bridge_starts_one_idle_exchange_and_expands_while_the_first_answer_waits(
@@ -136,6 +145,8 @@ RELAYED_CALL = json.dumps({"id": "c1", "method": "POST", "path": "/v1/chat/compl
 def test_a_bridge_loop_outlives_a_failed_exchange_and_answers_a_call_given_out_again_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("reef.harness.harbor.agent.INLINE_ANSWER_BYTES", 0)
+
     class FlakyBridge(RecordingEnvironment):
         def __init__(self) -> None:
             super().__init__()
@@ -260,6 +271,7 @@ def test_a_stalled_upload_of_an_answer_cancels_the_command_and_the_call_is_answe
     # The first upload or its retry stalls while the relay offers the same call again.
     monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_FAILURE_SECONDS", 0.1)
     monkeypatch.setattr("reef.harness.harbor.agent.BRIDGE_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("reef.harness.harbor.agent.INLINE_ANSWER_BYTES", 0)
     reset = ConnectionResetError("the upload was reset")
 
     class StalledUpload(ScriptedBridge):
@@ -326,8 +338,7 @@ def test_a_bridge_loop_counts_failures_from_its_last_pass_and_waits_for_a_slow_m
     container, answered = asyncio.run(run())
     assert answered == ["c1"]
     # The exchange after the answer gives it back, and so does the next try of that exchange after it failed.
-    reply = "c1 /tmp/reef-relay/replies/c1.json"
-    assert [command.endswith(reply) for command in container.exchanges[5:8]] == [False, True, True]
+    assert [" c1 " in command for command in container.exchanges[5:8]] == [False, True, True]
 
 
 def test_a_cancelled_command_ends_its_bridge_loops_while_they_try_again(

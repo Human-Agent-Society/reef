@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import tempfile
-import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -253,7 +252,10 @@ def write_task_set(
                 check_one_split(data, owner, scenario, tuple(identities), request.split)
         if plan is None:
             item_ids = {name: name if directories is None else directories[name].name for name in identities}
-            plan = TaskSetPlan(fingerprint, uuid.uuid4().hex, item_ids)
+            # The name follows from the request: two control instances that handle it at one time, the older one
+            # after it lost the lease, make the same benchmark.
+            name = hashlib.sha256(canonical_json([source_key, fingerprint]).encode()).hexdigest()[:32]
+            plan = TaskSetPlan(fingerprint, name, item_ids)
             rounds.write_task_set_plan(key, plan)
         if request.split is not None:
             store.holds.hold(owner, scenario, BENCHMARK, plan.set_name, request.split)

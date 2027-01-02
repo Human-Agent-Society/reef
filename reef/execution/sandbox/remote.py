@@ -123,6 +123,10 @@ MAX_RUN_FILES = 200_000
 #: The most seconds that a sandbox takes to pack or unpack a tree. The read or the write of a packed one has no limit of
 #: its own: the owner of the session ends it with :meth:`RemoteSession.close`.
 TREE_COPY_S = 1800.0
+#: The gzip level of a tree on its way into or out of a sandbox. Measured with source files and installed packages on links
+#: of 5 to 20 MB/s: packing and sending a tree takes the least time, or within 7% of it, at this level. The default of
+#: ``tarfile``, 9, packs for 5 to 7 times as long and sends 12% less, and the 6 of ``tar`` packs for over twice as long.
+TREE_GZIP_LEVEL = 2
 #: The Harbor environment types that run a task's containers on a cloud provider, each with the environment
 #: variables its credentials come from. A process that runs Harbor tasks in one of them needs these variables.
 REMOTE_TASK_ENVIRONMENTS: Mapping[str, tuple[str, ...]] = {
@@ -186,10 +190,22 @@ def protected_command(
 def pack(directory: Path) -> bytes:
     """``directory``'s contents as a gzipped tar, paths relative to it."""
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+    with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=TREE_GZIP_LEVEL) as archive:
         for path in sorted(directory.iterdir()):
             archive.add(path, arcname=path.name)
     return buffer.getvalue()
+
+
+def pack_command(archive: str, directory: str) -> str:
+    """The shell command that packs the sandbox's ``directory`` into the new ``archive``, paths relative to it.
+
+    The ``tar`` of BusyBox, as in Alpine images, cannot choose a level, so it packs at its own.
+    """
+    tree = f"{archive} -C {shlex.quote(directory)} ."
+    return (
+        "if tar --help 2>&1 | grep -q use-compress-program; "
+        f"then tar --use-compress-program='gzip -{TREE_GZIP_LEVEL}' -cf {tree}; else tar czf {tree}; fi"
+    )
 
 
 def unpack(data: bytes, directory: Path) -> None:
@@ -619,7 +635,7 @@ class RemoteSession(ProgramExecutor):
         source = shlex.quote(remote)
         with self.copy_archive() as archive:
             outcome = self.execute(
-                f"test -d {source} || exit 2; tar czf {archive} -C {source} .", env={}, timeout=TREE_COPY_S
+                f"test -d {source} || exit 2; {pack_command(archive, remote)}", env={}, timeout=TREE_COPY_S
             )
             # GNU tar answers 1 when a file changed while it read it, as a container that still runs does to its logs.
             if outcome.exit_code not in (0, 1):
@@ -685,8 +701,9 @@ class RemoteSession(ProgramExecutor):
             # An archive over the limit comes back empty, so the host never holds more than the limit of it.
             # As root for the whole run, which can take the access to a file away from the sandbox's user. The run
             # cannot replace its root, but any directory in it, also with a link to what only root can read.
+            # GNU tar answers 1 when a file changed while it read it, as one of an agent that still runs does.
             self.run(
-                f"tar czf {archive} -C {shlex.quote(remote)} . &&"
+                f"{pack_command(archive, remote)}; [ $? -le 1 ] || exit 2;"
                 f' if [ "$(wc -c < {archive})" -gt {MAX_RUN_BYTES} ]; then : > {archive}; fi',
                 as_root=not relative,
             )

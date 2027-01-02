@@ -602,7 +602,7 @@ class RemoteWorkLogs(WorkLogs):
 
 
 class RemoteWorkMaintenance(WorkMaintenance):
-    """The sweeps over all the queues, through the Data Service of one ``RemoteWorkQueue``.
+    """The upkeep of the queues, through the Data Service of one ``RemoteWorkQueue``.
 
     Values: ``work_queue`` is the client that holds this part. The server's clock decides which leases expired; the
     ``now`` argument does not override it.
@@ -631,6 +631,14 @@ class RemoteWorkMaintenance(WorkMaintenance):
             },
         )
         return self.work_queue.response_count(value)
+
+    def drop_payload(self, queue: str, item_id: str) -> bool:
+        value = self.work_queue.http.request_json(
+            "POST",
+            data_path("maintenance", "drop-payload"),
+            {"resource": self.work_queue.resource(queue).path, "id": item_id},
+        )
+        return self.work_queue.response_count(value) == 1
 
 
 __all__ = [

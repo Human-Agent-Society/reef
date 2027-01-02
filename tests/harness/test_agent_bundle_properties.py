@@ -202,7 +202,7 @@ def test_agent_shell_rechecks_the_certificate_directory_after_creation_and_remov
         env = SimpleNamespace(
             exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="", stderr="")),
             upload_dir=AsyncMock(),
-            is_dir=AsyncMock(return_value=False),
+            download_dir=AsyncMock(),
         )
         asyncio.run(agent.run("task", env, AgentContext()))
         (command,) = (

@@ -26,12 +26,15 @@ from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, Provider
 from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
-from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
-from tests.support.polling import wait_until
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream, RequestRefusedError
+from tests.support.polling import WAIT_SECONDS, wait_until
+from tests.support.tokenizers import FakeTokenizer, NoTemplateTokenizer, SizedTokenizer
 
 
 class RefusingHandler(InferenceHandler):
-    """Answers a call whose last message says ``ok``, refuses ``bad`` with 422, and fails on anything else."""
+    """Answers a call whose last message says ``ok``, refuses ``bad`` with 422, fails on ``not JSON`` as for an engine's
+    unreadable answer, and refuses the body of anything else."""
 
     async def inference(self, artifact, path, payload):
         content = payload["messages"][-1]["content"]
@@ -39,7 +42,9 @@ class RefusingHandler(InferenceHandler):
             return {"artifact_id": artifact.artifact_id, "path": path}
         if content == "bad":
             raise UpstreamStatusError("the model refused the request", status=422)
-        raise ValueError("the sampler returned nothing")
+        if content == "not JSON":
+            raise json.JSONDecodeError("the engine sent no JSON", "<html>", 0)
+        raise RequestRefusedError("the chat template refuses these messages")
 
 
 class Runtime(InferenceRuntime):
@@ -230,12 +235,13 @@ def test_rejected_http_calls_release_admission_and_the_same_endpoint_recovers_un
             ("/v1/embeddings", chat, 404),
             (PATH, [1, 2], 400),
             (PATH, {"messages": [{"content": "bad"}]}, 422),
-            (PATH, {"messages": [{"content": "?"}]}, 502),
+            (PATH, {"messages": [{"content": "?"}]}, 400),
+            (PATH, {"messages": [{"content": "not JSON"}]}, 502),
         ):
             actual, failure, header = answered(endpoint.url, body, path)
             assert (actual, header) == (status, None)
-            if status == 502:
-                assert "the sampler returned nothing" in failure["error"]["message"]
+            if content := {502: "the engine sent no JSON"}.get(status):
+                assert content in failure["error"]["message"]
             assert runtime.inference_admission_status == IDLE
             for route in (PATH, "/v1/messages?beta=true"):
                 assert answered(endpoint.url, chat, route) == (
@@ -248,11 +254,108 @@ def test_rejected_http_calls_release_admission_and_the_same_endpoint_recovers_un
         assert runtime.inference_admission_status == {"open": False, "active": 0}
     with ArtifactEndpoint(Runtime(any_artifact=True), ARTIFACT, SERVED) as endpoint:
         status, failure, _ = answered(endpoint.url, chat)
-        assert status == 502 and "no handler" in failure["error"]["message"]
+        assert status == 503 and "no handler" in failure["error"]["message"]
     with pytest.raises(ValueError, match="serves only its current artifact"):
         ArtifactEndpoint(Runtime(any_artifact=False), ARTIFACT)
     with pytest.raises(ValueError, match="needs the served model"):
         ArtifactEndpoint(runtime, None)
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=30)
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["body", "engine answer", "not JSON", "not UTF-8", "connection", "answer"]),
+            st.booleans(),
+            st.text(),
+        ),
+        min_size=1,
+        max_size=6,
+    )
+)
+@example([("body", False, "assistant tool-call arguments must be valid JSON")])
+@example([("engine answer", False, "Tinker returned an unexpected number of sequences")])
+def test_only_a_failure_of_the_engine_is_a_server_error(calls) -> None:
+    """A body that the handler refuses is the caller's 400, as from the inference service, and is never sent again."""
+    errors = {
+        "body": lambda text: RequestRefusedError(text),
+        "engine answer": lambda text: ValueError(text),
+        "not JSON": lambda text: json.JSONDecodeError(text, "<html>", 0),
+        "not UTF-8": lambda text: UnicodeDecodeError("utf-8", b"\xc3", 0, 1, text),
+        "connection": lambda text: OSError(text),
+        "answer": lambda text: dict(REPLY),
+    }
+    runtime, handler = scripted(*(errors[kind](text) for kind, _, text in calls))
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+
+        async def answers():
+            return [await endpoint.answer(PATH, {**CHAT, "stream": stream}) for _, stream, _ in calls]
+
+        for (kind, stream, text), (status, body) in zip(calls, asyncio.run(answers()), strict=True):
+            assert status == {"body": 400, "answer": 200}.get(kind, 502)
+            if kind == "body":
+                assert body == {"error": {"message": text}}
+            if kind == "answer" and stream:
+                asyncio.run(body.close())
+    assert len(handler.payloads) == len(calls) and runtime.inference_admission_status == IDLE
+
+
+FUNCTION = {"type": "function", "function": {"name": "f"}}
+
+
+class BatchTokenizer(FakeTokenizer):
+    def apply_chat_template(self, messages, **kwargs):
+        return [[10], [11]]
+
+
+@pytest.mark.parametrize(
+    "tokenizer, defaults, changes, status, reason",
+    [
+        (FakeTokenizer(), {}, {"messages": [{"role": 1}]}, 400, "role"),
+        (FakeTokenizer(), {}, {"tools": "all"}, 400, "tools"),
+        (FakeTokenizer(), {}, {"tools": [FUNCTION]}, 502, "tool"),
+        (BatchTokenizer(), {}, {}, 502, "batched token"),
+        (None, {}, {}, 502, "needs a model_path or a tokenizer"),
+        (NoTemplateTokenizer(), {}, {}, 502, "no chat template"),
+        (NoTemplateTokenizer(), {}, {"chat_template_kwargs": {"documents": [1]}}, 502, "no chat template"),
+        (NoTemplateTokenizer(), {}, {"chat_template_kwargs": {"chat_template": "x", "documents": [1]}}, 400, "text"),
+        (SizedTokenizer(), {"stop_token_ids": [100]}, {}, 502, "sampling defaults are not valid"),
+        (SizedTokenizer(), {"stop_token_ids": [100]}, {"stop_token_ids": [101]}, 400, "outside the vocabulary"),
+        (FakeTokenizer(), {"max_new_tokens": 8}, {"max_tokens": -1}, 400, "max_"),
+    ],
+    ids=[
+        "message",
+        "tools",
+        "no tool parser",
+        "token batch",
+        "no tokenizer",
+        "no template",
+        "no template for documents",
+        "documents",
+        "default",
+        "own value",
+        "sampling",
+    ],
+)
+def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(
+    tokenizer, defaults, changes, status, reason
+) -> None:
+    """An evaluation blames the agent for a 400, so a 400 must come from the body of the call."""
+    handler = SGLangInferenceHandler(
+        "http://engine.invalid",
+        model_path="",
+        tokenizer=tokenizer,
+        sampling_defaults=defaults,
+    )
+    body = {**CHAT, "messages": [{"role": "user", "content": "query"}], **changes}
+    runtime, _ = scripted()
+    runtime.handler = handler
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+        answered_status, answer = asyncio.run(endpoint.answer(PATH, body))
+        assert answered_status == status
+        # The reason is that of the preparation, so no case passes because the engine cannot be reached.
+        assert reason in answer["error"]["message"]
 
 
 def refused(status: int, **fields: Any) -> UpstreamStatusError:
@@ -663,7 +766,7 @@ def test_ending_a_rollout_at_each_wait_boundary_releases_admission_before_the_ne
         assert runtime.inference_admission_status == IDLE
 
     async def run():
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(WAIT_SECONDS):
             await end_at("before", False)
             for phase in ("route", "admission", "retry admission", "backoff"):
                 for cancel in (False, True):
@@ -685,10 +788,10 @@ def test_late_admission_cannot_restart_a_retry_after_either_deadline(short_waits
         runtime.handler = handler = ScriptedHandler(failure, REPLY)
         endpoint = ArtifactEndpoint(runtime, ARTIFACT)
         task = asyncio.create_task(endpoint.answer(PATH, dict(CHAT)))
-        await asyncio.wait_for(runtime.waiting.wait(), timeout=5)
+        await asyncio.wait_for(runtime.waiting.wait(), timeout=WAIT_SECONDS)
         offset = 45.0
         runtime.admitted.set()
-        status, body = await asyncio.wait_for(task, timeout=5)
+        status, body = await asyncio.wait_for(task, timeout=WAIT_SECONDS)
         assert isinstance(body, Mapping)
         assert status == failure.status and body["error"]["message"] == str(failure)
         assert body["error"].get("code") == ("rate_limit" if status == 429 else None)

@@ -31,6 +31,7 @@ from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.coordination import memory_coordination
+from tests.support.polling import WAIT_SECONDS
 
 SCENARIO = "math"
 BODY = {"model": ACTIVE, "messages": [{"role": "user", "content": "hi"}]}
@@ -160,7 +161,7 @@ def test_authorized_tenant_and_session_travel_together_across_overlapping_transp
         after = []
 
         async def complete(request: web.Request) -> web.Response:
-            await asyncio.wait_for(all_arrived.wait(), 5)
+            await asyncio.wait_for(all_arrived.wait(), WAIT_SECONDS)
             message = {"role": "assistant", "content": request.headers["x-tenant"] + "/" + request.headers["x-key"]}
             if (await request.json()).get("stream"):
                 chunk = {"choices": [{"index": 0, "delta": message, "finish_reason": "stop"}]}

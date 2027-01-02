@@ -25,13 +25,27 @@ from __future__ import annotations
 import logging
 import time
 from abc import abstractmethod
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Hashable, Iterator
 from contextlib import contextmanager
+from itertools import count
 from pathlib import Path
 from threading import Lock, RLock, Thread
+from typing import cast
 
 import sqlalchemy
-from sqlalchemy import URL, ColumnElement, MetaData, create_engine, delete, func, insert, select, update
+from sqlalchemy import (
+    URL,
+    ColumnElement,
+    Executable,
+    MetaData,
+    bindparam,
+    create_engine,
+    delete,
+    func,
+    insert,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
@@ -49,8 +63,8 @@ from reef.storage.sql.coordination.schema import (
     backlog_view_query,
     coordination_tables,
 )
+from reef.storage.sql.postgres_engine import postgres_engine
 from reef.storage.sql.setup import (
-    POSTGRES_POOL_SIZE,
     advisory_lock_key,
     advisory_lock_namespace_of,
     configure_sqlite_wal,
@@ -79,7 +93,9 @@ class CoordinationDatabase(CoordinationResource):
 
     Values: ``tables`` are the coordination tables in this database. ``open_queues`` is None, or in a transaction of
     ``SQLWorkQueue.transaction`` the queues whose counters it holds. A subclass gives transactions (``connection``) and whether a read must
-    lock rows to serialize writers (``locks_rows``).
+    lock rows to serialize writers (``locks_rows``). ``statements`` keeps each statement that ``statement`` built; the
+    view of a transaction shares those of its parent. ``receipts_written`` counts the request receipts of this process
+    (``request_transaction``).
 
     Purpose: ``SQLServedModels``, ``SQLWorkQueue`` and ``SQLControlLease`` share one database object, so a
     deployment opens one engine for all three.
@@ -89,8 +105,21 @@ class CoordinationDatabase(CoordinationResource):
     #: The file that the holder of the control lease keeps locked, when every control instance runs on one machine.
     holder_lock_path: Path | None = None
 
-    def __init__(self, tables: CoordinationTables) -> None:
+    def __init__(
+        self, tables: CoordinationTables, statements: dict[tuple[Hashable, ...], Executable] | None = None
+    ) -> None:
         self.tables = tables
+        self.statements = {} if statements is None else statements
+        self.receipts_written = count()
+
+    def statement[E: Executable](self, form: tuple[Hashable, ...], build: Callable[[], E]) -> E:
+        """The statement ``form``, which ``build`` makes at its first use: to build a statement takes longer than to
+        run it. So ``build`` must read no value of one call, and give each of them a ``bindparam``. ``form`` starts with
+        a name of its own and holds all that changes the SQL. Two threads can build it at once, and both are right."""
+        found = self.statements.get(form)
+        if found is None:
+            found = self.statements[form] = build()
+        return cast(E, found)
 
     @abstractmethod
     @contextmanager
@@ -123,7 +152,7 @@ class CoordinationDatabase(CoordinationResource):
     def write_queues(self, queues: Collection[str]) -> Iterator[tuple[Connection, QueueCounters]]:
         """A write transaction that holds the counter of each of ``queues`` until it ends."""
         with self.connection(write=True) as connection:
-            counters = QueueCounters(connection, self.tables, queues)
+            counters = QueueCounters(connection, self, queues)
             yield connection, counters
             counters.store()
 
@@ -221,10 +250,20 @@ class QueueCounters:
     Purpose: ``CoordinationDatabase.write_queues`` makes one. The queue numbers each change of an item with ``next``.
     """
 
-    def __init__(self, connection: Connection, tables: CoordinationTables, queues: Collection[str]) -> None:
+    def __init__(self, connection: Connection, database: CoordinationDatabase, queues: Collection[str]) -> None:
         self.connection = connection
-        self.table = tables.queue_sequence
-        self.sequence = tables.sequence
+        self.table = database.tables.queue_sequence
+        self.sequence = database.tables.sequence
+        table = self.table
+        self.step_statement = database.statement(
+            ("step counter",),
+            lambda: (
+                update(table)
+                .where(table.c.queue == bindparam("step_queue"))
+                .values(value=table.c.value + 1)
+                .returning(table.c.value)
+            ),
+        )
         # One order for all transactions: two that need the same two queues cannot wait for each other. The step
         # comes with the lock, so that a transaction with one change, the usual one, needs no other statement.
         self.stored = {queue: self.step(queue) for queue in sorted(set(queues))}
@@ -233,15 +272,14 @@ class QueueCounters:
     def step(self, queue: str) -> int:
         """Lock the counter of ``queue``, add one to it and return it. Make the counter for the first change."""
         table = self.table
-        step = update(table).where(table.c.queue == queue).values(value=table.c.value + 1).returning(table.c.value)
-        value = self.connection.execute(step).scalar()
+        value = self.connection.execute(self.step_statement, {"step_queue": queue}).scalar()
         if value is None:
             insert_row = sqlite_insert if self.connection.dialect.name == "sqlite" else postgresql_insert
             last = select(sqlalchemy.literal(queue), -1 - self.sequence.c.value).where(
                 self.sequence.c.id == RETIRED_WORK_SEQUENCE
             )
             self.connection.execute(insert_row(table).from_select(["queue", "value"], last).on_conflict_do_nothing())
-            value = self.connection.execute(step).scalar_one()
+            value = self.connection.execute(self.step_statement, {"step_queue": queue}).scalar_one()
         return int(value)
 
     def next(self, queue: str) -> int:
@@ -292,7 +330,7 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
     """
 
     def __init__(self, parent: CoordinationDatabase, opened: Connection, counters: QueueCounters) -> None:
-        super().__init__(parent.tables)
+        super().__init__(parent.tables, parent.statements)
         if not opened.in_transaction():
             raise ValueError("a queue transaction requires an open database transaction")
         self.parent = parent
@@ -361,7 +399,7 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
     """
 
     def __init__(self, parent: CoordinationDatabase, opened: Connection) -> None:
-        super().__init__(parent.tables)
+        super().__init__(parent.tables, parent.statements)
         self.parent = parent
         self.opened = opened
         self.active = True
@@ -478,13 +516,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         metadata = MetaData(schema=schema)
         super().__init__(coordination_tables(metadata, sqlite=False))
         try:
-            self.engine: Engine | None = create_engine(
-                postgres_url(database_url),
-                pool_pre_ping=True,
-                hide_parameters=True,
-                pool_size=POSTGRES_POOL_SIZE,
-                max_overflow=0,
-            )
+            self.engine: Engine | None = postgres_engine(postgres_url(database_url))
             self.clock_engine = create_engine(postgres_url(database_url), poolclass=NullPool, hide_parameters=True)
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL coordination database requires the reef-infra[postgres] extra") from None
@@ -560,7 +592,9 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
         # for read transactions that must see a consistent generation across their statements.
         isolation = "REPEATABLE READ" if repeatable_read else "AUTOCOMMIT"
         with self.engine.connect() as raw:
-            yield raw.execution_options(isolation_level=isolation)
+            connection = raw.execution_options(isolation_level=isolation, postgresql_readonly=repeatable_read)
+            with connection.begin():
+                yield connection
 
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
         return column.collate("C")

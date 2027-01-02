@@ -12,6 +12,7 @@ import importlib
 import sys
 from argparse import Namespace
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from itertools import product
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -265,7 +266,9 @@ def assert_expected_loss(
     # The metrics that every step reports, whatever terms are on.
     always = {"grpo_pg_loss", "grpo_pg_clipfrac", "ppo_kl_sampled", "opd_loss", "entropy_loss"}
     assert always <= metrics.keys()
-    assert (metrics["w_rl"].item(), metrics["w_opd"].item()) == pytest.approx((settings.w_rl, settings.w_opd))
+    samples = len(batch["response_lengths"])
+    weights = (metrics["w_rl"].item() / samples, metrics["w_opd"].item() / samples)
+    assert weights == pytest.approx((settings.w_rl, settings.w_opd))
     for name in metrics.keys() & expected_metrics.keys():
         value = torch.zeros(()) if name in off else expected_metrics[name].detach()
         torch.testing.assert_close(
@@ -312,10 +315,6 @@ def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
     metrics = assert_expected_loss(worker, settings, args, batch, seed=7)
 
     assert metrics.keys() >= DISTILLATION_METRICS
-    assert metrics["hint_selection_mode_id"].item() == ("shortest", "token_optimal", "sequence_optimal").index(
-        hint_selection
-    )
-    assert metrics["distill_subset_mode_id"].item() == ("student", "overlap", "teacher").index(subset_mode)
 
     # A change of column order preserves token identities and candidate scores.
     permuted = {key: [row.flip(-1) for row in rows] if "topk" in key else rows for key, rows in batch.items()}
@@ -570,6 +569,112 @@ def test_the_teacher_pass_fills_the_batch_that_each_subset_mode_distils(
     assert loss.item() == pytest.approx(wanted_loss.item(), rel=1e-4, abs=1e-5)
     for name in DISTILLATION_METRICS:
         assert metrics[name].item() == pytest.approx(wanted_metrics[name].item(), rel=1e-4, abs=1e-5), name
+
+
+@pytest.mark.property
+@given(
+    last_stage=st.booleans(),
+    subset_mode=st.sampled_from(SUBSET_MODES),
+    budget=st.integers(8, 64),
+    samples=st.lists(st.tuples(st.integers(1, 5), st.integers(1, 3)), min_size=1, max_size=5),
+)
+@example(last_stage=False, subset_mode="student", budget=64, samples=[(1, 1)])
+@hypothesis_settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_each_pipeline_stage_runs_the_same_passes_and_can_read_its_micro_batches(
+    worker: ModuleType,
+    teacher: ModuleType,
+    last_stage: bool,
+    subset_mode: str,
+    budget: int,
+    samples: list[tuple[int, int]],
+) -> None:
+    """Slime gives the rows of a forward pass to the last stage only, but each stage must take part in each pass."""
+    actor = FakeActor()
+    actor.args = Namespace(
+        seq_length=32, max_tokens_per_gpu=budget, rollout_temperature=1.0, openclawrl_subset_mode=subset_mode,
+        openclawrl_topk=TOP_K, log_probs_chunk_size=-1,
+    )  # fmt: skip
+    actor.weights_backuper.backup("openclaw_teacher")
+    actor.train_step(4.0)
+    batch: dict[str, list] = {
+        "tokens": [torch.arange(1, length + 2) for length, _ in samples],
+        "response_lengths": [length for length, _ in samples],
+        "loss_masks": [torch.ones(length) for length, _ in samples],
+        "teacher_tokens_cand": [
+            [[9] * (k + 1) + list(range(1, length + 2)) for k in range(count)] for length, count in samples
+        ],
+    }
+    passes: list[int] = []
+
+    def logits_of(packed: torch.Tensor) -> torch.Tensor:
+        return torch.outer(packed.float(), torch.arange(1, VOCAB_SIZE + 1).float()).sin()
+
+    score = forward_with(logits_of, passes)
+
+    def stage_forward(callback, args, model, iterators, num_microbatches):
+        if last_stage:
+            return score(callback, args, model, iterators, num_microbatches)
+        passes.append(len(iterators[0].data["tokens"]))
+        return {}
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(teacher, "forward_only", stage_forward)
+        patch.setattr(sys.modules["slime.backends.megatron_utils.model"], "forward_only", stage_forward)
+        patch.setitem(sys.modules, "slime.observability.timer", SimpleNamespace(timer=lambda _name: nullcontext()))
+        worker.openclawrl_actor_pre_train(actor, batch)
+
+    assert passes == [len(samples), sum(count for _, count in samples)]
+    assert actor.active == "actor" and (actor.model["w"] == 5).all()
+    # Slime's iterator indexes each key that the batch has, on every stage.
+    assert all(len(rows) == len(samples) for rows in batch.values())
+    assert ("topk_indices" in batch) == ("prm_teacher_topk_log_probs_cand" in batch) == last_stage
+
+
+@pytest.mark.property
+@given(
+    micro_batches=st.sampled_from([((0, 1, 2),), ((0,), (1, 2)), ((2, 0), (1,)), ((1,), (2,), (0,))]),
+    subset_mode=st.sampled_from(SUBSET_MODES),
+    hint_selection=st.sampled_from(HINT_SELECTIONS),
+    weights=st.tuples(st.floats(0, 4), st.floats(0.1, 4)),
+    seed=st.integers(0, 2**20),
+)
+@example(
+    micro_batches=((0,), (1, 2)), subset_mode="teacher", hint_selection="token_optimal", weights=(1.0, 2.0), seed=0
+)
+@hypothesis_settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_the_reported_metrics_do_not_depend_on_the_micro_batches(
+    worker: ModuleType,
+    micro_batches: tuple[tuple[int, ...], ...],
+    subset_mode: str,
+    hint_selection: str,
+    weights: tuple[float, float],
+    seed: int,
+) -> None:
+    """Slime divides the sum of each metric over the micro-batches by the samples of the step."""
+    options = OpenclawrlSettings(
+        w_rl=weights[0], w_opd=weights[1], hint_selection=hint_selection, subset_mode=subset_mode, topk=TOP_K
+    )
+    args, batch = loss_inputs(options, seed=seed, entropy_coef=0.1, kl_loss_coef=0.1, rollout_log_probs=True)
+    rows = student_logits(seed).split(RESPONSE_LENGTHS)
+
+    def step_metrics(packing: tuple[tuple[int, ...], ...]) -> dict[str, float]:
+        totals: dict[str, float] = {}
+        for samples in packing:
+            part = {key: [values[sample] for sample in samples] for key, values in batch.items()}
+            _, metrics = worker.openclawrl_loss(
+                args, part, torch.cat([rows[sample] for sample in samples]), mean_of(part)
+            )
+            for name, value in metrics.items():
+                totals[name] = totals.get(name, 0.0) + value.item() / len(RESPONSE_LENGTHS)
+        return totals
+
+    packed = step_metrics(micro_batches)
+    assert packed == pytest.approx(step_metrics(((0, 1, 2),)), rel=1e-4, abs=1e-5)
+    assert (packed["w_rl"], packed["w_opd"]) == pytest.approx(weights)
+    assert packed["hint_selection_mode_id"] == pytest.approx(
+        ("shortest", "token_optimal", "sequence_optimal").index(hint_selection)
+    )
+    assert packed["distill_subset_mode_id"] == pytest.approx(("student", "overlap", "teacher").index(subset_mode))
 
 
 @pytest.mark.property

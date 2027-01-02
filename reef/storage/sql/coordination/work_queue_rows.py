@@ -8,10 +8,25 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from functools import wraps
-from typing import Concatenate, Literal, cast
+from typing import Any, Concatenate, Literal, cast
 
-from sqlalchemy import CTE, ColumnElement, Select, Table, delete, insert, literal, select, update
+from sqlalchemy import (
+    CTE,
+    ColumnElement,
+    Executable,
+    Select,
+    Table,
+    Update,
+    bindparam,
+    delete,
+    insert,
+    literal,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.work.queue import HELD_STATES, NewWork, WorkItem
@@ -23,6 +38,13 @@ from reef.storage.sql.coordination.database import (
     QueueCounters,
     TransactionCoordinationDatabase,
 )
+from reef.storage.sql.postgres_engine import NO_ANSWER
+
+#: The columns of a changed item that a ``WorkItem`` stores as parsed JSON, with the value of an empty column.
+STORED_JSON: Mapping[str, object] = {"progress_json": (), "result_json": None, "metadata_json": {}}
+
+#: The columns that a change writes and a ``WorkItem`` does not have, and its number, which the database returns.
+NOT_OF_ITEM = frozenset({"changed_at", "queue_sequence", "changed_sequence"})
 
 
 def item_columns(table: Table, payload: bool) -> Select[tuple[object, ...]]:
@@ -34,7 +56,7 @@ def item_columns(table: Table, payload: bool) -> Select[tuple[object, ...]]:
     return select(*others, literal("{}").label("payload_json"))
 
 
-def item_from_row(row: RowMapping) -> WorkItem:
+def item_from_row(row: RowMapping | Mapping[str, Any]) -> WorkItem:
     return WorkItem(
         queue=row["queue"],
         id=row["item_id"],
@@ -60,6 +82,34 @@ def item_from_row(row: RowMapping) -> WorkItem:
         submission_mode=row["submission_mode"],
         cancelled=row["cancelled"],
     )
+
+
+def new_values(work: NewWork, payload_json: str, moment: float, submission_mode: str) -> dict[str, object]:
+    """The column values of ``work`` as a queued item created at ``moment``, without its sequences."""
+    return {
+        "queue": require_text(work.queue, "queue"),
+        "item_id": require_text(work.id, "id"),
+        "scenario": require_text(work.scenario, "scenario"),
+        "kind": require_text(work.kind, "kind"),
+        "payload_json": payload_json,
+        "state": "queued",
+        "submission_mode": submission_mode,
+        "serial_key": work.serial_key,
+        "available_at": moment if work.available_at is None else work.available_at,
+        "created_at": moment,
+        "changed_at": moment,
+        "attempt_count": 0,
+        "progress_json": "[]",
+        "metadata_json": "{}",
+    }
+
+
+def new_item(payload: Mapping[str, JsonValue], values: Mapping[str, object], sequence: int) -> WorkItem:
+    """The item that ``values``, which are ``new_values``, store with the change ``sequence``."""
+    absent = dict.fromkeys(("started_at", "ended_at", "worker_id", "lease_expires_at", "result_json", "error"))
+    row = {**absent, **values, "payload_json": "{}", "stopped_attempt_count": 0, "cancelled": False}
+    item = item_from_row({**row, "created_sequence": sequence, "changed_sequence": sequence})
+    return replace(item, payload=payload)
 
 
 def changed_values(sequence: object, moment: float, changes: Mapping[str, object]) -> dict[str, object]:
@@ -168,11 +218,38 @@ class SQLWorkRows(SQLWorkPart):
     def key(self, queue: str, item_id: str) -> tuple[ColumnElement[bool], ...]:
         return (self.table.c.queue == queue, self.table.c.item_id == item_id)
 
+    @property
+    def bound_key(self) -> tuple[ColumnElement[bool], ...]:
+        """``key`` of the values ``key_queue`` and ``key_item``."""
+        return (self.table.c.queue == bindparam("key_queue"), self.table.c.item_id == bindparam("key_item"))
+
+    def saved_item(self, item: WorkItem, values: Mapping[str, object], saved: RowMapping) -> WorkItem:
+        """``item`` after a write of the column ``values`` that returned the columns ``returned`` as ``saved``.
+
+        No other column changed since the read of ``item``: each numbered change holds the counter, and a lease
+        extension changes only the lease, which ``saved`` has.
+        """
+        changes = {name: value for name, value in values.items() if name not in NOT_OF_ITEM}
+        for name, default in STORED_JSON.items():
+            if name in changes:
+                text = changes.pop(name)
+                changes[name.removesuffix("_json")] = default if text is None else json.loads(cast(str, text))
+        if "progress" in changes:
+            changes["progress"] = tuple(cast(list[object], changes["progress"]))
+        lease = saved["lease_expires_at"]
+        changes["lease_expires_at"] = None if lease is None else float(lease)
+        changes["changed_sequence"] = int(saved["changed_sequence"])
+        return replace(item, **cast(dict[str, Any], changes))
+
     def row(self, connection: Connection, queue: str, item_id: str, *, lock: bool = False) -> WorkItem | None:
-        query = select(self.table).where(*self.key(queue, item_id))
-        if lock and self.database.locks_rows:
-            query = query.with_for_update()
-        found = connection.execute(query).mappings().first()
+        lock = lock and self.database.locks_rows
+
+        def build() -> Select[tuple[object, ...]]:
+            query = select(self.table).where(*self.bound_key)
+            return query.with_for_update() if lock else query
+
+        query = self.database.statement(("item", lock), build)
+        found = connection.execute(query, {"key_queue": queue, "key_item": item_id}).mappings().first()
         return None if found is None else item_from_row(found)
 
     def held(
@@ -220,8 +297,18 @@ class SQLWorkRows(SQLWorkPart):
     ) -> WorkItem:
         """Write ``changes`` to ``item`` as the change ``moment``, with the next change sequence."""
         values = changed_values(counters.next(item.queue), moment, changes)
-        written = update(self.table).where(*self.key(item.queue, item.id)).values(**values).returning(*self.table.c)
-        saved = connection.execute(written).mappings().first()
+        names = tuple(sorted(values))
+        written = self.database.statement(
+            ("write item", names),
+            lambda: (
+                update(self.table)
+                .where(*self.bound_key)
+                .values({name: bindparam(f"new_{name}") for name in names})
+                .returning(*self.returned)
+            ),
+        )
+        bound = {"key_queue": item.queue, "key_item": item.id, **{f"new_{name}": values[name] for name in names}}
+        saved = connection.execute(written, bound).mappings().first()
         if saved is None:
             raise ReefError(f"work item {item.queue}/{item.id} disappeared")
         if changes.get("state") in ("failed", "finished"):
@@ -233,7 +320,7 @@ class SQLWorkRows(SQLWorkPart):
                 now=moment,
                 finished=item if changes["state"] == "finished" else None,
             )
-        return item_from_row(saved)
+        return self.saved_item(item, values, saved)
 
     def write_unchanged_item(
         self, connection: Connection, item: WorkItem, moment: float, changes: Mapping[str, object]
@@ -244,26 +331,52 @@ class SQLWorkRows(SQLWorkPart):
         when it wrote nothing: the item changed or went, or its queue has no counter yet. A number that it took then
         belongs to no change.
         """
-        step = self.next_number(item.queue)
-        written = (
-            update(self.table)
-            .where(
-                *self.key(item.queue, item.id),
-                self.table.c.changed_sequence == item.changed_sequence,
-                self.table.c.changed_sequence < step.c.value,
-            )
-            .values(**changed_values(step.c.value, moment, changes))
-            .returning(*self.table.c)
-        )
-        saved = connection.execute(written).mappings().first()
-        return None if saved is None else item_from_row(saved)
+        values = changed_values(None, moment, changes)
+        # The columns that take the number that the statement itself gives.
+        numbered = tuple(name for name in ("changed_sequence", "queue_sequence") if name in values)
+        names = tuple(sorted(values.keys() - set(numbered)))
 
-    def next_number(self, queue: str) -> CTE:
-        """The part of a statement that locks the counter of ``queue`` and takes its next number, ``value``."""
+        def build() -> Update:
+            step = self.next_number()
+            return (
+                update(self.table)
+                .where(
+                    *self.bound_key,
+                    self.table.c.changed_sequence == bindparam("read_sequence"),
+                    self.table.c.changed_sequence < step.c.value,
+                )
+                .values(
+                    {
+                        **{name: bindparam(f"new_{name}") for name in names},
+                        **dict.fromkeys(numbered, step.c.value),
+                    }
+                )
+            )
+
+        bound = {
+            "step_queue": item.queue,
+            "key_queue": item.queue,
+            "key_item": item.id,
+            "read_sequence": item.changed_sequence,
+            **{f"new_{name}": values[name] for name in names},
+        }
+        written = self.database.statement(
+            ("write unchanged item", names, numbered), lambda: build().returning(*self.returned)
+        )
+        saved = connection.execute(written, bound).mappings().first()
+        return None if saved is None else self.saved_item(item, values, saved)
+
+    @property
+    def returned(self) -> tuple[ColumnElement[object], ...]:
+        """The columns that a write returns: a lease extension can change the lease without a number."""
+        return (self.table.c.changed_sequence, self.table.c.lease_expires_at)
+
+    def next_number(self) -> CTE:
+        """The part of a statement that locks the counter of ``step_queue`` and takes its next number, ``value``."""
         counter = self.database.tables.queue_sequence
         return (
             update(counter)
-            .where(counter.c.queue == queue)
+            .where(counter.c.queue == bindparam("step_queue"))
             .values(value=counter.c.value + 1)
             .returning(counter.c.value)
             .cte("step")
@@ -278,31 +391,36 @@ class SQLWorkRows(SQLWorkPart):
         *,
         submission_mode: Literal["append", "coalesce"] = "append",
     ) -> WorkItem:
-        """Insert ``work`` as a queued item created at ``moment`` with the change sequence ``sequence``."""
+        """Insert ``work`` as a queued item created at ``moment`` with the change sequence ``sequence``. An item that the
+        queue holds already raises an error, on PostgreSQL at the next statement or the commit."""
+        values = new_values(work, canonical_json(dict(work.payload)), moment, submission_mode)
         connection.execute(
-            insert(self.table).values(
-                queue=require_text(work.queue, "queue"),
-                item_id=require_text(work.id, "id"),
-                scenario=require_text(work.scenario, "scenario"),
-                kind=require_text(work.kind, "kind"),
-                payload_json=canonical_json(dict(work.payload)),
-                state="queued",
-                submission_mode=submission_mode,
-                serial_key=work.serial_key,
-                available_at=moment if work.available_at is None else work.available_at,
-                created_at=moment,
-                changed_at=moment,
-                attempt_count=0,
-                progress_json="[]",
-                metadata_json="{}",
-                created_sequence=sequence,
-                changed_sequence=sequence,
-            )
+            insert(self.table).values(**values, created_sequence=sequence, changed_sequence=sequence),
+            execution_options=NO_ANSWER,
         )
-        added = self.row(connection, work.queue, work.id)
-        if added is None:
-            raise ReefError(f"work item {work.queue}/{work.id} was not added")
-        return added
+        return new_item(json.loads(str(values["payload_json"])), values, sequence)
+
+    def append_new_item(self, connection: Connection, work: NewWork, moment: float) -> WorkItem | None:
+        """``append_item`` in one statement that takes the next number, so the queue waits for nothing else. Return None
+        when it stored nothing: the queue holds the item already, or has no counter yet. A number that it took then
+        belongs to no change."""
+        values = new_values(work, canonical_json(dict(work.payload)), moment, "append")
+        names = tuple(values)
+
+        def build() -> Executable:
+            step = self.next_number()
+            numbered = ("created_sequence", "changed_sequence")
+            row = select(
+                *(bindparam(f"new_{name}", type_=self.table.c[name].type) for name in names),
+                *(step.c.value.label(name) for name in numbered),
+            )
+            added = postgresql_insert(self.table).from_select([*names, *numbered], row, include_defaults=False)
+            return added.on_conflict_do_nothing().returning(self.table.c.created_sequence)
+
+        statement = self.database.statement(("append new item",), build)
+        bound = {"step_queue": work.queue, **{f"new_{name}": value for name, value in values.items()}}
+        sequence = connection.execute(statement, bound).scalar()
+        return None if sequence is None else new_item(dict(work.payload), values, int(sequence))
 
     def finish_item(
         self,
@@ -323,5 +441,7 @@ __all__ = [
     "finish_changes",
     "item_columns",
     "item_from_row",
+    "new_item",
+    "new_values",
     "queue_operation",
 ]

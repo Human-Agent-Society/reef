@@ -63,7 +63,7 @@ def reference(template: ChatTemplate, trajectory: Mapping[str, Any]) -> list[Ren
             continue
         sampled = recorded_reply(group, template)
         if sampled is not None:
-            replies.append(([*sampled.prompt, *sampled.completion], len(sampled.prompt), True))
+            replies.append((sampled.tokens(), sampled.prompt_length, True))
         else:
             for trained in (each for each in group if each.is_trained):
                 arguments, tools = trained.settings.arguments, trained.settings.tools

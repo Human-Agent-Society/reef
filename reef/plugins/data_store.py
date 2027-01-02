@@ -17,7 +17,8 @@ a store without the keyword serves unconditional writes.
 ``DataStore.trajectory_writes`` is None unless the store implements ``TrajectoryWrites`` (RFC #1519), which changes
 trajectories and their sets in one transaction, and replaces content under a condition (RFC #3386). A caller checks it
 before it changes anything. An implementation checks the arguments with ``check_publication`` and
-``check_replacement_condition``.
+``check_replacement_condition``, and adds a new set to its items with ``joining_items``. ``register_set`` of a recipe
+round needs ``create_set``.
 
 A worker that requires its claim to cover the data commit uses ``TrajectoryPublisher`` with the queue and store on
 one PostgreSQL database. Each ``TrajectoryReceipt`` identifies the committed group even after work cancellation.
@@ -110,6 +111,7 @@ from reef.storage.data.trajectory_writes import (
     TrajectoryWrites,
     check_publication,
     check_replacement_condition,
+    joining_items,
 )
 from reef.storage.scenario.record_items import (
     RunCallStore,
@@ -216,6 +218,7 @@ __all__ = [
     "evaluation_call_item",
     "files_digest",
     "held_sets",
+    "joining_items",
     "patched_metadata",
     "record_item",
     "run_call_summary",

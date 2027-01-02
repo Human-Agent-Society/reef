@@ -52,6 +52,7 @@ from tests.routing.routing_fakes import (
     routing_manifest,
     running_router,
 )
+from tests.support.polling import WAIT_SECONDS
 
 ENVIRONMENT = {MANAGEMENT_TOKEN_ENV: "management-test-token", SELECTION_TOKEN_ENV: SELECTION_TOKEN}
 CHAT = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}
@@ -121,7 +122,7 @@ async def replica(
 
 
 async def wait_for_ready_status(client: TestClient, status: int) -> None:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(WAIT_SECONDS):
         while (await client.get("/readyz")).status != status:
             await asyncio.sleep(0.01)
 
@@ -388,7 +389,7 @@ async def read_raw_chat_stream(port: int, body: bytes, extra_headers: bytes = b"
     try:
         writer.write(b"POST /v1/chat/completions HTTP/1.1\r\n" + lines + extra_headers + b"\r\n" + body)
         await writer.drain()
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(WAIT_SECONDS):
             try:
                 while data := await reader.read(65536):
                     sent.extend(data)
@@ -435,7 +436,7 @@ def test_stream_receipts_and_raw_payloads_survive_store_failure_and_recovery(cod
                     else:
                         assert b"[DONE]" not in raw and b'"reef"' not in raw
                         async with (
-                            asyncio.timeout(5),
+                            asyncio.timeout(WAIT_SECONDS),
                             client.post("/v1/chat/completions", headers=routing_headers(), data=body) as answer,
                         ):
                             assert answer.status == 200

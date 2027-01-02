@@ -26,6 +26,7 @@ from reef.execution.sandbox.process import (
 )
 from reef.execution.sandbox.remote import (
     PROCESS_ID,
+    TREE_COPY_S,
     TUNNEL_PORT_BASE,
     probe_command,
     protected_command,
@@ -161,6 +162,7 @@ def test_failed_copy_back_cannot_be_scored_as_a_success(tmp_path, monkeypatch, f
     sandbox.commands.run.return_value.wait.return_value = SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     session = E2BSession(sandbox)
     monkeypatch.setattr(session, "push", lambda root: None)
+    monkeypatch.setattr(session, "read_start", lambda path, max_bytes: b"")
 
     def fail(root):
         raise failure
@@ -202,6 +204,7 @@ def test_session_preserves_script_command_and_deployment_environment(tmp_path, m
     sandbox.commands.run.return_value.wait.return_value = SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     session = E2BSession(sandbox, env={"SETTING": "deployment"})
     monkeypatch.setattr(session, "push", lambda root: None)
+    monkeypatch.setattr(session, "read_start", lambda path, max_bytes: b"")
     monkeypatch.setattr(session, "pull", lambda root: None)
     try:
         session.launch(
@@ -211,9 +214,10 @@ def test_session_preserves_script_command_and_deployment_environment(tmp_path, m
             env={"SETTING": "caller", "OTHER": "x"},
             timeout=10,
         )
-        command = shlex.split(sandbox.commands.run.call_args.args[0])
-        assert command[-1] == "exec node trial.mjs"
-        envs = sandbox.commands.run.call_args.kwargs["envs"]
+        script = sandbox.files.write.call_args.args[1].decode()
+        jail = shlex.split(script[script.index("( ") + 2 : script.rindex("\n)")])
+        assert jail[-1] == "exec node trial.mjs"
+        envs = sandbox.commands.run.call_args_list[0].kwargs["envs"]
         assert envs["SETTING"] == "deployment" and envs["OTHER"] == "x"
     finally:
         session.close()
@@ -225,6 +229,7 @@ def test_ordinary_run_reads_remote_trajectory_and_residue_and_closes(monkeypatch
     sandbox.commands.run.return_value.wait.return_value = SimpleNamespace(exit_code=0, stdout="answer", stderr="")
     session = E2BSession(sandbox)
     monkeypatch.setattr(session, "push", lambda root: None)
+    monkeypatch.setattr(session, "read_start", lambda path, max_bytes: b"")
 
     def pull(root):
         (root / "sessions/result.jsonl").write_text(
@@ -244,7 +249,7 @@ def test_ordinary_run_reads_remote_trajectory_and_residue_and_closes(monkeypatch
     )
     assert result.exit_code == 0 and result.residue == ("unexpected.txt",)
     assert result.trajectory and (tmp_path / "record/result.jsonl").exists()
-    assert "--ro-bind" in sandbox.commands.run.call_args.args[0]
+    assert b"--ro-bind" in sandbox.files.write.call_args.args[1]
     sandbox.kill.assert_called_once()
 
 
@@ -802,5 +807,17 @@ def test_open_propagates_budget_above_one_hour_to_relay_and_pump(monkeypatch, e2
         ]
         assert len(relay_commands) == 1
         assert "--answer-seconds 7200.0" in relay_commands[0]
+    finally:
+        session.close()
+
+
+def test_a_command_on_a_tree_has_the_time_of_a_tree():
+    """The SDK allows a command 60 s unless it is told otherwise."""
+    sandbox = Mock()
+    session = E2BSession(sandbox)
+    try:
+        for as_root in (False, True):
+            session.run("tar czf copy.tgz .", as_root=as_root)
+            assert sandbox.commands.run.call_args.kwargs["timeout"] == TREE_COPY_S
     finally:
         session.close()
