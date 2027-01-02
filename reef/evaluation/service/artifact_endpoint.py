@@ -40,6 +40,7 @@ from reef.evaluation.service.artifact_endpoint_server import (
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.dialects import ModelCall, model_call
 from reef.inference.http import upstream_limit
+from reef.inference.training_capture import provider_response
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact
 from reef.protocol.base import JsonValue
 
@@ -467,7 +468,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
             # The try sent nothing: the rollout ended, or its time ran out while it waited for its admission.
             return None
         self.binding_lost = False
-        return 200, reply
+        return 200, reply if isinstance(reply, OpenedStream) else provider_response(reply)
 
     def plan_next_try(self, tries: CallTries, failure: Exception, handler: InferenceHandler, model: str) -> bool:
         """Record ``failure``, the refusal or the transport error of the last try (``send_try``), in ``tries``, and

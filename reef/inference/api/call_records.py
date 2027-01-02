@@ -15,8 +15,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from reef.core.cancellation import run_to_end
 from reef.core.http.wire import RequestHeaders, with_request_tags
 from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, fallback_record_payload
-from reef.inference.api.served_models import TrafficChoice, provider_response
+from reef.inference.api.served_models import TrafficChoice
 from reef.inference.api.streaming import stream_record
+from reef.inference.training_capture import provider_response, with_recorded_tokens
 from reef.inference.types import InferenceStream
 from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord, RequestType, inference_references
@@ -38,7 +39,8 @@ async def write_record[**Params](write: Callable[Params, str], /, *args: Params.
 class CallRecords:
     """The records of the calls that one inference replica answers.
 
-    Values: ``storage`` holds each scenario's records. ``record`` appends the record of one answered request and
+    Values: ``storage`` holds each scenario's records. ``token_ids`` says whether a record keeps the token IDs of a
+    call whose handler knows them, also when the client did not ask for them (``with_recorded_tokens``). ``record`` appends the record of one answered request and
     returns its ID; ``record_stream`` first builds the answer of a stream from what the engine sent. Both write to
     the storage and block, so a caller on the event loop runs them on a thread. If the record's content cannot be
     linked or encoded (``UNENCODABLE_RECORD_ERRORS``), a fallback record carrying ``raw_record`` is stored instead;
@@ -49,6 +51,7 @@ class CallRecords:
     """
 
     storage: ScenarioStorage
+    token_ids: bool = True
 
     def prepare_payload(
         self, parsed: RequestHeaders, payload: Mapping[str, Any], traffic: TrafficChoice | None
@@ -132,7 +135,7 @@ class CallRecords:
         try:
             tagged = self.prepare_payload(parsed, payload, traffic)
             recorded = tagged
-            cleaned_response = provider_response(response)
+            cleaned_response = with_recorded_tokens(response) if self.token_ids else provider_response(response)
             item = AgentRecord.create(
                 scenario=parsed.scenario,
                 request_type=RequestType.INFERENCE,

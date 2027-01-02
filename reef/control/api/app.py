@@ -500,6 +500,7 @@ def create_app(
     upstream_api_key: str | None = None,
     inference_timeout_s: float = 300.0,
     inference_connection_limit: int | None = None,
+    record_token_ids: bool = True,
     named_models: NamedModels | None = None,
     authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
@@ -538,6 +539,7 @@ def create_app(
     ``inference.timeout_s``), or through ``inference_handler`` when the caller gives one. The replica, and routed calls
     with routing, share provider connections while the app runs; each pool opens at most
     ``inference_connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
+    ``record_token_ids`` keeps the token IDs of each call in its record (``inference.record_token_ids``).
     ``named_models`` are the models of ``inference.models``, which the replica answers by name.
     """
     # Read ``tokens`` once: an iterator is empty after one pass, and no tokens would turn authentication off.
@@ -588,6 +590,7 @@ def create_app(
                 stream_rewrites=adapter_stream_rewrites(harness_adapter(dispatcher.live)),
                 inference_handler=inference_handler,
                 connection_limit=inference_connection_limit,
+                record_token_ids=record_token_ids,
                 scenarios=DirectoryScenarios(dispatcher.scenarios),
                 named_models=named_models,
                 on_starting=(

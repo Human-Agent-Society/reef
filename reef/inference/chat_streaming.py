@@ -16,6 +16,7 @@ from reef_client.sse import synthesize_sse_events
 
 from reef.core.errors import INFERENCE_ABORT_ERROR, inference_aborted
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
+from reef.inference.training_capture import provider_response
 from reef.inference.types import InferenceStream
 from reef.protocol.base import JsonValue, require_integer
 
@@ -259,10 +260,9 @@ def stream_error_frame(path: str, message: str) -> bytes:
 
 def chat_stream(response: dict[str, Any], payload: dict[str, Any]) -> InferenceStream:
     """Emit a completed response as buffered OpenAI SSE, keeping it as the record. The stream carries every field
-    that a client of the whole response gets: all of it but the private ``training`` block, which the service keeps
-    from clients (``provider_response``)."""
+    that a client of the whole response gets (``provider_response``)."""
     include_usage = bool((payload.get("stream_options") or {}).get("include_usage"))
-    sent = {field: value for field, value in response.items() if field != "training"}
+    sent = provider_response(response)
 
     async def chunks() -> AsyncIterator[bytes]:
         for event in synthesize_sse_events(sent, include_usage=include_usage):

@@ -693,6 +693,7 @@ def build_app(
             upstream_api_key=settings.upstream_api_key,
             inference_timeout_s=settings.inference_timeout_s,
             inference_connection_limit=settings.inference_connection_limit,
+            record_token_ids=settings.inference_record_token_ids,
             named_models=named_models,
             authorizer=authorizer,
         )

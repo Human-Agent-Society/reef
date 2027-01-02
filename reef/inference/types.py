@@ -294,6 +294,8 @@ class InferenceStream:
     ``record_response_pending`` is true, a successful stream supplies ``record_response`` before that end.
     Reef records ``record_response`` in place of the forwarded bytes, and records those bytes when it is None.
     A terminal frame alone is not successful completion. ``close`` releases transport resources.
+    ``capture`` is empty, or holds the ``training`` block of a stream that is recorded as its bytes
+    (``reef.inference.training_capture``) once the last chunk was read.
     """
 
     def __init__(
@@ -317,6 +319,7 @@ class InferenceStream:
         # event. The inference replica exhausts the stream and checks that this
         # capture arrived before accepting the record as complete.
         self.record_response_pending = record_response_pending
+        self.capture: Mapping[str, Any] = {}
 
     async def close(self) -> None:
         if self._closed:

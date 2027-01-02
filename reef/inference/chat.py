@@ -36,6 +36,7 @@ from reef.core.trajectory.rendering import normalize_messages_for_template
 from reef.inference.anthropic import anthropic_request, anthropic_response
 from reef.inference.chat_streaming import ChatStreamRelay, _AnthropicEventWriter, _OpenAIChunkWriter, _StreamWriter
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
+from reef.inference.training_capture import training_capture
 from reef.inference.types import (
     REQUEST_SESSION_KEY,
     EngineAnswerError,
@@ -508,7 +509,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         }
         if return_token_ids:
             response["prompt_token_ids"] = list(call.prompt_ids)
-        return response
+        return {**response, **training_capture(call.prompt_ids, captured.output_ids)}
 
     # -- Streaming --------------------------------------------------------------
 
