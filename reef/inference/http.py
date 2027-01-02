@@ -539,8 +539,8 @@ class HttpInferenceHandler(InferenceHandler):
             if response.status >= 300:
                 body = error_text(await response.read(), response.headers.get("Content-Encoding"))
                 raise self.status_error(response.status, body, response.headers.get("Retry-After"))
-            encoding = response.headers.get("Content-Encoding", "").strip().lower()
-            if encoding not in {"", "identity"}:
+            encodings = ",".join(response.headers.getall("Content-Encoding", ())).lower().split(",")
+            if any(encoding.strip() not in {"", "identity"} for encoding in encodings):
                 raise UpstreamStatusError(
                     f"{self._error_label} compressed a stream that was asked for without compression",
                     status=502,

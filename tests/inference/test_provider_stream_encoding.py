@@ -14,6 +14,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from multidict import CIMultiDict
 
 from reef.core.errors import UpstreamStatusError
 from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
@@ -63,14 +64,19 @@ class DeploymentHeaders(UpstreamRequestHeaders):
         return {} if self.name is None else {self.name: "gzip, deflate"}
 
 
-def compressing_provider(path: str, body: bytes, encoding: str, *, always: bool) -> TestServer:
-    """A provider that compresses ``body`` when the call allows ``encoding``, or ``always``."""
+def compressing_provider(
+    path: str, body: bytes, encoding: str, *, always: bool, earlier_fields: tuple[str, ...] = ()
+) -> TestServer:
+    """A provider that compresses ``body`` when the call allows ``encoding``, or ``always``.
+
+    A compressed answer has one ``Content-Encoding`` field for each of ``earlier_fields``, then ``encoding``'s."""
 
     async def answer(request: web.Request) -> web.Response:
         await request.read()
         headers = {"Content-Type": "text/event-stream"}
         if always or encoding in request.headers.get("Accept-Encoding", ""):
-            return web.Response(body=COMPRESS[encoding](body), headers={**headers, "Content-Encoding": encoding})
+            fields = [("Content-Encoding", value) for value in (*earlier_fields, encoding)]
+            return web.Response(body=COMPRESS[encoding](body), headers=CIMultiDict([*headers.items(), *fields]))
         return web.Response(body=body, headers=headers)
 
     app = web.Application()
@@ -111,10 +117,14 @@ def test_a_compressing_provider_cannot_cut_a_stream(route, encoding, header, tex
     assert (b"[DONE]" if path == CHAT else b"message_stop") in received
 
 
+@pytest.mark.parametrize("earlier_fields", [(), ("identity",)])
 @pytest.mark.parametrize("encoding", sorted(COMPRESS))
-def test_a_stream_that_is_compressed_unasked_is_the_providers_failure(encoding):
+def test_a_stream_that_is_compressed_unasked_is_the_providers_failure(encoding, earlier_fields):
     async def run() -> None:
-        async with compressing_provider(CHAT, chat_events("Hello"), encoding, always=True) as server:
+        provider = compressing_provider(
+            CHAT, chat_events("Hello"), encoding, always=True, earlier_fields=earlier_fields
+        )
+        async with provider as server:
             handler = HttpInferenceHandler(str(server.make_url("")))
             with pytest.raises(UpstreamStatusError, match="compressed a stream") as caught:
                 await handler.post_stream(CHAT, {"stream": True})
