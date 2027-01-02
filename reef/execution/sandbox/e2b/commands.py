@@ -114,16 +114,21 @@ def recorded_command(record: str, max_output: int) -> str:
     )
 
 
-def with_piped_output(command: str) -> str:
-    """The shell command that runs ``command`` and gives it pipes for its output streams, as a terminal or an SDK does.
+def with_piped_output(command: str, record: str) -> str:
+    """The script of ``record`` that runs ``command`` and gives it pipes for its output streams, as a terminal does.
 
     A program that opens ``/dev/stderr`` again would empty a file that stands there. The copies end once no process
     holds the pipes any more, so each process that ``command`` starts must end with it, as in a PID namespace.
+    A copy that fails removes its log, so that the record lacks this stream and nobody takes it for a short one.
     """
+    pipes = {stream: f"{record}.pipe.{stream}" for stream in ("out", "err")}
+    copies = (
+        f"{{ cat {pipe} || rm -f {record}.log.{stream}; }}{' >&2' if stream == 'err' else ''} & "
+        for stream, pipe in pipes.items()
+    )
     return (
-        "pipes=$(mktemp -d) && mkfifo $pipes/out $pipes/err || exit 125; "
-        "cat <$pipes/out & cat <$pipes/err >&2 & "
-        f"( {command}\n) >$pipes/out 2>$pipes/err; status=$?; wait; rm -rf $pipes; exit $status"
+        f"mkfifo {pipes['out']} {pipes['err']} || {{ rm -f {record}.log.*; exit 125; }}; "
+        f"{''.join(copies)}( {command}\n) >{pipes['out']} 2>{pipes['err']}; status=$?; wait; exit $status"
     )
 
 
@@ -159,11 +164,12 @@ def run_recorded(
     cwd: str | None = None,
     directory: str = "/root",
     max_output: int,
+    piped: bool = False,
 ) -> ProcessOutcome:
     """Run ``command`` to its end in the sandbox, also for hours (``E2BSession.execute`` and ``launch``).
 
     ``user`` runs it, or the sandbox's own user for None, and can write the absolute ``directory`` of the record. The
-    outcome holds the last ``max_output`` bytes of each output stream.
+    outcome holds the last ``max_output`` bytes of each output stream. ``piped`` gives it :func:`with_piped_output`.
 
     The stream and the record give the exit status; the output comes from the record. A status that comes only after
     ``timeout`` seconds does not count: nothing says that the command ended in time.
@@ -171,9 +177,10 @@ def run_recorded(
     record = f"{directory}/reef-command-{secrets.token_hex(8)}"
     process: CommandHandle | None = None
     deadline = math.inf
+    script = with_piped_output(command, record) if piped else command
     try:
         # Linux takes at most 128 KiB in one argument, and each shell that reads a command makes its quotes longer.
-        records.write_file(f"{record}.sh", command.encode("utf-8", "surrogateescape"), as_root=user == "root")
+        records.write_file(f"{record}.sh", script.encode("utf-8", "surrogateescape"), as_root=user == "root")
         deadline = time.monotonic() + timeout
         process = sandbox.commands.run(
             recorded_command(record, max_output),
