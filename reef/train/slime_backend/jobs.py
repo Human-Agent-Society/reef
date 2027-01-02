@@ -42,7 +42,7 @@ from reef.train.slime_backend.objectives.native import TASK_ASYNC_ROLLOUT_PATH
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import latest_megatron_iteration
-from reef.train.slime_backend.rollouts import check_task_job_options, overlaps_training
+from reef.train.slime_backend.rollouts import check_task_job_options, check_weights_age_limit, overlaps_training
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 
@@ -283,7 +283,9 @@ class SlimeJobs(LocalJobComponent):
                 "a task job trains on Slime's own loop: Slime's options set its learning rate and optimizer steps, "
                 "so remove learning_rate_schedule and scheduling"
             )
-        check_task_job_options(self.loss_family_args(family, job_parameters))
+        args = self.loss_family_args(family, job_parameters)
+        check_task_job_options(args)
+        check_weights_age_limit(args, job_parameters.harbor.max_weights_age)
 
 
 def continued_rollout_id(job: TrainingJob, directory: Path, megatron_root: Path) -> int | None:

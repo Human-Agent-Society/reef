@@ -32,6 +32,7 @@ from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import explicit_flag_names
 from reef.train.slime_backend.reef_adapters.startup import loss_family_arguments, prepare_slime_arguments
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+from reef.train.slime_backend.rollouts import overlaps_training
 from reef.train.slime_backend.settings import TEACHER_OPTIONS, SlimeSettings
 
 OptionValue = bool | int | float | str | list["OptionValue"] | dict[str, "OptionValue"] | None
@@ -232,7 +233,39 @@ def job_slime_arguments(
     family_args, family_config = loss_family_arguments(args, family, family_arguments)
     # Harbor and prompt datasets share the same Slime data source. Only Harbor discounts across active actions.
     family_args.reef_harbor_task = parameters.harbor is not None
+    if job_options.get("use-tis") is not False and needs_importance_sampling(family_args):
+        family_args.use_tis = True
+        if family_args.use_score_centering:
+            check_centered_correction(family_args)
     return family_args, family_config, retention
+
+
+def check_centered_correction(args: SlimeArguments) -> None:
+    """Refuse ``args`` when score centering cannot use their ``--use-tis`` settings.
+
+    Slime checks this while it parses, before a task job gets its default, and next in the loss of the first step.
+    """
+    from slime.utils.score_centering import get_score_centering_is_config
+
+    try:
+        get_score_centering_is_config(args)
+    except ValueError as exc:
+        raise ValueError(
+            f"overlapping rollouts turn on use-tis: {exc} Set use-tis: false to train without a correction for older "
+            "weights."
+        ) from exc
+
+
+def needs_importance_sampling(args: SlimeArguments) -> bool:
+    """Whether the loss of ``args`` would train tokens of older weights as if the current weights had sampled them.
+
+    The rollouts of a task job give such tokens when they overlap training (``overlaps_training``). Slime's clipped
+    losses compare the weights with those that sampled the tokens under ``--use-rollout-logprobs``, which excludes
+    ``--use-tis``; its ``reinforce`` loss, the one of score centering, compares nothing.
+    """
+    if not args.reef_harbor_task or not overlaps_training(args):
+        return False
+    return not args.use_rollout_logprobs or args.pg_loss_type == "reinforce" or args.use_score_centering
 
 
 def with_reference_model(arguments: Sequence[str]) -> list[str]:

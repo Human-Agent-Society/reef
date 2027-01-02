@@ -163,6 +163,24 @@ def check_task_job_options(args: SlimeArguments) -> None:
         )
 
 
+def check_weights_age_limit(args: SlimeArguments, limit: int | None) -> None:
+    """Raise ``ValueError`` when a task job with Slime's parsed ``args`` cannot keep its ``max_weights_age``.
+
+    ``1 + --fully-async-group-prefetch-factor`` batches of groups can start with the same weights, and each step trains
+    one batch, so the last of them is that many steps old.
+    """
+    if limit is None:
+        return
+    if not overlaps_training(args):
+        raise ValueError(f"max_weights_age needs --rollout-function-path {TASK_ASYNC_ROLLOUT_PATH}")
+    least = 1 + args.fully_async_group_prefetch_factor
+    if limit < least:
+        raise ValueError(
+            f"max_weights_age must be at least {least} with --fully-async-group-prefetch-factor "
+            f"{args.fully_async_group_prefetch_factor}, got {limit}"
+        )
+
+
 def sandbox_exception_cause(exc: Exception) -> str:
     """Return the ``ROLLOUT_FAILURE_CAUSES`` name for a raised sandbox or rollout exception."""
     exception_name = type(exc).__name__
@@ -507,6 +525,7 @@ __all__ = [
     "GENERATE_FUNCTION_PATH",
     "HarborRolloutSession",
     "check_task_job_options",
+    "check_weights_age_limit",
     "generate_task_rollout",
     "overlaps_training",
 ]

@@ -13,6 +13,7 @@ from typing import Any
 
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
 from reef.train.slime_backend.engine_chat import EngineChat
+from reef.train.slime_backend.parameters import SlimeHarborSettings
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
     RolloutFields,
@@ -24,7 +25,6 @@ from reef.train.slime_backend.rollout_state import (
 from reef.train.slime_backend.rollouts import (
     HarborRolloutSession,
 )
-from reef.train.task_rollouts import HarborSettings
 
 DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 
@@ -176,7 +176,7 @@ def source_of(tmp_path: Path, **harbor: Any) -> TaskJobSource:
     (task / "task.toml").write_text('version = "1.0"\n')
     directory = tmp_path / "job"
     directory.mkdir(exist_ok=True)
-    return TaskJobSource("job", "token", (("add", str(task)),), HarborSettings(**harbor), str(directory), 10.0, 0)
+    return TaskJobSource("job", "token", (("add", str(task)),), SlimeHarborSettings(**harbor), str(directory), 10.0, 0)
 
 
 def run_one(session: HarborRolloutSession, source: TaskJobSource, group_index: int = 0) -> SampleFields:

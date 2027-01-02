@@ -98,6 +98,7 @@ def test_job_options_control_scheduler_override_opt_out(step, saved, requested, 
                 use_checkpoint_opt_param_scheduler="--use-checkpoint-opt-param-scheduler" in arguments,
                 reef_auto_override_opt_param_scheduler=False,
                 reef_override_opt_param_scheduler_disabled=False,
+                rollout_function_path=None,
             )
             return parsed, None
 
