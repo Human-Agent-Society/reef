@@ -67,9 +67,10 @@ from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.job_directories import SQLJobDirectoryUses
 from reef.storage.sql.data.reads import ItemReads
 from reef.storage.sql.data.retention import RecordRetention
-from reef.storage.sql.data.schema import (
-    DATA_SCHEMA_STEPS,
-    VERSION_TABLE,
+from reef.storage.sql.data.schema import DATA_SCHEMA_STEPS, VERSION_TABLE
+from reef.storage.sql.data.sets import ItemSets
+from reef.storage.sql.data.stored_sets import SQLStoredSets
+from reef.storage.sql.data.tables import (
     DataTables,
     data_tables,
     item_evaluation_id,
@@ -77,8 +78,6 @@ from reef.storage.sql.data.schema import (
     item_is_inference,
     use_id_prefix,
 )
-from reef.storage.sql.data.sets import ItemSets
-from reef.storage.sql.data.stored_sets import SQLStoredSets
 from reef.storage.sql.data.trajectory_writes import SQLTrajectoryWrites
 from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites

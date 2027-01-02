@@ -715,6 +715,13 @@
     "credentials": []
   },
   {
+    "operation": "scenario_files.get_owner_jobs",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/jobs",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "scenario_files.get_requests",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/requests",

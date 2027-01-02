@@ -2,6 +2,8 @@
 
 import os
 import signal
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -97,6 +99,54 @@ def test_watchdog_preserves_the_cause_of_shutdown(status, stopping, failure):
     assert stack._stopping.is_set()
     assert stack.exit_code == int(not stopping)
     assert stack.routing_controller.request_stop.call_count == int(not stopping)
+
+
+@pytest.mark.property
+@settings(max_examples=24, deadline=None)
+@given(failure=st.sampled_from(["exit", "status", "read_log"]), status=st.integers(-255, 255))
+@example(failure="exit", status=0)
+@example(failure="read_log", status=1)
+@example(failure="status", status=1)
+def test_watchdog_requests_stop_before_writing_to_a_closed_terminal(failure, status):
+    observed = []
+
+    class Terminal(StringIO):
+        def write(self, text):
+            observed.append((stack._stopping.is_set(), stack.exit_code, stack.routing_controller.request_stop.called))
+            return super().write(text)
+
+    def rpc(worker, operation, **options):
+        if operation == failure:
+            raise RuntimeError("lost executor")
+        if operation == "status":
+            return {"worker": status if failure == "exit" else None}
+        return b"last line", 9
+
+    executor = Mock()
+    executor.rpc.side_effect = rpc
+    terminal = Terminal()
+    terminal.close()
+    with TemporaryDirectory() as folder:
+        stack = _Stack({}, [], Path(folder), 30, "test.yaml", routing_controller=Mock())
+        stack._executors["worker"] = executor
+        with redirect_stderr(terminal), redirect_stdout(terminal):
+            stack._watchdog()
+        assert observed and all(state == (True, 1, True) for state in observed)
+        assert stack.routing_controller.request_stop.call_count == 1
+        if failure == "exit":
+            assert (Path(folder) / "worker.log").read_bytes() == b"last line"
+
+
+def test_closed_stdout_does_not_interrupt_the_process_log_mirror(tmp_path):
+    stack = _Stack({}, [], tmp_path, 30, "test.yaml")
+    executor = Mock()
+    executor.rpc.side_effect = [(b"first", 9), (b"last", 9)]
+    stack._executors["worker"] = executor
+    terminal = StringIO()
+    terminal.close()
+    with redirect_stdout(terminal):
+        stack._drain_log("worker", final=True)
+    assert (tmp_path / "worker.log").read_bytes() == b"firstlast"
 
 
 # Fixes: 78001440e

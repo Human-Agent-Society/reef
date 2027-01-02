@@ -430,6 +430,8 @@ Training requests, jobs, the training start and samples.
      - Request training
    * - `GET /reef/scenarios/{scenario}/jobs <http-api-training.rst#get-reef-scenarios-scenario-jobs>`__
      - List jobs
+   * - `GET /reef/namespaces/{owner}/jobs <http-api-training.rst#get-reef-namespaces-owner-jobs>`__
+     - List the jobs of an owner
    * - `GET /reef/scenarios/{scenario}/jobs/{job_id} <http-api-training.rst#get-reef-scenarios-scenario-jobs-job-id>`__
      - Read a job
    * - `GET /reef/scenarios/{scenario}/requests <http-api-training.rst#get-reef-scenarios-scenario-requests>`__

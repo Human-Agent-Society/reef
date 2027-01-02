@@ -16,8 +16,8 @@ import statistics
 from collections.abc import Mapping
 from typing import Any
 
-from reef.protocol.training.job_data import JobData, trajectory_groups
-from reef.train.objectives import TrainingSignal, attempt_reward, group_attempts, next_steps
+from reef.protocol.training.job_data import JobData, group_attempts, trajectory_groups
+from reef.train.objectives import TrainingSignal, attempt_reward, next_steps
 from reef.train.tinker_backend.objectives.losses import ImportanceSamplingLoss
 
 
@@ -27,12 +27,14 @@ class GroupMeanBaselineAlgorithm(ImportanceSamplingLoss):
 
     Values: the attributes of ``ImportanceSamplingLoss``; ``loss_family`` stays ``importance_sampling``, Tinker's
     built-in loss with the rollout log-probabilities as the reference. ``name`` is ``group_mean_baseline``. It takes
-    no option.
+    no option. ``rollout_unit`` is ``attempt``, since the baseline counts attempts: the segments of one attempt train
+    in one optimizer step.
     Purpose: ``BUILTIN_ALGORITHMS`` holds it as ``group_mean_baseline``, the name that a job's ``objective`` gives. The
     training service calls ``prepare_job`` once for each job; the loss of each optimizer step is the base class's.
     """
 
     name = "group_mean_baseline"
+    rollout_unit = "attempt"
 
     def prepare_job(self, data: JobData, state: Mapping[str, Any]) -> TrainingSignal:
         """The advantage of each sample of ``data``: its attempt's reward minus the mean reward of its group's attempts.

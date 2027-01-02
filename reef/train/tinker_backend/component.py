@@ -36,13 +36,12 @@ from reef.integration.tinker.checkpoint import MANIFEST
 from reef.protocol.base import JsonValue
 from reef.protocol.evaluation.scores import RolloutScores
 from reef.protocol.samples import TaskSample
-from reef.protocol.training.job_data import JobData, trajectories
+from reef.protocol.training.job_data import JobData, group_attempts, trajectories
 from reef.storage.data.job_data import job_task_samples
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.learning_rate import learning_rate_metrics, resolve_learning_rate_schedule_state
 from reef.train.local_jobs import LocalJobComponent
-from reef.train.objectives import group_attempts
 from reef.train.task_rollouts import (
     RolloutSettings,
     RolloutTokens,

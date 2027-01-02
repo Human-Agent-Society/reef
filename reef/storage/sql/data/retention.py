@@ -15,7 +15,7 @@ from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
-from reef.storage.sql.data.schema import item_is_inference, node_of_scenario_call
+from reef.storage.sql.data.tables import item_is_inference, node_of_scenario_call
 from reef.storage.sql.data.trajectory_nodes import EvictionSizes
 from reef.storage.sql.data.uses import scenarios_of
 from reef.storage.sql.tables import batches

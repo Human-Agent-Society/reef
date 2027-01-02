@@ -8,7 +8,7 @@ ends, its ``JobOutcome`` is what the trainer learns about it.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -136,6 +136,70 @@ def trajectories(data: JobData) -> tuple[TrajectorySample, ...]:
             )
         found.append(sample)
     return tuple(found)
+
+
+def group_attempts(group: Sequence[TrajectorySample]) -> tuple[tuple[TrajectorySample, ...], ...]:
+    """Partition a comparison group's samples into attempts, grouping consecutive segments of one attempt.
+
+    ``reef.core.trajectory.rendering.rendered_job_data`` and ``reef.samples.recorded.make_policy_rows`` split a
+    multi-turn trajectory that does not extend one prefix into ``n >= 2`` consecutive samples marked ``training["segment"] = {"index": i, "count": n}`` for
+    ``0 <= i < n``. Unsegmented samples remain 1-element tuples. ``ValueError``: a segment mark is malformed,
+    does not start at index 0, is truncated before ``count`` samples, breaks the consecutive
+    ``0..count - 1`` run with matching ``count``, or crosses a ``group_id`` boundary.
+    """
+
+    def segment_mark(sample: TrajectorySample) -> tuple[int, int] | None:
+        segment = sample.training.get("segment")
+        if segment is None:
+            return None
+        if not isinstance(segment, Mapping) or set(segment) != {"index", "count"}:
+            raise ValueError("training segment must be a mapping with keys 'index' and 'count'")
+        index, count = segment["index"], segment["count"]
+        if (
+            isinstance(index, bool)
+            or not isinstance(index, int)
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 2
+            or not 0 <= index < count
+        ):
+            raise ValueError(
+                "training segment must hold integer index and count with count >= 2 and 0 <= index < count, "
+                f"got {segment!r}"
+            )
+        return index, count
+
+    attempts: list[tuple[TrajectorySample, ...]] = []
+    position = 0
+    while position < len(group):
+        first = segment_mark(group[position])
+        if first is None:
+            attempts.append((group[position],))
+            position += 1
+            continue
+        index, count = first
+        if index != 0:
+            raise ValueError(f"multi-segment attempt must start at segment index 0, got index {index} of {count}")
+        end = position + count
+        if end > len(group):
+            raise ValueError(
+                f"multi-segment attempt declares {count} segments, "
+                f"but only {len(group) - position} remain in the group"
+            )
+        for offset in range(1, count):
+            mark = segment_mark(group[position + offset])
+            if mark != (offset, count):
+                raise ValueError(
+                    f"expected segment {offset} of {count} at group offset {position + offset}, got {mark!r}"
+                )
+            if group[position + offset].group_id != group[position].group_id:
+                raise ValueError(
+                    "segments of one attempt must share the same group_id, "
+                    f"got {group[position].group_id!r} and {group[position + offset].group_id!r}"
+                )
+        attempts.append(tuple(group[position:end]))
+        position = end
+    return tuple(attempts)
 
 
 def trajectory_groups(data: JobData) -> tuple[tuple[TrajectorySample, ...], ...]:
