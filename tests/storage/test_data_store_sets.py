@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import sqlalchemy
@@ -1120,3 +1122,65 @@ def test_a_hold_carries_a_generation_and_releases_only_when_expected_generation_
         store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=first.generation)
     assert store.holds.of_scenario("acme", "coding") == (second,)
     assert store.holds.release("acme", "coding", "benchmark", "math", "train", expected_generation=second.generation)
+
+
+def hold_as_an_older_reef(store, scenario: str, kind: str, name: str, split: str) -> None:
+    """Hold the set, then leave the row as a Reef from before hold generations writes it: without the column's value."""
+    store.holds.hold("acme", scenario, kind, name, split)
+    holds = store.holds.database.holds_table
+    row = {"owner": "acme", "scenario": scenario, "kind": kind, "name": name, "split": split}
+    with store.holds.database.transaction() as connection:
+        connection.execute(sqlalchemy.delete(holds).where(*(holds.c[key] == value for key, value in row.items())))
+        connection.execute(sqlalchemy.insert(holds).values(row))
+
+
+HELD = (
+    ("benchmark", "math", "eval"),
+    ("benchmark", "math", "train"),
+    ("collection", "nightly", "eval"),
+    ("collection", "nightly", "train"),
+    ("trajectory_set", "tickets", "train"),
+)
+
+
+@settings(deadline=None, max_examples=25)
+@given(st.dictionaries(st.sampled_from(HELD), st.booleans(), min_size=1))
+@example(dict.fromkeys(HELD, True))
+def test_a_hold_that_an_older_reef_made_is_listed_and_gets_a_generation_when_it_is_held_again(older):
+    with TemporaryDirectory() as folder, closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
+        check_holds_of_an_older_reef(store, Path(folder), older)
+
+
+def test_each_database_lists_and_repairs_the_holds_of_an_older_reef(store, tmp_path):
+    check_holds_of_an_older_reef(store, tmp_path, dict.fromkeys(HELD, True))
+
+
+def check_holds_of_an_older_reef(store, folder, older):
+    store.create("acme", [benchmark_task(folder, "add", "math"), trajectory("t", trajectory_sets=["tickets"])])
+    store.task_collections.write("acme", TaskCollection("nightly", benchmarks=("math",)))
+    for held, is_older in older.items():
+        if is_older:
+            hold_as_an_older_reef(store, "coding", *held)
+        else:
+            store.holds.hold("acme", "coding", *held)
+
+    listed = {(hold.kind, hold.name, hold.split): hold for hold in store.holds.of_scenario("acme", "coding")}
+    assert {held: hold.generation is None for held, hold in listed.items()} == older
+    for held, hold in listed.items():
+        direct = [found for found in store.holds.holds_of_set("acme", *held[:2]) if found.via is None]
+        assert hold in direct
+        if older[held]:
+            with pytest.raises(HoldPreconditionError):
+                store.holds.release("acme", "coding", *held, expected_generation="other")
+
+    uses = uses_of(store, "coding"), uses_of(store, "coding", kind="trajectory")
+    repaired = {held: store.holds.hold("acme", "coding", *held) for held in older}
+    assert (uses_of(store, "coding"), uses_of(store, "coding", kind="trajectory")) == uses
+    assert all(hold.generation is not None for hold in repaired.values())
+    assert len({hold.generation for hold in repaired.values()}) == len(older)
+    assert all(repaired[held] == hold for held, hold in listed.items() if not older[held])
+    assert set(store.holds.of_scenario("acme", "coding")) == set(repaired.values())
+    for held, hold in repaired.items():
+        assert store.holds.hold("acme", "coding", *held) == hold
+        assert store.holds.release("acme", "coding", *held, expected_generation=hold.generation)
+    assert store.holds.of_scenario("acme", "coding") == ()

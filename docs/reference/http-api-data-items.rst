@@ -1595,14 +1595,8 @@ ignores it and releases the hold anyway. Such a service returns holds without ``
 when the hold has a ``generation``. During a rolling upgrade, rely on the header only after you upgrade every process
 that serves the data routes: an upgraded process can answer the read, and an older one the ``DELETE``.
 
-Processes that share one database need a coordinated upgrade instead: stop the older ones first. A hold that an older
-process makes after the upgrade has no valid ``generation``, and each read of the scenario's holds then fails. To repair
-it, find the hold with this query in the database, end it without ``If-Match``, and hold the set again. On PostgreSQL,
-qualify the table with ``storage.data-database-schema``, normally ``reef_data.data_scenario_hold``:
-
-.. code:: sql
-
-   SELECT owner, scenario, kind, name, split FROM data_scenario_hold WHERE generation = '';
+An older process that still writes to a shared database makes holds whose ``generation`` is null. Hold the set again to
+give such a hold a ``generation``; its uses stay as they are.
 
 **Response:** 200:
 
@@ -1759,7 +1753,7 @@ parameter:
 
 An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first
 (`List held trajectory sets`_), and during a rolling upgrade wait until every process that serves the data routes is
-upgraded. Stop older processes that share the database before the upgrade. `End a benchmark hold`_ explains both.
+upgraded. `End a benchmark hold`_ explains both and what to do when ``generation`` is null.
 
 **Response:** 200:
 
@@ -1915,7 +1909,7 @@ parameter:
 
 An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first
 (`List held collections`_), and during a rolling upgrade wait until every process that serves the data routes is
-upgraded. Stop older processes that share the database before the upgrade. `End a benchmark hold`_ explains both.
+upgraded. `End a benchmark hold`_ explains both and what to do when ``generation`` is null.
 
 **Response:** 200:
 
@@ -1993,7 +1987,8 @@ scenarios a change to the set reaches, or whether a scenario still uses it.
        in two ways has two holds. A collection lists only its own holds, not holds of a collection that contains it.
 
    ``generation`` : string or null
-       Opaque incarnation token for a direct hold (``via`` is null), or null for a collection-derived hold.
+       Opaque incarnation token for a direct hold (``via`` is null). Null for a collection-derived hold, and for a
+       direct hold that an older process made (`End a benchmark hold`_).
 
 **Errors:**
 
