@@ -393,6 +393,32 @@ def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
 
 
 @pytest.mark.integration
+def test_creations_of_one_name_at_the_same_time_agree_on_one_start(dispatcher_stack, tmp_path) -> None:
+    value = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        ).start()
+    )
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(value))) as client:
+            bodies = [{"name": "new", "model": f"provider/{size}"} for size in ("small", "large")] * 4
+            for created in (1, 0):  # The second round repeats the creations, as after lost answers.
+                answers = await asyncio.gather(*(client.post("/reef/scenarios", json=body) for body in bodies))
+                start = (await (await client.get("/reef/scenarios/new/settings")).json())["start"]
+                for body, answer in zip(bodies, answers, strict=True):
+                    if start["inputs"] == {MODEL_INPUT: body["model"]}:
+                        assert answer.status in (200, 201) and (await answer.json())["start"] == start
+                    else:
+                        assert answer.status == 409
+                assert [answer.status for answer in answers].count(201) == created
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("provider", [False, True])
 def test_a_scenarios_http_model_is_stable_through_conflicts_and_reload(dispatcher_stack, tmp_path, provider) -> None:
     proxy = InferenceProxyRuntime(base_url="http://provider.example") if provider else None

@@ -15,7 +15,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from reef.artifact.base_root import MODEL_INPUT
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.operations.scenario_update import (
     UPDATED_FIELDS,
@@ -263,25 +262,3 @@ def test_an_update_applies_as_a_whole_exactly_when_its_digest_is_current(steps) 
                 if served is not None:
                     expected.update(serves=bool(served), served={"weights": served})
                 assert {key: document()[key] for key in UPDATED_FIELDS} == expected
-
-
-def test_creations_of_one_name_at_the_same_time_agree_on_one_start(tmp_path) -> None:
-    value, _, _ = serving_dispatcher(tmp_path)
-
-    async def run() -> None:
-        async with TestClient(TestServer(create_app(value))) as client:
-            bodies = [{"name": "new", "model": f"provider/{size}"} for size in ("small", "large")] * 4
-            for _ in range(2):  # The second round is the same creations again, as after lost answers.
-                answers = await asyncio.gather(*(client.post("/reef/scenarios", json=body) for body in bodies))
-                start = (await (await client.get("/reef/scenarios/new/settings")).json())["start"]
-                for body, answer in zip(bodies, answers, strict=True):
-                    if start["inputs"] == {MODEL_INPUT: body["model"]}:
-                        assert answer.status in (200, 201) and (await answer.json())["start"] == start
-                    else:
-                        assert answer.status == 409
-                created.append([answer.status for answer in answers].count(201))
-            assert created == [1, 0]
-
-    created: list[int] = []
-    with closing(value):
-        asyncio.run(run())
