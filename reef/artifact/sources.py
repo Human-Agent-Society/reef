@@ -252,9 +252,10 @@ class S3PrefixFiles(SourceFiles):
     If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
     ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
     Each method that reads an object reads the listed version, or raises ``SourceChangedError``.
-    ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
-    ``S3_DOWNLOAD_THREADS`` threads of the one ``client`` (``transfer_files``). It raises ``ArtifactSourceError`` with
-    the key of a failed download.
+    ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory: many or large objects
+    in processes (``download_files``), and others, or all when that fails, in ``S3_DOWNLOAD_THREADS`` threads of the one
+    ``client`` (``transfer_files``). The processes ask for no empty object, since the listing says all about its bytes.
+    It raises ``ArtifactSourceError`` with the key of a failed download.
     """
 
     def __init__(self, uri: str, client: Any, client_errors: tuple[type[Exception], ...]) -> None:
