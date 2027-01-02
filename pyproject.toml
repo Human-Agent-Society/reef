@@ -173,6 +173,7 @@ select = [
     "B",       # flake8-bugbear
     "UP",      # pyupgrade
     "C4",      # flake8-comprehensions
+    "C901",    # function complexity, with the limit below
     "SIM",     # flake8-simplify
     "PIE",     # flake8-pie
     "ISC",     # flake8-implicit-str-concat
@@ -208,7 +209,12 @@ allowed-confusables = ["α", "γ", "−"]
 known-first-party = ["reef", "recipes"]
 known-third-party = ["megatron", "wandb", "ray", "transformers"]
 
+[tool.ruff.lint.mccabe]
+max-complexity = 25
+
 [tool.ruff.lint.per-file-ignores]
+# The complexity limit covers shipped code. A long test or repository script is a list of steps.
+"!{reef,recipes}/**" = ["C901"]
 # Test code: perf lint and strict class/branch shape rules add churn, not safety.
 "tests/**/*.py" = ["ASYNC", "FURB", "G", "N806", "PERF", "RUF012", "SIM108"]
 # The Top-K objective follows the mathematical notation used in its derivation.
