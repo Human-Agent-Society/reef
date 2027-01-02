@@ -256,8 +256,9 @@ class SQLDataDatabase(ABC):
 
     @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        """Insert the ``data_item`` rows ``values``, at least one, in order, each unless the owner has its ID already;
-        return the sequence of each row that it inserted, by item ID. The rows go to the database in several
+        """Insert the ``data_item`` rows ``values``, at least one, each with its own ID, unless the owner has its ID already;
+        return the sequence of each row that it inserted, by item ID. The sequences keep the order of ``values``, and
+        two calls that insert the same IDs at once do not deadlock, in whatever order they name them. The rows go to the database in several
         statements, so their number has no limit of one statement's variables.
 
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from operator import itemgetter
 from pathlib import Path
 from queue import LifoQueue
 from threading import Lock, RLock
@@ -355,6 +356,13 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
         return self.item_reads.record_trajectories(owner, item_ids)
 
+    def in_lock_order(
+        self, connection: Connection, values: Sequence[Mapping[str, Any]]
+    ) -> Sequence[Mapping[str, Any]]:
+        """The ``data_item`` rows ``values`` in the order in which an insert can take them without a deadlock. A row
+        whose place changes names its sequence, so the sequences keep the order of ``values``."""
+        return list(values)
+
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
         insert = sqlite_insert if self.sqlite else postgresql_insert
@@ -364,9 +372,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
             .returning(self.items_table.c.item_id, self.items_table.c.sequence)
         )
         # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
-        # lists, whose order gives the sequences. A skipped row returns nothing, so the item ID names each result.
+        # lists, whose order gives the sequences that the rows do not name. A skipped row returns nothing, so the item
+        # ID names each result.
+        rows = self.in_lock_order(connection, values)
         written = connection.execute(
-            statement, list(values), execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
+            statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
         )
         return {item_id: int(sequence) for item_id, sequence in written}
 
@@ -671,6 +681,21 @@ class PostgresDataStore(SQLDataStore):
                 committed = True
             finally:
                 self.finish_delete_mark(connection, committed=committed)
+
+    def in_lock_order(
+        self, connection: Connection, values: Sequence[Mapping[str, Any]]
+    ) -> Sequence[Mapping[str, Any]]:
+        # An insert waits for another transaction that inserted the same ID, until that one ends. So two transactions
+        # that insert the same IDs must take them in one order, which is the ID order.
+        ordered = sorted(values, key=itemgetter("item_id"))
+        if ordered == list(values):
+            return ordered
+        sequence = self.items_table.c.sequence
+        table = connection.dialect.identifier_preparer.format_table(self.items_table)
+        next_sequence = func.nextval(func.pg_get_serial_sequence(table, sequence.name))
+        reserved = sorted(connection.scalars(select(next_sequence).select_from(func.generate_series(1, len(values)))))
+        sequences = {row["item_id"]: number for row, number in zip(values, reserved, strict=True)}
+        return [{**row, sequence.name: sequences[row["item_id"]]} for row in ordered]
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)
