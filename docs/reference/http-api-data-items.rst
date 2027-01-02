@@ -1597,7 +1597,11 @@ that serves the data routes: an upgraded process can answer the read, and an old
 
 Processes that share one database need a coordinated upgrade instead: stop the older ones first. A hold that an older
 process makes after the upgrade has no valid ``generation``, and each read of the scenario's holds then fails. To repair
-it, end that hold without ``If-Match`` and hold the set again.
+it, find the hold with this query in the database, end it without ``If-Match``, and hold the set again:
+
+.. code:: sql
+
+   SELECT owner, scenario, kind, name, split FROM data_scenario_hold WHERE generation = '';
 
 **Response:** 200:
 
