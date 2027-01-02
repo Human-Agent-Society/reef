@@ -274,7 +274,11 @@ def test_codex_changes_only_the_three_search_items_and_its_receipt_replays_the_e
 
 
 async def relay(
-    stores: tuple[Coordination, SQLiteScenarioStorage], handler: InferenceHandler, *, client_records_cut: bool = False
+    stores: tuple[Coordination, SQLiteScenarioStorage],
+    handler: InferenceHandler,
+    *,
+    client_records_cut: bool = False,
+    stays_connected: bool = False,
 ) -> None:
     """Relay the stream of ``handler`` to a client that a test replaces through ``web.StreamResponse``."""
     coordination, storage = stores
@@ -283,6 +287,8 @@ async def relay(
     rows = RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines))
     replica = InferenceReplica(rows, storage, engines)
     request = make_mocked_request("POST", "/v1/responses", headers={"x-reef-scenario": "reef-codex"})
+    assert request.transport is not None
+    request.transport.is_closing.return_value = not stays_connected
     await replica.streams.relay_stream(
         request,
         request.path,
@@ -374,7 +380,7 @@ ENGINE_ERROR_FRAME = b'event: error\ndata: {"type":"error","error":{"message":"e
 
 
 @pytest.mark.property
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("cut_by", ["reset", "cancel", "service stop"])
 @settings(max_examples=6, deadline=None)
 @given(
     reason=st.sampled_from(["cut", "error", "abort", "later", "receipt"]),
@@ -388,8 +394,10 @@ ENGINE_ERROR_FRAME = b'event: error\ndata: {"type":"error","error":{"message":"e
 @example(reason="later", client_records=True, position=0)
 @example(reason="receipt", client_records=True, position=0)
 def test_client_cut_ownership_depends_on_the_failure_seen_before_the_interrupted_write(
-    cancel, reason, client_records, position
+    cut_by, reason, client_records, position
 ):
+    # A service that stops cancels the stream of a client that is still connected.
+    cancel, stops = cut_by != "reset", cut_by == "service stop"
     # For "later" the failed write flushes frames before an engine error in that same provider chunk.
     prefix = OPENROUTER_WIRE[: FRAME_BOUNDARIES[position]]
     capture = {"choices": [{"index": 0, "finish_reason": "abort"}]} if reason == "abort" else None
@@ -418,7 +426,9 @@ def test_client_cut_ownership_depends_on_the_failure_seen_before_the_interrupted
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(web, "StreamResponse", CutResponse)
             with pytest.raises(asyncio.CancelledError) if cancel else nullcontext():
-                asyncio.run(relay((coordination, storage), handler, client_records_cut=client_records))
+                asyncio.run(
+                    relay((coordination, storage), handler, client_records_cut=client_records, stays_connected=stops)
+                )
         assert handler.closed == 1 and len(writes) == cut_at + 1
         records = recorded_responses(storage)
         if reason == "receipt":
@@ -426,7 +436,7 @@ def test_client_cut_ownership_depends_on_the_failure_seen_before_the_interrupted
             assert record["complete"] and record["body"] == OPENROUTER_SSE
             receipt = _frames(writes[-1].decode())[0]["reef"]["agent_record_id"]
             assert checked_record(storage, receipt) == record
-        elif client_records and reason in ("cut", "later"):
+        elif client_records and not stops and reason in ("cut", "later"):
             assert not records
         elif capture:
             (record,) = records

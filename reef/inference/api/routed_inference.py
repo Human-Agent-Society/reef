@@ -14,6 +14,7 @@ from typing import Any, TypeVar
 
 from aiohttp import ClientError
 
+from reef.core.cancellation import run_to_end
 from reef.core.errors import ServiceUnavailableError, UpstreamStatusError, inference_aborted
 from reef.core.http.wire import RequestHeaders, parse_request_headers, with_request_tags
 from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, fallback_record_payload
@@ -167,10 +168,11 @@ class RoutedInference:
         self.connections = connections
 
     async def persist(self, write: Awaitable[WriteResult]) -> WriteResult:
-        """Retain submitted writes through request cancellation and drain."""
+        """Retain submitted writes through request cancellation and drain. Without ``writes``, a cancelled request
+        ends only after its write, so the service closes its stores after it (``finish_requests_on_stop``)."""
         if self.writes is not None:
             return await self.writes.run(write)
-        return await write
+        return await run_to_end(write)
 
     async def select_route(
         self, routing: RoutingAdapter, scenario: RoutingScenario, payload: Mapping[str, object]

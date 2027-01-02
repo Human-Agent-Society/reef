@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
+from unittest.mock import Mock
 
 from aiohttp import ClientError, ClientSession, web
 from hypothesis import example, given, settings
@@ -12,6 +14,7 @@ from hypothesis import strategies as st
 from reef.core.cancellation import run_to_end
 from reef.core.http.drain import FINISH_REQUESTS_SECONDS, finish_requests_on_stop
 from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS
+from reef.inference.api.routed_inference import RoutedInference
 
 #: The time that running requests get in the test, in seconds. A "long" call never ends by itself.
 GRACE = 0.25
@@ -97,3 +100,28 @@ def test_a_stop_ends_each_request_before_the_stores_close(calls: list[tuple[str,
 def test_the_grace_of_requests_ends_before_the_orchestrator_kills_the_process() -> None:
     """The model of a stop (TLA+) needs 10 seconds to write the cut calls and to close the service."""
     assert FINISH_REQUESTS_SECONDS + 10 <= DEFAULT_GRACE_TIMEOUT_SECONDS
+
+
+def test_a_cancelled_request_ends_only_after_the_write_that_it_submitted() -> None:
+    """A stop cancels a report or an import whose write is on a thread; the drain then waits for that request."""
+
+    async def run() -> None:
+        begun, release, written = asyncio.Event(), threading.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def write() -> None:
+            loop.call_soon_threadsafe(begun.set)
+            assert release.wait(30)
+            written.set()
+
+        routed = RoutedInference(Mock(), None, Mock(), None, Mock())
+        request = asyncio.create_task(routed.persist(asyncio.to_thread(write)))
+        await begun.wait()
+        request.cancel()
+        done, _ = await asyncio.wait([request], timeout=0.05)
+        assert not done
+        release.set()
+        await asyncio.wait([request])
+        assert request.cancelled() and written.is_set()
+
+    asyncio.run(run())
