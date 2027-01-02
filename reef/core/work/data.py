@@ -210,9 +210,10 @@ class DataImportRequest(DeclarativeMessage):
         names = self.metadata.get(key, [])
         if not isinstance(names, list) or not all(isinstance(name, str) and name for name in names):
             raise MessageError(f"metadata.{key} must be a list of non-empty strings", key=key)
+        listed_names = set(names)
         for kind, expected in self.set_instances.items():
             for name in expected:
-                if kind != set_kind or name not in names:
+                if kind != set_kind or name not in listed_names:
                     raise MessageError(
                         f"set_instances names the {kind} {name!r}, which metadata.{key} does not list",
                         key="set_instances",

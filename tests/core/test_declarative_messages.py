@@ -21,6 +21,7 @@ from reef.core.message_fields import (
     STRING,
     TEXT,
     TEXT_MAP,
+    TextCodec,
     TextSetCodec,
     choice,
     listed,
@@ -117,6 +118,25 @@ def test_a_missing_key_a_null_and_a_default_stay_apart() -> None:
         with pytest.raises(MessageError) as null:
             Sample.from_json({**MINIMAL, key: None})
         assert null.value.key == key
+
+
+class StrippedCodec(TextCodec):
+    """Text that a message holds without surrounding spaces."""
+
+    def settle(self, value: str) -> str:
+        return value.strip()
+
+
+class Settled(DeclarativeMessage):
+    title: str | None = message_field("title", StrippedCodec(), "A title.", default=None, omit_default=True)
+
+
+@pytest.mark.property
+def test_a_message_holds_the_settled_value_and_leaves_an_omitted_none_alone() -> None:
+    assert Settled(" a ") == Settled.from_json({"title": "a "}) == Settled("a")
+    assert Settled() == Settled.from_json({}) and Settled().to_json() == {}
+    with pytest.raises(MessageError):
+        Settled.from_json({"title": None})
 
 
 @pytest.mark.property

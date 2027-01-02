@@ -213,10 +213,13 @@ class FieldDeclaration:
             raise MessageError(f"{self.json_key} must be present: {self.codec.json_type}", key=self.json_key)
         return decoded
 
-    def check(self, value: object) -> None:
-        """Raise ``MessageError`` unless a message can hold ``value`` in the field."""
-        if not (value is None and self.is_omitted(value)):
-            self.codec.check(value, self.json_key)
+    def settle(self, value: object) -> object:
+        """The value that a message holds for the constructor argument ``value``; ``MessageError`` for a value that the
+        field refuses. None is the value of an optional field left out of the JSON, also when its codec refuses it."""
+        if value is None and self.is_omitted(value):
+            return None
+        self.codec.check(value, self.json_key)
+        return self.codec.settle(value)
 
 
 FIELD_DECLARATION = "reef_message_field"
@@ -337,8 +340,7 @@ class DeclarativeMessage(Message):
     def __post_init__(self) -> None:
         for field in declared_fields(type(self)):
             value = getattr(self, field.name)
-            field.declaration.check(value)
-            settled = field.declaration.codec.settle(value)
+            settled = field.declaration.settle(value)
             if settled is not value:
                 object.__setattr__(self, field.name, settled)
         self.check_values()
