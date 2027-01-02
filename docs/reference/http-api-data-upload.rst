@@ -311,8 +311,11 @@ Optional header ``If-Match`` with the ``ETag`` of `Read an item <http-api-data-i
 
 After a lost reply to a conditional replace, read the item. If it has the digest of your files, the replace landed. A
 digest names files, not a write: when the files went from A to B and back to A, a late replace with the digest of A
-still matches. An older service ignores ``If-Match``, so first check that `Read an item
-<http-api-data-items.rst#read-an-item>`__ returns an ``ETag``.
+still matches.
+
+An older service ignores ``If-Match``. `Read an item <http-api-data-items.rst#read-an-item>`__ returns an ``ETag`` only
+from a service that checks it. During an upgrade, one answer does not speak for every process, so rely on ``If-Match``
+only after each process that serves the data routes is upgraded.
 
 New evaluation attempts and retries read the new files. Running attempts finish with the old ones. With
 ``evaluation.pin-task-files``, an evaluation keeps the files that it started with. A trainer reads the task again.

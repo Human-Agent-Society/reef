@@ -272,7 +272,7 @@ or ``groups/<x>``, or starts with ``sets/<x>`` reaches another route. Read such 
 
 **Response:** 200 with ``owner`` and the item: ``id``, ``sequence``, ``digest``, ``metadata`` and ``content``. The
 content of a task is null: `Download an item`_ gives its files. The response sets ``ETag`` to ``"<digest>"``. It changes
-with the content, not with the metadata.
+with the content, not with the metadata. For a record, it leaves out ``created_at``.
 
 **Errors:**
 

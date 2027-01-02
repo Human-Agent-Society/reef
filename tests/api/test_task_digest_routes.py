@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import io
+import re
 import tarfile
 from pathlib import Path
 from urllib.parse import urlencode
@@ -21,7 +22,9 @@ DOWNLOAD = f"{ITEM}/archive"
 
 def etag(response: ClientResponse) -> str:
     assert response.status == 200
-    return response.headers["ETag"].strip('"')
+    digest = re.fullmatch(r'"([0-9a-f]{64})"', response.headers["ETag"])
+    assert digest is not None, response.headers["ETag"]
+    return digest[1]
 
 
 async def refused(response: ClientResponse) -> None:
