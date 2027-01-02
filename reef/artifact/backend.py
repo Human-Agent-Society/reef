@@ -13,6 +13,7 @@ from time import monotonic
 from typing import Any, Self
 
 from reef.artifact.artifact import (
+    ARTIFACT_ID_METADATA_KEY,
     Artifact,
     ArtifactConflictError,
     ArtifactError,
@@ -267,10 +268,23 @@ class RepositoryBackend(ArtifactRepository):
         ``publish``. Raise ``ArtifactPublicationError`` when the files cannot be stored.
         """
 
-    @abstractmethod
     def metadata(self) -> Mapping[str, object] | None:
         """The storage metadata of the head snapshot without ``ARTIFACT_ID_METADATA_KEY``; None when the scenario
         has no head."""
+        head = self.head()
+        return None if head is None else head[1]
+
+    def head(self) -> tuple[SnapshotRef, Mapping[str, object]] | None:
+        """The head snapshot and its ``metadata``, from one read of the head; None when the scenario has no head.
+
+        Another process can move the head at any time, so ``current`` and ``metadata`` can answer for two heads. A
+        caller that needs both calls this method."""
+        try:
+            snapshot = self.current()
+        except ArtifactNotFoundError:
+            return None
+        metadata = self.snapshot_metadata(snapshot)
+        return snapshot, {key: value for key, value in metadata.items() if key != ARTIFACT_ID_METADATA_KEY}
 
     @abstractmethod
     def current(self) -> SnapshotRef:
