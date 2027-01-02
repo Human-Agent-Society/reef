@@ -270,7 +270,8 @@ the stop signal and a kill, for example ``docker stop --time 30``. While it is d
    * - control
      - Inference and queued work go on. New work and data sync wait. After 30 seconds, a data write returns
        ``synced: false`` and a harness import returns 503; both stay queued
-     - A standby takes over. To upgrade, start the new standby before you stop the active one, except for
+     - A standby takes over. A control that starts after a crash, or beside an active one, is a standby: ``reef serve``
+       waits for it without a deadline, and reports it. To upgrade, start the new standby before you stop the active one, except for
        `this upgrade <../reference/data-service-rest/overview.rst#upgrade-to-a-counter-for-each-queue>`__
    * - inference
      - Requests in flight end
