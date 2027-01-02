@@ -544,7 +544,7 @@ def test_closing_a_session_removes_what_still_waits_for_a_slot(tmp_path, session
 
     fields = asyncio.run(scenario())
     assert all(value.is_removed and "newer driver" in value.error for value in fields)
-    assert len(lab.started) == 1 and session.slot_limit.taken == 0
+    assert len(lab.started) == 1 and lab.builds == [] and session.slot_limit.taken == 0
     assert [row.task for row in read_task_rollout_results(Path(source.job_directory))] == ["running"]
 
 
@@ -578,6 +578,8 @@ def test_only_new_groups_retry_shared_failed_or_cancelled_builds_and_success_is_
         ]:
             assert all(fields.is_removed and error in fields.error for fields in await group(index))
         assert len(lab.builds) == 3 and lab.runs == 0
+        # The provider refused the last build for want of capacity, so the session asks for one sandbox at a time.
+        assert session.slot_limit.limit == 1
         for index in (2, 2, 1):
             with pytest.raises(asyncio.CancelledError):
                 await session.run(name, Path(path), index)

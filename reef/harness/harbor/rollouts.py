@@ -41,6 +41,7 @@ from reef.core.plain_files import read_plain_text
 from reef.core.tasks.harbor import HarborTaskError, primary_reward, read_harbor_task
 from reef.core.tasks.split import TaskSplitError, manifest_task_paths
 from reef.execution.sandbox.prepared_images import TaskImages
+from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SandboxCapacityError
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
@@ -89,7 +90,8 @@ class TaskLab(ABC):
 
     ``run`` runs one rollout of a task. ``build_environment`` starts the task's environment and stops it, with no
     agent run and no verifier, so the environment's build (an image, a template) exists before the task's
-    rollouts start; it returns the error that stopped the start, or "" when the environment started.
+    rollouts start; it returns the error that stopped the start, or "" when the environment started. It raises
+    ``SandboxCapacityError`` when the sandbox service refused the environment for want of capacity.
     """
 
     @abstractmethod
@@ -149,6 +151,8 @@ class ReefEvalLab(TaskLab):
         row = await self.run(
             task_path, {"name": "nop"}, key=uuid.uuid4().hex, tags={}, overrides={**overrides, "install_only": True}
         )
+        if row.error and trial_exception_type(row.trial_uri) in SANDBOX_CAPACITY_ERRORS:
+            raise SandboxCapacityError(row.error)
         return row.error
 
 
@@ -540,7 +544,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
 
         async def run_one(job: Path | int) -> None:
             if isinstance(job, Path):
-                errors[job] = await self.build_task_environment(job, asyncio.Semaphore(1))
+                errors[job] = await self.task_environment_error(job)
                 ready.extend(deferred.pop(job))
                 return
             if admit_next is not None and job and job % group_size == 0 and not admit_next():
@@ -552,7 +556,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                 # The first request builds in its own slot. Later copies wait without rebuilding.
                 if task_path not in building:
                     building[task_path] = asyncio.Event()
-                    errors[task_path] = await self.build_task_environment(task_path, asyncio.Semaphore(1))
+                    errors[task_path] = await self.task_environment_error(task_path)
                     building[task_path].set()
                 else:
                     await building[task_path].wait()
@@ -622,10 +626,18 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
             return False
         return self.task_images is None or not self.task_images.has_images(task_path)
 
+    async def task_environment_error(self, task_path: Path) -> str:
+        """``build_task_environment`` with a refusal for want of capacity as one more error text."""
+        try:
+            return await self.build_task_environment(task_path, asyncio.Semaphore(1))
+        except SandboxCapacityError as exc:
+            return str(exc)
+
     async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore) -> str:
         """Start and stop the task's environment, holding one of ``slots``: "", or the error of the second failed try.
 
-        The build gets the environment config of the task's rollouts (``trial_environment``).
+        The build gets the environment config of the task's rollouts (``trial_environment``). Raises
+        ``SandboxCapacityError`` at once when the sandbox service has no capacity: a second try now gets the same.
         """
         error = ""
         environment = self.trial_environment(task_path)
