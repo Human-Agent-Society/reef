@@ -296,6 +296,12 @@ class InstallSpec:
     CPU as npm names it: the bundle links the command into its ``bin``, which
     comes first on the agent's PATH (``reef.harness.harbor.agent_bundle``).
     A package with ``bin`` entries of its own needs no ``commands``.
+
+    The loader refuses a ``binary_path`` that is not a normal relative path
+    below the prefix, and a ``version``, a ``ref`` or a version in
+    ``packages`` without a digit, such as ``latest`` or ``main``. It does not
+    detect a tag or a branch with a digit in its name that moves.
+    ``overrides`` may be ranges: they constrain dependencies, not the agent.
     """
 
     kind: str

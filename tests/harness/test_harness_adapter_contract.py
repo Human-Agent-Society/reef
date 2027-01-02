@@ -14,9 +14,6 @@ Each test runs once per adapter in ``BUILTIN_ADAPTERS``, without the agent's bin
 - install: the version is pinned and the binary's path stays below the install prefix, and a layer's files stay
   below the client's install and never carry the client's token in a file that the client sends back.
 
-The install checks read the bundled descriptors only: ``load_descriptor`` does not refuse an unpinned version or a
-binary path outside the prefix.
-
 What differs between the adapters is fixture data below: a sample file of each kind, the frontmatter that each
 harness needs, and the second route that each harness reads. The per-adapter suites keep the detailed cases, and
 the second routes here repeat one case of each in one form.
@@ -37,7 +34,7 @@ from hypothesis import strategies as st
 
 from reef.harness.adapters import BUILTIN_ADAPTERS, get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor, RenderError
-from reef.harness.adapters.parts import KINDS
+from reef.harness.adapters.parts import KINDS, is_normal_relative
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_argv
 from reef.harness.sync import TOKEN_PLACEHOLDER, layer_install
@@ -121,11 +118,6 @@ def nested(segments: tuple[str, ...], value: object) -> dict[str, Any]:
     for segment in reversed(segments):
         data = {"x" if "{" in segment else segment: data}
     return data
-
-
-def is_normal_relative(path: str) -> bool:
-    pure = PurePosixPath(path)
-    return not pure.is_absolute() and ".." not in pure.parts and str(pure) == path
 
 
 def test_the_fixtures_cover_every_bundled_adapter_and_kind() -> None:
@@ -285,10 +277,11 @@ def test_the_run_command_hands_the_agent_its_task(adapter: str, task: str) -> No
 def test_the_install_is_pinned_and_stays_below_its_prefix(adapter: str) -> None:
     install = get_adapter(adapter).install
     assert install is not None
-    assert re.search(r"\d", install.version) and install.version not in ("latest", "next"), install.version
-    assert is_normal_relative(install.binary_path), install.binary_path
+    pins = [install.version, *(spec.rpartition("@")[2] for spec in install.packages)]
     if install.kind == "git":
-        assert re.search(r"\d", install.ref) and install.ref not in ("main", "master", "HEAD"), install.ref
+        pins.append(install.ref)
+    assert all(re.search(r"\d", pin) for pin in pins), pins
+    assert is_normal_relative(install.binary_path), install.binary_path
 
 
 @pytest.mark.parametrize("adapter", [name for name in BUILTIN_ADAPTERS if get_adapter(name).layer is not None])
