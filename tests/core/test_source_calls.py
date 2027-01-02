@@ -145,8 +145,7 @@ def test_only_the_steps_directly_before_a_named_step_share_its_call() -> None:
     assert source_calls(document) == [None, None, one, one, two, None, None]
 
 
-def test_every_step_of_a_reply_with_several_items_has_its_call() -> None:
-    # A Responses call outside the chat dialect keeps one step for each output item.
+def test_a_reply_with_the_work_of_a_provider_is_one_step_with_its_call() -> None:
     output = [
         {"type": "reasoning", "summary": [], "encrypted_content": "e"},
         {"type": "web_search_call", "id": "w", "status": "completed"},
@@ -154,8 +153,9 @@ def test_every_step_of_a_reply_with_several_items_has_its_call() -> None:
     ]
     payload = {"input": [{"role": "user", "content": "q"}], "response": {"output": output}}
     trajectory = make_trajectory([AgentRecord("call", "s", RequestType.INFERENCE, payload, 0.0)]).trajectory
-    calls = source_calls(trajectory)
-    assert calls and all(call is not None and call.agent_record_id == "call" for call in calls)
+    assert [(step["source"], step["message"]) for step in trajectory["steps"]] == [("user", "q"), ("agent", "hi")]
+    (call,) = source_calls(trajectory)
+    assert call is not None and call.agent_record_id == "call"
 
 
 def test_call_settings_have_tools_or_none() -> None:
