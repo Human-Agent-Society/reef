@@ -8,8 +8,9 @@ memory. Both use ``call_key`` and ``best_parent``, so they link the same calls.
 
 Let ``P`` be a payload with a message list (``call_shape``), and ``canonical(v)`` the JSON of ``v`` with sorted
 keys and compact separators. The request values of ``P`` are its ``system`` or ``instructions`` value, when it has
-one, and then each message of its message list, each in its ATIF form (``atif_form``, RFC #1300), so that a
-provider's spelling of one message, such as ``cache_control``, cannot split a conversation. ``trajectory_sha256(P)``
+one, and then each message of its message list, each in its ATIF form (RFC #1300) with the content that this form
+leaves out (``linked_form``). So a provider's spelling of one message, such as ``cache_control``, cannot split a
+conversation, and two messages that a model reads as different ones never link as one. ``trajectory_sha256(P)``
 hashes the provider, the field names, ``P["tools"]`` and any caller scope and session digest. The prefix hashes
 add the JSON order of tool definitions and calls to their canonical inputs: a stored child inherits its parent's
 request verbatim, and templates render those objects in order. A scoped call without a session requires a unique
@@ -33,7 +34,7 @@ from typing import Any
 
 from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.trajectory.atif_calls import CallShape, call_shape, plain_message
-from reef.core.trajectory.payloads import ANTHROPIC, ELEMENTS, atif_message, reply_messages, step
+from reef.core.trajectory.payloads import ANTHROPIC, ELEMENTS, atif_message, content_left_out, reply_messages, step
 from reef.core.trajectory.spelling import split_spelling
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
@@ -66,8 +67,19 @@ def atif_form(value: Any, provider: str, *, system: bool = False, separator: str
     ]
 
 
+def linked_form(value: JsonValue, provider: str, *, system: bool = False, separator: str = "") -> JsonValue:
+    """What tells one request value or reply message from another one: its ``atif_form``, and after it an object with
+    the content that this form leaves out (``content_left_out``), when there is some. Two messages that a model reads
+    as different ones have different forms, but for the places where a text is split into parts. What belongs to one call
+    alone (``split_spelling``) is in no form."""
+    shared = split_spelling(value, is_system=system).value
+    form = atif_form(shared, provider, system=system, separator=separator)
+    left_out = content_left_out(shared, provider) if isinstance(shared, Mapping) and not system else {}
+    return [*form, {"left_out": left_out}] if left_out else form
+
+
 def reply_sha256(values: Sequence[Any]) -> str:
-    """The hash that compares reply messages with the messages of a later request, both in their ATIF form."""
+    """The hash that compares reply messages with the messages of a later request, both in their ``linked_form``."""
     return sha256_text(canonical_json(list(values)))
 
 
@@ -104,7 +116,7 @@ def stored_value_sha256(value: JsonValue, *, system: bool) -> str:
 class RequestValue:
     """One request value of a call: its ATIF form and the hash of that form.
 
-    Values: ``form`` is the ATIF form of the request value (``atif_form``), a JSON value. ``provider_json`` is the
+    Values: ``form`` is the ``linked_form`` of the request value, a JSON value. ``provider_json`` is the
     UTF-8 ``canonical_json`` of the provider value itself, or None when the maker did not keep it; it takes no part
     in a comparison. ``stored_sha256`` is the ``stored_value_sha256`` of the provider value, or None as ``provider_json``.
     ``sha256`` hashes the canonical form plus the order of any tool calls. The constructor
@@ -174,10 +186,10 @@ class RequestValues:
             name = (provider, system, value_bytes(value))
         except RecursionError:
             # JSON can encode a deeper value than pickle can, so such a value still has a key.
-            return RequestValue(atif_form(value, provider, system=system))
+            return RequestValue(linked_form(value, provider, system=system))
         found = self.made.get(name)
         if found is None:
-            found = self.made[name] = RequestValue(atif_form(value, provider, system=system))
+            found = self.made[name] = RequestValue(linked_form(value, provider, system=system))
         return found
 
 
@@ -238,7 +250,7 @@ class RecentRequestValues(RequestValues):
             name = (provider, system, value_bytes(value))
         except RecursionError:
             # JSON can encode a deeper value than pickle can, so such a value still has a key.
-            return RequestValue(atif_form(value, provider, system=system))
+            return RequestValue(linked_form(value, provider, system=system))
         with self.lock:
             found = self.made.pop(name, None)
             if found is not None:
@@ -248,7 +260,7 @@ class RecentRequestValues(RequestValues):
         # from a copy. ``copy.deepcopy`` would raise ``RecursionError`` for a deep value that JSON can encode.
         copied = pickle.loads(name[2])
         made = RequestValue(
-            atif_form(copied, provider, system=system),
+            linked_form(copied, provider, system=system),
             canonical_json(copied).encode("utf-8"),
             stored_value_sha256(copied, system=system),
         )
@@ -372,7 +384,7 @@ def call_key(
     try:
         trajectory = identity_sha256(identity) if values is None else values.trajectory(identity)
         if values is None:
-            request = [RequestValue(atif_form(value, provider, system=system)) for value, system in provider_values]
+            request = [RequestValue(linked_form(value, provider, system=system)) for value, system in provider_values]
         else:
             request = [values.value(value, provider, system=system) for value, system in provider_values]
     except (TypeError, ValueError, pickle.PicklingError) as exc:
@@ -382,7 +394,7 @@ def call_key(
     for value in request:
         previous = sha256_text(previous + value.sha256)
         prefixes.append(previous)
-    replies = [atif_form(message, provider) for message in reply_messages(payload.get("response")) or []]
+    replies = [linked_form(message, provider) for message in reply_messages(payload.get("response")) or []]
     return CallKey(
         trajectory,
         tuple(request),
