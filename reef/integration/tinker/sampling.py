@@ -26,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from reef.core.control_tokens import ControlTokens
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, UpstreamStatusError
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.trajectory.rendering import merge_leading_system
@@ -206,16 +207,14 @@ class TinkerSDKSampler(TinkerSampler):
 
     def render(self, messages: list[dict[str, str]], *, template_kwargs: Mapping[str, Any]) -> list[int]:
         prefill = messages[-1]["role"] == "assistant"
-        return list(
-            self.base_tokenizer().apply_chat_template(
-                messages,
-                tokenize=True,
-                return_dict=False,
-                add_generation_prompt=not prefill,
-                continue_final_message=prefill,
-                **template_kwargs,
-            )
-        )
+        tokenizer = self.base_tokenizer()
+        arguments = {
+            **template_kwargs,
+            "return_dict": False,
+            "add_generation_prompt": not prefill,
+            "continue_final_message": prefill,
+        }
+        return list(ControlTokens(tokenizer).full_encode(tokenizer.apply_chat_template, messages, arguments))
 
     def decode(self, tokens: Sequence[int], *, skip_special_tokens: bool = True) -> str:
         return str(self.base_tokenizer().decode(list(tokens), skip_special_tokens=skip_special_tokens))

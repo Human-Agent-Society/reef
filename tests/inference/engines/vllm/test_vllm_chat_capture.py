@@ -1280,7 +1280,9 @@ def test_concurrent_render_and_decode_keep_independent_samples_and_request_ids(m
     class FastTokenizer:
         """A type distinct from our slow tokenizer for the prompt encoder check."""
 
-    module = SimpleNamespace(AutoTokenizer=tokenizer_factory, PreTrainedTokenizerFast=FastTokenizer)
+    module = SimpleNamespace(
+        AutoTokenizer=tokenizer_factory, PreTrainedTokenizerFast=FastTokenizer, PreTrainedTokenizerBase=FastTokenizer
+    )
     monkeypatch.setitem(sys.modules, "transformers", module)
     samples = iter(range(3))
 

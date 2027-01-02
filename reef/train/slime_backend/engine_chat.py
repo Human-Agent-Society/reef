@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from itertools import takewhile
 from typing import Any
 
+from reef.core.control_tokens import ControlTokens
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE, ReefError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.trajectory.rendering import merge_leading_system
@@ -249,6 +250,8 @@ class EngineChat(RolloutChat):
         # The encoder of the rendered prompts, with a tokenizer of its own; None before the first call, and for a
         # tokenizer that needs the full encode (``prompt_encoder``).
         self.prompt_encoder: PromptEncoder | None = None
+        # The control tokens of ``tokenizer``; None before the first render.
+        self.control_tokens: ControlTokens | None = None
         self.render_lock = threading.Lock()
 
     def render(self, messages: list[dict[str, str]], template_kwargs: Mapping[str, Any]) -> list[int]:
@@ -270,17 +273,20 @@ class EngineChat(RolloutChat):
             encoder = self.prompt_encoder
             if encoder is not None and not shapes_only_text(self.tokenizer.apply_chat_template, template_kwargs):
                 encoder = None
-            rendered = self.tokenizer.apply_chat_template(
-                # Training's normalizer applies the same fold, so the sampled and the trained prompt agree.
-                merge_leading_system(messages),
-                tokenize=encoder is None,
-                return_dict=False,
-                add_generation_prompt=not prefill,
-                continue_final_message=prefill,
+            if self.control_tokens is None:
+                self.control_tokens = ControlTokens(self.tokenizer)
+            # Training's normalizer applies the same fold, so the sampled and the trained prompt agree.
+            folded = merge_leading_system(messages)
+            arguments = {
                 **template_kwargs,
-            )
-        if encoder is None:
-            return list(rendered)
+                "return_dict": False,
+                "add_generation_prompt": not prefill,
+                "continue_final_message": prefill,
+            }
+            if encoder is None:
+                return list(self.control_tokens.full_encode(self.tokenizer.apply_chat_template, folded, arguments))
+            text_messages, text_arguments = self.control_tokens.as_text(folded, arguments)
+            rendered = self.tokenizer.apply_chat_template(text_messages, tokenize=False, **text_arguments)
         return encoder.encode(rendered)
 
     def generate(self, body: Mapping[str, Any], *, routing_key: str | None = None) -> tuple[int, Any]:

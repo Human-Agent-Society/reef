@@ -22,6 +22,7 @@ from itertools import pairwise
 from typing import Any
 
 from reef.core.chat_requests import prompt_text_parts
+from reef.core.control_tokens import ControlTokens
 from reef.core.prompt_encoding import PromptEncoder, PromptTokens, copied_prompt_encoder, shapes_only_text
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
@@ -203,6 +204,11 @@ class TemplateEncoder:
     def encoder(self) -> PromptEncoder | None:
         return copied_prompt_encoder(self.tokenizer)
 
+    @cached_property
+    def control_tokens(self) -> ControlTokens:
+        """The control tokens of ``tokenizer``, which a render keeps out of the messages."""
+        return ControlTokens(self.tokenizer)
+
 
 class TokenizerChatTemplate(ChatTemplate):
     """The chat template of a Hugging Face tokenizer, with fixed template arguments.
@@ -257,16 +263,18 @@ class TokenizerChatTemplate(ChatTemplate):
         # Jinja code raises, and an encode refuses text with a lone surrogate, so every failure becomes the ValueError
         # of a conversation that cannot render.
         try:
-            rendered = self.tokenizer.apply_chat_template(
-                list(messages),
-                tools=list(tools) if tools else None,
-                tokenize=encoder is None,
-                add_generation_prompt=prompt,
-                return_dict=False,
+            arguments = {
                 **self.template_kwargs,
-            )
+                "tools": list(tools) if tools else None,
+                "add_generation_prompt": prompt,
+                "return_dict": False,
+            }
+            control_tokens = self.shared_encoder.control_tokens
             if encoder is None:
-                return tokens.replace(0, [int(token) for token in rendered])
+                ids = control_tokens.full_encode(self.tokenizer.apply_chat_template, messages, arguments)
+                return tokens.replace(0, [int(token) for token in ids])
+            text_messages, text_arguments = control_tokens.as_text(messages, arguments)
+            rendered = self.tokenizer.apply_chat_template(text_messages, tokenize=False, **text_arguments)
             return encoder.encode_next(tokens, rendered)
         except Exception as exc:
             raise ValueError(f"the chat template cannot render the conversation: {exc}") from exc

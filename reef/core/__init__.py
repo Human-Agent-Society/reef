@@ -26,6 +26,7 @@ reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tink
 imports ``reef.integration.tinker`` and never ``reef.inference``.
 ``prompt_encoding`` turns a rendered chat prompt into token IDs and encodes only the text that is new since earlier
 prompts, for ``reef.inference.chat`` and the rollouts of ``reef.train.slime_backend.engine_chat``.
+``control_tokens`` keeps the control tokens of a prompt for its chat template, so the text of a message encodes as text.
 ``work/`` defines internal work items, queue contracts and service messages; ``work/inference`` defines the models
 that a scenario serves.
 ``http/wire`` defines headers and report payloads.
