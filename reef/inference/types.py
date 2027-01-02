@@ -201,6 +201,15 @@ class RequestRefusedError(ReefError, ValueError):
     """
 
 
+class HandlerFaultError(ReefError, ValueError):
+    """The deployment cannot prepare a call, whatever its body says.
+
+    Values: the message names the setting or the part of the model that is wrong.
+    Purpose: a token-native handler raises it for a missing setting, such as the tool-call parser, and for a tokenizer
+    or chat template that gives no token IDs. No agent can avoid it, so an evaluation lays it on the service.
+    """
+
+
 #: The prefix of every name that ``full_weight_name`` makes; a name without it is an ordinary model name.
 FULL_WEIGHT_NAME_PREFIX = "reef-weights-"
 

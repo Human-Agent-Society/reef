@@ -39,6 +39,7 @@ from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
 from reef.inference.types import (
     REQUEST_SESSION_KEY,
     EngineAnswerError,
+    HandlerFaultError,
     InferenceArtifact,
     InferenceStream,
     RequestRefusedError,
@@ -210,9 +211,12 @@ SERVING_SAMPLING_FIELDS = ("temperature", "top_p", "top_k")
 
 @contextmanager
 def preparing_request() -> Iterator[None]:
-    """Code that reads only the body of a call: a ``ValueError`` in it is a ``RequestRefusedError``."""
+    """Code that reads the body of a call: a ``ValueError`` in it is a ``RequestRefusedError``, except a
+    ``HandlerFaultError``."""
     try:
         yield
+    except HandlerFaultError:
+        raise
     except ValueError as exc:
         raise RequestRefusedError(str(exc)) from exc
 
@@ -620,19 +624,22 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """Load the two tokenizers of the model and make the prompt encoder at the first call. A handler with a
         supplied tokenizer loads nothing and has no prompt encoder. After this call, ``_tokenizer`` renders prompts
         under ``tokenizer_lock`` and a tool parser gets it, and ``decoding_tokenizer`` decodes under
-        ``decoding_lock``."""
+        ``decoding_lock``. Raise ``HandlerFaultError`` when the handler has no model, or one that does not load."""
         if self.decoding_tokenizer is not None:
             return
         with self.tokenizer_lock:
             if self.decoding_tokenizer is not None:
                 return
             if not self._model_path:
-                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
+                raise HandlerFaultError("token-native chat needs a model_path or a tokenizer to render a request")
             from transformers import AutoTokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
-            # A second load costs less than a copy, and gives the state that the first load gave.
-            decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+                # A second load costs less than a copy, and gives the state that the first load gave.
+                decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            except ValueError as exc:
+                raise HandlerFaultError(f"the tokenizer of {self._model_path} does not load: {exc}") from exc
             self.prompt_encoder = prompt_encoder(decoding_tokenizer)
             self._tokenizer = tokenizer
             # Set last: the check without the lock reads it.
@@ -675,7 +682,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
             prompt_ids = encoder.encode(rendered)
             if not prompt_ids:
-                raise ValueError("chat template input_ids must be a non-empty integer list")
+                raise HandlerFaultError("chat template input_ids must be a non-empty integer list")
             return prompt_ids
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
@@ -683,16 +690,19 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             rendered = rendered.tolist()
         if isinstance(rendered, list) and rendered and isinstance(rendered[0], list):
             if len(rendered) != 1:
-                raise ValueError("chat template unexpectedly returned a batched token tensor")
+                raise HandlerFaultError("chat template unexpectedly returned a batched token tensor")
             rendered = rendered[0]
-        return integer_tokens(rendered, "chat template input_ids")
+        try:
+            return integer_tokens(rendered, "chat template input_ids")
+        except ValueError as exc:
+            raise HandlerFaultError(str(exc)) from exc
 
     def _configured_tool_parser(self, request: Mapping[str, Any]) -> Any:
         tools = self._request_tools(request)
         if tools is None or request.get("tool_choice") == "none":
             return None
         if not self._tool_call_parser:
-            raise ValueError(
+            raise HandlerFaultError(
                 "tool calls require inference_handler_config.tool_call_parser to match the engine's configuration"
             )
         self.load_tokenizers()

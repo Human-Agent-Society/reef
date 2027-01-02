@@ -25,9 +25,12 @@ from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns, refusal_limit
 from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
+from reef.inference.chat import TokenNativeChatHandler
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
+from reef.inference.engines.sglang.chat import SGLangGenerateClient
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream, RequestRefusedError
 from tests.support.polling import wait_until
+from tests.support.tokenizers import FakeTokenizer
 
 
 class RefusingHandler(InferenceHandler):
@@ -297,6 +300,32 @@ def test_only_a_failure_of_the_engine_is_a_server_error(calls) -> None:
             if kind == "answer" and stream:
                 asyncio.run(body.close())
     assert len(handler.payloads) == len(calls) and runtime.inference_admission_status == IDLE
+
+
+class BatchTokenizer(FakeTokenizer):
+    def apply_chat_template(self, messages, **kwargs):
+        return [[10], [11]]
+
+
+@pytest.mark.parametrize(
+    "tokenizer, changes, status",
+    [
+        (FakeTokenizer(), {"messages": [{"role": 1}]}, 400),
+        (FakeTokenizer(), {"tools": "all"}, 400),
+        (FakeTokenizer(), {"tools": [{"type": "function", "function": {"name": "f"}}]}, 502),
+        (BatchTokenizer(), {}, 502),
+        (None, {}, 502),
+    ],
+    ids=["message", "tools", "no tool parser", "token batch", "no tokenizer"],
+)
+def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(tokenizer, changes, status) -> None:
+    """An evaluation blames the agent for a 400, so a 400 must come from the body of the call."""
+    handler = TokenNativeChatHandler("http://engine.invalid", client=SGLangGenerateClient(), model_path=None, tokenizer=tokenizer)
+    body = {**CHAT, "messages": [{"role": "user", "content": "query"}], **changes}
+    runtime, _ = scripted()
+    runtime.handler = handler
+    with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+        assert asyncio.run(endpoint.answer(PATH, body))[0] == status
 
 
 def refused(status: int, **fields: Any) -> UpstreamStatusError:
