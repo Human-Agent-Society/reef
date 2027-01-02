@@ -539,7 +539,14 @@ def tool_steps(models: ModelBindings, request_text: str, files_text: str, tools:
     reply, _ = ask(models, plan_prompt, max_tokens=max_tokens(4096), timeout_s=timeout_s(60.0))
     if reply is None:
         return []
-    listed = (value if isinstance(value, list) else [value] for _, value in json_values(reply))
+    # A model can also answer with one step alone, or with an object that holds the list.
+    found = [value for _, value in json_values(reply)]
+    listed = [
+        items
+        for value in found
+        for items in ([value], *(value.values() if isinstance(value, dict) else [value]))
+        if isinstance(items, list)
+    ]
     plans = [items for items in listed if any(isinstance(item, dict) and "needs_tool" in item for item in items)]
     steps: list[str] = []
     for item in plans[-1] if plans else ():

@@ -207,6 +207,7 @@ PROSE = st.lists(
 @example(before="The handler `async () => {}` is empty.", after="", delivers=False)
 @example(before="[", after="]", delivers=False)
 @example(before="[ [", after="] ]", delivers=False)
+@example(before="", after="[" * 2000, delivers=False)
 def test_prose_around_a_review_does_not_hide_its_result(before: str, after: str, delivers: bool) -> None:
     refusal = {"result": "partial", "delivers": delivers, "covered": [], "uncovered": ["only a rule"]}
     assert reefine_formatting.parse_review(f"{before}{json.dumps(refusal)}{after}") == refusal
@@ -220,7 +221,7 @@ def test_a_review_that_refuses_the_change_after_a_code_example_is_obeyed() -> No
 
 def test_a_plan_after_a_bracket_in_prose_is_read() -> None:
     plan = json.dumps([{"step": "play a sound", "needs_tool": True}, {"step": "edit", "needs_tool": False}])
-    for reply in (plan, f"As the files say [1], {{}}:\n{plan}", f"{plan}\nSee [2]."):
+    for reply in (plan, f"As the files say [1], {{}}:\n{plan}", f"{plan}\nSee [2].", f'{{"steps": {plan}}}'):
         assert reefine_answer.tool_steps(Model(plan=reply), "r", "f") == ["play a sound"]
 
 

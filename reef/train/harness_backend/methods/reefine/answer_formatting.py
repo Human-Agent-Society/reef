@@ -553,7 +553,8 @@ def json_values(reply: str) -> Iterator[tuple[int, Any]]:
     while opening is not None:
         try:
             value, end = decoder.raw_decode(reply, opening.start())
-        except ValueError:
+        except (ValueError, RecursionError):
+            # The second is for brackets too deep to read, which are no answer either.
             end = opening.end()
         else:
             yield opening.start(), value
