@@ -254,7 +254,9 @@ The model
   <http-api-scenarios.rst#the-model-of-a-scenario>`__). Its jobs load the model's Hugging Face config, tokenizer and
   weights as ``hf-checkpoint``. ``training.options`` cannot set ``hf-checkpoint``.
 - Reef derives the architecture flags that ``training.options`` leaves out from the model's config. It knows the layout
-  of Llama, Mistral, Qwen2 and Qwen3 models, dense and MoE.
+  of Llama, Qwen2 and Qwen3 models, dense and MoE, and the ``llama3`` rotary scaling of Llama 3.1, 3.2 and
+  3.3. It refuses a model with a rotary scaling that Megatron does not compute, such as ``yarn``, unless
+  ``training.options`` sets ``custom-model-provider-path``.
 - The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe the model of each
   scenario. A model of another type trains when ``training.options`` sets its layout, ``swiglu`` and
   ``normalization``. Otherwise its job fails.
@@ -446,9 +448,9 @@ is room. After that the engine computes the whole conversation again at the agen
 ``recomputed_prompt_share`` is the share of them that they computed again. The first calls after a weight update do not
 count, because the update always clears the cache. With few reusable tokens the share says little. Above 0.15 the job
 logs a warning. A share can also rise without a full cache: the router moved an agent to another engine, the prefix
-cache is off, or a hybrid model such as Qwen3.5 can resume only at some positions. When the cache is full, set
-``sglang-enable-hierarchical-cache`` in the component's options, which keeps the conversations in the host's memory
-(`Keep conversations in host memory <configuration-inference.rst#keep-conversations-in-host-memory>`__).
+cache is off, or a hybrid model such as Qwen3.5 can resume only at some positions. The engines also keep the
+conversations in the host's memory where they can. When that is full too, or off, give it more memory (`Keep
+conversations in host memory <configuration-inference.rst#keep-conversations-in-host-memory>`__).
 
 **On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys
 except ``max_weights_age``, and these:

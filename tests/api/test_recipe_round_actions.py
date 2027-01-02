@@ -10,10 +10,13 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import sqlalchemy.event
 from aiohttp.test_utils import TestClient
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.backend import DefaultStart
 from reef.control.dispatcher import Dispatcher
@@ -21,6 +24,7 @@ from reef.control.operations import recipe_sets
 from reef.control.recipe.rounds.models import fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id
+from reef.core.keyed_locks import KeyedLocks
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE
 from reef.protocol.records import AgentRecord, RequestType
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings
@@ -313,6 +317,63 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
             assert rounds.set_plan("k3") is None
 
     in_round(dispatcher, check)
+
+
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(st.integers(1, 3), st.sets(st.integers(0, 2)), st.sampled_from(["set_trajectories", "create"]), st.booleans())
+@example(1, {0}, "create", False)
+@example(1, {0}, "set_trajectories", True)
+def test_calls_of_one_request_at_a_time_answer_the_set_that_they_wrote(
+    retries: int, lost: set[int], held: str, next_instance: bool
+) -> None:
+    """Retention removes the records ``lost`` and the client sends its request again, while the first call waits
+    before its plan (``set_trajectories``) or before its items (``create``). With ``next_instance``, the first call
+    lost the control lease before its plan, and another instance, which shares no lock with it, answers the retry."""
+    next_instance = next_instance and held == "set_trajectories"
+    retries = 1 if next_instance else retries
+    names = ["i0", "i1", "i2"]
+    answers: list[dict[str, object]] = []
+    stored: list[str] = []
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        dispatcher = dispatcher_for(Path(directory))
+        owner = recipe_sets if held == "set_trajectories" else dispatcher.data.store
+        run, waits, go_on = getattr(owner, held), threading.Event(), threading.Event()
+
+        def wait_once(*args, **kwargs):
+            # Only the first call waits, and it has read its records by then.
+            first = not waits.is_set()
+            given = run(*args, **kwargs) if held == "set_trajectories" else None
+            if first:
+                waits.set()
+                assert go_on.wait(20)
+            return given if held == "set_trajectories" else run(*args, **kwargs)
+
+        async def check(client: TestClient, run_id: str, src: dict[str, str]) -> None:
+            for name in names:
+                dispatcher.records.accept_record(call(name, name))
+            patch.setattr(owner, held, wait_once)
+            body = {"key": "k", "records": names}
+            first = asyncio.create_task(client.post(f"{ROUND}/sets", headers=src, json=body))
+            assert await asyncio.to_thread(waits.wait, 20)
+            remove_records(dispatcher, *(names[number] for number in lost))
+            if next_instance:
+                patch.setattr(recipe_sets, "SET_CALLS", KeyedLocks())
+            others = [
+                asyncio.create_task(client.post(f"{ROUND}/sets", headers=src, json=body)) for _ in range(retries)
+            ]
+            # Time for a retry that does not wait for the first call to write its own plan and items.
+            await asyncio.wait(others, timeout=20 if next_instance else 0.5)
+            go_on.set()
+            for response in await asyncio.gather(first, *others):
+                assert response.status == 200, await response.text()
+                answers.append(await response.json())
+            in_set = ItemFilter(kind="trajectory", trajectory_set=str(answers[0]["set"]))
+            stored.extend(item.item_id for item in dispatcher.data.store.query("s", in_set))
+
+        in_round(dispatcher, check)
+    assert len(answers) == retries + 1 and all(answer == answers[0] for answer in answers)
+    assert answers[0]["trajectory_count"] == len(stored) == len(names) - len(answers[0]["skipped"])
 
 
 @pytest.mark.integration

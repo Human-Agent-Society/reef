@@ -22,7 +22,7 @@ from reef.harness.harbor.agent_bundle import agent_bundle, git_agent_bundle
 from reef.harness.harbor.node_runtime import NODE_BUILDS
 from reef.harness.harbor.runner import adapter_agent_kwargs, tree_agent
 from reef.harness.harbor.uv_runtime import PYTHON_MINOR, python_pip_platform
-from reef.harness.runs.run import headless_argv
+from reef.harness.runs.run import headless_argv, headless_env
 
 machines = st.sampled_from([("x86_64", "x64"), ("amd64", "x64"), ("aarch64", "arm64"), ("arm64", "arm64")])
 names = st.from_regex("[a-z][a-z0-9]{1,10}", fullmatch=True)
@@ -256,3 +256,19 @@ def test_codex_and_opencode_build_independent_task_specs_without_mutating_host_o
     assert configuration["kwargs"]["timeout_s"] == timeout
     assert headless_argv(get_adapter("codex"), "codex", instruction, root)[1:] == host
     assert tree_agent(get_adapter("codex"), api="responses", tree_dir=root, files_dir=root, timeout=timeout) == spec
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.text(alphabet="abc .-\n", max_size=30))
+@example("--continue")
+def test_claude_asks_no_model_about_its_actions_in_a_tasks_container_and_does_on_the_reef_host(instruction):
+    """The two commands differ only in the permission mode, and only a container says that it is a sandbox."""
+    claude, root = get_adapter("claude"), Path(CONTAINER_ROOT)
+    host = headless_argv(claude, "claude", instruction, root)[1:]
+    spec = tree_agent(claude, api="anthropic", tree_dir=root, files_dir=root, timeout=60.0)["kwargs"]
+    mode = host.index("--permission-mode") + 1
+    assert host[mode] == "auto"
+    actual = [arg.replace("{root}", str(root)).replace("{task}", instruction) for arg in spec["argv"]]
+    assert actual == [*host[:mode], "bypassPermissions", *host[mode + 1 :]]
+    assert spec["env"] == {**headless_env(claude, root), "IS_SANDBOX": "1"}

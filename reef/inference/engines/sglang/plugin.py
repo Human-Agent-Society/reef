@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import ctypes
+import logging
+import math
+import mmap
 import os
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Any
 
+from reef.execution.executor.placement import OPTIONAL_HOST_CACHE_ENV
 from reef.inference.types import RuntimeLoadId
 
 REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
+
+# Linux 5.14. SGLang uses it by its number too, because Python's ``mmap`` does not name it.
+MADV_POPULATE_WRITE = 23
+# What one thread fills at a time. On a GPU host 8 threads filled 16 GiB in 1.3 s, 16 threads in 2, and SGLang in 6.4.
+POPULATE_BYTES = 256 * 2**20
+POPULATE_THREADS = 8
+
+
+logger = logging.getLogger(__name__)
 
 
 def session_is_open(updater: object) -> bool:
@@ -243,6 +258,131 @@ def install_colocated_retract_offload() -> None:
         HookRegistry.register(f"sglang.srt.managers.scheduler.Scheduler.{name}", hook, HookType.AROUND)
 
 
+def ranks_agree(succeeded: bool) -> bool:
+    """Whether ``succeeded`` is true on every rank of this engine. Each rank calls it at the same point."""
+    import torch
+    from sglang.srt.runtime_context import get_parallel
+
+    if not torch.distributed.is_initialized():
+        return succeeded
+    # The type and the operation of the collective in which SGLang's ranks agree on the size of the cache.
+    value = torch.tensor([float(succeeded)], dtype=torch.float64)
+    group = get_parallel().world_group.cpu_group
+    torch.distributed.all_reduce(value, op=torch.distributed.ReduceOp.MIN, group=group)
+    return bool(value.item())
+
+
+def install_optional_host_cache() -> None:
+    """Start an engine without the KV cache in host memory when it cannot build one that only Reef asked for.
+
+    SGLang stops the engine, after it loaded the weights, when the host has too little free memory, when it cannot size
+    the cache for the model, or when CUDA cannot pin the memory. With this hook the ranks agree whether all of them
+    built the cache. If not, each one frees its part and builds the prefix cache in GPU memory only, as without
+    ``enable_hierarchical_cache``.
+    """
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.kv_cache_builder import KVCacheBuildResult, build_kv_cache
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.runtime_context import get_context
+
+    # A scheduler reads the option before it calls the builder, which does not get the scheduler.
+    schedulers: list[Scheduler] = []
+
+    def init_model_worker(original: Callable[..., object], self: Scheduler, *args: object, **kwargs: object) -> object:
+        schedulers[:] = [self]
+        return original(self, *args, **kwargs)
+
+    def build(
+        original: Callable[..., KVCacheBuildResult],
+        *,
+        enable_hierarchical_cache: bool,
+        tp_worker: BaseTpWorker,
+        **kwargs: object,
+    ) -> KVCacheBuildResult:
+        if not enable_hierarchical_cache:
+            return original(enable_hierarchical_cache=False, tp_worker=tp_worker, **kwargs)
+        built = None
+        try:
+            built = original(enable_hierarchical_cache=True, tp_worker=tp_worker, **kwargs)
+        # SGLang 0.5.21 raises TypeError when CUDA cannot pin the memory: it passes an int to ``cudaGetErrorString``.
+        except (ValueError, RuntimeError, OSError, MemoryError, AssertionError, TypeError) as refusal:
+            logger.warning("This engine keeps its KV cache in GPU memory only: %s", refusal)
+        # A model with sliding-window attention only gets a prefix cache that never uses host memory.
+        every_rank_built = ranks_agree(built is not None and built.tree_cache.cache_controller is not None)
+        if built is not None and every_rank_built:
+            return built
+        if built is not None and built.tree_cache.cache_controller is not None:
+            built.tree_cache.release_host_resources()
+        tp_worker.register_hicache_layer_transfer_counter(None)
+        tp_worker.get_memory_pool()[1].get_kvcache().register_layer_transfer_counter(None)
+        get_context().override("reef.host_cache", enable_hierarchical_cache=False)
+        for scheduler in schedulers:
+            scheduler.enable_hierarchical_cache = scheduler.enable_decode_hicache = False
+        return original(enable_hierarchical_cache=False, tp_worker=tp_worker, **kwargs)
+
+    worker = f"{Scheduler.__module__}.{Scheduler.__qualname__}.init_model_worker"
+    HookRegistry.register(worker, init_model_worker, HookType.AROUND)
+    HookRegistry.register(f"{build_kv_cache.__module__}.build_kv_cache", build, HookType.AROUND)
+
+
+def populated_memory(size: int) -> mmap.mmap:
+    """Anonymous memory of ``size`` bytes that has all its pages, for a device to pin.
+
+    Threads fill it. The mapping is private, which fills faster than shared memory. A process that this one forks does
+    not get the mapping, so no write here can move a page away from the one that the device uses. Raises ``OSError``
+    where the kernel cannot do this.
+
+    It does not ask for huge pages. A host with enough free ones gives them 2 to 3 times faster, but one whose free
+    memory is fragmented first moves other pages away, which took more than 10 times as long.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    memory = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    memory.madvise(mmap.MADV_DONTFORK)
+    start = ctypes.addressof(ctypes.c_char.from_buffer(memory))
+
+    def populate(offset: int) -> None:
+        # ``mmap.madvise`` keeps the interpreter lock during the call, and a call through ctypes does not.
+        if libc.madvise(start + offset, min(POPULATE_BYTES, size - offset), MADV_POPULATE_WRITE):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+
+    with ThreadPoolExecutor(POPULATE_THREADS) as threads:
+        list(threads.map(populate, range(0, size, POPULATE_BYTES)))
+    return memory
+
+
+def install_fast_host_memory() -> None:
+    """Allocate the KV cache in host memory with :func:`populated_memory`.
+
+    SGLang fills shared memory from one thread, at about 1 to 2.5 GiB/s, and the cache can be twice as large as
+    the KV cache of the GPU. An engine with ``SGLANG_HUGEPAGE_SIZE`` keeps SGLang's own allocation.
+    """
+    import torch
+    from sglang.srt.mem_cache.pool_host import common
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    def allocate(
+        original: Callable[[tuple[int, ...], torch.dtype], torch.Tensor], dims: tuple[int, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
+        count = math.prod(dims)
+        if count == 0 or os.environ.get("SGLANG_HUGEPAGE_SIZE"):
+            return original(dims, dtype)
+        memory = None
+        try:
+            memory = populated_memory(count * torch.empty([], dtype=dtype).element_size())
+        except OSError as error:
+            logger.warning("Allocating the host cache as SGLang does: %s", error)
+        # After the error, whose traceback holds the memory that was filled until then.
+        if memory is None:
+            return original(dims, dtype)
+        # The tensor keeps the mapping until it is freed.
+        return torch.frombuffer(memory, dtype=dtype, count=count).reshape(dims)
+
+    HookRegistry.register(f"{common.__name__}.alloc_mmap", allocate, HookType.AROUND)
+
+
 def install_sglang_plugin() -> None:
     """Install hooks when a Reef-configured SGLang process loads plugins."""
     if os.environ.get(REEF_SGLANG_PLUGIN_ENV) != "1":
@@ -251,3 +391,6 @@ def install_sglang_plugin() -> None:
     # This patch is dormant unless generation is paused in retract mode, so
     # installing it for both Reef layouts keeps one native plugin lifecycle.
     install_colocated_retract_offload()
+    if os.environ.get(OPTIONAL_HOST_CACHE_ENV) == "1":
+        install_optional_host_cache()
+    install_fast_host_memory()
