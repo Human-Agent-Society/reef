@@ -25,7 +25,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.operations.collections import checked_hold
 from reef.control.operations.data import sync_touched
 from reef.control.operations.data_tasks import check_task_directories
-from reef.control.operations.data_transfer import item_archive
+from reef.control.operations.data_transfer import ItemArchive, item_archive
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
 from reef.control.operations.recipe_rounds import open_round
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
@@ -364,11 +364,9 @@ def list_tasks(
     return {"benchmark": benchmark, "tasks": tasks, "next": page[-1].sequence if len(page) == limit else None}
 
 
-def task_archive(
-    dispatcher: Dispatcher, credential: RoundCredential, item_id: str, directory: Path
-) -> tuple[Path, str]:
+def task_archive(dispatcher: Dispatcher, credential: RoundCredential, item_id: str, directory: Path) -> ItemArchive:
     """Write the tar.gz of the files of the task ``item_id``, below a directory of its name (``task_name``), into
-    ``directory``; return the file and its media type (``item_archive``). ``ItemNotFoundError`` for a task that the
+    ``directory``, and return it (``item_archive``). ``ItemNotFoundError`` for a task that the
     script does not reach (``reachable_tasks``)."""
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         open_round(current, credential)
