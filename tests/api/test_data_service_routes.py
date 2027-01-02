@@ -64,6 +64,53 @@ def queued_job(job_id: str, scenario: str) -> NewWork:
     return NewWork(JOBS_QUEUE, job_id, scenario, job_kind("tinker"), JobPayload.of(job).to_json(), serial_key=scenario)
 
 
+def test_a_repeated_transfer_with_one_key_returns_the_first_and_another_body_conflicts(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "batch.jsonl").write_bytes(trajectory_lines("t1"))
+    imported = {"uri": source.as_uri(), "metadata": {"kind": "trajectory"}}
+    exported = {"uri": (tmp_path / "export.tar.gz").as_uri()}
+
+    async def check(client: TestClient) -> None:
+        async def start(segment: str, body: dict[str, Any], *keys: str, owner: str = "acme") -> tuple[int, Any]:
+            headers = [*AUTH.items(), *(("Idempotency-Key", key) for key in keys)]
+            path = f"/reef/namespaces/{owner}/data/{segment}"
+            response = await client.post(path, headers=headers, json=body)
+            return response.status, await response.json()
+
+        ids = set()
+        # The longest key, with a space and punctuation. One key names an import and an export apart.
+        key = "run 1/~" + "k" * 249
+        for segment, body in (("imports", imported), ("exports", exported)):
+            status, first = await start(segment, body, key)
+            assert status == 202, first
+            ended = await finished(client, f"{DATA}/{segment}/{first['id']}")
+            assert ended["state"] == "finished", ended
+            assert await start(segment, body, key) == (202, ended)
+            status, refused = await start(segment, {**body, "uri": "file:///other"}, key)
+            assert (status, refused["error"]["code"], refused["error"]["retryable"]) == (
+                409,
+                "idempotency_conflict",
+                False,
+            )
+            ids.add(first["id"])
+        for answer in (
+            await start("imports", imported, key, owner="other"),
+            await start("imports", imported, "another"),
+            await start("imports", imported),
+            await start("imports", imported),
+        ):
+            assert answer[0] == 202, answer
+            ids.add(answer[1]["id"])
+        assert len(ids) == 6
+
+        for keys in (("",), ("k" * 257,), ("caf\u00e9",), ("one", "two")):
+            status, refused = await start("imports", imported, *keys)
+            assert (status, refused["error"]["code"]) == (400, "invalid_request"), keys
+
+    served(dispatcher_for(tmp_path, live=upload_live()), check)
+
+
 async def finished(client: TestClient, location: str) -> dict[str, Any]:
     async def read_status() -> dict[str, Any] | None:
         status = await (await client.get(location, headers=AUTH)).json()
