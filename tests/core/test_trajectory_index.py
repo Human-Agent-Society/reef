@@ -99,19 +99,15 @@ def test_calls_link_when_a_client_spells_a_resent_message_another_way() -> None:
     assert [step["source"] for step in steps] == ["system", "user", "agent", "agent"], "no resent step repeats"
 
 
-def test_a_key_checks_its_hashes() -> None:
+def test_a_key_chains_the_hashes_of_its_values() -> None:
     key = call_key({"messages": [SYSTEM, USER]})
     assert key is not None
-    with pytest.raises(ValueError, match="chained SHA-256"):
-        replace(key, prefix_sha256=tuple(reversed(key.prefix_sha256)))
-    with pytest.raises(ValueError, match="chained SHA-256"):
-        replace(key, trajectory_sha256=sha256_text("other"))
-    with pytest.raises(ValueError, match="one prefix hash"):
-        replace(key, request=key.request[:1])
-    with pytest.raises(ValueError, match="chained SHA-256"):
-        replace(key, request=tuple(reversed(key.request)))
+    first = sha256_text(key.trajectory_sha256 + key.request[0].sha256)
+    assert key.prefix_sha256 == (first, sha256_text(first + key.request[1].sha256))
+    assert replace(key, request=key.request[:1]).prefix_sha256 == (first,)
+    assert replace(key, trajectory_sha256=sha256_text("other")).prefix_sha256[0] != first
     with pytest.raises(ValueError, match="a hash and at least one message"):
-        CallKey(key.trajectory_sha256, key.request, key.prefix_sha256, 1, None)
+        CallKey(key.trajectory_sha256, key.request, 1, None)
     with pytest.raises(TypeError, match="JSON-serializable"):
         call_key({"messages": [object()]})
 

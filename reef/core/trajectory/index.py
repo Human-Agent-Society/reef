@@ -309,10 +309,10 @@ class CreateValues(RequestValues):
 class CallKey:
     """The hashes that place one call ``P`` in its trajectory, as the module docstring defines them.
 
-    Values: ``request`` holds the request values of ``P``, each a ``RequestValue``, and ``prefix_sha256`` one chained
-    hash per value, the first chained onto ``trajectory_sha256``. ``reply_count`` and ``reply_sha256`` describe the
-    reply messages of ``P`` (``reply_messages``): their number and ``reply_sha256``, or ``0`` and ``None`` without a
-    reply. The constructor checks the hashes and the lengths; it chains the hash that each value holds.
+    Values: ``request`` holds the request values of ``P``, each a ``RequestValue``. ``reply_count`` and
+    ``reply_sha256`` describe the reply messages of ``P`` (``reply_messages``): their number and ``reply_sha256``, or
+    ``0`` and ``None`` without a reply. ``prefix_sha256`` has one chained hash for each request value, the first chained
+    onto ``trajectory_sha256``. The constructor makes them, so they always fit the values.
 
     Purpose: ``call_key`` makes it; a record store and ``TrajectoryIndex`` find a call's parent with it
     (``best_parent``).
@@ -320,21 +320,20 @@ class CallKey:
 
     trajectory_sha256: str
     request: tuple[RequestValue, ...]
-    prefix_sha256: tuple[str, ...]
     reply_count: int
     reply_sha256: str | None
     require_unique_reply: bool = False
+    prefix_sha256: tuple[str, ...] = field(init=False)
 
     def __post_init__(self) -> None:
-        if len(self.request) != len(self.prefix_sha256):
-            raise ValueError("each request value has one prefix hash")
         if (self.reply_sha256 is None) != (self.reply_count == 0):
             raise ValueError("a reply has a hash and at least one message, or neither")
+        prefixes: list[str] = []
         previous = self.trajectory_sha256
-        for value, prefix in zip(self.request, self.prefix_sha256, strict=True):
+        for value in self.request:
             previous = sha256_text(previous + value.sha256)
-            if previous != prefix:
-                raise ValueError("a prefix hash is not the chained SHA-256 of the request values before it")
+            prefixes.append(previous)
+        object.__setattr__(self, "prefix_sha256", tuple(prefixes))
 
     @property
     def entry_count(self) -> int:
@@ -390,11 +389,6 @@ def call_key(
             request = [values.value(value, provider, system=system) for value, system in provider_values]
     except (TypeError, ValueError, pickle.PicklingError) as exc:
         raise TypeError("a record must contain JSON-serializable values") from exc
-    prefixes: list[str] = []
-    previous = trajectory
-    for value in request:
-        previous = sha256_text(previous + value.sha256)
-        prefixes.append(previous)
     response = payload.get("response")
     # Reef keeps some streams as the bytes that it sent. Their reply is what these bytes add up to.
     sent = recorded_response(response) if isinstance(response, Mapping) else None
@@ -409,7 +403,6 @@ def call_key(
     return CallKey(
         trajectory,
         tuple(request),
-        tuple(prefixes),
         len(replies),
         reply,
         require_unique_reply="scope" in identity and "session" not in identity,

@@ -27,7 +27,7 @@ from reef.core.trajectory.payloads import (
     system_value,
     without_patch,
 )
-from reef.core.trajectory.spelling import SplitValue, joined_spelling, split_spelling
+from reef.core.trajectory.spelling import SplitValue, joined_spelling, may_hold_spelling, split_spelling
 from reef.core.trajectory.streams import recorded_events
 
 #: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
@@ -312,12 +312,18 @@ def atif_reply(
             if key not in (shape.message_field, shape.system_field, "tools", "response")
         }
     }
-    values = [] if shape.system_field is None else [split_spelling(payload[shape.system_field], is_system=True)]
-    values += [split_spelling(message, is_system=False) for message in payload[shape.message_field]]
-    if marks := [[position, *mark] for position, split in enumerate(values) for mark in split.marks]:
+    system = None if shape.system_field is None else split_spelling(payload[shape.system_field], is_system=True)
+    marks = [] if system is None else [[0, *mark] for mark in system.marks]
+    marks += [
+        [position, *mark]
+        for position, message in enumerate(payload[shape.message_field], 0 if system is None else 1)
+        if may_hold_spelling(message)
+        for mark in split_spelling(message, is_system=False).marks
+    ]
+    if marks:
         call["marks"] = marks
-    if values and values[0].headers:
-        call["headers"] = [[*header] for header in values[0].headers]
+    if system is not None and system.headers:
+        call["headers"] = [[*header] for header in system.headers]
     if "response" in payload:
         response = payload["response"]
         messages = reply_messages(response) or []

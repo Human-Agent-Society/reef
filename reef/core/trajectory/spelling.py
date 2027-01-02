@@ -7,6 +7,7 @@ that the value is the same in each call, and ``joined_spelling`` puts them back.
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import cast
 
 from reef.core.chat_requests import is_billing_header
 from reef.protocol.base import JsonValue
@@ -57,10 +58,15 @@ def split_spelling(value: JsonValue, *, is_system: bool) -> SplitValue:
         headers = [(index, block) for index, block in enumerate(value) if is_billing_header(block)]
         split = split_blocks([block for block in value if not is_billing_header(block)], [], is_nested=False)
         return SplitValue(split.value, split.marks, headers)
-    if not isinstance(value, dict) or not isinstance(content := value.get("content"), list):
+    if not isinstance(value, dict) or not may_hold_spelling(value):
         return SplitValue(value)
-    split = split_blocks(content, ["content"], is_nested=False)
+    split = split_blocks(cast(list[JsonValue], value["content"]), ["content"], is_nested=False)
     return SplitValue({**value, "content": split.value}, split.marks) if split.marks else SplitValue(value)
+
+
+def may_hold_spelling(message: JsonValue) -> bool:
+    """Whether ``split_spelling`` can find something in the request ``message``: a mark is in a block of its content."""
+    return isinstance(message, dict) and isinstance(message.get("content"), list)
 
 
 def with_mark(value: JsonValue, path: Sequence[str | int], mark: JsonValue) -> JsonValue:
@@ -88,4 +94,4 @@ def joined_spelling(split: SplitValue) -> JsonValue:
     return value
 
 
-__all__ = ["SplitValue", "joined_spelling", "split_spelling"]
+__all__ = ["SplitValue", "joined_spelling", "may_hold_spelling", "split_spelling"]
