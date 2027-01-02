@@ -31,6 +31,7 @@ from litellm.litellm_core_utils import logging_worker
 from litellm.litellm_core_utils.logging_worker import LoggingWorker
 
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
+from reef.execution.sandbox import docker_leftovers
 from reef.execution.sandbox.process import SandboxCapacityError
 from reef.harness.harbor.event_loops import LoopFreeLocks, ThreadLoggingWorker
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab
@@ -792,6 +793,23 @@ def test_a_driver_handoff_replaces_the_session_and_rejects_late_rollouts_without
     finally:
         for session in slime_rollouts.SESSIONS.values():
             session.close()
+
+
+@pytest.mark.integration
+def test_a_rollout_manager_removes_only_the_trials_that_it_did_not_run(tmp_path, monkeypatch) -> None:
+    removed: list[list[str]] = []
+    monkeypatch.setattr(docker_leftovers, "remove_leftover_trials", lambda trials: removed.append(sorted(trials)))
+    monkeypatch.setattr(slime_rollouts, "OWN_JOB_DIRECTORIES", set())
+    for sandbox, expected in (("modal", []), ("docker", [["add__one"]])):
+        source = source_of(tmp_path, sandbox=sandbox)
+        trials = Path(source.job_directory) / "rollouts" / "lab" / "trials"
+        (trials / "add__one").mkdir(parents=True, exist_ok=True)
+        slime_rollouts.remove_killed_trials(source)
+        assert removed == expected
+    # The process now runs trials of the job, which a later driver's session must leave to their own cleanup.
+    (trials / "add__two").mkdir()
+    slime_rollouts.remove_killed_trials(dataclasses.replace(source, token="new-driver"))
+    assert removed == [["add__one"]]
 
 
 HEADS = [[[-0.1, 7, None], [-2.5, 9, None]], [[-0.2, 8, None], [-1.9, 7, None]]]

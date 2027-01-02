@@ -378,8 +378,8 @@ jobs:
           GIT_CONFIG_SYSTEM: /dev/null
       # The sandbox runner finishes its tests first and already has CPU Torch in
       # the uv cache. Both matrix jobs must pass before coverage can be combined.
-      # The Qwen3.5 patch needs Transformers 5.12 or 5.13. Keep its older Hub
-      # and Tokenizers dependencies separate from the source suite.
+      # The Qwen3.5 patch needs the Transformers version of the training image.
+      # Keep it separate from the source suite, which installs the newest one.
       - name: Check the Qwen3.5 vision tower on CPU
         env:
           OMP_NUM_THREADS: '1'
@@ -388,7 +388,7 @@ jobs:
           uv venv --python python "$RUNNER_TEMP/vision"
           source "$RUNNER_TEMP/vision/bin/activate"
           uv pip install torch --index-url https://download.pytorch.org/whl/cpu
-          uv pip install pytest pytest-xdist==3.8.0 transformers==5.12.1
+          uv pip install pytest pytest-xdist==3.8.0 transformers==5.19.0 tokenizers==0.23.2
           python -c "import torch, transformers"
           file=tests/slime_backend/test_qwen3_5_vision_numerics.py
           python -m pytest -n 0 --junitxml=vision.xml \

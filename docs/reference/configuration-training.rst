@@ -559,5 +559,7 @@ Hosts and credentials
 - Install the support of ``harbor.sandbox`` on the host of the Ray actor: Docker, ``reef-infra[e2b]`` or
   ``reef-infra[modal]``.
 - Set ``harbor.agent_host`` for sandboxed agents.
+- A killed job leaves its Docker containers running. Its next driver removes them before it starts rollouts. E2B and
+  Modal sandboxes end at their time limit.
 - The actor inherits from the training service the E2B credentials, API and sandbox URLs and domain, and the Modal
   credentials.
