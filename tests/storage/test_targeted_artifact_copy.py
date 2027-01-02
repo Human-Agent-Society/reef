@@ -187,7 +187,7 @@ def test_data_worker_defaults_to_four_slots_and_runs_items_concurrently() -> Non
     class ConcurrentJob(DataJob):
         kind = "data_import"
 
-        def run(self, item: WorkItem) -> ItemCount:
+        def run(self, item: WorkItem, checkpoint: object) -> ItemCount:
             entered.append(item.id)
             barrier.wait()
             return ItemCount(1)
