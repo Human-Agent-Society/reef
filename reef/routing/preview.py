@@ -10,10 +10,11 @@ never asks the router again.
 
 Each call goes to the router's loopback management listener with the
 selection-only bearer token and the expected runtime hash. The body holds
-only the Scenario's entrypoint and the request's messages, reduced to the
-fields the router's strict ``IntentRequest`` decoder accepts. The supported keyword
-and domain rules read message text. Tools, generation parameters and response
-formats are left out. The caller's credentials and provider secrets are never
+only the Scenario's entrypoint and the text that the router's keyword and
+domain rules read: the latest user text. A request without user text sends all
+its messages, reduced to the fields the router's strict ``IntentRequest``
+decoder accepts. Tools, generation parameters and response formats are left
+out. The caller's credentials and provider secrets are never
 sent. Nothing is retried, proxied or redirected, router error text is never
 relayed, and no log line carries a token or request text.
 """
@@ -68,6 +69,14 @@ MESSAGE_FIELDS = frozenset(
 )
 #: IntentMessage fields decoded as Go strings, where JSON null means empty.
 STRING_MESSAGE_FIELDS = ("name", "tool_call_id")
+#: The fields of a content part that hold its text, and the part types that the router reads as text.
+PART_FIELDS = frozenset({"type", "text"})
+TEXT_PART_TYPES = frozenset({"", "text", "input_text"})
+#: What Go's ``strings.TrimSpace`` removes. ``str.strip`` also removes U+001C to U+001F.
+ROUTER_WHITESPACE = (
+    "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
 #: The only methods whose selection the router reports as stateless (extproc/router_learning_preview.go:219).
 STATELESS_METHODS = frozenset({"static", "single"})
 #: EvalResponse diagnostics that must be absent or empty: a signal that failed or fell back to an
@@ -176,12 +185,11 @@ def json_copy(value: object, depth: int = 0) -> object:
     raise ValueError(f"{type(value).__name__} is not a JSON value")
 
 
-def preview_messages(payload: Mapping[str, object]) -> list[object]:
-    """Copies of the request's messages with only IntentMessage fields; the payload itself is never changed."""
+def checked_messages(payload: Mapping[str, object]) -> list[Mapping[str, object]]:
+    """The request's messages, each with the field types that the router decodes."""
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         raise unrepresentable("routed requests need a non-empty messages list")
-    projected: list[object] = []
     for message in messages:
         if not isinstance(message, Mapping):
             raise unrepresentable("every message must be an object")
@@ -195,6 +203,59 @@ def preview_messages(payload: Mapping[str, object]) -> list[object]:
         tool_calls = message.get("tool_calls")
         if tool_calls is not None and not isinstance(tool_calls, list):
             raise unrepresentable("message tool_calls must be a list")
+    return messages
+
+
+def content_text(content: object) -> str | None:
+    """The text that the router reads of a message's content, or None for a form that only the router should judge.
+
+    Follows ``extractIntentMessageRawText`` (services/intent_request_messages.go): a string, or the ``text`` of the
+    parts whose type is ``text``, ``input_text`` or missing, joined by spaces.
+    """
+    if content is None or isinstance(content, str):
+        return content or ""
+    if not isinstance(content, list):
+        return None
+    texts: list[str] = []
+    for part in content:
+        # Go matches field names without regard to case, so a part with a field "Text" is the router's to judge.
+        if not isinstance(part, Mapping) or any(
+            not isinstance(key, str) or (key not in PART_FIELDS and key.lower() in PART_FIELDS) for key in part
+        ):
+            return None
+        kind, text = ("" if part.get(name) is None else part[name] for name in ("type", "text"))
+        if not isinstance(kind, str) or not kind.isascii() or not isinstance(text, str):
+            return None
+        if text and kind.strip(ROUTER_WHITESPACE).lower() in TEXT_PART_TYPES:
+            texts.append(text)
+    return " ".join(texts)
+
+
+def latest_user_text(messages: list[Mapping[str, object]]) -> str | None:
+    """The one text that keyword and domain rules read, or None when they read more than one message or none."""
+    for message in reversed(messages):
+        if str(message["role"]).strip(ROUTER_WHITESPACE).lower() != "user":
+            continue
+        text = content_text(message.get("content"))
+        if text is None:
+            return None
+        if text.strip(ROUTER_WHITESPACE):
+            return text
+    return None
+
+
+def preview_messages(payload: Mapping[str, object]) -> list[object]:
+    """The messages that select the same rule as all of the request's; the payload itself is never changed.
+
+    That is the latest user text alone. Without one, the router reads the system, developer and assistant texts, so
+    every message goes, as a copy with only IntentMessage fields.
+    """
+    messages = checked_messages(payload)
+    text = latest_user_text(messages)
+    if text is not None:
+        return [{"role": "user", "content": text}]
+    projected: list[object] = []
+    for message in messages:
         kept = {name: value for name, value in message.items() if name in MESSAGE_FIELDS}
         try:
             projected.append(json_copy(kept))
@@ -204,7 +265,7 @@ def preview_messages(payload: Mapping[str, object]) -> list[object]:
 
 
 def preview_body(scenario: RoutingScenario, payload: Mapping[str, object]) -> bytes:
-    """The exact preview body: the Scenario's private entrypoint and the projected messages."""
+    """The exact preview body: the Scenario's private entrypoint and ``preview_messages``."""
     request = {"model": scenario_entrypoint(scenario.name), "messages": preview_messages(payload)}
     # One whole-conversation C encode keeps the GIL even in a worker. Iterate JSON tokens
     # and yield between batches. A single string is still one indivisible encoder token.

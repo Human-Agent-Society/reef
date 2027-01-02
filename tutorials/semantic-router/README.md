@@ -391,7 +391,7 @@ Error bodies are plain text starting with a code, such as
 | 403 | An unknown Scenario, or a pin to a target outside the Scenario. |
 | 404 | A route a routed Reef does not serve. |
 | 408 | The request body did not finish uploading within 30 seconds. |
-| 413 | The body is over 64 MiB; for `auto`, the preview (Scenario entrypoint plus messages) is over SR's 10 MiB limit. The same body can still be pinned. |
+| 413 | The body is over 64 MiB; for `auto`, the preview is over SR's 10 MiB limit: the Scenario entrypoint plus the latest user text, or plus all messages when no user message has text. The same body can still be pinned. |
 | 429 | SR is already running its maximum number of previews (`preview_max_concurrency`). |
 | 502 | SR answered with something Reef cannot use: a malformed or cut-off reply, or a selection that does not match the manifest and runtime. |
 | 503 | Reef is not accepting requests (starting, updating, recovering or stopping); SR refused, reset or closed the connection before answering, as when it stops or restarts (`routing_unavailable`); SR runs a different runtime than Reef published (`routing_runtime_changed`); or the target is disabled. |
