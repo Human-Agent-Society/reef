@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase
-from unittest.mock import Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -25,6 +24,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations import automatic as automatic_evaluations
 from reef.control.evaluations.admission import ModelNotReadyError
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
+from reef.control.evaluations.reruns import AutomaticOwnership
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout
@@ -564,7 +564,8 @@ def test_deferred_models_preserve_scenario_order_while_other_scenarios_advance(r
         TestCase().assertLogs(automatic_evaluations.logger, level="WARNING") as captured,
     ):
         patch.setattr(automatic_evaluations, "MODEL_RETRY_SECONDS", 0.001)
-        Evaluations(Mock()).read_new_artifacts(new_artifacts)
+        admission = SimpleNamespace(access=SimpleNamespace(registry=None))
+        Evaluations(admission, SimpleNamespace(ownership=AutomaticOwnership())).read_new_artifacts(new_artifacts)
     assert [name for name in tried if name not in {"never", "good"}] == ["broken", *(["early"] * ready_at), "late"]
     assert tried.count("good") == 1
     if ready_at > 4:
