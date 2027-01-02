@@ -171,7 +171,7 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
           final, so every mark has a cleanup item.
         - In a control process, its ``served_models`` rows go, so the inference service answers it 404.
         - The loaded instance leaves the registry and closes, and the workers of this process drop the scenario.
-        - It wakes control's sweep, which removes the rest: its jobs, its stored content, its storage, and the
+        - It wakes control's sweep, which removes the rest: its jobs and trials, its stored content, its storage, and the
           training service's directories (``DeletedScenarioCleanup``). A step that fails is tried again by the
           next sweep.
 

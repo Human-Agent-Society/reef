@@ -21,6 +21,10 @@ from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.training_requests import ScenarioTrainingRequests
 from reef.control.workers.served_models import ServedModelsPublisher
 from reef.core.messages import EmptyMessage
+from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX
+from reef.core.work.inference import SERVING_QUEUE
+from reef.core.work.queue import OPEN_STATES
+from reef.core.work.recipe_rounds import RECIPE_ROUNDS_QUEUE
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult, cleanup_key
 from reef.core.work.training import CHECKS_QUEUE
 from reef.execution.workers import IntervalWorker
@@ -46,6 +50,19 @@ def request_cleanup(queue: WorkQueue, scenario: str) -> None:
     it before it archives the registration, so a stop between the two leaves an item and no mark: the sweep then
     finds the scenario whole and ends the item."""
     queue.request(DELETES_QUEUE, scenario, DELETE_KIND, cleanup_key(scenario), EmptyMessage().to_json())
+
+
+def cancel_scenario_trials(queue: WorkQueue, scenario: str) -> None:
+    """Cancel every open recipe round, evaluation rollout, task template and evaluation server start of the deleted
+    ``scenario``. A worker that holds one loses its lease, so it stops the trial. Control adds these items under the
+    scenario's lock while the scenario is loaded, so none comes after the mark."""
+    for name in (RECIPE_ROUNDS_QUEUE, EVALUATIONS_QUEUE):
+        opened = queue.items(name, scenario=scenario, states=OPEN_STATES, payload=False)
+        queue.cancel_items(name, [item.id for item in opened], SCENARIO_DELETED_ERROR)
+    for start in queue.items(
+        SERVING_QUEUE, scenario=scenario, id_prefix=PREPARATION_PREFIX, states=OPEN_STATES, payload=False
+    ):
+        queue.cancel(SERVING_QUEUE, start.id, SCENARIO_DELETED_ERROR)
 
 
 class DeletedScenarioFollower(IntervalWorker):
@@ -183,6 +200,7 @@ class DeletedScenarioCleanup:
           this already, unless it stopped after its mark or ran in a process without control.
         - Every job of the scenario that has not ended is cancelled (``cancel_scenario_jobs``), and then every
           training request that no commit consumed (``ScenarioTrainingRequests.cancel_all``).
+        - Its open recipe rounds and evaluation work are cancelled (``cancel_scenario_trials``).
         - Every stored content of the scenario leaves the artifact store (``StoredContents.discard_all``).
           A training worker that stores after this finds the mark and discards what it stored. Then this process
           drops its backend of the scenario and its local state (``ArtifactBackend.forget_scenario``).
@@ -206,6 +224,7 @@ class DeletedScenarioCleanup:
                 self.publisher.withdraw(scenario)
             cancel_scenario_jobs(self.queue, scenario)
             ScenarioTrainingRequests(self.queue, scenario).cancel_all(SCENARIO_DELETED_ERROR)
+            cancel_scenario_trials(self.queue, scenario)
             try:
                 self.backends.open_deleted(scenario).contents.discard_all()
                 self.queue.job_records.forget(scenario)
