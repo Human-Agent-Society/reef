@@ -745,10 +745,11 @@ class QueueWorker(ServiceWorker):
         return min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
 
     def retry_delay(self, item: WorkItem) -> float:
-        """The wait after a retryable failure of ``item``: ``retry_delay_seconds * 2**(attempt - 1)``, capped."""
+        """The wait after a retryable failure of ``item``: ``retry_delay_seconds``, doubled for each earlier attempt
+        that failed, at most ``retry_delay_max_seconds``. An attempt that a worker gave back did not fail."""
         if self.retry_delay_seconds <= 0:
             return 0.0
-        doublings = min(max(item.attempt_count - 1, 0), 32)
+        doublings = min(max(item.attempt_count - item.stopped_attempt_count - 1, 0), 32)
         return min(self.retry_delay_seconds * 2**doublings, self.retry_delay_max_seconds)
 
     def fail(

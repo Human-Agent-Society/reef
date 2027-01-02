@@ -466,7 +466,8 @@ class ServiceSettings:
         help=(
             "With evaluation.on-stop finish, the seconds that a stopping evaluation process lets "
             "its rollouts finish before it requeues the rest; unset is no limit. The stop time of its "
-            "container or process manager must be longer."
+            "container or process manager must be longer. A reef serve that runs the whole deployment "
+            "kills its processes 30 seconds after a stop, whatever this value is."
         ),
     )
     #: Unset, or a ``TrialObserver`` plugin: ``package.module:ClassName`` or module and config.

@@ -755,6 +755,8 @@ def test_a_failed_validation_run_never_helps_the_child(
     run.script((0.25, seed), better=(0.5, child))
     run.lab.broken = {(broken, "aime-validation-000"), (broken, "aime-validation-001")}
     for _ in range(5):
+        # Two validations run at once, and either can end first.
+        run.idle()
         run.passed()
     assert [row["accepted"] for row in run.proposals()] == [True]
     assert run.rules() == ("better" if serves else SEED_TEXT)
@@ -1269,6 +1271,8 @@ def test_a_candidate_whose_validation_gave_no_score_is_validated_again_when_a_pe
     run.lab.broken = {("better", f"aime-validation-{number:03d}") for number in range(4)}
     # The base rules, the parent, the child, and the validation that starts and ends.
     for _ in range(5):
+        # Two validations run at once, and either can end first.
+        run.idle()
         run.passed()
     child = run.candidates()[1]
     assert run.rules() == SEED_TEXT and all(score is None for task in child["runs"] for score in task)

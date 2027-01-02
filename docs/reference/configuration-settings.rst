@@ -568,7 +568,7 @@ Evaluation service and Harbor task imports.
        requeue or finish: what a stopping evaluation process does with the rollouts that it runs. requeue cancels them and gives them back to the queue; finish takes no new rollout and lets them end.
 
    ``evaluation.finish-timeout-s`` : number : unset
-       With evaluation.on-stop finish, the seconds that a stopping evaluation process lets its rollouts finish before it requeues the rest; unset is no limit. The stop time of its container or process manager must be longer.
+       With evaluation.on-stop finish, the seconds that a stopping evaluation process lets its rollouts finish before it requeues the rest; unset is no limit. The stop time of its container or process manager must be longer. A reef serve that runs the whole deployment kills its processes 30 seconds after a stop, whatever this value is.
 
    ``evaluation.trial-observer`` : plugin : unset
        A TrialObserver plugin reference that reads each evaluation trial before its directory is removed.

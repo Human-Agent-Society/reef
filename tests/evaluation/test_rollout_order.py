@@ -100,3 +100,8 @@ def test_a_failed_rollout_waits_30_seconds_doubled_up_to_10_minutes(
     assert item is not None
     waits = [worker.retry_delay(replace(item, attempt_count=attempt)) for attempt in range(1, 8)]
     assert waits == [30.0, 60.0, 120.0, 240.0, 480.0, 600.0, 600.0]
+    # A stop of a worker and a wait for capacity give the attempt back, so they make no later retry wait longer.
+    for given_back in range(1, 6):
+        returned = replace(item, attempt_count=given_back + 1, stopped_attempt_count=given_back)
+        assert worker.retry_delay(returned) == 30.0
+        assert worker.retry_delay(replace(returned, attempt_count=given_back + 2)) == 60.0
