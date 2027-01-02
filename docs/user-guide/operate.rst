@@ -25,7 +25,8 @@ See whether Reef answers, and what its jobs do:
 
 ``/healthz`` answers ``{"ok": true}`` when HTTP is up; it does not check the engines. ``/reef/status`` shows the
 jobs and the errors. Each process logs to ``<reef.run-dir>/<process>.log``, such as ``reef.log`` and
-``inference.log``.
+``inference.log``. Reef's own lines have a time, a source and a level, from ``INFO`` up. Other libraries log
+warnings and errors.
 
 Read the artifacts
 ------------------
