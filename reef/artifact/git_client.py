@@ -13,6 +13,9 @@ from pathlib import Path
 
 from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError
 
+#: How many object IDs or refs one Git command names, so that they stay far below the limit of a command line.
+COMMAND_BATCH_SIZE = 1000
+
 #: Git configuration entries applied by default so global or system line-ending settings cannot alter bytes.
 DEFAULT_GIT_CONFIG: Mapping[str, str] = {
     "core.autocrlf": "false",

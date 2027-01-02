@@ -25,7 +25,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.artifact import git_lfs_local, git_lfs_workspace
+from reef.artifact import git_lfs_clone, git_lfs_local, git_lfs_objects, git_lfs_tree, git_lfs_workspace
 from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
@@ -39,16 +39,12 @@ from reef.artifact.backend import DefaultStart, RepositoryBackend, RepositoryBac
 from reef.artifact.composite import compose_snapshot, link_or_copy
 from reef.artifact.git_client import GitClient, RefUpdate
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
+from reef.artifact.git_lfs_clone import local_directory
 from reef.artifact.git_lfs_contents import token_config
-from reef.artifact.git_lfs_workspace import (
-    HUB_REFS,
-    WORKSPACE_LOCKS,
-    GitWorkspace,
-    LocalLFSObjects,
-    encoded_scenario,
-    local_directory,
-    same_file,
-)
+from reef.artifact.git_lfs_objects import LocalLFSObjects
+from reef.artifact.git_lfs_refs import HUB_REFS, encoded_scenario
+from reef.artifact.git_lfs_tree import same_file
+from reef.artifact.git_lfs_workspace import WORKSPACE_LOCKS, GitWorkspace
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.repository import Repository
 from reef.core.plugins import PluginConfigError
@@ -1666,7 +1662,13 @@ def test_a_file_that_holds_the_text_of_an_lfs_pointer_keeps_that_text(
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a' * 64}\nsize 12\n"
-    files = {"notes/pointer.txt": pointer, "model.safetensors": pointer, "plain.txt": "text"}
+    files = {
+        "notes/pointer.txt": pointer,
+        "notes/min.txt": pointer.replace("size 12", "size 0"),
+        "notes/max.txt": pointer.replace("size 12", f"size {2**64 - 1}"),
+        "model.safetensors": pointer,
+        "plain.txt": "text",
+    }
     remote = tmp_path / "artifacts.git"
     snapshot = GitLFSRepositoryBackend(
         "agent", remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
@@ -2696,9 +2698,9 @@ def test_two_checkouts_that_link_one_lfs_object_at_the_same_time_keep_their_mode
         plain_linked.set()
 
     monkeypatch.setattr(
-        workspace, "linking", git_lfs_workspace.ObjectLinking(ObservedLock(), workspace.linking.lock_file)
+        workspace, "linking", git_lfs_objects.ObjectLinking(ObservedLock(), workspace.linking.lock_file)
     )
-    monkeypatch.setattr(git_lfs_workspace.os, "link", paused_link)
+    monkeypatch.setattr(git_lfs_objects.os, "link", paused_link)
     with ThreadPoolExecutor(max_workers=2) as pool:
         executable = pool.submit(workspace.check_out, tmp_path / "executable" / "tree", commit, ("tool.bin",))
         assert executable_linking.wait(30)
@@ -2730,8 +2732,8 @@ def test_a_reader_with_a_full_disk_gets_an_artifact_error_and_no_part_of_the_sna
 
     with monkeypatch.context() as full:
         # The object is on another file system, so the reader copies it.
-        full.setattr("reef.artifact.git_lfs_workspace.os.link", _other_device)
-        full.setattr("reef.artifact.git_lfs_workspace.shutil.copyfile", _no_space)
+        full.setattr("reef.artifact.git_lfs_objects.os.link", _other_device)
+        full.setattr("reef.artifact.git_lfs_objects.shutil.copyfile", _no_space)
         with pytest.raises(ArtifactMaterializationError, match="No space left"):
             reader.materialize(snapshot)
     assert not any((tmp_path / "reader-cache").iterdir())
@@ -3054,7 +3056,7 @@ def test_local_git_lfs_writes_fsync_objects_config_and_refs(tmp_path: Path, monk
     monkeypatch.setattr(git_lfs_local, "fsync_file", spy_fsync_file)
 
     remote = tmp_path / "artifacts.git"
-    expected_config = dict(git_lfs_workspace.git_fsync_config())
+    expected_config = dict(git_lfs_clone.git_fsync_config())
     factory = GitLFSRepositoryBackend.factory(remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
     backend = factory.build_backend("agent")
     for key, value in expected_config.items():
@@ -3132,7 +3134,7 @@ def test_remote_git_lfs_push_skips_local_repository_fsync(
         lambda repo, updates, before: local_push_fsyncs.append(repo),
     )
     monkeypatch.setattr(
-        git_lfs_workspace,
+        git_lfs_clone,
         "configure_local_repository_fsync",
         lambda repo, git: local_config_calls.append(repo),
     )
@@ -3159,14 +3161,14 @@ def test_git_fsync_config_falls_back_for_older_git(monkeypatch: pytest.MonkeyPat
         return real_run(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    git_lfs_workspace.git_fsync_config.cache_clear()
+    git_lfs_clone.git_fsync_config.cache_clear()
     try:
-        assert git_lfs_workspace.git_fsync_config() == (("core.fsyncObjectFiles", "true"),)
+        assert git_lfs_clone.git_fsync_config() == (("core.fsyncObjectFiles", "true"),)
         version_output = "git version 2.43.0"
-        git_lfs_workspace.git_fsync_config.cache_clear()
-        assert git_lfs_workspace.git_fsync_config() == (("core.fsync", "all"), ("core.fsyncMethod", "fsync"))
+        git_lfs_clone.git_fsync_config.cache_clear()
+        assert git_lfs_clone.git_fsync_config() == (("core.fsync", "all"), ("core.fsyncMethod", "fsync"))
     finally:
-        git_lfs_workspace.git_fsync_config.cache_clear()
+        git_lfs_clone.git_fsync_config.cache_clear()
 
 
 @pytest.mark.integration
@@ -3177,7 +3179,7 @@ def test_concurrent_fsync_config_upgrade_is_serialized_across_threads_and_proces
     across both threads and processes without racing Git's config lock file."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
-    expected_config = dict(git_lfs_workspace.git_fsync_config())
+    expected_config = dict(git_lfs_clone.git_fsync_config())
     assert expected_config
 
     remote = tmp_path / "shared.git"
@@ -3233,7 +3235,7 @@ def test_concurrent_fsync_config_upgrade_is_serialized_across_threads_and_proces
     script = (
         "import sys; from pathlib import Path; "
         "from reef.artifact.git_client import GitClient; "
-        "from reef.artifact.git_lfs_workspace import configure_local_repository_fsync; "
+        "from reef.artifact.git_lfs_clone import configure_local_repository_fsync; "
         "repo = Path(sys.argv[1]); "
         "configure_local_repository_fsync(repo, GitClient(Path(sys.argv[2])))"
     )
@@ -3322,12 +3324,12 @@ def test_hash_object_batches_bound_argument_bytes_and_preserve_bytes(
     with monkeypatch.context() as patched:
         patched.setattr(os, "sysconf", lambda name: 20_000 if name == "SC_ARG_MAX" else real_sysconf(name))
         patched.setattr(os, "environ", {"PATH": os.environ.get("PATH", ""), "PAD": "x" * 1000})
-        batches = list(git_lfs_workspace.hash_object_batches(tmp_path, entries, fixed_args, extra_env_bytes=512))
+        batches = list(git_lfs_tree.hash_object_batches(tmp_path, entries, fixed_args, extra_env_bytes=512))
     assert len(batches) > 1
     assert [entry for batch in batches for entry in batch] == entries
 
     # Verify file_changes invokes multiple hash-object --no-filters calls and preserves CRLF bytes.
-    real_batches = git_lfs_workspace.hash_object_batches
+    real_batches = git_lfs_tree.hash_object_batches
     recorded_hash_calls: list[tuple[str, ...]] = []
     real_run = GitClient.run
 
@@ -3344,7 +3346,7 @@ def test_hash_object_batches_bound_argument_bytes_and_preserve_bytes(
         return [flat[idx : idx + 2] for idx in range(0, len(flat), 2)]
 
     monkeypatch.setattr(GitClient, "run", spy_run)
-    monkeypatch.setattr(git_lfs_workspace, "hash_object_batches", small_batches)
+    monkeypatch.setattr(git_lfs_tree, "hash_object_batches", small_batches)
     backend = GitLFSRepositoryBackend(
         "agent", tmp_path / "artifacts.git", work_dir=tmp_path / "work", cache_dir=tmp_path / "cache"
     )
