@@ -265,7 +265,9 @@ def assert_expected_loss(
     # The metrics that every step reports, whatever terms are on.
     always = {"grpo_pg_loss", "grpo_pg_clipfrac", "ppo_kl_sampled", "opd_loss", "entropy_loss"}
     assert always <= metrics.keys()
-    assert (metrics["w_rl"].item(), metrics["w_opd"].item()) == pytest.approx((settings.w_rl, settings.w_opd))
+    samples = len(batch["response_lengths"])
+    weights = (metrics["w_rl"].item() / samples, metrics["w_opd"].item() / samples)
+    assert weights == pytest.approx((settings.w_rl, settings.w_opd))
     for name in metrics.keys() & expected_metrics.keys():
         value = torch.zeros(()) if name in off else expected_metrics[name].detach()
         torch.testing.assert_close(
@@ -312,10 +314,6 @@ def test_the_loss_distils_the_chosen_candidate_on_the_shared_ids(
     metrics = assert_expected_loss(worker, settings, args, batch, seed=7)
 
     assert metrics.keys() >= DISTILLATION_METRICS
-    assert metrics["hint_selection_mode_id"].item() == ("shortest", "token_optimal", "sequence_optimal").index(
-        hint_selection
-    )
-    assert metrics["distill_subset_mode_id"].item() == ("student", "overlap", "teacher").index(subset_mode)
 
     # A change of column order preserves token identities and candidate scores.
     permuted = {key: [row.flip(-1) for row in rows] if "topk" in key else rows for key, rows in batch.items()}
@@ -570,6 +568,53 @@ def test_the_teacher_pass_fills_the_batch_that_each_subset_mode_distils(
     assert loss.item() == pytest.approx(wanted_loss.item(), rel=1e-4, abs=1e-5)
     for name in DISTILLATION_METRICS:
         assert metrics[name].item() == pytest.approx(wanted_metrics[name].item(), rel=1e-4, abs=1e-5), name
+
+
+@pytest.mark.property
+@given(
+    micro_batches=st.sampled_from([((0, 1, 2),), ((0,), (1, 2)), ((2, 0), (1,)), ((1,), (2,), (0,))]),
+    subset_mode=st.sampled_from(SUBSET_MODES),
+    hint_selection=st.sampled_from(HINT_SELECTIONS),
+    weights=st.tuples(st.floats(0, 4), st.floats(0.1, 4)),
+    seed=st.integers(0, 2**20),
+)
+@example(
+    micro_batches=((0,), (1, 2)), subset_mode="teacher", hint_selection="token_optimal", weights=(1.0, 2.0), seed=0
+)
+@hypothesis_settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_the_reported_metrics_do_not_depend_on_the_micro_batches(
+    worker: ModuleType,
+    micro_batches: tuple[tuple[int, ...], ...],
+    subset_mode: str,
+    hint_selection: str,
+    weights: tuple[float, float],
+    seed: int,
+) -> None:
+    """Slime divides the sum of each metric over the micro-batches by the samples of the step."""
+    options = OpenclawrlSettings(
+        w_rl=weights[0], w_opd=weights[1], hint_selection=hint_selection, subset_mode=subset_mode, topk=TOP_K
+    )
+    args, batch = loss_inputs(options, seed=seed, entropy_coef=0.1, kl_loss_coef=0.1, rollout_log_probs=True)
+    rows = student_logits(seed).split(RESPONSE_LENGTHS)
+
+    def step_metrics(packing: tuple[tuple[int, ...], ...]) -> dict[str, float]:
+        totals: dict[str, float] = {}
+        for samples in packing:
+            part = {key: [values[sample] for sample in samples] for key, values in batch.items()}
+            _, metrics = worker.openclawrl_loss(
+                args, part, torch.cat([rows[sample] for sample in samples]), mean_of(part)
+            )
+            for name, value in metrics.items():
+                totals[name] = totals.get(name, 0.0) + value.item() / len(RESPONSE_LENGTHS)
+        return totals
+
+    packed = step_metrics(micro_batches)
+    assert packed == pytest.approx(step_metrics(((0, 1, 2),)), rel=1e-4, abs=1e-5)
+    assert (packed["w_rl"], packed["w_opd"]) == pytest.approx(weights)
+    assert packed["hint_selection_mode_id"] == pytest.approx(
+        ("shortest", "token_optimal", "sequence_optimal").index(hint_selection)
+    )
+    assert packed["distill_subset_mode_id"] == pytest.approx(("student", "overlap", "teacher").index(subset_mode))
 
 
 @pytest.mark.property
