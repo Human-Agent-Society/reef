@@ -25,9 +25,10 @@ logger = logging.getLogger(__name__)
 
 #: How often a reservation that cannot be placed yet logs the cluster's GPU counts.
 WAIT_LOG_INTERVAL_S = 30.0
-#: The SGLang ``ServerArgs`` fields that size SGLang's KV cache in host memory. Without them, each engine takes up to 80%
-#: of the memory that its host has free when it starts, as if it were the only one.
-HOST_CACHE_SIZES = ("hicache_size", "hicache_ratio", "hicache_host_memory_fraction")
+#: The SGLang ``ServerArgs`` fields that size SGLang's KV cache in host memory, with the values that leave the size to
+#: SGLang: each engine then takes up to 80% of the memory that its host has free when it starts, as if it were the only
+#: one.
+HOST_CACHE_SIZES = {"hicache_size": 0, "hicache_ratio": None, "hicache_host_memory_fraction": 0.8}
 #: The share of a host's free memory for the KV caches of all its engines. An engine reads the free memory and then
 #: fills its cache for a while, so others can start in between. At 0.75 or less the caches fit in any order of starts
 #: and exits, also while the memory of one dead engine is not free yet: for an engine with the share ``s``, they take at

@@ -144,7 +144,9 @@ class SlimeArguments(Namespace):
     sglang_enable_hierarchical_cache: bool = False
     # Slime's file of several models or engine groups, or None for engines of one size.
     sglang_config: str | None = None
-    sglang_hicache_host_memory_fraction: float
+    sglang_hicache_size: int = 0
+    sglang_hicache_ratio: float | None = None
+    sglang_hicache_host_memory_fraction: float | None = 0.8
     sglang_router_ip: str
     sglang_router_port: int
     reef_rollout_tensor_dtypes: dict[str, str]

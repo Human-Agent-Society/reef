@@ -7,6 +7,7 @@ from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
@@ -615,20 +616,21 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
 ) -> None:
     monkeypatch.setattr(preflight, "host_gpu_count", lambda at_least: max(at_least, host))
 
-    def fraction(*arguments: str) -> float:
+    def fraction(*arguments: str, **parsed: Any) -> float | None:
         args = SlimeArguments(
             rollout_num_gpus=8,
             rollout_num_gpus_per_engine=per_engine,
             num_gpus_per_node=4,
             sglang_enable_hierarchical_cache=enabled,
-            sglang_hicache_host_memory_fraction=0.5,
             sglang_config=config,
+            **parsed,
         )
         preflight.share_host_cache_memory(args, arguments)
         return args.sglang_hicache_host_memory_fraction
 
-    assert fraction("--lr", "1") == (0.75 * share if enabled else 0.5)
-    # A size that the deployment writes stays.
-    assert fraction("--sglang-hicache-size", "30") == 0.5
-    assert fraction("--sglang-hicache-ratio=3") == 0.5
-    assert fraction("--sglang-hicache-host-memory-fraction", "0.5") == 0.5
+    assert fraction("--lr", "1") == (0.75 * share if enabled else 0.8)
+    # A size that the deployment writes stays, also one from a --custom-config-path file, which has no argument here.
+    assert fraction("--sglang-hicache-size", "30", sglang_hicache_size=30) == 0.8
+    assert fraction("--sglang-hicache-host-memory-fraction=0.8") == 0.8
+    assert fraction(sglang_hicache_size=30) == fraction(sglang_hicache_ratio=3.0) == 0.8
+    assert fraction(sglang_hicache_host_memory_fraction=0.05) == 0.05
