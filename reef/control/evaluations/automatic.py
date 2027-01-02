@@ -64,7 +64,7 @@ class NewArtifacts(CommitObserver):
         self.queue.put(None)
 
 
-class AutomaticEvaluations(AutomaticOwnership):
+class AutomaticEvaluations:
     """Evaluates each new artifact with its scenario's settings, cancels superseded automatic evaluations, and
     finishes queue cleanup for those cancels.
 
@@ -75,10 +75,17 @@ class AutomaticEvaluations(AutomaticOwnership):
     releases automatic ownership when an operator resumes or retries an evaluation.
     """
 
-    def __init__(self, admission: EvaluationAdmission) -> None:
-        super().__init__()
+    def __init__(self, admission: EvaluationAdmission, ownership: AutomaticOwnership | None = None) -> None:
+        self.ownership = ownership if ownership is not None else AutomaticOwnership()
+        self.automatic_lock = self.ownership.automatic_lock
+        self.automatic_evaluations = self.ownership.automatic_evaluations
+        self.pending_cancel_cleanup = self.ownership.pending_cancel_cleanup
+        self.unresolved_cancels = self.ownership.unresolved_cancels
         self.admission = admission
         self.access = admission.access
+
+    def release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
+        self.ownership.release_automatic_ownership(scenario, component, evaluation_id)
 
     def pending(self, scenario: str) -> list[NewArtifact]:
         """Read one journal without loading its scenario. A damaged entry cannot hide later entries."""

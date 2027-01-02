@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import logging
 import uuid
@@ -17,8 +16,7 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
 from reef.control.collection_reads import benchmark_task_items, collection_revision, collection_tasks
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
-from reef.control.evaluations import scheduling as evaluation_scheduling
-from reef.control.evaluations.accepted import AcceptedEvaluations
+from reef.control.evaluations.accepted import AcceptedEvaluations, EvaluationPlan
 from reef.control.evaluations.results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import RequestStatusError
@@ -217,7 +215,7 @@ class EvaluationAdmission:
         self.data = data
         self.queue = results.reads.queue
         self.results = results
-        self.accepted = AcceptedEvaluations(results)
+        self.accepted = AcceptedEvaluations(self.access, self.queue, results)
         self.task_sandbox_provider = task_sandbox_provider
         self.sources = sources
         self.served_models = served_models
@@ -650,72 +648,32 @@ class EvaluationAdmission:
             task_digests=(tuple(held[name] for name in names) if self.pins(settings) else None),
         )
 
-        def build_rollout(index: int, name: str, repeat: int) -> EvaluationRollout:
-            return EvaluationRollout(
-                scenario,
-                evaluation_id,
-                request.artifact_id,
-                request.component,
-                index,
-                name,
-                repeat,
-                checked.model,
-                agent,
-                request.sandbox,
-                selection,
-                tree,
-                request.log_probs,
-                owner=owner,
-                requires_prepared_templates=self.requires_prepared_templates and request.sandbox == "e2b",
-                task_digest=request.task_digest(index),
-                serving_config=checked.serving_config,
-                served=checked.served,
-            )
-
-        # Construct only the initial rollouts needed for admission.
-        first = build_rollout(0, names[0], 0)
-        dedicated = first.dedicated
-        if start is not None or dedicated:
-            return self.accepted.store_before_first_work(
-                scenario,
-                evaluation_id,
-                request,
-                first,
-                state=state,
-                recipe_call=recipe_call,
-                served_artifact_id=served_artifact_id,
-                labels=labels,
-                start=start,
-                dedicated=dedicated,
-            )
-        if request.sandbox == "e2b":
-            initial_rollouts = [
-                build_rollout(index, name, 0)
-                for index, name in enumerate(names[: evaluation_scheduling.TEMPLATE_TASKS_AHEAD])
-            ]
-        else:
-            planned_rollouts = (
-                build_rollout(index, name, repeat)
-                for index, name in enumerate(names)
-                for repeat in range(request.rollouts_per_task)
-            )
-            total_rollouts = len(names) * request.rollouts_per_task
-            initial_count = (
-                total_rollouts
-                if request.max_concurrent_rollouts is None
-                else min(request.max_concurrent_rollouts, total_rollouts)
-            )
-            initial_rollouts = list(itertools.islice(planned_rollouts, initial_count))
-        return self.accepted.store_after_initial_work(
+        # A single seed carries the checked model, serving fields, owner and harness.
+        # Initial and later work derive the per-task fields from the same accepted request.
+        first = EvaluationRollout(
             scenario,
             evaluation_id,
-            request,
-            initial_rollouts,
-            state=state,
-            recipe_call=recipe_call,
-            served_artifact_id=served_artifact_id,
-            labels=labels,
+            request.artifact_id,
+            request.component,
+            0,
+            names[0],
+            0,
+            checked.model,
+            agent,
+            request.sandbox,
+            selection,
+            tree,
+            request.log_probs,
+            owner=owner,
+            requires_prepared_templates=self.requires_prepared_templates and request.sandbox == "e2b",
+            task_digest=request.task_digest(0),
+            serving_config=checked.serving_config,
+            served=checked.served,
         )
+        plan = EvaluationPlan(request, first, state, recipe_call, served_artifact_id, labels)
+        if start is not None or first.dedicated:
+            return self.accepted.store_before_first_work(plan, start)
+        return self.accepted.store_after_initial_work(plan)
 
     def evaluated_tasks(
         self,

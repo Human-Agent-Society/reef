@@ -40,6 +40,7 @@ from typing import Literal, cast
 
 from reef.control.dispatcher_settings import DispatcherSettings
 from reef.control.evaluation_progress import evaluation_stop_reason
+from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluations.admission import EvaluationAdmission
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
 from reef.control.evaluations.reruns import COMPLETED_RERUNS, PENDING_RERUNS, RerunPlan, operation_key
@@ -87,18 +88,22 @@ class ArtifactEvaluations:
     """
 
     def __init__(
-        self, admission: EvaluationAdmission, settings: DispatcherSettings, new_artifacts: NewArtifacts | None
+        self,
+        admission: EvaluationAdmission,
+        settings: DispatcherSettings,
+        new_artifacts: NewArtifacts | None,
+        *,
+        reads: EvaluationReads,
     ) -> None:
         self.admission = admission
         self.settings = settings
         self.new_artifacts = new_artifacts
         self.results = admission.results
-        self.reads = self.results.reads
+        self.reads = reads
         self.access = admission.access
         self.queue = admission.queue
         self.reader: threading.Thread | None = None
-        self.automatic = AutomaticEvaluations(admission)
-        self.results.automatic = self.automatic
+        self.automatic = AutomaticEvaluations(admission, self.results.automatic)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
