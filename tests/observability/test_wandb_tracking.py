@@ -208,8 +208,8 @@ def check_checkpoint_order(tmp_path: Path, failures: list[bool], copies: int) ->
         assert last_read.wait(10)
         # One of the two reader threads waits for first_read. The other must have
         # finished all later reads and their completion callbacks before this sentinel runs.
-        assert tracker.upload_executor is not None
-        tracker.upload_executor.submit(lambda: None).result(timeout=60)
+        assert tracker.uploads.upload_executor is not None
+        tracker.uploads.upload_executor.submit(lambda: None).result(timeout=60)
         assert client.runs[0].artifacts == []
     finally:
         first_read.set()
@@ -223,7 +223,7 @@ def check_checkpoint_order(tmp_path: Path, failures: list[bool], copies: int) ->
         name.startswith("reef-checkpoint-") and "job-7" not in name for name in names
     )
     assert [artifact.files["weights.txt"] for artifact in client.runs[0].artifacts] == logged
-    assert tracker.upload_queues == {} and tracker.logging_names == set()
+    assert tracker.uploads.upload_queues == {} and tracker.uploads.logging_names == set()
 
 
 @pytest.mark.property
