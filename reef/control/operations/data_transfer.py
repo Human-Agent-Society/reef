@@ -391,7 +391,7 @@ def write_export_archive(
     """Stream the selected items into a tar.gz and append the manifest as its final member."""
     count = 0
     headers = {EXPORT_HEADER: export_id} if export_id else None
-    # The tar header needs the final size. Spill large manifests instead of retaining a string for every item.
+    # The tar header needs the final size. Write large manifests to disk to bound memory use.
     with (
         tempfile.SpooledTemporaryFile(max_size=1024 * 1024, dir=str(archive.parent)) as manifest,
         tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT, pax_headers=headers) as tar,

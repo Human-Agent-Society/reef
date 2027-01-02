@@ -370,7 +370,7 @@ def test_export_reads_one_payload_per_rollout_and_scores_only_its_final_attempt(
 
 
 @pytest.mark.parametrize("count", [0, 40])
-def test_streamed_manifest_preserves_exact_lines_before_and_after_spilling(tmp_path: Path, count: int) -> None:
+def test_streamed_manifest_preserves_exact_lines_in_memory_and_on_disk(tmp_path: Path, count: int) -> None:
     archive = tmp_path / "export.tar.gz"
     metadata = {"kind": "trajectory", "label": "測" * 10_000}
     items = (StoredItem(n + 1, "acme", f"t{n}", metadata, "d" * 64, {"session_id": f"t{n}"}) for n in range(count))
