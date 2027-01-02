@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import boto3
@@ -42,6 +43,7 @@ from reef.artifact.sources import (
     model_directory,
     read_reference,
 )
+from reef.execution.workers import WorkerStoppedError
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
 
@@ -456,6 +458,21 @@ def test_multipart_and_single_part_retries_restore_the_original_tree(tmp_path: P
     s3_server.objects["set/task-7/task.toml"] = contents["task-7/task.toml"]
     recovered = copied(reader.open("s3://bucket/set"), tmp_path / "recovered")
     assert directory_checksum(recovered) == directory_checksum(copy)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["copy_into", "stage_files"])
+def test_an_import_that_has_to_stop_ends_within_a_large_s3_object(
+    tmp_path: Path, s3_server: S3Server, operation: str
+) -> None:
+    # boto3 downloads an object of this size in parts, and stage_files reads it in one stream.
+    s3_server.objects = {"set/weights.bin": bytes(64 << 20)}
+    files = S3Reader(f"http://127.0.0.1:{s3_server.server_port}").open("s3://bucket/set")
+    files.checkpoint = Mock(check=Mock(side_effect=[None] * 3 + [WorkerStoppedError("the worker stops")] * 100))
+    with pytest.raises(WorkerStoppedError):
+        files.copy_into(tmp_path) if operation == "copy_into" else files.stage_files(tmp_path, ["weights.bin"])
+    written = sum(path.stat().st_size for path in tmp_path.iterdir())
+    assert written < 64 << 20
 
 
 # Fixes: a4518b4ce

@@ -16,7 +16,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 
-from reef.artifact.sources import ArtifactSources
+from reef.artifact.sources import NEVER_STOPS, ArtifactSources, Checkpoint
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
 from reef.control.operations.data_transfer import ArchiveWriters, run_export, run_import
 from reef.control.scenario.access import ScenarioAccess
@@ -34,9 +34,9 @@ from reef.core.work.data import (
     ItemCount,
 )
 from reef.core.work.queue import WorkItem
-from reef.execution.workers import QueueWorker
+from reef.execution.workers import QueueWorker, WorkerStoppedError
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import WorkQueue
+from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
 from reef.storage.data.artifact_items import artifact_item
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
 from reef.storage.data.sets import SetRevisionConflictError
@@ -46,7 +46,9 @@ class DataJob(ABC):
     """The work of one kind of ``data`` queue item, which the data service runs.
 
     Values: ``kind`` is the item kind that it runs. ``run(item)`` does the work of ``item``, an item of ``kind``,
-    and returns its result message (``reef.core.work.data.DATA_CONTRACT``).
+    and returns its result message (``reef.core.work.data.DATA_CONTRACT``). It checks ``checkpoint`` between its
+    steps. That raises when the worker stops or no longer holds ``item``, and ``run`` lets the error pass: another attempt
+    does the work again from the start, and finds what this one stored.
 
     Purpose: ``data_jobs`` makes the data service's jobs; ``DataWorker`` runs each item with the job of its kind.
     """
@@ -56,7 +58,7 @@ class DataJob(ABC):
     def kind(self) -> str: ...
 
     @abstractmethod
-    def run(self, item: WorkItem) -> Message: ...
+    def run(self, item: WorkItem, checkpoint: Checkpoint = NEVER_STOPS) -> Message: ...
 
 
 class ArtifactCopy(DataJob):
@@ -74,11 +76,17 @@ class ArtifactCopy(DataJob):
         self.data = data
         self.adapter = adapter
 
-    def run(self, item: WorkItem) -> ItemCount:
+    def run(self, item: WorkItem, checkpoint: Checkpoint = NEVER_STOPS) -> ItemCount:
         request = ARTIFACT_COPY_KIND_CONTRACT.payload_of(item)
-        return ItemCount(self.copy(item.scenario, artifact_ids=request.artifact_ids))
+        return ItemCount(self.copy(item.scenario, artifact_ids=request.artifact_ids, checkpoint=checkpoint))
 
-    def copy(self, scenario: str, *, artifact_ids: Sequence[str] | None = None) -> int:
+    def copy(
+        self,
+        scenario: str,
+        *,
+        artifact_ids: Sequence[str] | None = None,
+        checkpoint: Checkpoint = NEVER_STOPS,
+    ) -> int:
         """Store the artifact item of each artifact that ``scenario`` lists and that its owner does not store yet
         (``reef.storage.data.artifact_items``); return how many items it stored.
 
@@ -109,6 +117,7 @@ class ArtifactCopy(DataJob):
             for row, item_id in zip(rows, item_ids, strict=True):
                 if item_id in stored:
                     continue
+                checkpoint.check()
                 _, artifact = artifacts.resolve_artifact(row["artifact_id"], row["component"])
                 uri = artifacts.repository.snapshot_uri(artifact.ref)
                 if uri is not None and not components.single:
@@ -121,6 +130,7 @@ class ArtifactCopy(DataJob):
                 missing.append(artifact_item(scenario, row, kind, uri, self.adapter))
         stored_now = 0
         for start in range(0, len(missing), MAX_ITEMS_PER_CREATE):
+            checkpoint.check()
             created = store.create(owner, missing[start : start + MAX_ITEMS_PER_CREATE])
             stored_now += sum(1 for item in created if item.inserted)
         return stored_now
@@ -146,7 +156,7 @@ class DataImport(DataJob):
         self.data = data
         self.sources = sources
 
-    def run(self, item: WorkItem) -> ItemCount:
+    def run(self, item: WorkItem, checkpoint: Checkpoint = NEVER_STOPS) -> ItemCount:
         worker_id = item.worker_id
         if worker_id is None:
             raise ValueError(f"no worker holds the import {item.id}")
@@ -157,7 +167,7 @@ class DataImport(DataJob):
             entry = ItemCount(stored).to_json()
             self.data.queue.append_progress(DATA_QUEUE, item.id, worker_id, entry, number=next(numbers), claim=item)
 
-        return run_import(self.data, self.sources, request, report_stored, claim=item)
+        return run_import(self.data, self.sources, request, report_stored, claim=item, checkpoint=checkpoint)
 
 
 class DataExport(DataJob):
@@ -174,10 +184,27 @@ class DataExport(DataJob):
         self.data = data
         self.writers = writers
 
-    def run(self, item: WorkItem) -> ExportResult:
+    def run(self, item: WorkItem, checkpoint: Checkpoint = NEVER_STOPS) -> ExportResult:
         # A keyed transfer can have the ID of a deleted one, whose archive can still be at the destination.
         export_id = f"{item.id}:{item.created_sequence}"
-        return run_export(self.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item), export_id=export_id)
+        request = DATA_EXPORT_KIND_CONTRACT.payload_of(item)
+        return run_export(self.data, self.writers, request, export_id=export_id, checkpoint=checkpoint)
+
+
+class TransferCheckpoint(Checkpoint):
+    """Ends the work of the item ``item_id`` when its worker lost the item or stops, as ``QueueWorker`` tells by the
+    events ``lease_lost`` and ``stopped``. ``DataWorker`` makes one for each attempt."""
+
+    def __init__(self, item_id: str, stopped: threading.Event, lease_lost: threading.Event) -> None:
+        self.item_id = item_id
+        self.stopped = stopped
+        self.lease_lost = lease_lost
+
+    def check(self) -> None:
+        if self.lease_lost.is_set():
+            raise WorkLeaseLostError(f"the data worker no longer holds {self.item_id}")
+        if self.stopped.is_set():
+            raise WorkerStoppedError(f"the data worker stopped during {self.item_id}")
 
 
 class DataWorker(QueueWorker):
@@ -216,7 +243,8 @@ class DataWorker(QueueWorker):
         )
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        return self.jobs[item.kind].run(item).to_json()
+        checkpoint = TransferCheckpoint(item.id, self.stopped, lease_lost)
+        return self.jobs[item.kind].run(item, checkpoint).to_json()
 
 
 __all__ = [

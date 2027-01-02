@@ -44,7 +44,9 @@ from urllib.parse import unquote
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import (
     COMMIT_SHA,
+    NEVER_STOPS,
     ArtifactSources,
+    Checkpoint,
     HuggingFaceRevision,
     HuggingFaceRevisionFiles,
     SourceChangedError,
@@ -190,7 +192,12 @@ def import_snapshot(data: DataAccess, claim: WorkItem, proposal: dict[str, JsonV
 
 
 def stage_trajectories(
-    data: DataAccess, sources: ArtifactSources, request: DataImportRequest, root: Path, claim: WorkItem | None
+    data: DataAccess,
+    sources: ArtifactSources,
+    request: DataImportRequest,
+    root: Path,
+    claim: WorkItem | None,
+    checkpoint: Checkpoint,
 ) -> list[Path]:
     """Verify a private copy of the entire ordered selection before reading or storing any batch.
 
@@ -210,6 +217,7 @@ def stage_trajectories(
         uri = HuggingFaceRevision(parse_huggingface_source(uri).model_name, commit).uri
     try:
         source = sources.open(uri)
+        source.checkpoint = checkpoint
         paths = sorted(path for path in source.paths() if "/" not in path and path.endswith(TRAJECTORY_FILE_SUFFIXES))
         if not paths or len(paths) != len(set(paths)):
             raise ValueError("a trajectory import needs distinct *.jsonl or *.jsonl.gz files at its root")
@@ -241,6 +249,7 @@ def run_import(
     report_stored: Callable[[int], None],
     *,
     claim: WorkItem | None = None,
+    checkpoint: Checkpoint = NEVER_STOPS,
 ) -> ItemCount:
     """Import the files at ``request.uri`` as items of ``request.owner``; return the count of items it stored.
 
@@ -254,13 +263,18 @@ def run_import(
     item again with the same content changes nothing, so a run again stores only what an earlier run did not.
     With ``request.set_instances``, each transaction checks the expected set instances (``store_items``): a
     ``SetRevisionConflictError`` stops the import in the same way.
+
+    ``checkpoint`` raises when the import has to stop. The import checks it between files and lines and before it
+    stores items, never between a transaction and its report.
     """
     owner, uri, metadata, set_instances = request.owner, request.uri, request.metadata, request.set_instances
     with tempfile.TemporaryDirectory(prefix="reef-data-import-") as work:
         root = Path(work) / "files"
         root.mkdir()
         if request.kind == "task":
-            sources.open(uri).copy_into(root)
+            source = sources.open(uri)
+            source.checkpoint = checkpoint
+            source.copy_into(root)
             directories = (
                 [root]
                 if (root / "task.toml").is_file()
@@ -275,17 +289,18 @@ def run_import(
                 if not name:
                     raise ValueError(f"{uri} holds one task, and its path names no directory to name it after")
                 directories = [root.rename(Path(work) / name)]
+            checkpoint.check()
             create_task_directories(data, owner, directories, metadata, set_instances=set_instances)
             return ItemCount(len(directories))
-        files = stage_trajectories(data, sources, request, root, claim)
+        files = stage_trajectories(data, sources, request, root, claim, checkpoint)
         # Pass 1 checks every line and keeps no batch, so that a bad line fails the import before it stores an item.
-        deque(trajectory_batches(files), maxlen=0)
+        deque(trajectory_batches(files, checkpoint), maxlen=0)
         store = data.require_store()
         publisher = (
             TrajectoryPublisher(store, data.queue) if TrajectoryPublisher.supported(store, data.queue) else None
         )
         stored = 0
-        for number, batch in enumerate(trajectory_batches(files)):
+        for number, batch in enumerate(trajectory_batches(files, checkpoint)):
             if publisher is None or claim is None:
                 create_trajectory_items(data, owner, batch, metadata, set_instances=set_instances)
             else:
@@ -298,16 +313,17 @@ def run_import(
         return ItemCount(stored)
 
 
-def trajectory_batches(files: Sequence[Path]) -> Iterator[list[tuple[str, Mapping[str, Any]]]]:
+def trajectory_batches(files: Sequence[Path], checkpoint: Checkpoint) -> Iterator[list[tuple[str, Mapping[str, Any]]]]:
     """The ATIF documents of the JSON Lines ``files`` in order, each with its item ID (``jsonl_trajectories``), in
     batches. A batch ends at ``MAX_ITEMS_PER_CREATE`` documents, or at the line that brings its lines to
     ``MAX_IMPORT_BATCH_CHARACTERS`` characters. Raise ``ValueError`` as ``jsonl_trajectories`` and
-    ``trajectory_file_lines``.
+    ``trajectory_file_lines``. Check ``checkpoint`` for each document.
     """
     batch: list[tuple[str, Mapping[str, Any]]] = []
     characters = 0
     texts = ((path.name, trajectory_file_lines(path)) for path in files)
     for item_id, document, line_characters in jsonl_trajectories(texts):
+        checkpoint.check()
         batch.append((item_id, document))
         characters += line_characters
         if len(batch) == MAX_ITEMS_PER_CREATE or characters >= MAX_IMPORT_BATCH_CHARACTERS:
@@ -332,7 +348,12 @@ def trajectory_file_lines(path: Path) -> Iterator[str]:
 
 
 def run_export(
-    data: DataAccess, writers: ArchiveWriters, request: DataExportRequest, *, export_id: str | None = None
+    data: DataAccess,
+    writers: ArchiveWriters,
+    request: DataExportRequest,
+    *,
+    export_id: str | None = None,
+    checkpoint: Checkpoint = NEVER_STOPS,
 ) -> ExportResult:
     """Write the items that ``request`` selects to a tar.gz at ``request.uri``; return what it wrote.
 
@@ -340,6 +361,9 @@ def run_export(
     its own completed archive without clobbering another export or an unrelated file. For the built-in
     ``FileWriter``, check the destination before reading items so a retry still succeeds even if a selected item
     has since been deleted.
+
+    ``checkpoint`` raises when the export has to stop. The export checks it for each item and each file of a task, and
+    before it writes the finished archive to the URI.
     """
     store = data.require_store()
     if export_id and isinstance(writers, ArchiveWriters) and type(writers.writer_for(request.uri)) is FileWriter:
@@ -348,8 +372,9 @@ def run_export(
             return existing
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
         archive = Path(work) / "export.tar.gz"
-        count = write_export_archive(archive, selected_items(store, request), store.task_path, export_id)
+        count = write_export_archive(archive, selected_items(store, request), store.task_path, export_id, checkpoint)
         size = archive.stat().st_size
+        checkpoint.check()
         retained = writers.write_export(request.uri, archive)
     return retained if retained is not None else ExportResult(count, size)
 
@@ -409,9 +434,18 @@ def selected_items(store: DataStore, request: DataExportRequest) -> Iterator[Sto
 
 
 def write_export_archive(
-    archive: Path, items: Iterator[StoredItem], task_path: Callable[[StoredItem], Path], export_id: str | None
+    archive: Path,
+    items: Iterator[StoredItem],
+    task_path: Callable[[StoredItem], Path],
+    export_id: str | None,
+    checkpoint: Checkpoint = NEVER_STOPS,
 ) -> int:
     """Stream the selected items into a tar.gz and append the manifest as its final member."""
+
+    def _checked(member: tarfile.TarInfo) -> tarfile.TarInfo:
+        checkpoint.check()
+        return member
+
     count = 0
     headers = {EXPORT_HEADER: export_id} if export_id else None
     # The tar header needs the final size. Write large manifests to disk to bound memory use.
@@ -422,9 +456,10 @@ def write_export_archive(
         ) as tar,
     ):
         for index, item in enumerate(items):
+            checkpoint.check()
             if item.kind == "task":
                 path = f"items/{index}"
-                tar.add(task_path(item), arcname=path)
+                tar.add(task_path(item), arcname=path, filter=_checked)
             else:
                 path = f"items/{index}.json"
                 add_bytes(tar, path, json.dumps(dict(item.content or {}), ensure_ascii=False).encode())

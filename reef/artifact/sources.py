@@ -18,7 +18,7 @@ import stat
 import threading
 import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import partial
@@ -105,6 +105,20 @@ def write_hashed(chunks: Iterable[bytes], target: Path) -> str:
     return digest.hexdigest()
 
 
+class Checkpoint:
+    """Ends long work between two of its steps.
+
+    The work calls ``check`` before each step, on any of its threads, and lets what it raises pass. This class never
+    raises: it is for work that nobody stops. A worker that can stop subclasses it.
+    """
+
+    def check(self) -> None:
+        return
+
+
+NEVER_STOPS = Checkpoint()
+
+
 class SourceFiles(ArtifactFiles):
     """The files that an import's URI names, where the source keeps them.
 
@@ -113,11 +127,14 @@ class SourceFiles(ArtifactFiles):
     import. ``reference`` is ``None`` when Reef stores a copy of ``D``; otherwise it maps each path of the files that
     Reef stores instead to their bytes, for a source that keeps ``D`` fixed. ``copy_into(directory)`` writes ``D``
     into the empty ``directory``, so that ``directory_checksum(directory) == checksum()``; it raises
-    ``ArtifactSourceError`` when the source fails.
+    ``ArtifactSourceError`` when the source fails. The caller can set
+    ``checkpoint``, and the built-in readers check it between the files and the chunks that they transfer.
 
     Purpose: an ``ArtifactSourceReader`` opens one for a URI. The import checks the component's layout on it, which
     reads only the files the check needs, and then stores ``reference`` or a copy.
     """
+
+    checkpoint: Checkpoint = NEVER_STOPS
 
     @property
     @abstractmethod
@@ -126,6 +143,13 @@ class SourceFiles(ArtifactFiles):
     @property
     def reference(self) -> Mapping[str, bytes] | None:
         return None
+
+    def chunks(self, read: Callable[[int], bytes]) -> Iterator[bytes]:
+        """What ``read`` returns until the end, with a check of ``checkpoint`` before each read."""
+        self.checkpoint.check()
+        while chunk := read(HASH_CHUNK_BYTES):
+            yield chunk
+            self.checkpoint.check()
 
     @abstractmethod
     def copy_into(self, directory: Path) -> None: ...
@@ -164,6 +188,7 @@ class DirectorySource(DirectoryFiles, SourceFiles):
 
     def copy_into(self, directory: Path) -> None:
         for relative in self.paths():
+            self.checkpoint.check()
             target = directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             if self.link:
@@ -178,7 +203,7 @@ class DirectorySource(DirectoryFiles, SourceFiles):
         digests = {}
         for path in paths:
             with self.file(path).open("rb") as file:
-                digests[path] = write_hashed(iter(partial(file.read, HASH_CHUNK_BYTES), b""), directory / path)
+                digests[path] = write_hashed(self.chunks(file.read), directory / path)
         if any(self.sha256(path) != digest for path, digest in digests.items()):
             raise SourceChangedError("source changed during staging")
         return digests
@@ -304,7 +329,7 @@ class S3PrefixFiles(SourceFiles):
             try:
                 response = self.client.get_object(Bucket=self.bucket, Key=self.key(path), IfMatch=self.etags[path])
                 with contextlib.closing(response["Body"]) as body:
-                    digests[path] = write_hashed(iter(partial(body.read, HASH_CHUNK_BYTES), b""), directory / path)
+                    digests[path] = write_hashed(self.chunks(body.read), directory / path)
             except self.client_errors as exc:
                 if isinstance(exc, ClientError) and exc.response["Error"]["Code"] in {
                     "404",
@@ -322,9 +347,12 @@ class S3PrefixFiles(SourceFiles):
         from boto3.s3.transfer import TransferConfig
 
         def _download(path: str, config: TransferConfig) -> None:
+            self.checkpoint.check()
             key = self.keys[path]
             try:
-                self.client.download_file(self.bucket, key, str(directory / path), Config=config)
+                self.client.download_file(
+                    self.bucket, key, str(directory / path), Config=config, Callback=lambda _: self.checkpoint.check()
+                )
             except self.client_errors as exc:
                 raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
 
@@ -538,7 +566,9 @@ class HuggingFaceRevisionFiles(SourceFiles):
         snapshot = download_huggingface_snapshot(HuggingFaceSource(self.revision.repo, self.revision.commit))
         # huggingface_hub writes each file once under its hash and replaces it only by a rename, so a link keeps the
         # bytes that were imported.
-        DirectorySource(snapshot.local_path, source_version=self.version, link=True).copy_into(directory)
+        cached = DirectorySource(snapshot.local_path, source_version=self.version, link=True)
+        cached.checkpoint = self.checkpoint
+        cached.copy_into(directory)
 
     def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
         """Copy just the chosen files of this commit, verifying any known LFS digests. Download
@@ -550,7 +580,7 @@ class HuggingFaceRevisionFiles(SourceFiles):
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError("a Hub file path must stay inside the staging directory")
             with self.download(path).open("rb") as file:
-                digests[path] = write_hashed(iter(partial(file.read, HASH_CHUNK_BYTES), b""), directory / relative)
+                digests[path] = write_hashed(self.chunks(file.read), directory / relative)
             if path in self.lfs_sha256 and self.lfs_sha256[path] != digests[path]:
                 raise SourceChangedError("Hub file differs from the listed content")
 
