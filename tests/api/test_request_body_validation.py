@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from urllib.parse import quote
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from yarl import URL
 
 from reef.control.api.app import create_app
+from reef.core.http.public import ROUTES
+from reef.core.http.records import request_identifier
+from reef.core.http.scenarios import creation_fields
+from reef.core.http.web import add_public_route, service_application
+from reef.storage.data.queries import ItemFilter
 
 HEADERS = {"x-reef-scenario": "body-validation"}
 NON_OBJECTS = ([], "text", 1, True, None)
@@ -110,3 +121,47 @@ def test_report_route_refuses_an_invalid_report_and_stores_nothing(idle_dispatch
             assert scenario.records.count(scenario.name) == 0
 
     asyncio.run(run())
+
+
+@settings(max_examples=40, deadline=None)
+@given(before=st.text("ab/%é", max_size=3), after=st.text("ab/%é", max_size=3), training=st.booleans())
+@example(before="a", after="b", training=True)
+def test_requests_cannot_name_an_id_with_a_nul(before: str, after: str, training: bool) -> None:
+    """No handler sees a path or a query with a NUL character, which PostgreSQL cannot store, nor does a body name a
+    scenario or a record with one. Without the NUL the same request reaches the handler."""
+    seen: list[str] = []
+    operations = ("scenario_files.get_job", "evaluations.get_evaluation", "data.get_sets")
+
+    async def handler(request: web.Request) -> web.Response:
+        seen.append(request.path_qs)
+        return web.Response()
+
+    async def run(text: str) -> list[int]:
+        app = service_application()
+        for operation in operations:
+            add_public_route(app, operation, handler)
+        named = quote(text, safe="")
+        statuses = []
+        async with TestClient(TestServer(app)) as client:
+            for operation in operations:
+                route = ROUTES[operation]
+                path = re.sub(
+                    r"\{\w+(?::[^{}]*)?\}", lambda match: "benchmark" if "kind" in match[0] else named, route.path
+                )
+                for target in (path, f"{re.sub(re.escape(named), 'x', path)}?name={named}"):
+                    answer = await client.get(URL(target, encoded=True))
+                    statuses.append(answer.status)
+        return statuses
+
+    assert set(asyncio.run(run(f"{before}\0{after}"))) == {400}
+    assert seen == []
+    for refused in (
+        lambda: creation_fields({"name": f"x{before}\0{after}x", "model": "m"}),
+        lambda: ItemFilter(id_prefix=f"{before}\0{after}"),
+        lambda: ItemFilter(kind="record", group=("run", f"{before}\0{after}")),
+        lambda: request_identifier({"agent_record_id": f"x{before}\0{after}x"}, training=training),
+    ):
+        with pytest.raises(ValueError, match="NUL"):
+            refused()
+    assert set(asyncio.run(run(f"x{before}{after}"))) == {200}
+    assert len(seen) == 2 * len(operations)
