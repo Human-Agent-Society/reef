@@ -56,7 +56,8 @@ class RemoteFile:
     """A file to download: the ``size`` bytes at ``url``, which the server gives with ``headers``.
 
     ``target`` is a path that does not exist, in an existing directory. ``sha256`` is the lowercase hex digest that
-    the bytes must have, or None for a file whose server alone answers for its bytes.
+    the bytes must have, or None for a file whose server alone answers for its bytes. With ``s3_checksum``, S3 is the
+    server and ``headers`` ask for its checksum: a file of one part must have it, if S3 keeps one.
     """
 
     url: str = field(repr=False)
@@ -64,6 +65,7 @@ class RemoteFile:
     size: int
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     sha256: str | None = None
+    s3_checksum: bool = False
 
 
 @dataclass(frozen=True)
@@ -182,6 +184,7 @@ class RangedDownload:
                 "start": part.start,
                 "end": part.end,
                 "size": file.size,
+                "s3_checksum": file.s3_checksum,
             }
         )
 
@@ -252,7 +255,7 @@ def download_files(
     The servers must answer requests for byte ranges, and ``reached_directly`` must hold for each URL. ``check`` runs
     first and every ``CHECK_SECONDS`` on the calling thread, and what it raises ends the download. ``ca_file`` holds the
     trusted certificates when they are not the system's. Raise ``RangedDownloadError`` when a server refuses a part or
-    the bytes differ from ``RemoteFile.sha256``, and ``OSError`` when a file cannot be made. No worker runs after the
+    the bytes differ from a checksum of ``RemoteFile``, and ``OSError`` when a file cannot be made. No worker runs after the
     call.
     """
     check()

@@ -417,14 +417,15 @@ class S3PrefixFiles(SourceFiles):
         files = []
         for path in self.listed:
             self.checkpoint.check()
-            request = {"Bucket": self.bucket, "Key": self.keys[path]}
+            request = {"Bucket": self.bucket, "Key": self.keys[path], "ChecksumMode": "ENABLED"}
             try:
                 url = self.client.generate_presigned_url("get_object", Params=request, ExpiresIn=PRESIGNED_SECONDS)
             except self.client_errors as exc:
                 raise ArtifactSourceError(f"failed to read {self.keys[path]} of {self.uri}: {exc}") from exc
             if not reached_directly(url):
                 return False
-            files.append(RemoteFile(url, directory / path, self.size_bytes[path], {"If-Match": self.etags[path]}))
+            headers = {"If-Match": self.etags[path], "x-amz-checksum-mode": "ENABLED"}
+            files.append(RemoteFile(url, directory / path, self.size_bytes[path], headers, s3_checksum=True))
         try:
             download_files(files, check=self.checkpoint.check, ca_file=os.environ.get("AWS_CA_BUNDLE"))
         except RangedDownloadError as exc:
@@ -770,7 +771,8 @@ class S3Reader(ArtifactSourceReader):
             raise error from exc
         # Each download thread keeps its connection. By default the client keeps 10 and closes others after use.
         # A fresh session avoids calling the shared default session concurrently across data worker slots.
-        config = Config(max_pool_connections=S3_DOWNLOAD_THREADS)
+        # boto3 signs the URLs of some regions with the version 2 that new buckets refuse, and its requests with 4.
+        config = Config(max_pool_connections=S3_DOWNLOAD_THREADS, signature_version="s3v4")
         client = boto3.Session().client("s3", endpoint_url=self.endpoint_url, config=config)
         return S3PrefixFiles(uri, client, (BotoCoreError, ClientError))
 

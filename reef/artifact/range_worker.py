@@ -7,6 +7,8 @@ process ends when its standard input does, so it does not outlive a parent that 
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.client
 import json
 import os
@@ -15,6 +17,7 @@ import ssl
 import sys
 import threading
 import time
+import zlib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -30,6 +33,10 @@ RETRY_SECONDS = 0.1
 SILENCE_SECONDS = 60.0
 #: The answers after which the same request can succeed.
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+#: The checksums that S3 can give for a whole object, in the order in which boto3 prefers them. Python computes the
+#: last ones itself, and the others need ``awscrt``, as in boto3.
+CRT_CHECKSUMS = {"crc64nvme": 8, "crc32c": 4}
+CHECKSUMS = (*CRT_CHECKSUMS, "crc32", "sha1", "sha256", "sha512")
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,52 @@ class Failure:
 
     error: str
     status: int | None = None
+
+
+class Checksum:
+    """The checksum of an object, computed while its bytes arrive, and the one that S3 gave."""
+
+    def __init__(self, algorithm: str, expected: str) -> None:
+        self.algorithm, self.expected = algorithm, expected
+        self.crc = 0
+        self.digest = hashlib.new(algorithm) if algorithm.startswith("sha") else None
+
+    @classmethod
+    def answered(cls, headers: http.client.HTTPMessage) -> Checksum | None:
+        """The checksum in the headers of an answer; None if there is none that this process can compute. A value with
+        a ``-`` covers the checksums of an upload's parts, and not the bytes."""
+        for algorithm in CHECKSUMS:
+            expected = headers.get(f"x-amz-checksum-{algorithm}")
+            if expected is None or "-" in expected or (algorithm in CRT_CHECKSUMS and not has_crt()):
+                continue
+            return cls(algorithm, expected)
+        return None
+
+    def update(self, data: memoryview) -> None:
+        if self.digest is not None:
+            self.digest.update(data)
+        elif self.algorithm == "crc32":
+            self.crc = zlib.crc32(data, self.crc)
+        else:
+            from awscrt import checksums
+
+            compute = checksums.crc64nvme if self.algorithm == "crc64nvme" else checksums.crc32c
+            self.crc = compute(data, self.crc)
+
+    def matches(self) -> bool:
+        if self.digest is not None:
+            value = self.digest.digest()
+        else:
+            value = self.crc.to_bytes(CRT_CHECKSUMS.get(self.algorithm, 4), "big")
+        return base64.b64encode(value).decode() == self.expected
+
+
+def has_crt() -> bool:
+    try:
+        from awscrt import checksums
+    except ImportError:
+        return False
+    return bool(checksums)
 
 
 class Connections:
@@ -68,31 +121,42 @@ def transfer(part: Mapping[str, Any], connections: Connections, buffer: memoryvi
     """Write the bytes ``start`` to ``end`` (exclusive) of the file at ``url`` to the same place of ``path``.
 
     After a lost connection, ask for the bytes that are still missing. Return a ``Failure`` when the server does not
-    answer with exactly the range that was asked for, and None when the bytes are on the disk."""
+    answer with exactly the range that was asked for, and None when the bytes are on the disk. With ``s3_checksum``, a
+    part that is a whole file is asked for without a range, since S3 gives the checksum of whole objects alone. Return
+    a ``Failure`` when the bytes have another checksum than the answer names."""
     url = urlsplit(part["url"])
     target = url.path + (f"?{url.query}" if url.query else "")
     offset, end = part["start"], part["end"]
     attempts = 0
+    whole = part["s3_checksum"] and (offset, end) == (0, part["size"])
+    checksum = None
     with open(part["path"], "r+b", buffering=0) as file:
         file.seek(offset)
         while offset < end:
             first = offset
+            # A retry after the first bytes keeps the checksum, and asks for the rest.
+            ranged = {} if whole and not offset else {"Range": f"bytes={offset}-{end - 1}"}
             try:
                 connection = connections.get(url.scheme, url.netloc)
-                connection.request(
-                    "GET", target or "/", headers={**part["headers"], "Range": f"bytes={offset}-{end - 1}"}
-                )
+                connection.request("GET", target or "/", headers={**part["headers"], **ranged})
                 answer = connection.getresponse()
                 if answer.status in RETRYABLE_STATUSES:
                     raise http.client.HTTPException(f"status {answer.status}")
-                expected = f"bytes {offset}-{end - 1}/{part['size']}"
-                if answer.status != 206 or answer.headers.get("Content-Range") != expected:
+                expected = (206, f"bytes {offset}-{end - 1}/{part['size']}") if ranged else (200, None)
+                if (answer.status, answer.headers.get("Content-Range")) != expected:
                     connections.drop(url.scheme, url.netloc)
-                    return Failure(f"the server answered {answer.status} to a request for a range", answer.status)
+                    return Failure(f"the server answered {answer.status} with other bytes than asked", answer.status)
+                if not ranged:
+                    if any(name.lower().startswith("x-amz-checksum-xxhash") for name in answer.headers):
+                        connections.drop(url.scheme, url.netloc)
+                        return Failure("only boto3 computes the checksum of the server")
+                    checksum = Checksum.answered(answer.headers)
                 while offset < end and (count := answer.readinto(buffer[: end - offset])):
                     written = 0
                     while written < count:
                         written += file.write(buffer[written:count])
+                    if checksum is not None:
+                        checksum.update(buffer[:count])
                     offset += count
                 # The empty read after the last byte ends the answer, which frees the connection.
                 if answer.read(1):
@@ -112,6 +176,8 @@ def transfer(part: Mapping[str, Any], connections: Connections, buffer: memoryvi
             except BaseException:
                 connections.drop(url.scheme, url.netloc)
                 raise
+        if checksum is not None and not checksum.matches():
+            return Failure("the bytes differ from the checksum of the server")
         # The disk writes while the network still sends the other parts, so the last flush finds little to do.
         os.fsync(file.fileno())
     return None

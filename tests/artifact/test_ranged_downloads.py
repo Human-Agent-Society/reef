@@ -1,3 +1,5 @@
+import base64
+import contextlib
 import hashlib
 import itertools
 import json
@@ -8,12 +10,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from botocore.httpchecksum import _CHECKSUM_CLS
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -43,6 +47,8 @@ class RangeServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), RangeHandler)
         self.files: dict[str, bytes] = {}
         self.faults: Iterator[str | None] = iter(())
+        #: The checksum headers of an answer with a whole file.
+        self.checksums: dict[str, str] = {}
         self.resumed = threading.Event()
         self.lock = threading.Lock()
 
@@ -65,19 +71,25 @@ class RangeHandler(BaseHTTPRequestHandler):
         with self.server.lock:
             fault = next(self.server.faults, None)
         data = self.server.files[self.path.partition("?")[0][1:]]
-        first, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+        if ranged := self.headers["Range"]:
+            first, last = map(int, ranged.removeprefix("bytes=").split("-"))
+        else:
+            first, last = 0, len(data) - 1
         if fault == "drop":
             self.close_connection = True
             return
         if fault == "stall":
             self.server.resumed.wait(30)
-        status = {"503": 503, "403": 403, "whole": 200}.get(fault or "", 206)
+        status = {"503": 503, "403": 403, "whole": 200}.get(fault or "", 206 if ranged else 200)
         body = {"503": b"busy", "403": b"no", "whole": data}.get(fault or "", data[first : last + 1])
         body += b"more" * (fault == "longer")
         self.send_response(status)
         named = first + (fault == "shifted")
         if status == 206:
             self.send_header("Content-Range", f"bytes {named}-{last}/{len(data)}")
+        elif status == 200:
+            for name, value in self.server.checksums.items():
+                self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body[: len(body) // 2] if fault == "cut" else body)
@@ -141,6 +153,7 @@ def test_a_part_is_written_whole_or_fails(
         target.write_bytes(bytes(len(data)))
         url = f"http://127.0.0.1:{server.server_port}/part?k=secret"
         part = {"url": url, "headers": {}, "path": str(target), "start": start, "end": end, "size": len(data)}
+        part["s3_checksum"] = False
         failure = range_worker.transfer(part, connections, memoryview(bytearray(700)))
         written = target.read_bytes()
     connections.drop("http", f"127.0.0.1:{server.server_port}")
@@ -154,6 +167,63 @@ def test_a_part_is_written_whole_or_fails(
         assert last in REFUSED or used >= range_worker.MAX_ATTEMPTS
     # The bytes outside the part belong to other parts.
     assert written[:start] + written[end:] == bytes(len(data) - (end - start))
+
+
+def s3_checksum(algorithm: str, data: bytes) -> str:
+    """The checksum that botocore computes for an upload."""
+    checksum = _CHECKSUM_CLS[algorithm]()
+    checksum.update(data)
+    return base64.b64encode(checksum.digest()).decode()
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    data=st.binary(min_size=1, max_size=5000),
+    stored=st.binary(min_size=1, max_size=5000),
+    damaged=st.booleans(),
+    algorithm=st.sampled_from([name for name in range_worker.CHECKSUMS if name in _CHECKSUM_CLS]),
+    faults=st.lists(st.sampled_from(LOST), max_size=4),
+)
+def test_a_whole_s3_object_has_the_checksum_of_s3_or_fails(
+    server: RangeServer, data: bytes, stored: bytes, damaged: bool, algorithm: str, faults: list[str]
+) -> None:
+    stored = stored if damaged else data
+    server.files["object"], server.faults = data, iter(faults)
+    connections = range_worker.Connections(ssl.create_default_context())
+    with tempfile.TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(range_worker, "RETRY_SECONDS", 0)
+        patch.setattr(server, "checksums", {f"x-amz-checksum-{algorithm}": s3_checksum(algorithm, stored)})
+        target = Path(directory) / "file"
+        target.write_bytes(bytes(len(data)))
+        part = {
+            "url": f"http://127.0.0.1:{server.server_port}/object",
+            "headers": {},
+            "path": str(target),
+            "start": 0,
+            "end": len(data),
+            "size": len(data),
+            "s3_checksum": True,
+        }
+        failure = range_worker.transfer(part, connections, memoryview(bytearray(700)))
+        assert target.read_bytes() == data
+    connections.drop("http", f"127.0.0.1:{server.server_port}")
+    assert (failure is None) == (stored == data)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "accepted"),
+    [("x-amz-checksum-crc32", "AAAAAA==-3", True), ("x-amz-checksum-xxhash3", "AAAAAAAAAAA=", False)],
+    ids=["parts of an upload", "only boto3"],
+)
+def test_a_checksum_that_a_process_cannot_compute(
+    tmp_path: Path, server: RangeServer, monkeypatch: pytest.MonkeyPatch, name: str, value: str, accepted: bool
+) -> None:
+    server.files, server.faults = {"object": b"o" * 100}, iter(())
+    monkeypatch.setattr(server, "checksums", {name: value})
+    file = replace(server.remote("object", tmp_path, None), s3_checksum=True)
+    with contextlib.nullcontext() if accepted else pytest.raises(RangedDownloadError, match="boto3"):
+        download_files([file])
+        assert file.target.read_bytes() == b"o" * 100
 
 
 @settings(max_examples=12, deadline=None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import types
+import zlib
 from collections.abc import Iterator, Mapping
 from concurrent.futures import wait
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -374,7 +376,8 @@ def test_first_failure_stops_the_queue_even_when_the_consumer_waits_for_every_fu
 
 class S3Server(ThreadingHTTPServer):
     """An HTTP server that answers boto3 as S3 does for ``objects``, keys to bytes, in every bucket. It ends the
-    data of a key in ``cut`` early, each time, and answers with another part of a key in ``shifted`` than asked. While
+    data of a key in ``cut`` early, each time, and answers with another part of a key in ``shifted`` than asked. The
+    bytes of a key in ``damaged`` differ from their checksum, which comes with each whole object that asks for it. While
     ``stall`` is set, an answer stops after its first half."""
 
     daemon_threads = True
@@ -384,6 +387,7 @@ class S3Server(ThreadingHTTPServer):
         self.objects: dict[str, bytes] = {}
         self.cut: set[str] = set()
         self.shifted: set[str] = set()
+        self.damaged: set[str] = set()
         self.stall = threading.Event()
         self.resumed = threading.Event()
 
@@ -422,7 +426,10 @@ class S3Handler(BaseHTTPRequestHandler):
             named = {"Content-Range": f"bytes {first}-{first + len(part) - 1}/{len(data)}"}
             self.answer(206, part, named, cut=key in self.server.cut)
         else:
-            self.answer(200, data, cut=key in self.server.cut)
+            asked = "x-amz-checksum-mode" in self.headers
+            named = {"x-amz-checksum-crc32": base64.b64encode(zlib.crc32(data).to_bytes(4, "big")).decode()}
+            sent = bytes(len(data)) if key in self.server.damaged else data
+            self.answer(200, sent, named if asked else None, cut=key in self.server.cut)
 
     def answer(self, status: int, data: bytes, headers: Mapping[str, str] | None = None, cut: bool = False) -> None:
         self.send_response(status)
@@ -505,6 +512,16 @@ def test_processes_download_many_small_s3_objects(
     monkeypatch.setattr(S3PrefixFiles, "read", Mock(side_effect=AssertionError("a thread reads an object")))
     copy = copied(S3Reader(f"http://127.0.0.1:{s3_server.server_port}").open("s3://bucket/set"), tmp_path / "copy")
     assert {path: (copy / path).read_bytes() for path in tree(copy)} == contents
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("count", [1, 64])
+def test_a_damaged_small_s3_object_is_not_imported(tmp_path: Path, s3_server: S3Server, count: int) -> None:
+    s3_server.objects = {f"set/{number}": b"bytes" for number in range(count)}
+    s3_server.damaged = {"set/0"}
+    files = S3Reader(f"http://127.0.0.1:{s3_server.server_port}").open("s3://bucket/set")
+    with pytest.raises(ArtifactSourceError, match="checksum"):
+        copied(files, tmp_path / "copy")
 
 
 @pytest.mark.integration
