@@ -320,7 +320,8 @@ With PostgreSQL, an autoscaler can read the open work of each queue from the vie
 
 A queue without open work has no row. The view counts all scenarios, at the database's time:
 
-- ``ready``: items that a worker can take now.
+- ``ready``: items that a worker can take now. An item that was queued again also counts while a later item with the
+  same serial key is held, although it must wait for that item. Evaluation items have no serial key.
 - ``waiting``: queued items that must wait for a later time or for an earlier item.
 - ``held``: items that a worker has.
 - ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
