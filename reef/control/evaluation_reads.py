@@ -391,19 +391,17 @@ class EvaluationReads(EvaluationCallReads):
                 self.ended_progress.add(scenario, stored.evaluation_id, finished_at, entry)
             elif entry is not None:
                 progress = entry.progress
+            elif stored.finished_at is None:
+                progress = self.running_progress(scenario, stored, now)
             else:
-                if stored.finished_at is None:
-                    items = self.running_rollouts(stored.evaluation_id, scenario)
-                else:
-                    self.forget_rollouts(stored.evaluation_id, scenario)
-                    items = self.rollouts(stored.evaluation_id, scenario, payload=False)
+                self.forget_rollouts(stored.evaluation_id, scenario)
+                items = self.rollouts(stored.evaluation_id, scenario, payload=False)
                 progress = self.progress(stored, items, now)
-                if stored.finished_at is not None:
-                    current = self.get(scenario, stored.evaluation_id)
-                    if current is None or current.finished_at != stored.finished_at:
-                        yield {**stored.to_json(include_task_digests=include_task_digests), "progress": None}, False
-                        continue
-                if stored.finished_at is not None and all(rollout_ended(item) for item in items):
+                current = self.get(scenario, stored.evaluation_id)
+                if current is None or current.finished_at != stored.finished_at:
+                    yield {**stored.to_json(include_task_digests=include_task_digests), "progress": None}, False
+                    continue
+                if all(rollout_ended(item) for item in items):
                     self.ended_progress.add(
                         scenario, stored.evaluation_id, stored.finished_at, ProgressEntry(progress, saved=False)
                     )

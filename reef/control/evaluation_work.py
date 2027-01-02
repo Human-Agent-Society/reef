@@ -5,8 +5,10 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Collection, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
 
-from reef.control.evaluation_progress import evaluation_progress
+from reef.control.evaluation_progress import RolloutCounts, count_rollouts, evaluation_progress
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
@@ -26,12 +28,20 @@ from reef.storage.scenario.evaluations import StoredEvaluation
 RUNNING_ROLLOUTS_KEPT = 16
 
 
+@dataclass
+class RunningRollouts:
+    """One ordered snapshot. Never carry counters over to a different set of item versions."""
+
+    items: dict[str, WorkItem]
+    counts: RolloutCounts | None = None
+
+
 class EvaluationWork:
     """Look up evaluation work without needing a scenario store or access to call bodies."""
 
     def __init__(self, queue: WorkQueue) -> None:
         self.queue = queue
-        self.running_rollouts_kept: OrderedDict[tuple[str, str], tuple[int, dict[str, WorkItem]]] = OrderedDict()
+        self.running_rollouts_kept: OrderedDict[tuple[str, str], tuple[int, RunningRollouts]] = OrderedDict()
         self.running_rollouts_lock = threading.Lock()
 
     def rollouts(
@@ -68,6 +78,26 @@ class EvaluationWork:
         return self.queue.read_items(EVALUATIONS_QUEUE, item_ids, payload=False)
 
     def running_rollouts(self, evaluation_id: str, scenario: str) -> tuple[WorkItem, ...]:
+        """Return the current rollout items in task and repeat order."""
+        return tuple(self.running_snapshot(evaluation_id, scenario).items.values())
+
+    def running_progress(self, scenario: str, stored: StoredEvaluation, now: float) -> dict[str, JsonValue] | None:
+        """Reuse aggregation only for the exact snapshot returned by the change feed.
+
+        Empty queues depend on a separate server preparation. Older results may supply missing task names.
+        Concurrent readers can compute the same totals independently without holding a lock over decoding.
+        """
+        snapshot = self.running_snapshot(stored.evaluation_id, scenario)
+        if not snapshot.items or stored.result is not None:
+            return self.progress(stored, tuple(snapshot.items.values()), now)
+        counts = snapshot.counts
+        if counts is None or not counts.matches(stored.request):
+            counts = count_rollouts(stored, tuple(snapshot.items.values()))
+            snapshot.counts = counts
+        # Callers may edit nested score levels and benchmark dictionaries.
+        return deepcopy(counts.view(stored, now))
+
+    def running_snapshot(self, evaluation_id: str, scenario: str) -> RunningRollouts:
         """``rollouts(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended, whose status a
         client reads again and again while few of its rollouts change.
 
@@ -78,7 +108,8 @@ class EvaluationWork:
         reader reads them all again (``PrefixChanges``). ``forget_rollouts`` drops what it keeps of an evaluation."""
         key = (scenario, evaluation_id)
         with self.running_rollouts_lock:
-            sequence, kept = self.running_rollouts_kept.get(key, (0, {}))
+            sequence, snapshot = self.running_rollouts_kept.get(key, (0, RunningRollouts({})))
+        kept = snapshot.items
         prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
         changes = self.queue.prefix_changes(
             EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
@@ -95,14 +126,16 @@ class EvaluationWork:
             # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
             # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
             items = {item.id: item for item in self.rollouts(evaluation_id, scenario, payload=False)}
+        if items is not kept:
+            snapshot = RunningRollouts(items)
         with self.running_rollouts_lock:
             # A read that began later can have stored newer items already.
-            if self.running_rollouts_kept.get(key, (0, {}))[0] <= sequence:
-                self.running_rollouts_kept[key] = (sequence, items)
+            if key not in self.running_rollouts_kept or self.running_rollouts_kept[key][0] <= sequence:
+                self.running_rollouts_kept[key] = (sequence, snapshot)
                 self.running_rollouts_kept.move_to_end(key)
                 while len(self.running_rollouts_kept) > RUNNING_ROLLOUTS_KEPT:
                     self.running_rollouts_kept.popitem(last=False)
-        return tuple(items.values())
+        return snapshot
 
     def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
         """Drop the rollouts that ``running_rollouts`` keeps of an evaluation, such as one that ended."""
