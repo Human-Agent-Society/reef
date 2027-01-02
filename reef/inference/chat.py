@@ -27,12 +27,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import jinja2
-import orjson
 
 from reef.core.chat_requests import prompt_text_parts
 from reef.core.control_tokens import ControlTokens
 from reef.core.errors import UpstreamStatusError
-from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
+from reef.core.prompt_encoding import PromptEncoder, PromptIds, prompt_encoder, shapes_only_text
 from reef.core.reasoning import PROMPT_TAIL_TOKEN_COUNT, ClosingTagWarning, is_reasoning_pre_opened, split_reasoning
 from reef.core.trajectory.rendering import normalize_messages_for_template
 from reef.inference.anthropic import anthropic_request, anthropic_response
@@ -136,14 +135,14 @@ def engine_request_id(meta: Mapping[str, Any]) -> str | None:
 
 
 def encode_native_request(payload: Mapping[str, Any]) -> bytes:
-    """``payload`` as JSON. Its own lists, which hold a prompt's token IDs, take a fifth of the time of ``json``.
+    """``payload`` as JSON. A prompt's token IDs hold their own JSON (``PromptIds``).
 
     The rest keeps ``json``'s encoding, which also has a form for NaN and for an int above 64 bits, so that an
     engine sees and refuses such a sampling value."""
     fields = (
         json.dumps(name).encode()
         + b": "
-        + (orjson.dumps(value) if type(value) is list else json.dumps(value).encode())
+        + (value.json if isinstance(value, PromptIds) else json.dumps(value).encode())
         for name, value in payload.items()
     )
     return b"{" + b", ".join(fields) + b"}"
@@ -165,7 +164,7 @@ class NativeGenerateClient(ABC):
     def payload(
         self,
         request: Mapping[str, Any],
-        prompt_ids: list[int],
+        prompt_ids: PromptIds,
         sampling_params: Mapping[str, Any],
         *,
         stream: bool,
@@ -199,7 +198,7 @@ class ChatCall:
     anthropic: bool
     payload: Mapping[str, Any]
     request: dict[str, Any]
-    prompt_ids: list[int]
+    prompt_ids: PromptIds
     sampling_params: dict[str, Any]
     tool_parser: Any
 
@@ -537,7 +536,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             },
         }
         if return_token_ids:
-            response["prompt_token_ids"] = list(call.prompt_ids)
+            response["prompt_token_ids"] = call.prompt_ids.ids()
         return response
 
     # -- Streaming --------------------------------------------------------------
@@ -695,7 +694,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             return False  # A tokenizer that is not one of ``transformers``.
         return False
 
-    def _render_prompt(self, payload: Mapping[str, Any]) -> list[int]:
+    def _render_prompt(self, payload: Mapping[str, Any]) -> PromptIds:
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("chat training requests require a non-empty messages list")
@@ -738,8 +737,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                     raise HandlerFaultError(f"the model has no chat template for a request: {exc}") from exc
                 raise
         if encoder is not None:
-            # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
-            prompt_ids = encoder.encode(text)
+            prompt_ids = encoder.encode_prompt(text)
             if not prompt_ids:
                 raise HandlerFaultError("chat template input_ids must be a non-empty integer list")
             return prompt_ids
@@ -752,7 +750,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 raise HandlerFaultError("chat template unexpectedly returned a batched token tensor")
             rendered = rendered[0]
         try:
-            return integer_tokens(rendered, "chat template input_ids")
+            return PromptIds.of(integer_tokens(rendered, "chat template input_ids"))
         except ValueError as exc:
             raise HandlerFaultError(str(exc)) from exc
 
@@ -798,7 +796,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             normalized.append(entry)
         return normalize_messages_for_template(normalized, strict_arguments=True)
 
-    def reasoning_is_pre_opened(self, prompt_ids: list[int]) -> bool:
+    def reasoning_is_pre_opened(self, prompt_ids: PromptIds) -> bool:
         """Whether the reply to the rendered prompt ``prompt_ids`` starts in reasoning.
 
         ``force_reasoning`` decides when the handler config sets it. Otherwise
@@ -817,7 +815,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         self.load_tokenizers()
         tokenizer = self.decoding_tokenizer
         with self.decoding_lock:
-            tail = tokenizer.decode(prompt_ids[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False)
+            tail = tokenizer.decode(prompt_ids.tail(PROMPT_TAIL_TOKEN_COUNT), skip_special_tokens=False)
         return is_reasoning_pre_opened(tail)
 
     @classmethod

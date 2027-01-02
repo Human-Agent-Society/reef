@@ -16,6 +16,7 @@ from typing import Any
 
 import aiohttp
 
+from reef.core.prompt_encoding import PromptIds
 from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
     CapturedGeneration,
@@ -109,7 +110,7 @@ class VLLMGenerateClient(NativeGenerateClient):
     def payload(
         self,
         request: Mapping[str, Any],
-        prompt_ids: list[int],
+        prompt_ids: PromptIds,
         sampling_params: Mapping[str, Any],
         *,
         stream: bool,

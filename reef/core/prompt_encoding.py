@@ -25,21 +25,21 @@ import json
 import re
 import sys
 import threading
-from array import array
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import count, groupby
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, overload
 
+import orjson
 import tokenizers
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers
 
 #: The mark inside a control token that is text (``reef.core.control_tokens``). An encoder cuts the prompt there and
 #: drops the mark. Unicode reserves this character for the use inside one program.
 TEXT_MARK = "\ufdd0"
-#: The memory that one encoder keeps for texts and their token IDs. English text takes about 8 bytes per token.
+#: The memory that one encoder keeps for texts and their token IDs. English text takes about 10 bytes per token.
 CACHE_BYTES = 64 * 1024 * 1024
 #: The largest entry that the cache keeps, so that one long text cannot remove all others.
 CACHE_ENTRY_BYTES = CACHE_BYTES // 8
@@ -165,6 +165,80 @@ class PromptCut(NamedTuple):
     id_count: int
 
 
+class TokenRun(NamedTuple):
+    """The ``id_count`` token IDs of a text. ``json`` holds them in decimal with a comma between two, and is empty for
+    none."""
+
+    json: bytes
+    id_count: int
+
+
+def joined_json(runs: Iterable[TokenRun]) -> bytes:
+    """The JSON array of the IDs of ``runs``, in order."""
+    return b"[" + b",".join([run.json for run in runs if run.id_count]) + b"]"
+
+
+class PromptIds(Sequence[int]):
+    """The token IDs of one prompt, which hold their JSON array.
+
+    Values: ``json`` is the array, such as ``b"[1,2]"``, and ``id_count`` the number of its IDs.
+    Purpose: a model call sends the IDs to the engine as JSON, and reads only their number and the last few. So
+    ``PromptEncoder.encode_prompt`` joins the JSON of the prompt's texts and makes no Python integers, which cost most of
+    the time for a long prompt. ``tail`` reads the last IDs alone. Each other access to an ID reads all of them.
+    """
+
+    __slots__ = ("id_count", "json")
+
+    def __init__(self, json: bytes, id_count: int) -> None:
+        self.json = json
+        self.id_count = id_count
+
+    @classmethod
+    def of(cls, ids: Sequence[int]) -> PromptIds:
+        return cls(orjson.dumps(list(ids)), len(ids))
+
+    def __len__(self) -> int:
+        return self.id_count
+
+    def ids(self) -> list[int]:
+        """A new list of the IDs."""
+        ids: list[int] = orjson.loads(self.json)
+        return ids
+
+    def tail(self, count: int) -> list[int]:
+        """The last ``count`` IDs, or all of them when there are fewer."""
+        if count >= self.id_count:
+            return self.ids()
+        end = len(self.json)
+        for _ in range(count):
+            end = self.json.rindex(b",", 0, end)
+        ids: list[int] = orjson.loads(b"[" + self.json[end + 1 :]) if count else []
+        return ids
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.ids())
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[int]: ...
+
+    def __getitem__(self, index: int | slice) -> int | list[int]:
+        return self.ids()[index]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, PromptIds):
+            return self.json == other.json
+        return self.ids() == other
+
+    def __hash__(self) -> int:
+        return hash(self.json)
+
+    def __repr__(self) -> str:
+        return f"PromptIds({self.ids()!r})"
+
+
 @dataclass
 class PromptTokens:
     """The token IDs of the latest of several prompts, each most often a longer form of the one before it.
@@ -199,8 +273,8 @@ class PromptEncoder:
     other code changes it, so threads encode with it at the same time without a lock. ``added_token_ids`` maps the
     content of each added token of ``backend`` with ``normalized=False`` to its ID. The constructor reads it from
     ``backend``, and raises ``ValueError`` when it has no entry. ``cached_ids`` maps
-    a text between two added tokens to its IDs, the least recently used first. ``cached_bytes`` is the memory of its
-    entries, at most ``CACHE_BYTES`` between two calls. ``lock`` guards both.
+    a text between two added tokens to its ``TokenRun``, the least recently used first. ``cached_bytes`` is the memory
+    of its entries, at most ``CACHE_BYTES`` between two calls. ``lock`` guards both.
 
     ``encode(text)`` equals ``backend.encode(text, add_special_tokens=False).ids`` for a text without ``TEXT_MARK``.
     At each mark it cuts the text too, and the mark gives no ID. So a control token with a mark inside encodes as text
@@ -222,15 +296,37 @@ class PromptEncoder:
         self.added_token_pattern = re.compile(f"({longest_match_pattern(sorted(self.added_token_ids))})")
         # For a prompt with a mark only: it has no common first characters, so its search is six times slower.
         self.marked_pattern = re.compile(f"({longest_match_pattern(sorted({*self.added_token_ids, TEXT_MARK}))})")
-        self.cached_ids: OrderedDict[str, array[int]] = OrderedDict()
+        # A mark gives no ID.
+        self.added_token_runs = {
+            TEXT_MARK: TokenRun(b"", 0),
+            **{content: TokenRun(b"%d" % token_id, 1) for content, token_id in self.added_token_ids.items()},
+        }
+        self.cached_ids: OrderedDict[str, TokenRun] = OrderedDict()
         self.cached_bytes = 0
         self.lock = threading.Lock()
 
     def encode(self, text: str) -> list[int]:
         """The token IDs of ``text``, without the special tokens that a post-processor adds."""
-        tokens = PromptTokens()
-        self.encode_next(tokens, text)
-        return tokens.ids
+        return self.encode_prompt(text).ids()
+
+    def encode_prompt(self, text: str) -> PromptIds:
+        """``encode(text)`` as the JSON that an engine reads."""
+        runs = self.token_runs(self.cut(text))
+        return PromptIds(joined_json(runs), sum([run.id_count for run in runs]))
+
+    def cut(self, text: str) -> list[str]:
+        """The parts of ``text``: the added tokens and the marks are at the odd indices, and the texts between them,
+        which can be empty, at the even ones."""
+        return (self.marked_pattern if TEXT_MARK in text else self.added_token_pattern).split(text)
+
+    def token_runs(self, parts: Sequence[str]) -> list[TokenRun]:
+        """The IDs of each of ``parts``, a result of ``cut``."""
+        text_runs = self.text_runs(parts[::2])
+        added_runs = self.added_token_runs
+        runs: list[TokenRun] = [TokenRun(b"", 0)] * len(parts)
+        runs[::2] = [text_runs[part] for part in parts[::2]]
+        runs[1::2] = [added_runs[part] for part in parts[1::2]]
+        return runs
 
     def encode_next(self, tokens: PromptTokens, text: str) -> list[int] | None:
         """Make ``tokens`` those of ``text``. Returns the IDs that it had when the new ones do not start with them.
@@ -241,30 +337,27 @@ class PromptEncoder:
         known = shared_length(tokens.text, text) - self.longest_added_token
         kept = bisect_right(tokens.cuts, known, key=lambda cut: cut.start)
         _, offset, id_count = tokens.cuts[kept - 1] if kept else PromptCut(0, 0, 0)
-        # The added tokens and the marks are at the odd indices. The texts between them, which can be empty, are at
-        # the even ones.
-        parts = (self.marked_pattern if TEXT_MARK in text else self.added_token_pattern).split(text[offset:])
-        part_ids = self.part_ids(parts[::2])
-        end_ids: list[int] = []
+        parts = self.cut(text[offset:])
+        runs = self.token_runs(parts)
         cuts = []
-        for index, part in enumerate(parts):
-            if index % 2 == 0:
-                end_ids.extend(part_ids[part])
-            elif part != TEXT_MARK:
-                end_ids.append(self.added_token_ids[part])
-                cuts.append(PromptCut(offset, offset + len(part), id_count + len(end_ids)))
+        end_count = id_count
+        for index, (part, run) in enumerate(zip(parts, runs, strict=True)):
+            end_count += run.id_count
+            if index % 2 == 1 and part != TEXT_MARK:
+                cuts.append(PromptCut(offset, offset + len(part), end_count))
             offset += len(part)
+        end_ids: list[int] = orjson.loads(joined_json(runs))
         return tokens.replace(id_count, end_ids, text, cuts)
 
-    def part_ids(self, parts: Iterable[str]) -> dict[str, array[int]]:
+    def text_runs(self, parts: Iterable[str]) -> dict[str, TokenRun]:
         """The IDs of each of ``parts``, texts without an added token to cut at."""
-        part_ids: dict[str, array[int]] = {}
+        text_runs: dict[str, TokenRun] = {}
         missing = []
         with self.lock:
             for part in dict.fromkeys(parts):
                 if part in self.cached_ids:
                     self.cached_ids.move_to_end(part)
-                    part_ids[part] = self.cached_ids[part]
+                    text_runs[part] = self.cached_ids[part]
                 else:
                     missing.append(part)
         encoded = {}
@@ -272,27 +365,28 @@ class PromptEncoder:
             # ``encode`` holds the GIL, and ``encode_batch_fast`` releases it. One batch of all parts takes more CPU
             # time than one encode of the full prompt, because each thread of the library fills a word cache.
             (encoding,) = self.backend.encode_batch_fast([part], add_special_tokens=False)
-            encoded[part] = array("I", encoding.ids)
-        part_ids.update(encoded)
+            ids = encoding.ids
+            encoded[part] = TokenRun(orjson.dumps(ids)[1:-1], len(ids))
+        text_runs.update(encoded)
         self.keep(encoded)
-        return part_ids
+        return text_runs
 
-    def keep(self, encoded: Mapping[str, array[int]]) -> None:
+    def keep(self, encoded: Mapping[str, TokenRun]) -> None:
         """Add the IDs of each text in ``encoded`` to the cache, then remove the least recently used entries above
         ``CACHE_BYTES``. An entry above ``CACHE_ENTRY_BYTES`` is not added."""
         with self.lock:
-            for text, ids in encoded.items():
-                entry_bytes = self.entry_bytes(text, ids)
+            for text, run in encoded.items():
+                entry_bytes = self.entry_bytes(text, run)
                 if text not in self.cached_ids and entry_bytes <= CACHE_ENTRY_BYTES:
-                    self.cached_ids[text] = ids
+                    self.cached_ids[text] = run
                     self.cached_bytes += entry_bytes
             while self.cached_bytes > CACHE_BYTES:
                 self.cached_bytes -= self.entry_bytes(*self.cached_ids.popitem(last=False))
 
     @staticmethod
-    def entry_bytes(text: str, ids: array[int]) -> int:
+    def entry_bytes(text: str, run: TokenRun) -> int:
         """The memory of one cache entry."""
-        return sys.getsizeof(text) + sys.getsizeof(ids) + DICTIONARY_ENTRY_BYTES
+        return sys.getsizeof(text) + sys.getsizeof(run) + sys.getsizeof(run.json) + DICTIONARY_ENTRY_BYTES
 
 
 def matches_by_flags() -> bool:

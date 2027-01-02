@@ -14,7 +14,15 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core import prompt_encoding
-from reef.core.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, matches_by_flags, pipeline_encoder
+from reef.core.prompt_encoding import (
+    DICTIONARY_ENTRY_BYTES,
+    TEXT_MARK,
+    PromptEncoder,
+    PromptIds,
+    PromptTokens,
+    matches_by_flags,
+    pipeline_encoder,
+)
 from reef.core.trajectory.rendering import TokenizerChatTemplate, render_trajectory
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
@@ -73,6 +81,25 @@ def test_cached_and_concurrent_encodes_match_a_full_encode_despite_saved_padding
         shared = pipeline_encoder(Tokenizer.from_str(serialized))
         assert shared is not None and list(threads.map(shared.encode, texts * 3)) == expected * 3
         assert dict(shared.cached_ids) == dict(encoder.cached_ids)
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=50)
+@given(st.lists(st.one_of(TEXT, st.just(TEXT_MARK)), max_size=6).map("".join), st.integers(0, 40), st.integers(-9, 9))
+@example("", 0, 0)
+@example(TEXT_MARK, 1, 0)
+def test_the_json_of_a_prompt_holds_the_ids_of_its_encode(text, count, index):
+    encoder = pipeline_encoder(PIPELINES["qwen"]())
+    ids = encoder.encode(text)
+    prompt = encoder.encode_prompt(text)
+    assert json.loads(prompt.json) == ids == list(prompt) == prompt.ids()
+    assert (len(prompt), prompt, prompt.tail(count)) == (len(ids), PromptIds.of(ids), ids[max(0, len(ids) - count) :])
+    assert prompt[index:] == ids[index:]
+    assert prompt != [*ids, 1]
+    tokens = PromptTokens()
+    for start in (text[: len(text) // 2], text):
+        encoder.encode_next(tokens, start)
+    assert tokens.ids == ids
 
 
 @pytest.mark.property

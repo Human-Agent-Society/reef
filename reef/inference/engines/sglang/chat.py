@@ -13,6 +13,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from reef.core.prompt_encoding import PromptIds
 from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
     CapturedGeneration,
@@ -135,7 +136,7 @@ class SGLangGenerateClient(NativeGenerateClient):
     def payload(
         self,
         request: Mapping[str, Any],
-        prompt_ids: list[int],
+        prompt_ids: PromptIds,
         sampling_params: Mapping[str, Any],
         *,
         stream: bool,
