@@ -267,6 +267,9 @@ def prepare_critic_args(args: SlimeArguments) -> SlimeArguments:
         critic_args.disable_param_buffers_cpu_backup = False
 
     configure_critic_objective(critic_args)
+    # A critic's last stage holds a value head, not an output embedding. With tied embeddings, Megatron would add the
+    # gradients of the head and of the first stage's embedding, whose shapes differ, and the job would hang.
+    critic_args.untie_embeddings_and_output_weights = True
     # The value model may train faster than the policy (SAO uses 5e-6 against
     # a 1e-6 policy lr); --critic-lr scopes that to the critic role without
     # the --megatron-config-path role surgery.
