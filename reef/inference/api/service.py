@@ -90,6 +90,7 @@ from reef.core.errors import (
     inference_aborted,
 )
 from reef.core.http.errors import raised_answer, translate_model_error
+from reef.core.http.json_answer import json_response
 from reef.core.http.public import ROUTES
 from reef.core.http.wire import (
     ARTIFACT_HEADER,
@@ -416,7 +417,7 @@ class InferenceReplica:
             except Exception as exc:
                 logger.exception("could not append the record of a request to %s", parsed.scenario)
                 raise ServiceUnavailableError("the record store cannot take the request's record") from exc
-        return web.json_response(provider_response(response), headers=reply_headers)
+        return json_response(provider_response(response), headers=reply_headers)
 
     async def answer_named(self, request: web.Request, name: str, path: str) -> web.StreamResponse:
         """Answer one call to the model ``name`` of ``named_models``; see the module rules.
@@ -438,7 +439,7 @@ class InferenceReplica:
                     response = await answer_while_connected(request, call.send(artifact))
                 if response is None:
                     return web.Response(status=CLIENT_CLOSED_REQUEST_STATUS, reason="Client Closed Request")
-                return web.json_response(response)
+                return json_response(response)
             async with asyncio.timeout_at(deadline):
                 upstream = await call.open_stream(artifact)
         except UpstreamStatusError as exc:
