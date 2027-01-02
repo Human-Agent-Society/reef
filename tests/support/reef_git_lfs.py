@@ -63,13 +63,13 @@ class GitCommands:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.commands: list[tuple[str, ...]] = []
-        run = GitClient.run
+        run = GitClient.raw_output
 
         def recorded_run(client: GitClient, command: Sequence[str], **options: Any) -> str:
             self.commands.append(tuple(command[1:]))
             return run(client, command, **options)
 
-        monkeypatch.setattr(GitClient, "run", recorded_run)
+        monkeypatch.setattr(GitClient, "raw_output", recorded_run)
 
     def clear(self) -> None:
         self.commands.clear()

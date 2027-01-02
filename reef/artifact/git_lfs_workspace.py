@@ -239,13 +239,12 @@ class GitWorkspace:
 
     def listed_files(self, source: Path) -> tuple[str, ...]:
         """The files ``git add -A`` would take from ``source``, relative to it; nothing is hashed."""
-        output = self.client.run(
+        return self.client.records(
             ("git", f"--work-tree={source.resolve()}", "ls-files", "-z", "--others", "--exclude-standard"),
             cwd=self.clone_dir,
             # No such index exists, so Git lists every file.
             environment={"GIT_INDEX_FILE": str(self.work_dir / f"{UNFINISHED_PREFIX}index")},
         )
-        return tuple(path for path in output.split("\0") if path)
 
     @contextmanager
     def source_files(self, source: Path) -> Iterator[tuple[Path, tuple[str, ...]]]:
@@ -561,8 +560,11 @@ class GitWorkspace:
         only: tuple[str, ...] = ()
         if paths is not None:
             # A comma ends a pattern of Git LFS. A "?" matches any character, so also the special one in its place.
-            # Without the leading slash, a file name matches in every directory. Git LFS trims space at the end.
-            names = ("/" + re.sub(r"[\\*?\[,]|\s\Z", "?", path) for path in paths)
+            # Without the leading slash, a file name matches in every directory. Git LFS trims space at the end, and
+            # its "?" matches one byte.
+            names = (
+                "/" + re.sub(r"[\\*?\[,]|\s\Z", lambda special: "?" * len(special[0].encode()), path) for path in paths
+            )
             only = ("--include", ",".join(f"{name}**" if name.endswith("/") else name for name in names))
         self.client.git("-c", f"lfs.storage={storage.resolve()}", "lfs", "fetch", *only, "origin", commit)
         for path, object_id, byte_count in missing:
