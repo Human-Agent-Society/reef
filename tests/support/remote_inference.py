@@ -30,6 +30,14 @@ ADAPTER = ArtifactFormat("adapter", 16, ("all",))
 
 
 INFERENCE_TOKEN = "inference-secret"
+#: What SGLang 0.5.21 answers, with status 503, to an unstreamed request that finds its queue full.
+SGLANG_QUEUE_FULL = {
+    "object": "error",
+    "message": "The request queue is full.",
+    "type": "503",
+    "param": None,
+    "code": 503,
+}
 
 
 @contextmanager
@@ -61,6 +69,8 @@ def engine_app(services=None) -> web.Application:
             return web.json_response({"error": {"message": "invalid sampling value"}}, status=400)
         if payload.get("refuse") == "server":
             return web.json_response({"error": {"message": "generation failed"}}, status=500)
+        if payload.get("refuse") == "queue":
+            return web.json_response(SGLANG_QUEUE_FULL, status=503)
         if payload.get("refuse") == "sse":
             return web.Response(
                 body=b'data: {"error":{"message":"invalid sampling value"}}\n\ndata: [DONE]\n\n',
