@@ -11,70 +11,70 @@ from reef.config.service_sections import (
     DataSection,
     EvaluationSection,
     InferenceSection,
-    ObservabilitySection,
     ServerSection,
+    SettingsSection,
     StorageSection,
-    TeacherSection,
     TrainingSection,
 )
 from reef.config.settings import ServiceSettings
 
 
 def test_sections_form_disjoint_partition_of_service_settings() -> None:
-    service_fields = {item.name for item in dataclasses.fields(ServiceSettings)}
-    seen: list[str] = []
-    for section_type in SERVICE_SECTION_TYPES.values():
-        seen.extend(item.name for item in dataclasses.fields(section_type))
-    assert len(seen) == len(set(seen)), "duplicate field across ServiceSettings sections"
-    assert set(seen) == service_fields
+    declared = {item.name: item.type for item in dataclasses.fields(ServiceSettings)}
+    seen = [item for section_type in SERVICE_SECTION_TYPES.values() for item in dataclasses.fields(section_type)]
+    assert len(seen) == len({item.name for item in seen}), "duplicate field across ServiceSettings sections"
+    assert {item.name: item.type for item in seen} == declared
 
 
-NAMED_MODEL = {"url": "https://models.example/v1", "model": "judge-1", "api_key_env": "JUDGE_KEY"}
-
-
-def test_section_overrides_round_trip_without_changing_any_other_settings() -> None:
-    overrides = {
-        "server": ServerSection(host="127.0.0.1", port=9001),
-        "inference": InferenceSection(
-            inference_timeout_s=45.0, inference_max_loaded_adapters=3, inference_models={"judge": NAMED_MODEL}
-        ),
-        "training": TrainingSection(training_max_jobs=2),
-        "teacher": TeacherSection(teacher_model_path="/models/teacher", teacher_num_gpus=2),
-        "storage": StorageSection(work_max_attempts=5),
-        "data": DataSection(max_task_archive_bytes=4096),
-        "evaluation": EvaluationSection(evaluation_max_sandboxes=8),
-        "observability": ObservabilitySection(tracing_config={"enabled": True}),
+def test_each_section_holds_the_values_of_the_settings() -> None:
+    settings = ServiceSettings(
+        host="127.0.0.1",
+        port=9001,
+        inference_timeout_s=45.0,
+        inference_models={"judge": {"url": "https://models.example/v1", "model": "judge-1"}},
+        training_max_jobs=2,
+        teacher_model_path="/models/teacher",
+        work_max_attempts=5,
+        max_task_archive_bytes=4096,
+        evaluation_max_sandboxes=8,
+        tracing_config={"enabled": True},
+    )
+    sections = {
+        "server": settings.server,
+        "inference": settings.inference,
+        "training": settings.training,
+        "teacher": settings.teacher,
+        "storage": settings.storage,
+        "data": settings.data,
+        "evaluation": settings.evaluation,
+        "observability": settings.observability,
     }
-    defaults = {name: section() for name, section in SERVICE_SECTION_TYPES.items()}
-    assert overrides.keys() == defaults.keys()
-    individual = [{name: value} for name, value in overrides.items()]
-    for given in [{}, *individual, overrides]:
-        settings = ServiceSettings.from_sections(**given)
-        expected = {**defaults, **given}
-        assert {name: getattr(settings, name) for name in expected} == expected
-        assert dataclasses.asdict(settings) == {
-            key: value for section in expected.values() for key, value in dataclasses.asdict(section).items()
-        }
+    assert {name: type(section) for name, section in sections.items()} == SERVICE_SECTION_TYPES
+    values = [dataclasses.asdict(section) for section in sections.values()]
+    assert {name: value for section in values for name, value in section.items()} == dataclasses.asdict(settings)
 
-    settings = ServiceSettings.from_sections(**overrides)
     assert dataclasses.replace(settings, port=9002).server.port == 9002
     assert settings.routed_service().inference_timeout_seconds == 45.0
 
 
-def test_sections_validate_invariants_standalone() -> None:
-    assert InferenceSection().inference_max_loaded_adapters is None
-    assert ServiceSettings().inference_max_loaded_adapters is None
-    with pytest.raises(ValueError, match=r"reef\.routing-manifest"):
-        ServerSection(routing_manifest="")
-    with pytest.raises(ValueError, match="max-loaded-adapters"):
-        InferenceSection(inference_max_loaded_adapters=0)
-    with pytest.raises(ValueError, match=r"training\.max-jobs"):
-        TrainingSection(training_max_jobs=0)
-    with pytest.raises(ValueError, match=r"storage\.work-max-attempts"):
-        StorageSection(work_max_attempts=0)
-    with pytest.raises(ValueError, match="task-import"):
-        DataSection(task_import_manifest="manifest.json")
-    with pytest.raises(ValueError, match=r"evaluation\.max-sandboxes"):
-        EvaluationSection(evaluation_max_sandboxes=0)
-    with pytest.raises(ValueError, match=r"sandbox\.recipe-rounds must be an object"):
-        EvaluationSection(recipe_round_sandbox="e2b")
+@pytest.mark.parametrize(
+    ("section_type", "invalid", "message"),
+    [
+        (ServerSection, {"routing_manifest": ""}, r"reef\.routing-manifest"),
+        (InferenceSection, {"inference_max_loaded_adapters": 0}, "max-loaded-adapters"),
+        (TrainingSection, {"training_max_jobs": 0}, r"training\.max-jobs"),
+        (StorageSection, {"work_max_attempts": 0}, r"storage\.work-max-attempts"),
+        (DataSection, {"task_import_manifest": "manifest.json"}, "task-import"),
+        (EvaluationSection, {"evaluation_max_sandboxes": 0}, r"evaluation\.max-sandboxes"),
+        (EvaluationSection, {"recipe_round_sandbox": "e2b"}, r"sandbox\.recipe-rounds must be an object"),
+    ],
+)
+def test_sections_validate_their_own_invariants(
+    section_type: type[SettingsSection], invalid: dict[str, object], message: str
+) -> None:
+    valid = dataclasses.asdict(ServiceSettings())
+    section_type.from_values(valid)
+    with pytest.raises(ValueError, match=message):
+        section_type.from_values({**valid, **invalid})
+    with pytest.raises(ValueError, match=message):
+        dataclasses.replace(ServiceSettings(), **invalid)
