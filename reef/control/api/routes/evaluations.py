@@ -9,12 +9,16 @@ from typing import cast
 
 from aiohttp import web
 
+from reef.control.api.request_handling import RequestHandling
+from reef.control.evaluations.reads.owners import OwnerEvaluations
 from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.evaluations.service import ArtifactEvaluations
 from reef.core.errors import MissingResourceError
 from reef.core.evaluation.calls import CALLERS, Caller
+from reef.core.http.paging import page_cursor, query_before, query_page_limit
 from reef.core.http.payload import query_int, read_object
 from reef.core.http.web import add_public_route
+from reef.storage.scenario.evaluations import EVALUATION_STATES, EvaluationPosition, EvaluationState
 
 
 def caller_query(request: web.Request) -> Caller:
@@ -40,6 +44,46 @@ def conversation_query(request: web.Request) -> tuple[int, int] | None:
     return chosen
 
 
+def state_query(request: web.Request) -> EvaluationState | None:
+    """The ``state`` query of a list of evaluations, or None without one. ``ValueError``, which answers HTTP 400, for
+    another value than an ``EvaluationState``."""
+    state = request.query.get("state") or None
+    if state is not None and state not in EVALUATION_STATES:
+        raise ValueError(f"state is one of {', '.join(EVALUATION_STATES)}")
+    return cast(EvaluationState | None, state)
+
+
+def before_query(request: web.Request) -> EvaluationPosition | None:
+    """The ``before`` query of a list of evaluations, which ``position_cursor`` made, or None without one."""
+    position = query_before(request, (float, str))
+    return None if position is None else EvaluationPosition(*position)
+
+
+def position_cursor(position: EvaluationPosition | None) -> str | None:
+    """The ``next`` of a list of evaluations whose next page is after ``position``."""
+    return None if position is None else page_cursor(position.created_at, position.evaluation_id)
+
+
+def register_owner_evaluation_reads(app: web.Application, *, request_handling: RequestHandling) -> None:
+    """The route that lists the evaluations of every scenario of an owner."""
+    dispatcher = request_handling.dispatcher
+    evaluations = OwnerEvaluations(dispatcher.storage, dispatcher.coordination.work_queue)
+
+    async def owner_evaluations(request: web.Request) -> web.Response:
+        owner = request.match_info["owner"]
+        limit, state, before = query_page_limit(request), state_query(request), before_query(request)
+        scenarios = await asyncio.to_thread(dispatcher.scenarios.owned, owner)
+        views, following = await asyncio.to_thread(
+            evaluations.page_json, scenarios, limit=limit, state=state, before=before
+        )
+        return web.json_response(
+            {"owner": owner, "evaluations": views, "next": position_cursor(following)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    add_public_route(app, "evaluations.get_owner_evaluations", owner_evaluations)
+
+
 def register_evaluation_reads(app: web.Application, *, evaluation_reads: EvaluationReads) -> None:
     """The reads of stored evaluations and their rollouts."""
     register_evaluation_list_reads(app, evaluation_reads=evaluation_reads)
@@ -52,15 +96,18 @@ def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: Ev
 
     async def newest(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
-        # A limit that is not a positive integer is a ValueError, which answers HTTP 400.
-        limit = query_int(request, "limit", 50)
-        if request.query.get("summary") == "true":
-            views = await asyncio.to_thread(evaluation_reads.summaries_json, scenario, limit=limit)
-        else:
-            listed = await asyncio.to_thread(evaluation_reads.newest_for_list, scenario, limit=limit)
-            views = await asyncio.to_thread(evaluation_reads.status_json, scenario, listed)
+        views, following = await asyncio.to_thread(
+            evaluation_reads.page_json,
+            scenario,
+            # A limit that is not a positive integer is a ValueError, which answers HTTP 400. It has no maximum: this
+            # list took any limit before it had pages.
+            limit=query_int(request, "limit", 50),
+            state=state_query(request),
+            before=before_query(request),
+            summary=request.query.get("summary") == "true",
+        )
         return web.json_response(
-            {"scenario": scenario, "evaluations": views},
+            {"scenario": scenario, "evaluations": views, "next": position_cursor(following)},
             headers={"Cache-Control": "no-store"},
         )
 
@@ -301,4 +348,4 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
     add_public_route(app, "evaluations.post_resume", resume)
 
 
-__all__ = ["register_evaluation_reads", "register_evaluation_writes"]
+__all__ = ["register_evaluation_reads", "register_evaluation_writes", "register_owner_evaluation_reads"]

@@ -37,7 +37,7 @@ from reef.evaluation.activation import check_rule_can_activate, scenario_activat
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.scenario.store import OwnerReads, ScenarioSettings
+from reef.storage.scenario.store import ScenarioSettings, owner_reads
 
 logger = logging.getLogger(__name__)
 
@@ -148,9 +148,7 @@ class ScenarioDirectory:
         ``NotImplementedError`` for a storage without ``OwnerReads``.
         """
         check_owner(owner)
-        storage = self.registry.factory.storage
-        if not isinstance(storage, OwnerReads):
-            raise NotImplementedError("this scenario storage cannot list the scenarios of an owner")
+        storage = owner_reads(self.registry.factory.storage)
         names = self.names()
         owners = storage.stored_owners(names)
         if owner in names and owner not in owners and self.registry.factory.backend_factory.has_registration(owner):
