@@ -38,7 +38,7 @@ from reef.core.cancellation import cancel_and_wait
 from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.drain import finish_requests_on_stop
-from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
+from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer, translate_errors
 from reef.core.http.web import add_public_route, service_application
 from reef.harness.adapters import adapter_stream_rewrites
 from reef.inference.api.app import deployment_replica
@@ -312,7 +312,7 @@ def serve_managed_lifecycle(
     managed = RequestAcceptance(lifecycle, writes, publisher=RoutingPublication(request_handling))
     # Inside authentication, outside error translation, so generated error
     # responses for admitted requests also complete within their root lease.
-    app.middlewares.insert(len(app.middlewares) - 1, create_acceptance_middleware(managed))
+    app.middlewares.insert(app.middlewares.index(translate_errors), create_acceptance_middleware(managed))
     register_admission(app, managed)
     app[CONTROL_APPLICATION] = create_control_app(managed)
     owner_fd = os.environ.get("REEF_ROUTING_OWNER_FD")
