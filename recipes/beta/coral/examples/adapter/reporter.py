@@ -7,12 +7,12 @@ deterministic client-supplied id so grader re-runs dedup server-side.
 
 from __future__ import annotations
 
-import json
 import logging
-import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+from reef_client import ReefClient
 
 from recipes.beta.coral.examples.adapter.journal import deterministic_report_id
 
@@ -66,21 +66,7 @@ def report_attempt(
 ) -> dict[str, Any]:
     """POST one report; returns reef's acknowledgement.
 
-    Raises ``urllib.error.HTTPError`` on rejection — a conflicting resend
-    (same client id, different payload) is a bug worth failing loudly on.
+    Raises ``ReefClientError`` when Reef answers with an error, such as 409 for
+    another payload under the same client id, and ``OSError`` when it cannot be reached.
     """
-    body = report.payload()
-    headers = {
-        "Content-Type": "application/json",
-        "x-reef-scenario": report.scenario,
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(
-        reef_url.rstrip("/") + "/reef/report",
-        data=json.dumps(body).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return ReefClient(reef_url, token=token, timeout_s=timeout).report(report.scenario, report.payload())

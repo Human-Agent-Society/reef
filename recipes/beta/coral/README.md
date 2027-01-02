@@ -54,10 +54,11 @@ CORAL starts: the inference routes serve only a scenario that exists.
 
 ### 3. Connect CORAL
 
-Install CORAL and Reef's client in the environment that runs CORAL:
+Install CORAL and Reef's client in the environment that runs CORAL. It needs Python 3.12 or 3.13, since the adapter reads
+conversations with Reef's own rule:
 
 ```bash
-pip install reef-client \
+pip install "reef-client>=0.20" \
   "coral @ git+https://github.com/Human-Agent-Society/CORAL.git@0123dfb939b35228cf2c1fde224cd0561e727408"
 ```
 
