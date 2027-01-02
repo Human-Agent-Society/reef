@@ -355,7 +355,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
         def cancel(self, queue: str, item_id: str, error: str) -> None:
             return None
 
-        def cancel_items(self, queue: str, item_ids: list[str], error: str) -> None:
+        def cancel_items(self, queue: str, item_ids: list[str], error: str, *, metadata: object = None) -> None:
             self.cancelled_items.append((queue, list(item_ids)))
 
     queue = Queue()
@@ -383,7 +383,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", partial_cancel)
     monkeypatch.setattr(evaluations.reads, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
     monkeypatch.setattr(evaluations.reads, "templates", lambda eid, s, payload=False: {})
-    monkeypatch.setattr(evaluations.results.cleanup, "clear_wait_marks", lambda s, eid, err: ())
+    monkeypatch.setattr(evaluations.results.cleanup, "clear_wait_marks", lambda s, eid, err, reason: ())
     monkeypatch.setattr(
         evaluations.results.cleanup,
         "keep_progress",

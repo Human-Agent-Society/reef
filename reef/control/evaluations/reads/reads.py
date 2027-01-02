@@ -16,9 +16,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from reef.control.evaluations.progress import (
-    rollout_ended,
-)
+from reef.control.evaluations.progress import evaluation_stop_reason, rollout_ended
 from reef.control.evaluations.reads.calls import EvaluationCallReads
 from reef.control.evaluations.reads.pages import RolloutOrders, rollout_page
 from reef.control.evaluations.reads.views import attach_call_totals, evaluation_summary, rollout_rows
@@ -123,6 +121,17 @@ SINGLE_ROLLOUT_READS = 256
 def agent_counts(totals: RolloutCallTotals) -> dict[int, int]:
     """The number of agent calls of each attempt in ``totals``, by attempt, as ``agent_calls_kept`` reads them."""
     return {attempt: found.count for (attempt, caller), found in totals.items() if caller == "agent"}
+
+
+def progress_benchmarks(progress: Mapping[str, JsonValue]) -> list[dict[str, JsonValue]]:
+    """The counts of each benchmark in a stored progress."""
+    return cast(list[dict[str, JsonValue]], progress["benchmarks"])
+
+
+def with_ended_scored_share(row: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """Add ``ended_scored_share`` to counts that an older Reef kept. It is None when they have no ``ended``."""
+    ended = cast(int | None, row.get("ended"))
+    return {**row, "ended_scored_share": cast(int, row["scored"]) / ended if ended else None}
 
 
 def next_position(keys: Sequence[EvaluationKey], limit: int) -> EvaluationPosition | None:
@@ -360,11 +369,16 @@ class EvaluationReads(EvaluationCallReads):
                 ):
                     raise
         for stored, entry in zip(evaluations, cached, strict=True):
+            # An evaluation that an older Reef stopped has no stored reason (``evaluation_stop_reason``).
+            status = {
+                **stored.to_json(include_task_digests=include_task_digests),
+                "stop_reason": evaluation_stop_reason(stored),
+            }
             if stored.evaluation_id in stored_progress:
                 finished_at, progress = stored_progress[stored.evaluation_id]
                 if stored.finished_at != finished_at:
                     # The queue and the stored progress now describe a later attempt.
-                    yield {**stored.to_json(include_task_digests=include_task_digests), "progress": None}, False
+                    yield {**status, "progress": None}, False
                     continue
                 if progress is not None and not stored.request.task_names and progress.get("total") == 0:
                     # Earlier versions counted an absent task plan as zero planned rollouts.
@@ -403,6 +417,9 @@ class EvaluationReads(EvaluationCallReads):
                         for row in rows
                     ]
                     progress = {**with_causes[0], "benchmarks": cast(list[JsonValue], with_causes[1:])}
+                if progress is not None and "ended_scored_share" not in progress:
+                    shares = [with_ended_scored_share(row) for row in (progress, *progress_benchmarks(progress))]
+                    progress = {**shares[0], "benchmarks": cast(list[JsonValue], shares[1:])}
                 collection = stored.request.collection
                 if progress is not None and collection is not None and collection.average == "benchmark":
                     # Older progress averaged only the benchmarks with scores. Their separate means survived retention.
@@ -425,7 +442,7 @@ class EvaluationReads(EvaluationCallReads):
                 progress = self.progress(stored, items, now)
                 current = self.get(scenario, stored.evaluation_id)
                 if current is None or current.finished_at != stored.finished_at:
-                    yield {**stored.to_json(include_task_digests=include_task_digests), "progress": None}, False
+                    yield {**status, "progress": None}, False
                     continue
                 if all(rollout_ended(item) for item in items):
                     self.ended_progress.add(
@@ -438,7 +455,7 @@ class EvaluationReads(EvaluationCallReads):
                     {key: value for key, value in benchmark.items() if key != "score_levels"}
                     for benchmark in benchmarks
                 ]
-            view = {**stored.to_json(include_task_digests=include_task_digests), "progress": progress}
+            view = {**status, "progress": progress}
             yield view, entry is not None and entry.saved
 
     def page_json(

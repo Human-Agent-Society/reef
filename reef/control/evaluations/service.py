@@ -236,8 +236,8 @@ class ArtifactEvaluations:
         A queued or running evaluation fails with ``CANCELLED_ERROR``, and each of its rollouts that is not final
         fails with the same error. A worker that runs one of them stops its trial at its next lease extension. No
         rollout that waits for ``max_concurrent_rollouts`` starts. Repeating cancel on a cancelled evaluation
-        finishes cancelling any preparation, rollout, or template items left by a partial earlier cancel. Any other
-        evaluation that ended stays as it is.
+        finishes cancelling any preparation, rollout, or template items left by a partial earlier cancel. The next
+        settle does the same for its rollouts and templates. Any other evaluation that ended stays as it is.
         """
         with self.access.locked(scenario) as current:
             stored = current.store.evaluations.read(evaluation_id)

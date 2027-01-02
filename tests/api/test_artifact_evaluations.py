@@ -1576,7 +1576,7 @@ def test_an_evaluation_on_a_collection_runs_its_eval_tasks_and_scores_each_bench
             queue.finish(EVALUATIONS_QUEUE, item.id, "w", {"score": RolloutScore(1.0).to_json()})
             running = (await (await client.get(route, headers=AUTH)).json())["progress"]
             ended = {"ended": 1, "scored": 1, "failed": 0, "cancelled": 0, "running": 0, "mean_score": 1.0}
-            ended |= {"failed_by_cause": {}}
+            ended |= {"failed_by_cause": {}, "ended_scored_share": 1.0}
             # The result has no trial-end keys, as one that an older Reef stored: no trial end is known.
             ended |= {"trial_end_known": 0, "timed_out": 0, "truncated": 0}
             assert running["benchmarks"] == [

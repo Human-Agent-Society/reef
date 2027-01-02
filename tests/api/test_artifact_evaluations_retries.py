@@ -84,7 +84,7 @@ async def interrupt_cancel(client: TestClient, route: str, queue: WorkQueue) -> 
     """Fail the first queue write after the evaluation is marked cancelled, then restore the real queue."""
     interrupted = False
 
-    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
+    def fail_once(queue_name: str, item_ids: Sequence[str], error: str, *, metadata: object = None) -> int:
         nonlocal interrupted
         interrupted = True
         patch.undo()
@@ -96,7 +96,9 @@ async def interrupt_cancel(client: TestClient, route: str, queue: WorkQueue) -> 
         assert interrupted and response.status == 500, await response.text()
 
 
-def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(dispatcher_stack, tmp_path: Path) -> None:
+def test_the_next_settle_finishes_a_cancel_whose_queue_write_failed_and_a_repeated_cancel_keeps_its_progress(
+    dispatcher_stack, tmp_path: Path
+) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     evaluations = assemble_evaluations(dispatcher)
@@ -110,14 +112,10 @@ def test_a_repeated_cancel_finishes_a_cancel_whose_queue_write_failed(dispatcher
             await interrupt_cancel(client, route, queue)
             stored = await (await client.get(route, headers=AUTH)).json()
             assert (stored["state"], stored["error"]) == ("failed", CANCELLED_ERROR)
-            assert any(not item.final for item in queue.items(EVALUATIONS_QUEUE, scenario="s"))
 
-            # A settle on the halfway-cancelled evaluation does not store premature progress.
+            # The next settle finishes the cancel, and a repeated cancel changes nothing.
             evaluations.results.settle("s", evaluation_id)
-            with dispatcher.lifecycle.access.locked("s") as current:
-                assert evaluation_id not in current.store.evaluations.ended_progress([evaluation_id])
-
-            # Repeating cancel finishes cancelling all rollout items, and a worker takes none.
+            assert all(item.final for item in queue.items(EVALUATIONS_QUEUE, scenario="s"))
             second = await client.post(f"{route}/cancel", headers=AUTH)
             assert second.status == 200, await second.text()
             body_after = await second.json()
@@ -202,6 +200,8 @@ def test_a_repeated_cancel_after_retention_expires_finishes_cleanup_without_savi
         async with TestClient(server) as client:
             evaluation_id, route = await start_four_rollouts(client, tmp_path, queue)
 
+            # This control settles nothing more, as one that stopped halfway through the cancel.
+            evaluations.results.close()
             early = await taken(queue)
             queue.finish(EVALUATIONS_QUEUE, early.id, "w", {"score": RolloutScore(1.0).to_json()})
             early_after = queue.read(EVALUATIONS_QUEUE, early.id)
@@ -706,7 +706,7 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(per_tas
 
 
 @pytest.mark.integration
-def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_by_auxiliary_calls(
+def test_one_402_refusal_stops_an_evaluation_when_auxiliary_calls_follow_it(
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
@@ -717,7 +717,7 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
         empty). Invariant: only answered (tool-less) calls are recorded in ``artifact_ids`` and ``models``; refused
         calls raise before ``super().inference`` runs.
 
-        Purpose: used by this circuit-breaker test to model a provider that rejects main-loop calls with payment
+        Purpose: used by this test to model a provider that rejects main-loop calls with payment
         refusals while answering auxiliary title calls. ``inference(artifact, path, payload)`` raises
         ``UpstreamStatusError(..., status=402, limit=UpstreamLimit.PAYMENT)`` iff ``bool(payload.get("tools"))`` is
         True, and otherwise delegates to ``ArtifactHandler.inference`` to record the call and return a 200 reply.
@@ -733,7 +733,7 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
 
         Values: ``runs`` is a non-negative int (initially 0) counting how many times ``run`` was invoked.
 
-        Purpose: used by this circuit-breaker test to reproduce a harness (such as OpenCode) whose main-loop call hits
+        Purpose: used by this test to reproduce a harness (such as OpenCode) whose main-loop call hits
         HTTP 402 and whose trailing title call returns 200 before the trial finishes without an error. ``run`` requires
         ``agent["kwargs"]["api_base"]`` as a base URL string, increments ``runs``, posts two ``/chat/completions``
         requests (the first with a non-empty ``tools`` list, the second without ``tools``) while suppressing
@@ -783,13 +783,14 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
                 "harness": {"name": "terminus-2"},
                 "rollouts_per_task": 6,
                 "max_concurrent_rollouts": 1,
-                "max_failed_fraction": 0.5,
             }
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "failed"
-            assert answer["error"] == "too many rollouts failed: 10 of 10 ended (100%), over the limit of 50%"
-            assert "stop_reason" not in answer, "the reason is not in the HTTP answer"
+            assert answer["error"] == (
+                "rollouts failed for a cause that stops the evaluation: 1 with provider_credit, of 1 ended"
+            )
+            assert answer["stop_reason"] == "failure_stop"
             with dispatcher.lifecycle.access.locked("s") as current:
                 assert current.store.evaluations.read(accepted["evaluation_id"]).stop_reason == "failure_stop"
             assert (
@@ -798,8 +799,8 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
                 answer["progress"]["scored"],
                 answer["progress"]["failed"],
                 answer["progress"]["cancelled"],
-            ) == (12, 10, 0, 10, 0)
-            assert lab.runs == 10
+            ) == (12, 1, 0, 1, 0)
+            assert lab.runs == 1
 
     asyncio.run(run())
 
