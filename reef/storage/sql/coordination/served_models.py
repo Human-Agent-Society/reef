@@ -264,6 +264,15 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             connection.execute(delete(traffic).where(traffic.c.scenario == scenario))
             return self.work.finish_item(connection, counter, item, moment, ServeResult({}).to_json())
 
+    def replaces_route(self, connection: Connection, newest: WorkItem, models: Mapping[str, ServedArtifact]) -> bool:
+        """Whether superseded work that serves ``models`` must publish: ``models`` lacks a published route of the
+        scenario of ``newest``, its newest request. Never for work that started nothing, or after a withdrawal."""
+        if not models or SERVE_KIND_CONTRACT.payload_of(newest).request is None:
+            return False
+        table = self.tables.served_model
+        rows = connection.execute(select(table).where(table.c.scenario == newest.scenario)).mappings().all()
+        return not {served_from_row(row) for row in rows} <= set(models.values())
+
     def write_routes(
         self,
         connection: Connection,
@@ -333,7 +342,6 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
         owner: WorkItem,
-        route_ended: bool = False,
         now: float | None = None,
     ) -> WorkItem:
         if item.queue != SERVING_QUEUE or item.kind != SERVING_KIND:
@@ -347,11 +355,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             current = self.request_in(connection, item.scenario)
             result = ServeResult({})
             with self.database.counter(connection, SERVED_SEQUENCE) as served_counter:
-                publishes = current is not None and (
-                    current.id == item.id
-                    or (route_ended and SERVE_KIND_CONTRACT.payload_of(current).request is not None)
-                )
-                if publishes:
+                if current is not None and (current.id == item.id or self.replaces_route(connection, current, models)):
                     self.write_routes(connection, served_counter, item.scenario, models, moment + stop_delay_seconds)
                     self.write_serving_config(connection, served_counter, item.scenario, serving_config)
                     result = ServeResult(models)

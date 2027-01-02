@@ -331,7 +331,7 @@ class ServeResult(Message):
     """The result of a finished ``serve`` item: the routes that it published.
 
     The object is empty for a withdrawal and for a request that a newer one replaced before it published. A
-    replaced request still publishes when its activation ended what a published route names.
+    replaced request still publishes when its routes drop a published one.
 
     JSON keys:
 

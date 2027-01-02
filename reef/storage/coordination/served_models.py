@@ -165,7 +165,7 @@ class ServingRequests(ServingStatus):
         ``automatic_retries`` as ``metadata[AUTOMATIC_RETRIES]`` when it is positive. Every other new item has no
         such key, so its count is 0.
         A new request fails earlier queued work with the error ``REPLACED`` and gets a new ID. Held work finishes
-        without publishing, except as ``complete_request`` says for ``route_ended``.
+        without publishing, unless it dropped a published route (``complete_request``).
         Each scenario's serving work has its own serial key (``serving_serial_key``). A runtime that serves more than
         one work at once locks the engines that scenarios share.
         A withdrawal (``WITHDRAWAL``) removes the routes and the serving config immediately and records a completed
@@ -183,7 +183,6 @@ class ServingRequests(ServingStatus):
         serving_config: Mapping[str, JsonValue],
         stop_delay_seconds: float,
         owner: WorkItem,
-        route_ended: bool = False,
         now: float | None = None,
     ) -> WorkItem:
         """Publish ``models`` and ``serving_config`` for ``item.scenario`` and finish its serving work in one
@@ -192,9 +191,9 @@ class ServingRequests(ServingStatus):
         The item must be held by ``worker_id`` in the same attempt; otherwise raise ``WorkLeaseLostError``.
         The worker must also hold the current inference lease for the attempt in ``owner``.
         Superseded work finishes with an empty result and changes no route. Schedule its unreferenced endpoints for cleanup.
-        With ``route_ended``, the activation of this work ended what a published route of the scenario names. The
-        routes then name what serves, so superseded work publishes as current work does, until the newer request
-        publishes. A scenario whose newest request is a withdrawal stays without routes.
+        But when ``models`` is not empty and lacks a published route of the scenario, the activation can have replaced the weights that
+        the route names, and the newer request can still fail. So that work publishes as current work does, unless the
+        newest request is a withdrawal.
         Each model name is non-empty. Schedule unreferenced replaced routes after ``stop_delay_seconds``.
         The delay must be finite and non-negative.
         The returned finished item's result maps model names to their serialized served artifacts.

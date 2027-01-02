@@ -812,7 +812,7 @@ class ServingWorker(QueueWorker):
             check_stop()
         except ItemFailedError:
             # The published route names replaced weights, and the newer request can still fail. So the routes of what
-            # serves now publish first (``finish_item``).
+            # serves now publish first (``ServingRequests.complete_request``).
             if not self.published_route_ended(item.scenario, runtime):
                 raise
         if has_weight_component:
@@ -896,15 +896,13 @@ class ServingWorker(QueueWorker):
             self.requests.complete_stop(item, self.worker_id, stop, owner=self.owner.item)
         else:
             request = SERVE_KIND_CONTRACT.payload_of(item).request
-            routes = ServeResult.from_json(result).routes
             self.requests.complete_request(
                 item,
                 self.worker_id,
-                routes,
+                ServeResult.from_json(result).routes,
                 serving_config={} if request is None else request.serving_config,
                 stop_delay_seconds=self.stop_delay_seconds,
                 owner=self.owner.item,
-                route_ended=bool(routes) and self.published_route_ended(item.scenario, self.owner.lifecycle.runtime),
             )
 
 

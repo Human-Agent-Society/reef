@@ -166,9 +166,6 @@ How work completes
    error or ``/release`` to give work back. A stale attempt receives HTTP 409
    with ``lease_lost``. Discard its claim. Inference uses ``/serving/publish``
    or ``/serving/complete-stop`` to finish the request and update routes atomically.
-   Upgrade the data service before inference: an older one refuses a publication
-   with ``route_ended``, which inference sends when a switch replaced the weights
-   that a published route names.
 4. Control reads the resource or its result. Evaluation results use the
    evaluation ID and scenario, ordered by creation sequence. Follow
    ``next_sequence`` as ``after_sequence`` while ``has_more`` is true. Templates
