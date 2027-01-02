@@ -27,7 +27,7 @@ from reef.inference.contracts import InferenceRuntime
 from reef.inference.engines.process import ENGINE_PROCESS_TOKEN_ENV, PRESERVE_ENVIRON_ENV, stop_process_tree
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, config_string
-from reef.inference.startup import StartupFailedError, redeploying
+from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, stopping
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +38,9 @@ MODEL_FIELDS = ("{model_path}", "{served_model_name}")
 HEALTH_INTERVAL_SECONDS = 2.0
 #: Seconds that a stopping engine gets after SIGTERM, before SIGKILL.
 STOP_TIMEOUT_SECONDS = 30.0
+#: The same for an engine that is not ready yet. It answers no call, and the 30 seconds in which a supervisor stops the
+#: service must also do for the return of the request to the queue.
+STARTUP_STOP_TIMEOUT_SECONDS = 5.0
 
 
 class LocalEngineRuntime(InferenceProxyRuntime):
@@ -106,7 +109,8 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         return model
 
     def start(self, model: str) -> None:
-        """Start the engine with ``model`` and wait until it is ready; ``StartupFailedError`` when it does not start."""
+        """Start the engine with ``model`` and wait until it is ready; ``StartupFailedError`` when it does not start,
+        and ``StartupStoppedError`` when the serving work ends first (``stopping``)."""
         try:
             directory = model_directory(model)
         except ArtifactSourceError as error:
@@ -121,6 +125,9 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         )
         deadline = time.monotonic() + self.ready_timeout_seconds
         while time.monotonic() < deadline:
+            if stopping():
+                stop_process(process, token=token, timeout=STARTUP_STOP_TIMEOUT_SECONDS)
+                raise StartupStoppedError(f"the start of the local engine for model {model!r} was stopped")
             if process.poll() is not None:
                 stop_process(process, token=token)
                 raise StartupFailedError(f"the local engine for model {model!r} exited with code {process.returncode}")
@@ -147,9 +154,11 @@ class LocalEngineRuntime(InferenceProxyRuntime):
             self.process_token = None
 
 
-def stop_process(process: subprocess.Popen[bytes], *, token: str | None = None) -> None:
-    """Stop ``process`` and any descendants tagged with ``token``, killing survivors after ``STOP_TIMEOUT_SECONDS``."""
-    stop_process_tree(process, token=token, timeout=STOP_TIMEOUT_SECONDS)
+def stop_process(
+    process: subprocess.Popen[bytes], *, token: str | None = None, timeout: float = STOP_TIMEOUT_SECONDS
+) -> None:
+    """Stop ``process`` and any descendants tagged with ``token``, killing survivors after ``timeout`` seconds."""
+    stop_process_tree(process, token=token, timeout=timeout)
 
 
 @dataclass(frozen=True)

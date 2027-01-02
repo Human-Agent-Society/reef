@@ -22,11 +22,12 @@ import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from reef_client.provider_protocol import usage_of
 
+from reef.core.plain_files import write_new_text_below
 from reef.harness.runners.native import graph as graphs
 from reef.harness.runners.native import graph_loop
 from reef.harness.runners.native.enforce import (
@@ -282,14 +283,17 @@ def run_loop(prompt: str, root: Path, session_dir: Path, workdir: Path) -> int:
 
 
 def _clip(text: str, workdir: Path, full_output_path: Path | None) -> tuple[str, dict[str, Any]]:
-    """What the model reads of a result over the cap: with ``full_output_path``, the whole text lands there and the model gets the head, a marker naming the file, and the tail; without it, the head alone."""
+    """What the model reads of a result over the cap: with ``full_output_path``, the whole text lands there and the model gets the head, a marker naming the file, and the tail; without it, or when that file cannot be written, the head alone."""
     if len(text) <= MAX_RESULT_CHARS:
         return text, {"truncated": False}
     if full_output_path is None:
         return text[:MAX_RESULT_CHARS], {"truncated": True}
-    full_output_path.parent.mkdir(parents=True, exist_ok=True)
-    full_output_path.write_text(text, encoding="utf-8")
     relative = full_output_path.relative_to(workdir).as_posix()
+    try:
+        # The tool writes this workspace, in a jail perhaps, and this process does not: follow no link of the tool's.
+        write_new_text_below(workdir, PurePosixPath(relative), text)
+    except OSError:
+        return text[:MAX_RESULT_CHARS], {"truncated": True}
     tail = text[-TOOL_OUTPUT_TAIL_CHARS:]
     marker = f"\n... [{len(text) - MAX_RESULT_CHARS} characters omitted; the full result is in {relative}] ...\n"
     head = text[: max(0, MAX_RESULT_CHARS - len(marker) - len(tail))]

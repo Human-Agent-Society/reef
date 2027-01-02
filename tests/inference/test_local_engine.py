@@ -22,9 +22,12 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS
+from reef.inference import local_engine
 from reef.inference.engines import process as shared_process
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings, stop_process
-from reef.inference.startup import StartupFailedError, serving_work
+from reef.inference.startup import StartupFailedError, StartupStoppedError, serving_work
+from tests.support.polling import wait_until
 
 SERVER = """
 import http.server, sys
@@ -86,6 +89,39 @@ def test_an_engine_that_exits_fails_the_start_and_the_next_scenario_starts_it_ag
         assert json.loads(arguments.read_text())[1:] == [str(model), str(model)]
         assert runtime.serving_model == str(model) and health_ok(runtime)
     finally:
+        runtime.shutdown()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ignores_stop", [False, True])
+def test_a_start_ends_its_engine_when_the_serving_work_must_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignores_stop: bool
+) -> None:
+    """The engine writes its process ID and never answers, as a model that loads for minutes."""
+    assert 2 * local_engine.STARTUP_STOP_TIMEOUT_SECONDS < DEFAULT_GRACE_TIMEOUT_SECONDS / 2
+    monkeypatch.setattr(local_engine, "STARTUP_STOP_TIMEOUT_SECONDS", 0.5)
+    ignore = "signal.signal(signal.SIGTERM, signal.SIG_IGN)" if ignores_stop else ""
+    script = (
+        f"import os, pathlib, signal, sys, time\n{ignore}\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\ntime.sleep(120)\n"
+    )
+    runtime, started = engine_runtime(tmp_path, script)
+    stop = threading.Event()
+
+    def stop_after_the_start() -> None:
+        wait_until(lambda: started.exists() and started.read_text() != "")
+        stop.set()
+
+    stopper = threading.Thread(target=stop_after_the_start)
+    stopper.start()
+    try:
+        with serving_work(stop, redeploy=False), pytest.raises(StartupStoppedError):
+            runtime.endpoint_model_name("first", str(tmp_path))
+        assert not psutil.pid_exists(int(started.read_text()))
+        assert runtime.serving_model is runtime.process is None
+    finally:
+        stop.set()
+        stopper.join()
         runtime.shutdown()
 
 

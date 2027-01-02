@@ -277,9 +277,16 @@ class ServingWorker(QueueWorker):
         # One lock for each scenario, which its open holds while it fetches from the artifact store.
         self.repository_locks: dict[str, threading.Lock] = {}
         # FIFO queue of scenarios whose pending serving work should be claimed ahead of recovery items.
+        #: Set when the worker stops without a drain: a start that runs ends, and its item goes back to the queue.
+        self.ending = threading.Event()
         self.priority_lock = threading.Lock()
         self.priority_scenarios: deque[str] = deque()
         self.priority_scenarios_set: set[str] = set()
+
+    def start(self) -> None:
+        if self.thread is None:
+            self.ending.clear()
+        super().start()
 
     def begin_stop(self) -> None:
         """Prevent new work and stop extending a stalled startup before waiting for worker threads."""
@@ -289,6 +296,9 @@ class ServingWorker(QueueWorker):
             owner.done.set()
 
     def stop(self) -> None:
+        """Stop without waiting for an engine to become ready, which can take longer than a supervisor waits before it
+        kills the process. ``drain`` gives running starts their time first."""
+        self.ending.set()
         super().stop()
         if self.owner is not None:
             self.owner.release()
@@ -651,6 +661,7 @@ class ServingWorker(QueueWorker):
                 with serving_work(
                     lease_lost,
                     owner.lease_lost,
+                    self.ending,
                     redeploy=False,
                     requester=requester,
                     evaluation=(item.scenario, candidate.evaluation_id) if candidate.evaluation_id else None,
@@ -659,9 +670,8 @@ class ServingWorker(QueueWorker):
             except StartupStoppedError as error:
                 if isinstance(error.__cause__, self.queue.unavailable_errors):
                     raise
-                if requester is None or lease_lost.is_set() or owner.lease_lost.is_set():
-                    raise WorkLeaseLostError("the serve item ended while inference started its artifact") from error
-                raise ItemFailedError("the requesting rollout attempt ended") from error
+                has_lost_lease = lease_lost.is_set() or owner.lease_lost.is_set()
+                raise self.stopped_candidate(requester, has_lost_lease=has_lost_lease) from error
             if lease_lost.is_set() or owner.lease_lost.is_set():
                 raise WorkLeaseLostError("the serving worker lost its lease")
             if key is None:
@@ -686,7 +696,7 @@ class ServingWorker(QueueWorker):
         )
         watcher.start()
         try:
-            with serving_work(stop, lease_lost, owner.lease_lost, redeploy=request.redeploy is not None):
+            with serving_work(stop, lease_lost, owner.lease_lost, self.ending, redeploy=request.redeploy is not None):
                 routes = self.start_request(item, request, runtime, lambda: self.check_stop(stop, lease_lost))
                 return routes.to_json()
         except StartupStoppedError as error:
@@ -696,6 +706,15 @@ class ServingWorker(QueueWorker):
             raise ItemFailedError(f"{STARTUP_FAILED_PREFIX}{error}") from error
         finally:
             done.set()
+
+    def stopped_candidate(self, requester: RequestingAttempt | None, *, has_lost_lease: bool) -> Exception:
+        """The error of a candidate start that ended early: this worker stops, it lost the item, or the rollout attempt
+        that asked for the candidate ended."""
+        if self.ending.is_set():
+            return WorkerStoppedError()
+        if requester is None or has_lost_lease:
+            return WorkLeaseLostError("the serve item ended while inference started its artifact")
+        return ItemFailedError("the requesting rollout attempt ended")
 
     def watch_replaced(
         self, item: WorkItem, lease_lost: threading.Event, stop: threading.Event, done: threading.Event
@@ -718,9 +737,11 @@ class ServingWorker(QueueWorker):
 
     def check_stop(self, stop: threading.Event, lease_lost: threading.Event) -> None:
         """``WorkLeaseLostError`` when the worker lost the item or its runtime ownership, else ``ItemFailedError`` when
-        ``stop`` is set: a newer request replaced the item."""
+        ``stop`` is set: a newer request replaced the item. ``WorkerStoppedError`` when this worker stops."""
         if lease_lost.is_set() or self.owner is None or self.owner.lease_lost.is_set():
             raise WorkLeaseLostError("the serving worker lost its lease")
+        if self.ending.is_set():
+            raise WorkerStoppedError
         if stop.is_set():
             raise ItemFailedError(REPLACED)
 

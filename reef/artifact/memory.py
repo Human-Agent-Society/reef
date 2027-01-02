@@ -9,7 +9,6 @@ from threading import RLock
 from typing import Any, Self
 
 from reef.artifact.artifact import (
-    ARTIFACT_ID_METADATA_KEY,
     Artifact,
     ArtifactConflictError,
     ArtifactMaterializationError,
@@ -110,7 +109,6 @@ class InMemoryRepositoryBackend(RepositoryBackend):
         self.root = self._storage.root
         self.contents = InMemoryContents(self._storage.root, self._storage.lock)
         self._current: SnapshotRef | None = None
-        self._metadata: dict[str, object] | None = None
 
     @classmethod
     def factory(cls, *, directory: Path | None = None) -> ArtifactBackend:
@@ -160,7 +158,6 @@ class InMemoryRepositoryBackend(RepositoryBackend):
             self._storage.metadata[ref.revision] = stored_metadata
             self.bind_artifact_ids(self.materialize(ref))
             self._current = ref
-            self._metadata = dict(stored_metadata)
             return ref
 
     def forget_head(self) -> None:
@@ -168,12 +165,6 @@ class InMemoryRepositoryBackend(RepositoryBackend):
         snapshots and the stored content stay, until ``InMemoryContents.discard_all`` removes the content."""
         with self._storage.lock:
             self._current = None
-            self._metadata = None
-
-    def metadata(self) -> Mapping[str, object] | None:
-        if self._current is None:
-            return None
-        return {key: value for key, value in (self._metadata or {}).items() if key != ARTIFACT_ID_METADATA_KEY}
 
     def current(self) -> SnapshotRef:
         if self._current is None:
@@ -210,7 +201,6 @@ class InMemoryRepositoryBackend(RepositoryBackend):
             # advance_head=False mints a pending snapshot the head does not move to.
             if advance_head:
                 self._current = ref
-                self._metadata = artifact.storage_metadata
             return ref
 
     def publish_parts(
@@ -255,7 +245,6 @@ class InMemoryRepositoryBackend(RepositoryBackend):
             self.bind_artifact_ids(self.materialize(ref))
             if advance_head:
                 self._current = ref
-                self._metadata = dict(metadata)
             return ref
 
     def snapshot_metadata(self, ref: SnapshotRef) -> Mapping[str, object]:
@@ -277,7 +266,6 @@ class InMemoryRepositoryBackend(RepositoryBackend):
             if current != expected_parent:
                 raise ArtifactConflictError("repository head changed before the staged snapshot was committed")
             self._current = ref
-            self._metadata = dict(self._storage.metadata[ref.revision])
 
 
 class _InMemoryArtifactBackend(ArtifactBackend):

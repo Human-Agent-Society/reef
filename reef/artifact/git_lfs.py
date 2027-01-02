@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.artifact.artifact import (
-    ARTIFACT_ID_METADATA_KEY,
     MANIFEST_FILE,
     Artifact,
     ArtifactConflictError,
@@ -297,14 +296,6 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         self._workspace.fetch_commits((head,))
         bound = self._workspace.ls_remote(*self.binding_refs(self.stored_snapshot(head).storage_metadata))
         return self.push_snapshot(head, bound, None)
-
-    def metadata(self) -> Mapping[str, object] | None:
-        try:
-            snapshot = self.current()
-        except ArtifactNotFoundError:
-            return None
-        metadata = self.stored_snapshot(snapshot.revision).storage_metadata
-        return {key: value for key, value in metadata.items() if key != ARTIFACT_ID_METADATA_KEY}
 
     def current(self) -> SnapshotRef:
         commit = self._workspace.ls_remote(self.ref_name).get(self.ref_name)

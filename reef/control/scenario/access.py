@@ -151,16 +151,15 @@ class ScenarioAccess:
             if not factory.backend_factory.has_registration(scenario):
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             backend = factory.backend_factory(scenario)
-            metadata = backend.metadata()
-            registration = None if metadata is None else metadata.get(SCENARIO_METADATA_KEY)
-            if registration is None:
+            head = backend.head()
+            if head is None or (registration := head[1].get(SCENARIO_METADATA_KEY)) is None:
                 raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
             if not isinstance(registration, Mapping):
                 raise ValueError(f"invalid scenario metadata for {scenario!r}")
+            checkpoint_head, metadata = head
             components = scenario_components(factory.live)
             registered_components = snapshot_components(metadata)
             check_registered_components(scenario, components, registered_components)
-            checkpoint_head = backend.current()
             registered_name, start_artifact, root_source, checkpoint = parse_scenario_metadata(
                 registration,
                 checkpoint_head=checkpoint_head,

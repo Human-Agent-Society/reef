@@ -343,6 +343,7 @@ def recovered_repository(
     checkpoint_head: SnapshotRef,
     served_at_head: SnapshotRef,
     checkpoint: CommitRecord | None,
+    repairs_head: bool,
 ) -> Repository:
     """The artifact repository of a recovered scenario, as its commit history ``records`` leaves it.
 
@@ -358,8 +359,9 @@ def recovered_repository(
     - The repository knows the artifact selection of each recorded snapshot, and of the snapshot that served at
       the backend's head.
 
-    The backend's head is then moved to the chain tip (``Repository.synchronize_checkpoint``), which raises
-    the artifact errors of that move.
+    With ``repairs_head``, the backend's head is then moved to the chain tip (``Repository.synchronize_checkpoint``),
+    which raises the artifact errors of that move. Only control moves it: control can be between a record and its
+    own move, and a move of another process then fails one of the two.
     """
     backend_head = checkpoint_head
     if store.durable:
@@ -385,5 +387,6 @@ def recovered_repository(
     for record in records:
         if record.selection is not None:
             repository.remember_selection(record.snapshot, record.selection)
-    repository.synchronize_checkpoint()
+    if repairs_head:
+        repository.synchronize_checkpoint()
     return repository
