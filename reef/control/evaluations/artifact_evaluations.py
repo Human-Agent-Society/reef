@@ -46,6 +46,7 @@ from reef.control.evaluations.reruns import COMPLETED_RERUNS, PENDING_RERUNS, Re
 from reef.control.evaluations.results import EvaluationResults
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
 from reef.control.scenario.scenario import Scenario
+from reef.core.closing import close_after_failure
 from reef.core.evaluation.requests import (
     ArtifactEvaluationSettings,
     harness_item,
@@ -54,6 +55,7 @@ from reef.core.evaluation.requests import (
 )
 from reef.core.http.records import RECIPE_CALL_PREFIX
 from reef.core.labels import check_labels
+from reef.core.threads import start_daemon_thread
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.execution.sandbox.task_environment import package_capabilities
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
@@ -110,14 +112,16 @@ class ArtifactEvaluations:
         """Start ``results`` and the reader of ``new_artifacts``."""
         self.results.open()
         if self.new_artifacts is not None and self.reader is None:
-            self.new_artifacts.reopen()
-            self.reader = threading.Thread(
-                target=self.automatic.recover_and_read,
-                args=(self.new_artifacts,),
-                name="reef-new-artifacts",
-                daemon=True,
-            )
-            self.reader.start()
+            try:
+                self.new_artifacts.reopen()
+                self.reader = start_daemon_thread(
+                    "reef-new-artifacts", self.automatic.recover_and_read, self.new_artifacts
+                )
+            except BaseException:
+                # App cleanup starts only after open returns. Stop polling now, but leave the
+                # queue intact for retry on stores without a publication journal.
+                close_after_failure(self.results.close)
+                raise
 
     def close(self) -> None:
         """Stop the reader and ``results``."""

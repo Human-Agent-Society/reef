@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Event, Lock, Thread
 from typing import ClassVar, Self
@@ -23,6 +22,7 @@ from reef.control.serving import ScenarioServing
 from reef.control.status import TrainingStatus
 from reef.control.workers.serving import ServingWorker
 from reef.core.closing import CloseErrors
+from reef.core.threads import start_daemon_thread
 from reef.execution.workers import ServiceSet, ServiceWorkers
 from reef.observability.base import ExperimentTracker
 from reef.storage.coordination.store import Coordination
@@ -256,13 +256,6 @@ class Dispatcher:
             errors.raise_first()
         finally:
             self.close_done.set()
-
-
-def start_daemon_thread(name: str, target: Callable[..., object], *arguments: object) -> Thread:
-    """Start and return a daemon thread named ``name`` that calls ``target(*arguments)``."""
-    thread = Thread(target=target, args=arguments, name=name, daemon=True)
-    thread.start()
-    return thread
 
 
 def join_started(thread: Thread | None) -> bool:

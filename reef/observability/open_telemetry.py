@@ -35,6 +35,7 @@ from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.trace import Link, NonRecordingSpan, SpanContext, SpanKind, TraceFlags, set_span_in_context
 from opentelemetry.util.types import Attributes, AttributeValue
 
+from reef.core.threads import start_daemon_thread
 from reef.core.trajectory.atif import exchange_messages
 from reef.core.version import __version__
 from reef.observability.tracing import TracingSettings
@@ -278,8 +279,7 @@ class OpenTelemetryRecordObserver(RecordObserver):
             if self.closed:
                 return
             if self.thread is None:
-                self.thread = Thread(target=self.run_worker, name="reef-otel-traces", daemon=True)
-                self.thread.start()
+                self.thread = start_daemon_thread("reef-otel-traces", self.run_worker)
             # Under the lock, so close cannot stop the worker between the check and the put: an event queued after
             # the worker stopped would never be marked done, and flush would wait for it.
             try:

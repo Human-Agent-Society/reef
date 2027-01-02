@@ -17,7 +17,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.memory import InMemoryRepositoryBackend
-from reef.control import dispatcher as dispatcher_module
+from reef.control.api.app import assemble_evaluations
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations.activations import EvaluationActivations
@@ -28,12 +28,14 @@ from reef.control.scenario.scenario import Scenario
 from reef.control.workers import training
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.store_changes import ScenarioWork
+from reef.core import threads
 from reef.core.work.scenario import DELETE_KIND, DELETES_QUEUE, ScenarioCleanupResult
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.component_trainers import HARNESS, WEIGHTS, ComponentJobs, two_trainer_live
 from tests.support.coordination import memory_coordination
+from tests.support.threads import FailingThread
 
 
 def make_dispatcher(tmp_path: Path, *, work_retention_seconds: float = 3600.0) -> Dispatcher:
@@ -193,14 +195,32 @@ def test_only_owned_databases_close_across_dispatcher_lifetimes(tmp_path: Path) 
         task_files.close()
 
 
+@pytest.mark.property
+@settings(deadline=None)
+@given(st.integers(1, 4))
+def test_result_reader_can_retry_after_thread_start_failure(failures: int) -> None:
+    with TemporaryDirectory() as directory, make_dispatcher(Path(directory)) as dispatcher:
+        results = assemble_evaluations(dispatcher).results
+        with pytest.MonkeyPatch.context() as fault:
+            fault.setattr(threads, "Thread", FailingThread)
+            for _ in range(failures):
+                with pytest.raises(RuntimeError, match="cannot start thread"):
+                    results.open()
+                assert results.reader.thread is None
+        results.open()
+        try:
+            worker = results.reader.thread
+            results.open()
+            assert worker is not None and worker is results.reader.thread and worker.is_alive()
+        finally:
+            results.close()
+        assert not worker.is_alive()
+
+
 @pytest.mark.integration
 def test_partial_startup_always_releases_the_lease_and_joins_started_threads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class FailingThread(Thread):
-        def start(self) -> None:
-            raise RuntimeError("cannot start thread")
-
     for stage in ("list registrations", "cannot start thread", "worker start"):
         dispatcher = make_dispatcher(tmp_path / stage)
         publisher = dispatcher.lifecycle.publisher
@@ -225,7 +245,7 @@ def test_partial_startup_always_releases_the_lease_and_joins_started_threads(
         with monkeypatch.context() as patch:
             patch.setattr(dispatcher.backend_factory, "list_registrations", discover)
             if stage == "cannot start thread":
-                patch.setattr(dispatcher_module, "Thread", FailingThread)
+                patch.setattr(threads, "Thread", FailingThread)
             if stage == "worker start":
                 patch.setattr(dispatcher.workers, "start", fail_workers)
             with pytest.raises(RuntimeError, match=stage):

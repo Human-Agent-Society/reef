@@ -11,6 +11,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from reef.core import threads
 from reef.core.work.queue import NewWork
 from reef.execution import work_logs
 from reef.execution.workers import QueueWorker
@@ -18,6 +19,7 @@ from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkLogLine
 from reef.storage.sql.coordination.database import SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from tests.support.threads import FailingThread
 
 logger = logging.getLogger("reef.test.work_logs")
 
@@ -126,6 +128,26 @@ def fail_first_append(monkeypatch, queue, error: Exception) -> None:
 
 def make_log_record(message: str) -> logging.LogRecord:
     return logging.LogRecord("reef.test.work_logs", logging.INFO, __file__, 1, message, (), None)
+
+
+@pytest.mark.integration
+def test_next_record_starts_the_flusher_after_a_refused_start(queue, item, monkeypatch):
+    flusher = work_logs.Flusher()
+    monkeypatch.setattr(work_logs, "FLUSHER", flusher)
+    # Run one round on a real thread, without a permanent background worker.
+    monkeypatch.setattr(flusher, "run", flusher.flush)
+    log = work_logs.AttemptLog(queue, item)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(threads, "Thread", FailingThread)
+        with pytest.raises(RuntimeError, match="cannot start thread"):
+            log.add(make_log_record("first"))
+
+    log.add(make_log_record("second"))
+    assert flusher.thread is not None
+    flusher.thread.join(timeout=5)
+    assert not flusher.thread.is_alive()
+    assert [line.message for line in queue.logs.read("jobs", "a", 1)] == ["first", "second"]
 
 
 @pytest.mark.integration

@@ -18,6 +18,7 @@ from threading import Lock, Thread
 
 from reef.artifact.artifact import Artifact, ArtifactRepository
 from reef.core.artifact_selection import ArtifactSelection
+from reef.core.threads import start_daemon_thread
 from reef.observability.base import (
     ExperimentTracker,
     TrainFromExperimentEvent,
@@ -61,8 +62,7 @@ class ExperimentReportQueue:
         with self.lock:
             if not self.closed:
                 if self.thread is None:
-                    self.thread = Thread(target=self.run, name="reef-experiment-reports", daemon=True)
-                    self.thread.start()
+                    self.thread = start_daemon_thread("reef-experiment-reports", self.run)
                 self.events.put(event)
                 return
         self.send(event)

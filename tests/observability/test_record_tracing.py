@@ -17,6 +17,7 @@ from hypothesis import strategies as st
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.config.parsing import service_config_from_mapping
 from reef.control.assembly import assemble_dispatcher
+from reef.core import threads
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.inference.api.streaming import stream_record
@@ -34,6 +35,7 @@ from tests.support.records import report, token_inference
 from tests.support.request_training import train_on_request
 from tests.support.runtime_stubs import live_objects
 from tests.support.sse_streams import FakeStream
+from tests.support.threads import FailingThread
 
 # -- configuration -----------------------------------------------------------
 
@@ -139,6 +141,22 @@ def observer_and_exporter(**overrides):
 def finished_spans(observer, exporter):
     observer.close()
     return {span.name: span for span in exporter.get_finished_spans()}
+
+
+@pytest.mark.integration
+def test_traces_deliver_once_after_thread_start_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "always_on")
+    observer, exporter = observer_and_exporter()
+    event = token_inference("retry", model="qwen")
+    with closing(observer):
+        with monkeypatch.context() as fault:
+            fault.setattr(threads, "Thread", FailingThread)
+            with pytest.raises(RuntimeError, match="cannot start thread"):
+                observer.record_accepted(event)
+            assert observer.thread is None and observer.pending.empty()
+        observer.record_accepted(event)
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["reef.agent_record_id"] == "retry"
 
 
 @pytest.mark.integration

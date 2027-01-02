@@ -40,6 +40,7 @@ from reef.core.activation import Activate, ArtifactEvaluated
 from reef.core.errors import InternalError, ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.evaluation.policy import PolicyEvaluation
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, harness_item
+from reef.core.threads import start_daemon_thread
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
@@ -76,10 +77,7 @@ class ResultReader:
         if self.thread is not None:
             return
         self.stopped.clear()
-        self.thread = threading.Thread(
-            target=self.read_results, args=(results,), name="reef-evaluation-results", daemon=True
-        )
-        self.thread.start()
+        self.thread = start_daemon_thread("reef-evaluation-results", self.read_results, results)
 
     def close(self) -> None:
         """Stop the thread. Queued rollouts stay in the queue; another instance of the service ends them."""
