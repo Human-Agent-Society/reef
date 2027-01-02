@@ -149,3 +149,23 @@ def role_config(tmp_path, parsed) -> Path:
     path = tmp_path / "megatron.yaml"
     write_actor_overrides(path, {})
     return path
+
+
+@pytest.fixture
+def sessions():
+    """Makes sessions over ``Chat``, and closes them."""
+    from reef.harness.harbor.rollouts import TaskLab
+    from reef.train.slime_backend.rollouts import HarborRolloutSession, TaskJobSource
+    from tests.support.slime_rollout_sessions import GENERATED, Chat
+
+    made: list[HarborRolloutSession] = []
+
+    def make(source: TaskJobSource, lab: TaskLab, *, answer=(200, GENERATED), top_k: int = 0) -> HarborRolloutSession:
+        chat = Chat(answer, topk_logprobs=top_k)
+        session = HarborRolloutSession(source, chat=chat, model="/models/m", top_k=top_k, lab=lab)
+        made.append(session)
+        return session
+
+    yield make
+    for session in made:
+        session.close()
