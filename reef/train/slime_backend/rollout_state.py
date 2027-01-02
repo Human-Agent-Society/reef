@@ -550,18 +550,28 @@ class SlimeSample(ABC):
     rollout_topk_log_probs: list[list[float]] | None
 
 
-def apply_rollout(sample: SlimeSample, fields: RolloutFields) -> list[SlimeSample]:
+def apply_rollout(sample: SlimeSample, fields: RolloutFields, *, action_discount: float = 1.0) -> list[SlimeSample]:
     """The Slime ``Sample`` of each row of one rollout, made from ``sample``, the prompt's sample.
 
     The samples share ``sample.index`` as their ``rollout_id``. Slime then counts them as one rollout in the reward
     statistics of the prompt group and in the loss, and trains them in one optimizer step. The result is a list for one
     row too: Slime flattens its nested output by the shape of the first element, so a prompt group must not mix
     samples and lists.
+
+    ``action_discount`` is what an estimator that discounts the reward per sampled token (``reinforce_plus_plus``)
+    multiplies for each later token, in one row at a time. So each row's reward is discounted here for the tokens that
+    the later rows sampled, and a token's return does not depend on where the rollout splits. ``raw_reward`` in the
+    metadata then keeps the verifier's reward, which Slime reports.
     """
     sample.rollout_id = sample.index
     samples = [sample, *(copy.deepcopy(sample) for _ in fields.rows[1:])]
-    for row_sample, row in zip(samples, fields.rows, strict=True):
+    later_tokens = 0
+    for row_sample, row in reversed(tuple(zip(samples, fields.rows, strict=True))):
         apply_fields(row_sample, row)
+        if later_tokens and action_discount != 1.0:
+            row_sample.metadata = {**row_sample.metadata, "raw_reward": row.reward}
+            row_sample.reward = row.reward * action_discount**later_tokens
+        later_tokens += sum(row.loss_mask)
     return samples
 
 

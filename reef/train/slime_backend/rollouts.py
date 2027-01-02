@@ -93,6 +93,13 @@ def head_count(args: SlimeArguments) -> int:
     return args.score_centering_top_k if args.use_score_centering else 0
 
 
+def action_discount(args: SlimeArguments) -> float:
+    """The discount of the reward per later sampled token in a task job: ``--gamma`` with Slime's own
+    ``reinforce_plus_plus`` returns, and 1 with every other estimator, which gives each token the whole reward."""
+    discounts = args.advantage_estimator == "reinforce_plus_plus" and args.custom_advantage_function_path is None
+    return args.gamma if discounts else 1.0
+
+
 def check_task_job_options(args: SlimeArguments) -> None:
     """Raise ``ValueError`` for each option of Slime's parsed ``args`` that a task job cannot work with.
 
@@ -447,7 +454,7 @@ async def generate_task_rollout(
         fields = await session.run(
             sample.metadata["task"], Path(sample.metadata["path"]), sample.group_index, sampling_params
         )
-    return apply_rollout(sample, fields)
+    return apply_rollout(sample, fields, action_discount=action_discount(args))
 
 
 # Slime cancels the task of a request-abortable generate function on abort, instead of aborting the engines' requests:

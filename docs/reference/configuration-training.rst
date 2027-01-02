@@ -458,7 +458,8 @@ Engines and estimator
 - Task jobs need an estimator without a critic, such as ``grpo``. They refuse
   ``advantage-estimator: ppo`` and ``use-critic``.
 - With Harbor and ``advantage-estimator: reinforce_plus_plus``, ``gamma`` discounts once per sampled token
-  with an active loss mask. The last active token receives the verifier reward. Masked observations and
+  with an active loss mask, also across the training rows of one rollout. The last active token receives the
+  verifier reward. A ``kl-coef`` penalty is summed within its own row only. Masked observations and
   prompts consume no discount steps. A fully masked trial contributes zero. The default ``gamma: 1`` keeps
   its existing behavior. Upgrading the training image changes non-unit discounts on jobs with masked
   context between actions. Prompt datasets and custom advantage functions keep their own rules.

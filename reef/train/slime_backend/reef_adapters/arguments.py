@@ -102,6 +102,9 @@ class SlimeArguments(Namespace):
     # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.
     train_env_vars: dict[str, str]
     advantage_estimator: str
+    # Slime's discount of the reward, which its reinforce_plus_plus returns read, unless a function of the job's own does.
+    gamma: float = 1.0
+    custom_advantage_function_path: str | None = None
     reef_harbor_task: bool = False
     # Slime's native options that a task job reads (reef.train.slime_backend.rollouts).
     rewards_normalization: bool

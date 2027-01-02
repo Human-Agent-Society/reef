@@ -71,6 +71,7 @@ from reef.train.slime_backend.rollout_state import (
 from reef.train.slime_backend.rollouts import (
     GENERATE_FUNCTION_PATH,
     HarborRolloutSession,
+    action_discount,
     check_task_job_options,
     generate_task_rollout,
     rollout_context_tokens,
@@ -1376,6 +1377,7 @@ def test_a_driver_handoff_replaces_the_session_and_rejects_late_rollouts_without
         apply_chat_template_kwargs={"enable_thinking": False},
         use_score_centering=False,
         score_centering_top_k=2,
+        advantage_estimator="grpo",
     )
 
     async def generate(token):
@@ -1887,6 +1889,15 @@ def test_the_rows_of_one_rollout_share_a_reward_and_none_is_removed() -> None:
     ):
         with pytest.raises(ValueError, match=message):
             RolloutFields(rows)
+
+
+@pytest.mark.property
+def test_only_slimes_own_reinforce_plus_plus_returns_discount_the_reward() -> None:
+    for estimator, path in product(
+        ("grpo", "reinforce_plus_plus", "reinforce_plus_plus_baseline"), (None, "my.returns")
+    ):
+        args = Args(advantage_estimator=estimator, custom_advantage_function_path=path, gamma=0.5)
+        assert action_discount(args) == (0.5 if (estimator, path) == ("reinforce_plus_plus", None) else 1.0)
 
 
 @pytest.mark.property
