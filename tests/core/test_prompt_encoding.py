@@ -15,6 +15,7 @@ from hypothesis import strategies as st
 
 from reef.core import prompt_encoding
 from reef.core.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, pipeline_encoder
+from reef.core.trajectory.rendering import TemplateEncoder, TokenizerChatTemplate, render_trajectory
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
 tokenizers = pytest.importorskip("tokenizers")
@@ -478,3 +479,91 @@ def test_retry_after_a_partial_load_uses_only_the_repaired_template_and_recovers
         assert str(refusal.value) == "chat template input_ids must be a non-empty integer list"
         assert reader._render_prompt(request) == expected
     assert len(loads) == 4
+
+
+CHATML = (
+    "{% if tools %}<|im_start|>system\n{{ tools | tojson }}<|im_end|>\n{% endif %}"
+    "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+)
+
+
+def fast_tokenizer(backend: Tokenizer):
+    transformers = pytest.importorskip("transformers")
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=CHATML)
+
+
+def full_encode(tokenizer) -> TokenizerChatTemplate:
+    """The template of ``tokenizer`` without a prompt encoder."""
+    return TokenizerChatTemplate(tokenizer, shared_encoder=TemplateEncoder(None))
+
+
+def segments_or_refusal(template: TokenizerChatTemplate, document: dict[str, object]) -> object:
+    """The segments of ``document``, or why it cannot render: a reply that starts with a line break can share a token
+    with the line break of its prompt."""
+    try:
+        return render_trajectory(template, document)
+    except ValueError as exc:
+        return str(exc)
+
+
+@pytest.mark.property
+@pytest.mark.parametrize("pipeline", sorted(PIPELINES))
+def test_a_trajectory_renders_the_same_segments_with_and_without_the_prompt_encoder(pipeline: str) -> None:
+    tokenizer = fast_tokenizer(PIPELINES[pipeline]())
+    template = TokenizerChatTemplate(tokenizer)
+    encoder = template.shared_encoder.encoder
+    assert encoder is not None
+    draw = random.Random(0)
+    rendered = 0
+    for _ in range(40):
+        # Message text that holds added tokens, parts of them, combining marks and line breaks.
+        pieces = [*CHAT_TOKENS, *FRAGMENTS]
+        steps = [
+            {"source": source, "message": "".join(draw.choices(pieces, k=draw.randint(1, 4)))}
+            for source in ("user", "agent") * 2
+        ]
+        agent = {"tool_definitions": [{"type": "function", "function": {"name": "read"}}] * draw.randint(0, 1)}
+        document = {"schema_version": "ATIF-v1.7", "agent": agent, "steps": steps}
+        result = segments_or_refusal(template, document)
+        assert result == segments_or_refusal(full_encode(tokenizer), document), steps
+        rendered += isinstance(result, tuple)
+    assert rendered
+    assert encoder.cached_ids
+
+
+def test_templates_with_other_arguments_share_one_encoder_and_leave_the_tokenizer_as_it_was() -> None:
+    backend = PIPELINES["qwen"]()
+    backend.enable_truncation(4)
+    tokenizer = fast_tokenizer(backend)
+    template = TokenizerChatTemplate(tokenizer)
+    messages = [{"role": "user", "content": "the user reads the tokens"}]
+    before = tokenizer.backend_tokenizer.to_str()
+    expected = template.render(messages, None, prompt=True)
+    assert tokenizer.backend_tokenizer.to_str() == before
+    assert template.with_arguments({"thinking": True}).shared_encoder is template.shared_encoder
+    # These arguments change the encode, so the tokenizer does it, and its state does not reach the encoder.
+    cut = template.with_arguments({"truncation": True, "max_length": 5})
+    assert cut.render(messages, None, prompt=True) == expected[:5]
+    assert (
+        template.render(messages, None, prompt=True)
+        == expected
+        == full_encode(tokenizer).render(messages, None, prompt=True)
+    )
+
+
+def test_a_tokenizer_without_an_exact_copy_keeps_the_full_encode(monkeypatch) -> None:
+    class PythonDecoder:
+        def decode(self, tokens):
+            return "".join(tokens)
+
+    messages = [{"role": "user", "content": "the user"}]
+    decoding = fast_tokenizer(PIPELINES["qwen"]())
+    decoding.backend_tokenizer.decoder = decoders.Decoder.custom(PythonDecoder())
+    contextual = fast_tokenizer(trained(tokens=(*CHAT_TOKENS, AddedToken("<mask>", lstrip=True, normalized=False))))
+    for tokenizer in (decoding, contextual):
+        template = TokenizerChatTemplate(tokenizer)
+        assert template.shared_encoder.encoder is None
+        assert template.render(messages, None, prompt=True)
+    monkeypatch.setattr(prompt_encoding.tokenizers, "__version__", "0.22.2")
+    assert TokenizerChatTemplate(fast_tokenizer(PIPELINES["qwen"]())).shared_encoder.encoder is None

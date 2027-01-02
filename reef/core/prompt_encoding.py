@@ -32,7 +32,7 @@ from itertools import count, groupby
 from typing import Any
 
 import tokenizers
-from tokenizers import Tokenizer, normalizers, pre_tokenizers
+from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers
 
 #: The memory that one encoder keeps for texts and their token IDs. English text takes about 8 bytes per token.
 CACHE_BYTES = 64 * 1024 * 1024
@@ -212,6 +212,12 @@ class PromptEncoder:
         return sys.getsizeof(text) + sys.getsizeof(ids) + DICTIONARY_ENTRY_BYTES
 
 
+def matches_by_flags() -> bool:
+    """Whether the installed ``tokenizers`` matches each added token by the flags that it serializes, as it does since
+    version 0.23."""
+    return tuple(int(number) for number in tokenizers.__version__.split(".")[:2]) >= (0, 23)
+
+
 def cuts_follow_flags(backend: Tokenizer, added_tokens: Sequence[Mapping[str, Any]]) -> bool:
     """Whether step 1 of the module docstring matches each of ``added_tokens`` with ``normalized=False``, and no other.
 
@@ -219,7 +225,7 @@ def cuts_follow_flags(backend: Tokenizer, added_tokens: Sequence[Mapping[str, An
     version 0.23 the library matches by the flags that it serializes. Before, a token that is added again with another
     flag keeps the match of its first flag, and the library serializes the second one. ``transformers`` adds a token
     again when ``tokenizer.json`` and ``tokenizer_config.json`` disagree."""
-    if tuple(int(number) for number in tokenizers.__version__.split(".")[:2]) >= (0, 23):
+    if matches_by_flags():
         # The check below would change the text that these versions decode for some added tokens.
         return True
     normalizer = backend.normalizer
@@ -273,21 +279,49 @@ def encode_method_owners(tokenizer_type: type) -> list[type | None]:
     return [next((owner for owner in tokenizer_type.__mro__ if name in vars(owner)), None) for name in ENCODE_METHODS]
 
 
-def prompt_encoder(tokenizer: object) -> PromptEncoder | None:
-    """The encoder for the prompts that ``tokenizer.apply_chat_template`` renders, or None for a tokenizer that needs
-    the full encode: one that is not a ``transformers`` fast tokenizer, one whose class defines a method of
-    ``ENCODE_METHODS`` itself (``CodeLlamaTokenizerFast`` changes ``encode_plus``), one that splits special tokens, or
-    one that ``pipeline_encoder`` refuses. The encoder takes ``tokenizer`` over, which may then only decode."""
+def encoding_backend(tokenizer: object) -> Tokenizer | None:
+    """The ``tokenizers`` backend with which ``tokenizer.apply_chat_template`` encodes its text, or None when it does
+    more than that: for a tokenizer that is not a ``transformers`` fast one, one whose class defines a method of
+    ``ENCODE_METHODS`` itself (``CodeLlamaTokenizerFast`` changes ``encode_plus``), or one that splits special
+    tokens."""
     from transformers import PreTrainedTokenizerFast
 
-    if not isinstance(tokenizer, PreTrainedTokenizerFast):
-        return None
     if (
-        encode_method_owners(type(tokenizer)) != encode_method_owners(PreTrainedTokenizerFast)
+        not isinstance(tokenizer, PreTrainedTokenizerFast)
+        or encode_method_owners(type(tokenizer)) != encode_method_owners(PreTrainedTokenizerFast)
         or tokenizer.split_special_tokens
     ):
         return None
-    return pipeline_encoder(tokenizer.backend_tokenizer)
+    backend: Tokenizer = tokenizer.backend_tokenizer
+    return backend
+
+
+def prompt_encoder(tokenizer: object) -> PromptEncoder | None:
+    """The encoder for the prompts that ``tokenizer.apply_chat_template`` renders, or None for a tokenizer that needs
+    the full encode: one that ``encoding_backend`` or ``pipeline_encoder`` refuses. The encoder takes ``tokenizer``
+    over, which may then only decode."""
+    backend = encoding_backend(tokenizer)
+    return None if backend is None else pipeline_encoder(backend)
+
+
+def copied_prompt_encoder(tokenizer: object) -> PromptEncoder | None:
+    """``prompt_encoder`` with a copy of the backend, for a ``tokenizer`` that other code still encodes with.
+
+    None also for a backend with a step written in Python, which has no copy, and with a version of ``tokenizers``
+    whose copy can match an added token by another flag than the original does (``matches_by_flags``)."""
+    # An instance of a ``transformers`` tokenizer exists only after that import, which a fake tokenizer does not need.
+    if "transformers" not in sys.modules or not matches_by_flags():
+        return None
+    backend = encoding_backend(tokenizer)
+    if (
+        backend is None
+        or is_python_step(backend.normalizer)
+        or is_python_step(backend.pre_tokenizer)
+        # A decoder written in Python has the type of the base class, and no sequence of decoders can hold one.
+        or type(backend.decoder) is decoders.Decoder
+    ):
+        return None
+    return pipeline_encoder(Tokenizer.from_str(backend.to_str()))
 
 
 def shapes_only_text(apply_chat_template: Callable[..., object], template_arguments: Mapping[str, Any]) -> bool:
