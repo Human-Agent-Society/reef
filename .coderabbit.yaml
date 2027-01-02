@@ -1,0 +1,7 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Keep every setting of the CodeRabbit web app that this file does not name.
+inheritance: true
+reviews:
+  # An edit of a pull request's description cancels its CI run and starts it again, because a description can declare a
+  # fix. So the summary goes to the walkthrough comment.
+  high_level_summary_in_walkthrough: true
