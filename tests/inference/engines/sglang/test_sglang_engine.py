@@ -422,6 +422,7 @@ def sglang_classes(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             "SchedulerWeightUpdaterManager": SchedulerWeightUpdaterManager
         },
         "managers.scheduler": {"Scheduler": Scheduler},
+        "managers.tp_worker": {"BaseTpWorker": object},
         "managers.io_struct": {
             "UpdateWeightFromDiskReqOutput": SimpleNamespace,
             "BeginWeightUpdateReqInput": lambda selector="all": SimpleNamespace(selector=selector),
@@ -743,6 +744,7 @@ def test_a_model_without_the_host_cache_starts_only_where_the_cache_is_optional(
     monkeypatch.setitem(sys.modules, "sglang.srt.server_args", types.SimpleNamespace(ServerArgs=ServerArgs))
     options = {"model_path": "model", "enable_hierarchical_cache": True}
     args = resolved_server_args(options, optional_host_cache=optional)
+    assert isinstance(args, ServerArgs)
     # Where the deployment asked for the cache, SGLang's own refusal stops the start.
     assert args.options == {"model_path": "model", "enable_hierarchical_cache": supported or not optional}
 
@@ -811,6 +813,7 @@ def start_rank(outcome: str, *, enabled: bool, every_rank_built: bool) -> Simple
     builder: Any = types.ModuleType("sglang.srt.mem_cache.kv_cache_builder")
     build_kv_cache.__module__ = builder.__name__
     builder.build_kv_cache = build_kv_cache
+    builder.KVCacheBuildResult = SimpleNamespace
 
     class Scheduler:
         def __init__(self):

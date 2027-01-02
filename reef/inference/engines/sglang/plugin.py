@@ -10,7 +10,7 @@ import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
 
 from reef.execution.executor.placement import OPTIONAL_HOST_CACHE_ENV
 from reef.inference.types import RuntimeLoadId
@@ -22,6 +22,8 @@ MADV_POPULATE_WRITE = 23
 # What one thread fills at a time. On a GPU host 8 threads filled 16 GiB in 1.3 s, 16 threads in 2, and SGLang in 6.4.
 POPULATE_BYTES = 256 * 2**20
 POPULATE_THREADS = 8
+
+Tensor = TypeVar("Tensor")
 
 logger = logging.getLogger(__name__)
 
@@ -280,36 +282,44 @@ def install_optional_host_cache() -> None:
     ``enable_hierarchical_cache``.
     """
     from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.mem_cache.kv_cache_builder import build_kv_cache
+    from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.mem_cache.kv_cache_builder import KVCacheBuildResult, build_kv_cache
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.runtime_context import get_context
 
     # A scheduler reads the option before it calls the builder, which does not get the scheduler.
-    schedulers: list[Any] = []
+    schedulers: list[Scheduler] = []
 
-    def init_model_worker(original: Callable[..., object], self: Any, *args: Any, **kwargs: Any):
+    def init_model_worker(original: Callable[..., object], self: Scheduler, *args: object, **kwargs: object) -> object:
         schedulers[:] = [self]
         return original(self, *args, **kwargs)
 
-    def build(original: Callable[..., Any], *args: Any, **kwargs: Any):
-        if not kwargs["enable_hierarchical_cache"]:
-            return original(*args, **kwargs)
+    def build(
+        original: Callable[..., KVCacheBuildResult],
+        *,
+        enable_hierarchical_cache: bool,
+        tp_worker: BaseTpWorker,
+        **kwargs: object,
+    ) -> KVCacheBuildResult:
+        if not enable_hierarchical_cache:
+            return original(enable_hierarchical_cache=False, tp_worker=tp_worker, **kwargs)
         built = None
         try:
-            built = original(*args, **kwargs)
-        except Exception as refusal:
+            built = original(enable_hierarchical_cache=True, tp_worker=tp_worker, **kwargs)
+        except (ValueError, RuntimeError, OSError, MemoryError, AssertionError) as refusal:
             logger.warning("This engine keeps its KV cache in GPU memory only: %s", refusal)
         # A model with sliding-window attention only gets a prefix cache that never uses host memory.
-        if ranks_agree(built is not None and built.tree_cache.cache_controller is not None):
+        every_rank_built = ranks_agree(built is not None and built.tree_cache.cache_controller is not None)
+        if built is not None and every_rank_built:
             return built
         if built is not None and built.tree_cache.cache_controller is not None:
             built.tree_cache.release_host_resources()
-        kwargs["tp_worker"].register_hicache_layer_transfer_counter(None)
-        kwargs["tp_worker"].get_memory_pool()[1].get_kvcache().register_layer_transfer_counter(None)
+        tp_worker.register_hicache_layer_transfer_counter(None)
+        tp_worker.get_memory_pool()[1].get_kvcache().register_layer_transfer_counter(None)
         get_context().override("reef.host_cache", enable_hierarchical_cache=False)
         for scheduler in schedulers:
             scheduler.enable_hierarchical_cache = scheduler.enable_decode_hicache = False
-        return original(*args, **{**kwargs, "enable_hierarchical_cache": False})
+        return original(enable_hierarchical_cache=False, tp_worker=tp_worker, **kwargs)
 
     worker = f"{Scheduler.__module__}.{Scheduler.__qualname__}.init_model_worker"
     HookRegistry.register(worker, init_model_worker, HookType.AROUND)
@@ -346,13 +356,15 @@ def populated_memory(size: int) -> mmap.mmap:
 def install_fast_host_memory() -> None:
     """Allocate the KV cache in host memory with :func:`populated_memory`.
 
-    SGLang fills shared memory from one thread, at about 1 to 2 GiB/s, and the cache can be twice as large as
+    SGLang fills shared memory from one thread, at about 1 to 2.5 GiB/s, and the cache can be twice as large as
     the KV cache of the GPU. An engine with ``SGLANG_HUGEPAGE_SIZE`` keeps SGLang's own allocation.
     """
     from sglang.srt.mem_cache.pool_host import common
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    def allocate(original: Callable[..., Any], dims: tuple[int, ...], dtype: Any) -> Any:
+    def allocate(
+        original: Callable[[tuple[int, ...], object], Tensor], dims: tuple[int, ...], dtype: object
+    ) -> Tensor:
         import torch
 
         count = math.prod(dims)

@@ -64,7 +64,7 @@ def typed_options(args_type: type, options: Mapping[str, Any]) -> dict[str, Any]
     return typed
 
 
-def resolved_server_args(options: dict[str, Any], *, optional_host_cache: bool) -> Any:
+def resolved_server_args(options: dict[str, Any], *, optional_host_cache: bool) -> object:
     """SGLang's ``ServerArgs`` for ``options``.
 
     With ``optional_host_cache`` they are resolved, without the KV cache in host memory when SGLang refuses it for this

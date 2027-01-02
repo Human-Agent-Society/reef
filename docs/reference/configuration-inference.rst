@@ -253,7 +253,7 @@ To turn it off, set ``enable-hierarchical-cache: false`` under ``inference.optio
 - for engines that share their GPUs with the training or go to host memory between steps, and with ``sglang-config``
 - with an option that excludes it or sets its size, such as ``disable-radix-cache``, ``enable-lmcache`` or
   ``hicache-size``
-- for the standalone engine of `Deploy inference <../user-guide/deployment.rst>`__
+- for the local engine of a deployment that trains no weights
 
 The size:
 
