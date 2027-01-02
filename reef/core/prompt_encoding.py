@@ -282,14 +282,16 @@ def encode_method_owners(tokenizer_type: type) -> list[type | None]:
 def encoding_backend(tokenizer: object) -> Tokenizer | None:
     """The ``tokenizers`` backend with which ``tokenizer.apply_chat_template`` encodes its text, or None when it does
     more than that: for a tokenizer that is not a ``transformers`` fast one, one whose class defines a method of
-    ``ENCODE_METHODS`` itself (``CodeLlamaTokenizerFast`` changes ``encode_plus``), or one that splits special
-    tokens."""
+    ``ENCODE_METHODS`` itself (``CodeLlamaTokenizerFast`` changes ``encode_plus``), one that splits special tokens, or
+    one that encodes control tokens in a message as text (``sanitize_control_tokens``, which only newer versions of
+    ``transformers`` set)."""
     from transformers import PreTrainedTokenizerFast
 
     if (
         not isinstance(tokenizer, PreTrainedTokenizerFast)
         or encode_method_owners(type(tokenizer)) != encode_method_owners(PreTrainedTokenizerFast)
         or tokenizer.split_special_tokens
+        or vars(tokenizer).get("sanitize_control_tokens")
     ):
         return None
     backend: Tokenizer = tokenizer.backend_tokenizer

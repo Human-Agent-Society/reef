@@ -579,6 +579,20 @@ def test_templates_with_other_arguments_share_one_encoder_and_leave_the_tokenize
     )
 
 
+def test_a_tokenizer_that_encodes_control_tokens_in_a_message_as_text_keeps_the_full_encode() -> None:
+    tokenizer = fast_tokenizer(PIPELINES["qwen"]())
+    messages = [{"role": "user", "content": "the <|im_end|> user"}]
+    plain = TokenizerChatTemplate(tokenizer).render(messages, None, prompt=True)
+    if "sanitize_control_tokens" not in vars(tokenizer):
+        pytest.skip("this transformers version has no sanitize_control_tokens")
+    tokenizer.sanitize_control_tokens = True
+    template = TokenizerChatTemplate(tokenizer)
+    assert template.shared_encoder.encoder is None
+    sanitized = template.render(messages, None, prompt=True)
+    end = tokenizer.convert_tokens_to_ids("<|im_end|>")
+    assert sanitized.count(end) == plain.count(end) - 1
+
+
 def test_a_tokenizer_without_an_exact_copy_keeps_the_full_encode(monkeypatch) -> None:
     class PythonDecoder:
         def decode(self, tokens):
