@@ -1,4 +1,4 @@
-""""""
+"""Chat capture on SGLang: reasoning, streams, limits, aborts and refused requests."""
 
 from __future__ import annotations
 

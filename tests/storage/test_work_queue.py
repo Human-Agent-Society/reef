@@ -1,4 +1,4 @@
-""""""
+"""The work queue: submission, claims, serial keys, retries, cancels, deletion and the backlog."""
 
 import dataclasses
 import hashlib
