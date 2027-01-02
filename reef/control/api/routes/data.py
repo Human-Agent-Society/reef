@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-import tempfile
 import threading
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 from aiohttp import web
@@ -169,12 +169,14 @@ def download_seconds(request: web.Request) -> int:
     return query_int(request, "expires_in", 3600)
 
 
-async def archive_response(request: web.Request, archive: Callable[[Path], ItemArchive]) -> web.StreamResponse:
+async def archive_response(
+    request: web.Request, data: DataAccess, archive: Callable[[Path], ItemArchive]
+) -> web.StreamResponse:
     """The file that ``archive`` writes into the new temporary directory that it gets, as a download in chunks.
     ``archive`` runs in a worker thread (``item_archive``). The ``ETag`` is the item's digest. The directory is removed
     after the last chunk."""
-    with tempfile.TemporaryDirectory(prefix="reef-item-archive-") as work:
-        made = await asyncio.to_thread(archive, Path(work))
+    with data.temporary.directory() as work:
+        made = await asyncio.to_thread(archive, work)
         file = made.file
         response = web.StreamResponse(
             headers={
@@ -211,7 +213,7 @@ async def write_body_file(request: web.Request, path: Path, max_bytes: int) -> N
 
 
 async def run_on_body_archive(
-    request: web.Request, archive_name: str, max_bytes: int, operation: Callable[[Path], DataWrite]
+    request: web.Request, data: DataAccess, archive_name: str, max_bytes: int, operation: Callable[[Path], DataWrite]
 ) -> DataWrite:
     """Write the body of ``request`` to the file ``archive_name`` in a new temporary directory, then return
     ``operation(path of that file)``, which runs in a worker thread. The directory is removed in all cases.
@@ -220,12 +222,12 @@ async def run_on_body_archive(
     when the request is cancelled after the worker starts, the worker removes the directory when it ends. When the
     request is cancelled before the worker starts, the worker does not run, and this function removes the directory.
     """
-    work = tempfile.TemporaryDirectory(prefix="reef-task-archive-")
-    archive = Path(work.name) / archive_name
+    work = ExitStack()
+    archive = work.enter_context(data.temporary.directory()) / archive_name
     try:
         await write_body_file(request, archive, max_bytes)
     except BaseException:
-        work.cleanup()
+        work.close()
         raise
     lock = threading.Lock()
     state = {"started": False, "aborted": False}
@@ -239,7 +241,7 @@ async def run_on_body_archive(
         try:
             return operation(archive)
         finally:
-            work.cleanup()
+            work.close()
 
     try:
         return await asyncio.to_thread(runner)
@@ -249,7 +251,7 @@ async def run_on_body_archive(
             if should_cleanup:
                 state["aborted"] = True
         if should_cleanup:
-            work.cleanup()
+            work.close()
         raise
 
 
@@ -352,6 +354,7 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
         set_instances = parsed_set_instances(request.query.get("set_instances"))
         write = await run_on_body_archive(
             request,
+            data,
             "tasks.tar.gz",
             max_task_archive_bytes,
             lambda archive: create_task_items(data, owner, archive, metadata, set_instances=set_instances),
@@ -377,6 +380,7 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
             )
         write = await run_on_body_archive(
             request,
+            data,
             "task.tar.gz",
             max_task_archive_bytes,
             lambda archive: replace_task_item(data, owner, item_id, archive, expected_digest=expected),
@@ -538,6 +542,7 @@ def register_one_item_routes(app: web.Application, data: DataAccess, syncs: Item
             return web.json_response({"url": url, "expires_at": expires_at})
         return await archive_response(
             request,
+            data,
             lambda work: item_archive(data, owner, item_id, work, reference=True, expected_digest=expected),
         )
 

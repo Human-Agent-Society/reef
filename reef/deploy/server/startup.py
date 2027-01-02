@@ -15,7 +15,8 @@ import ipaddress
 import os
 import signal
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import replace
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TypeVar
 
@@ -26,6 +27,7 @@ from reef.artifact.sources import ArtifactSources
 from reef.config.settings import ServiceSettings, setting_name
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.assembly import assemble_dispatcher
+from reef.control.data_access import TemporaryDirectories
 from reef.control.dispatcher import Dispatcher
 from reef.control.evaluations.activation.automatic import NewArtifacts
 from reef.control.operations.artifact_imports import ArtifactImports
@@ -72,6 +74,7 @@ from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.scenario.postgres import PostgresScenarioStorage, postgres_recipe_keys
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage, sqlite_recipe_keys
+from reef.storage.staging import staging_directory, sweep_staging
 
 #: The factory that ``storage.artifact_backend: git_lfs`` selects, over ``storage.artifact_repository``.
 GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
@@ -79,6 +82,16 @@ GIT_LFS_ARTIFACT_BACKEND = "reef.artifact.git_lfs:GitLFSArtifactBackend"
 TEMPLATE_BUILD_SLOTS = 16
 
 RoundWorker = TypeVar("RoundWorker", bound=RoundTrialWorker)
+
+
+@dataclass(frozen=True)
+class StagedDirectories(TemporaryDirectories):
+    """Directories below the existing directory ``root``, where the next process removes those of a killed one."""
+
+    root: Path
+
+    def directory(self) -> AbstractContextManager[Path]:
+        return staging_directory(self.root)
 
 
 def require_non_empty(value: str | None, setting: str) -> str:
@@ -444,10 +457,15 @@ def build_dispatcher(
                 settings.scenario_admission, setting=setting_name("scenario_admission")
             )
         )
+        data_work_dir = Path(settings.artifact_work_dir) / "data"
+        data_work_dir.mkdir(parents=True, exist_ok=True)
+        # What a killed process left would otherwise stay until the next upload, download, import or export.
+        sweep_staging(data_work_dir)
         dispatcher = assemble_dispatcher(
             backend_factory,
             live=live,
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
+            temporary=StagedDirectories(data_work_dir),
             scenario_storage=scenario_storage,
             record_access=record_access,
             allow_implicit_creation=settings.allow_implicit_scenario_creation,

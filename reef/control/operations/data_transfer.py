@@ -268,8 +268,8 @@ def run_import(
     stores items, never between a transaction and its report.
     """
     owner, uri, metadata, set_instances = request.owner, request.uri, request.metadata, request.set_instances
-    with tempfile.TemporaryDirectory(prefix="reef-data-import-") as work:
-        root = Path(work) / "files"
+    with data.temporary.directory() as work:
+        root = work / "files"
         root.mkdir()
         if request.kind == "task":
             source = sources.open(uri)
@@ -288,7 +288,7 @@ def run_import(
                 name = Path(unquote(uri.partition("://")[2].partition("/")[2]).rstrip("/")).name
                 if not name:
                     raise ValueError(f"{uri} holds one task, and its path names no directory to name it after")
-                directories = [root.rename(Path(work) / name)]
+                directories = [root.rename(work / name)]
             checkpoint.check()
             create_task_directories(data, owner, directories, metadata, set_instances=set_instances)
             return ItemCount(len(directories))
@@ -370,8 +370,8 @@ def run_export(
         existing = existing_file_export(request.uri, export_id)
         if existing is not None:
             return existing
-    with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
-        archive = Path(work) / "export.tar.gz"
+    with data.temporary.directory() as work:
+        archive = work / "export.tar.gz"
         count = write_export_archive(archive, selected_items(store, request), store.task_path, export_id, checkpoint)
         size = archive.stat().st_size
         checkpoint.check()
