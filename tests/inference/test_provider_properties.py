@@ -116,8 +116,7 @@ def test_only_a_standalone_end_marker_closes_the_converted_reply_despite_arbitra
             await stream.close()
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(dialects, "LITELLM_BATCH_SECONDS", 0.0)
-        patch.setattr(dialects, "DIRECT_BATCH_SECONDS", 0.0)
+        patch.setattr(dialects, "BATCH_SECONDS", 0.0)
         events = list(stored_stream_events(asyncio.run(convert())))
     if path == dialects.MESSAGES_PATH:
         result = [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"]
