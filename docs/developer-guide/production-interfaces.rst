@@ -480,7 +480,8 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - Reef refuses the setting of the scenario
    * - ``apply_artifact_serving_config``
      - ``ValueError`` for a value that the version does not take
-     - The startup of the version fails before anything activates. The earlier routes stay.
+     - The startup of the version fails before it activates, and the earlier routes stay. For a version that serves
+       beside the active one, the active one may have changed already, and Reef does not undo that.
    * - ``inference``
      - ``UpstreamStatusError(message, status=...)``
      - The client gets that HTTP status
