@@ -2,7 +2,10 @@
 
 A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an
 ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that
-its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff``
+its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. Its
+``template_plan`` is the ``TemplatePlan`` of the environment: the alias, the resources and the source of its template,
+for a plugin that prepares templates separately. It calls no provider, and it is valid while the task directory exists.
+An environment with a prepared image builds nothing, and its plan says what a build would use. ``SandboxHandoff``
 lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them
 when the worker that ran the attempt is gone.
 The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts.
@@ -27,6 +30,7 @@ from reef.execution.sandbox.e2b.trial import (
     CAPACITY_WAIT_SHARE,
     E2BTrialEnvironment,
     TemplateNotPreparedError,
+    TemplatePlan,
     task_template_alias,
     trial_sandbox_metadata,
 )
@@ -89,6 +93,7 @@ __all__ = [
     "SandboxRequestError",
     "SandboxUnavailableError",
     "TemplateNotPreparedError",
+    "TemplatePlan",
     "e2b_trial_environment",
     "environment_config",
     "protected_command",

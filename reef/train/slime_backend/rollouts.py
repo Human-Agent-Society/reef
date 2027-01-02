@@ -31,7 +31,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
-from reef.core.cancellation import wait_ended
+from reef.core.cancellation import await_shared, run_to_end
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
@@ -266,7 +266,7 @@ class HarborRolloutSession:
             attempt = group_index, asyncio.ensure_future(self.on_own_loop(self.build(task_path)))
             self.builds[task_path] = attempt
         # An aborted rollout must not cancel a build that other rollouts wait for.
-        return await asyncio.shield(attempt[1])
+        return await await_shared(attempt[1])
 
     async def build(self, task_path: Path) -> tuple[str, str | None]:
         try:
@@ -362,16 +362,13 @@ class HarborRolloutSession:
                 end_rollout_loop(loop)
 
         finished = asyncio.get_running_loop().run_in_executor(self.threads, run)
-        try:
-            return await asyncio.shield(finished)
-        except asyncio.CancelledError:
+
+        def cancel_work() -> None:
             # The loop ended meanwhile when the rollout has just finished, and there is nothing to cancel.
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(task.cancel)
-            await wait_ended(finished)
-            with contextlib.suppress(asyncio.CancelledError):
-                finished.exception()
-            raise
+
+        return await run_to_end(finished, on_cancel=cancel_work)
 
 
 def rollout_context_tokens(args: SlimeArguments) -> int | None:

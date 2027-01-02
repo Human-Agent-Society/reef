@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 
 from reef.control.evaluation_progress import (
@@ -58,6 +58,24 @@ def matches(item: WorkItem | WorkOutcome, state: str) -> bool:
     return state == "failed" and rollout_ended(item) and not rollout_cancelled(item) and rollout_failed(item)
 
 
+def matching_page(
+    tasks: Sequence[int], matches_by_position: Iterable[tuple[int, int]], offset: int, limit: int
+) -> tuple[list[tuple[int, int]], int]:
+    """Filter in task order, keeping numeric repeats together even when a page cuts through a task."""
+    grouped: dict[int, list[int]] = {}
+    for index, repeat in matches_by_position:
+        grouped.setdefault(index, []).append(repeat)
+    positions: list[tuple[int, int]] = []
+    total = 0
+    for index in tasks:
+        if repeats := grouped.get(index):
+            start = max(0, offset - total)
+            if start < len(repeats) and len(positions) < limit:
+                positions.extend((index, repeat) for repeat in repeats[start : start + limit - len(positions)])
+            total += len(repeats)
+    return positions, total
+
+
 def rollout_page(
     work: EvaluationWork,
     cache: RolloutOrders,
@@ -95,12 +113,12 @@ def rollout_page(
         means = task_means(items, scenario)
         return selected_page(scenario, evaluation_id, positions, items, len(task_indexes) * per_task, means)
 
-    if (
-        (stored.finished_at is not None or isinstance(work.queue, QueueOutcomes))
-        and benchmark is None
-        and ((state == "failed" and not lowest_first) or (state == "all" and lowest_first))
-    ):
-        cached = cache.page(work, scenario, stored, offset, limit, lowest_first)
+    # Ranked pages already require every task's score. Apply the requested subset only
+    # after ordering so the same snapshot serves different benchmarks and states.
+    ranked = lowest_first and state in ("all", "failed", "running")
+    failures = state == "failed" and benchmark is None
+    if (ranked or failures) and (stored.finished_at is not None or isinstance(work.queue, QueueOutcomes)):
+        cached = cache.page(work, scenario, stored, offset, limit, lowest_first, task_indexes, state)
         if cached is not None:
             return cached
 
@@ -122,13 +140,14 @@ def rollout_page(
         return selected_page(scenario, evaluation_id, positions, items, len(task_indexes) * per_task, means)
 
     selected = set(task_indexes)
-    matching: dict[int, list[int]] = {}
-    for item in items:
-        _, index, repeat = item_position(item.id)
-        if index in selected and matches(item, state):
-            matching.setdefault(index, []).append(repeat)
-    found = [(index, repeat) for index in task_indexes for repeat in matching.get(index, ())]
-    positions = found[offset : offset + limit]
+
+    def matching_positions() -> Iterable[tuple[int, int]]:
+        for item in items:
+            _, index, repeat = item_position(item.id)
+            if index in selected and matches(item, state):
+                yield index, repeat
+
+    positions, total = matching_page(task_indexes, matching_positions(), offset, limit)
     if states is not None and positions:
         tasks = {index for index, _ in positions}
         if "finished" in states:
@@ -146,7 +165,7 @@ def rollout_page(
                 )
             ]
             means = task_means(finished, scenario, tasks)
-    return selected_page(scenario, evaluation_id, positions, items, len(found), means)
+    return selected_page(scenario, evaluation_id, positions, items, total, means)
 
 
 def selected_page(
@@ -160,7 +179,11 @@ def selected_page(
     page_ids = {rollout_item_id(evaluation_id, i, j) for i, j in positions}
     return RolloutPage(
         positions,
-        [item for item in items if item.id in page_ids and item.scenario == scenario],
+        [
+            item
+            for item in items
+            if item.id in page_ids and item.scenario == scenario and item.kind == EVALUATION_ROLLOUT_KIND
+        ],
         total,
         None if means is None else {i: means.get(i) for i, _ in positions},
     )
@@ -176,6 +199,7 @@ class RolloutOrder:
     means: dict[int, float | None]
     order: list[int]
     failed: list[tuple[int, int]]
+    running: list[tuple[int, int]]
 
 
 def build_order(
@@ -200,16 +224,19 @@ def build_order(
     indexed.sort(key=lambda row: row[:2])
     scores: dict[int, list[RolloutScore]] = {}
     failed: list[tuple[int, int]] = []
+    running: list[tuple[int, int]] = []
     for index, repeat, item in indexed:
         if item.state == "finished" and not rollout_waits(item):
             score = rollout_result(item).score
             scores.setdefault(index, []).append(score)
             if score.is_failed:
                 failed.append((index, repeat))
+        elif matches(item, "running"):
+            running.append((index, repeat))
         elif matches(item, "failed"):
             failed.append((index, repeat))
     means = {index: mean_score(values) for index, values in scores.items()}
-    return RolloutOrder(key, sequence, len(rows), means, score_order(range(n), means), failed)
+    return RolloutOrder(key, sequence, len(rows), means, score_order(range(n), means), failed, running)
 
 
 class RolloutOrders:
@@ -231,11 +258,13 @@ class RolloutOrders:
         offset: int,
         limit: int,
         lowest_first: bool,
+        tasks: Sequence[int],
+        state: str,
     ) -> RolloutPage | None:
         evaluation_id = stored.evaluation_id
         n = len(stored.request.task_names)
         width = stored.request.rollouts_per_task
-        # Small evaluations need no cache. Bound both the task order and the retained failure positions.
+        # Small evaluations need no cache. Bound both the task order and the disjoint failed and running positions.
         cacheable = n * width <= 50_000
         if n * width < 100 or (not cacheable and not isinstance(work.queue, QueueOutcomes)):
             return None
@@ -272,8 +301,16 @@ class RolloutOrders:
                     self.forget(previous)
                 return None
         if lowest_first:
-            positions = page_positions(entry.order, width, offset, limit)
-            total = n * width
+            order = entry.order
+            if len(tasks) != n:
+                selected = set(tasks)
+                order = [index for index in order if index in selected]
+            if state == "all":
+                positions = page_positions(order, width, offset, limit)
+                total = len(order) * width
+            else:
+                matching = entry.failed if state == "failed" else entry.running
+                positions, total = matching_page(order, matching, offset, limit)
         else:
             positions = entry.failed[offset : offset + limit]
             total = len(entry.failed)
@@ -293,10 +330,17 @@ class RolloutOrders:
                     self.forget(previous)
                 return None
             sequence = after.sequence
+        page = selected_page(scenario, evaluation_id, positions, items, total, entry.means)
+        # A filtered position cannot be waiting. Retention and a concurrent insertion
+        # can cancel out in the prefix count between the two reads.
+        if state != "all" and len(page.items) != len(positions):
+            if previous is not None:
+                self.forget(previous)
+            return None
         with self.lock:
             if cacheable and (self.last is previous or self.last is None or self.last.key != key):
                 self.last = replace(entry, sequence=sequence) if sequence != entry.sequence else entry
-        return selected_page(scenario, evaluation_id, positions, items, total, entry.means)
+        return page
 
     def forget(self, entry: RolloutOrder) -> None:
         with self.lock:

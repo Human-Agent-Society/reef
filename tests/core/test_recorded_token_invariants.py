@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import pytest
@@ -83,7 +84,9 @@ def recorded(plan: Sequence[Turn]) -> tuple[list[AgentRecord], list[tuple[list[i
         if turn.ids == "claimed":
             payload["artifact_id"] = "model"
         artifact = None if turn.ids in ("provider", "claimed") else "model"
-        records.append(AgentRecord(f"c{index}", "s", RequestType.INFERENCE, payload, float(index), artifact_id=artifact))
+        records.append(
+            AgentRecord(f"c{index}", "s", RequestType.INFERENCE, payload, float(index), artifact_id=artifact)
+        )
         answered = [*request, reply]
     return records, ids
 
@@ -124,7 +127,7 @@ def test_each_finished_reply_trains_once_after_the_prompt_that_its_model_read(pl
             (part,) = [part for part in segments if ids[index][1][0] in trained([part])]
             assert part.tokens[: len(sequence)] == sequence
     # A segment ends only where the next reply cannot continue it.
-    for before, after in zip(segments, segments[1:], strict=False):
+    for before, after in pairwise(segments):
         prompt_length = len(after.tokens) - len(after.loss_mask)
         assert before.is_recorded != after.is_recorded or after.tokens[:prompt_length][: len(before.tokens)] != (
             before.tokens
@@ -226,11 +229,9 @@ def test_an_uploaded_trajectory_trains_each_step_by_its_ids_or_by_its_text(
         "steps": document_steps,
         "extra": {"reef": {"records": records}},
     }
-    tokens = trained(
-        trajectory_segments(CharTemplate(), TrajectorySample(document).trajectory, use_recorded_ids=True)
-    )
+    tokens = trained(trajectory_segments(CharTemplate(), TrajectorySample(document).trajectory, use_recorded_ids=True))
     expected = []
-    for index, (_, name, has_ids, _) in enumerate(plan):
+    for index in range(len(plan)):
         if not trains[index]:
             continue
         # A step that names no call, or names it with a number, belongs to the reply that the next steps end.

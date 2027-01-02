@@ -6,6 +6,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import get_ident
 
 import pytest
 from hypothesis import given, settings
@@ -206,11 +207,21 @@ def trajectories(count):
 def test_parallel_batches_give_the_directory_of_the_samples_whatever_order_their_reads_end_in(tmp_path):
     samples = trajectories(5)
     store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
-    # Batch 0 reads only after batches 1 and 2 ended their reads, so the reads overlap and batch 0 ends last.
-    batches = FixedBatches((samples[:2], samples[2:3], samples[3:]), waits={0: (1, 2)})
+    caller = get_ident()
+    progress = []
+
+    class CheckedBatches(FixedBatches):
+        def batch_written(self, index):
+            assert get_ident() == caller
+            assert max(self.read_order) < index + 3
+            progress.append(index)
+
+    # The first batch waits for the next two. Later reads need a free slot in the three-batch window.
+    batches = CheckedBatches([(sample,) for sample in samples], waits={0: (1, 2)})
     written = store.job_directories.write_batches("s:data:1", batches, workers=3)
 
-    assert batches.read_order == [1, 2, 0] or batches.read_order == [2, 1, 0]
+    assert batches.read_order[:3] in ([1, 2, 0], [2, 1, 0])
+    assert progress == list(range(len(samples)))
     assert written.key == job_data_key(JobData("any", samples)), "the key of the samples in one piece"
     assert written.read() == JobData("s:data:1", samples)
     assert (written.sample_count, written.kind) == (5, "trajectory")
@@ -232,6 +243,28 @@ def test_a_batch_that_fails_writes_no_directory(tmp_path):
     with pytest.raises(OSError, match="batch 1 cannot be read"):
         store.job_directories.write_batches("s:data:1", batches, workers=2)
     assert list(store.job_directories.directories.root.iterdir()) == [], "the directory store holds no directory"
+
+
+def test_failed_progress_stops_unstarted_reads_and_discards_staged_files(tmp_path):
+    class Stop(FixedBatches):
+        def batch_written(self, index):
+            raise OSError(f"stopped at {index}")
+
+    batches = Stop([trajectories(1)] * 8, waits={0: (1,)})
+    with pytest.raises(OSError, match="stopped at 0"):
+        write_job_data_batches(batches, tmp_path / "job", workers=2)
+    assert batches.read_order == [1, 0]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_explicit_empty_repeat_list_cannot_silently_train_a_nonempty_batch_once(tmp_path):
+    class MissingRepeats(FixedBatches):
+        def read_repeats(self, index):
+            return ()
+
+    with pytest.raises(ValueError):
+        write_job_data_batches(MissingRepeats([trajectories(1)]), tmp_path / "job", workers=1)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_batches_of_trajectories_and_tasks_are_refused(tmp_path):
