@@ -8,6 +8,7 @@ from pathlib import Path
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runners.native.host import NativeHost
 from reef.harness.runners.native.selftools import HostTool
+from reef.harness.runners.native.serve_types import _Pending
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
@@ -112,3 +113,54 @@ class HostMounts:
         """Remove all rendered directories, including any left by a stopped process."""
         self.trial_backup = None
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+class MountQueue:
+    """The latest request and the release generations, guarded by the server state lock.
+
+    The watch announces each head once. If the latest mount fails after a newer request
+    displaced a watched head, return the newest displaced head so the watch can retry it.
+    Older mounts can finish preparing or settle out of order.
+    """
+
+    def __init__(self) -> None:
+        self.pending: _Pending | None = None
+        self.next_generation = 0
+        self.mounted_generation = 0
+        self.failed_generation = 0
+        self.replaced_head: str | None = None
+        self.replaced_generation = 0
+
+    def enqueue(self, request: _Pending) -> _Pending | None:
+        """Assign the next generation and return a displaced request for settlement."""
+        self.next_generation += 1
+        request.generation = self.next_generation
+        previous, self.pending = self.pending, request
+        return previous
+
+    def take(self) -> _Pending | None:
+        request, self.pending = self.pending, None
+        return request
+
+    def refusal(self, request: _Pending) -> str | None:
+        """A preparation racing with a newer request cannot replace it or its mounted host."""
+        if self.pending is not None:
+            return f"superseded by {self.pending.artifact_id}"
+        if request.generation < self.next_generation or request.generation <= self.mounted_generation:
+            return "superseded by a newer mount"
+        return None
+
+    def settled(self, request: _Pending, mounted: bool) -> str | None:
+        """Return the head to announce again if the latest request has failed."""
+        if mounted:
+            if request.generation >= self.replaced_generation:
+                self.replaced_head = None
+        else:
+            self.failed_generation = max(self.failed_generation, request.generation)
+            oldest_generation = max(self.mounted_generation, self.replaced_generation)
+            if request.watched and oldest_generation < request.generation < self.next_generation:
+                self.replaced_head, self.replaced_generation = request.artifact_id, request.generation
+        if self.failed_generation != self.next_generation:
+            return None
+        lost_head, self.replaced_head = self.replaced_head, None
+        return lost_head
