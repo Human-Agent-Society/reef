@@ -1832,10 +1832,10 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - No: the default is a store that registers in memory only
      - A service asks whether a scenario exists, control lists the scenarios when it starts, a scenario is deleted
      - The registrations that the store keeps between runs
-   * - ``RepositoryBackend.register``, ``current``, ``metadata``
+   * - ``RepositoryBackend.register``, ``current``
      - Yes
      - A scenario is created or loaded
-     - The reference of the scenario's newest stored version, and the metadata of its registration
+     - The reference of the scenario's newest stored version
    * - ``RepositoryBackend.publish``, ``materialize``, ``resolve_snapshot``
      - Yes
      - Control commits a version; a service needs the files of a version
