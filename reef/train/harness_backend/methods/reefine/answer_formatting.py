@@ -15,6 +15,7 @@ from reef.core.trajectory.atif import recorded_payload
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.base import JsonValue
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.requirements import MAX_REQUIRES, parse_requires
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts
@@ -559,14 +560,25 @@ def json_values(reply: str) -> Iterator[tuple[int, Any]]:
         opening = JSON_OPENING.search(reply, end)
 
 
+def objects_in(value: JsonValue) -> Iterator[Mapping[str, Any]]:
+    """The objects of ``value`` that are inside no other object, in order: itself, or those in its arrays."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping):
+            yield item
+        elif isinstance(item, list):
+            pending.extend(reversed(item))
+
+
 def json_object_in(reply: str, key: str, accepts: Callable[[Any], bool] = lambda value: True) -> Mapping[str, Any]:
-    """The last object in the model's text, alone or in an array, whose ``key`` holds a value that ``accepts`` takes;
+    """The last object in the model's text, alone or in arrays, whose ``key`` holds a value that ``accepts`` takes;
     empty when there is none. Prose around the answer can hold objects too, such as the ``{}`` of a code example, and a
     model that corrects itself writes its last word last."""
     found: Mapping[str, Any] = {}
     for _, value in json_values(reply):
-        for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, Mapping) and key in item and accepts(item[key]):
+        for item in objects_in(value):
+            if key in item and accepts(item[key]):
                 found = item
     return found
 

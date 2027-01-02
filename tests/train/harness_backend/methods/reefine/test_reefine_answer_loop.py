@@ -206,6 +206,7 @@ PROSE = st.lists(
 @given(before=PROSE, after=PROSE, delivers=st.booleans())
 @example(before="The handler `async () => {}` is empty.", after="", delivers=False)
 @example(before="[", after="]", delivers=False)
+@example(before="[ [", after="] ]", delivers=False)
 def test_prose_around_a_review_does_not_hide_its_result(before: str, after: str, delivers: bool) -> None:
     refusal = {"result": "partial", "delivers": delivers, "covered": [], "uncovered": ["only a rule"]}
     assert reefine_formatting.parse_review(f"{before}{json.dumps(refusal)}{after}") == refusal
