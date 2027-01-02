@@ -17,6 +17,7 @@ Spans carry the exchange text itself, so the backend sees the scenario's traffic
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -29,7 +30,7 @@ from threading import Event, Lock, Thread
 from typing import Any
 
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 from opentelemetry.trace import Link, NonRecordingSpan, SpanContext, SpanKind, TraceFlags, set_span_in_context
@@ -248,7 +249,10 @@ class OpenTelemetryRecordObserver(RecordObserver):
 
             span_exporter = OTLPSpanExporter(endpoint=config.endpoint, headers=config.request_headers())
         self._ids = PlannedIdGenerator()
+        limits = SpanLimits()
+        self._max_attributes = limits.max_span_attributes
         self._provider = TracerProvider(
+            span_limits=limits,
             resource=Resource.create({"service.name": config.service_name, "service.version": __version__}),
             id_generator=self._ids,
             shutdown_on_exit=False,
@@ -314,8 +318,6 @@ class OpenTelemetryRecordObserver(RecordObserver):
 
     def process_accepted(self, item: AgentRecord) -> None:
         attributes: dict[str, AttributeValue] = {
-            # A span over the SDK's limit drops its first attributes, so the tags stand before all that Reef adds.
-            **tag_attributes(item.payload),
             "session.id": item.scenario,
             "reef.scenario": item.scenario,
             "reef.agent_record_id": item.agent_record_id,
@@ -341,6 +343,10 @@ class OpenTelemetryRecordObserver(RecordObserver):
                     Link(record_span_context(item.scenario, reference), {"reef.agent_record_id": reference})
                     for reference in item.references[1:]
                 ]
+        tags = tag_attributes(item.payload)
+        # The SDK drops attributes past its limit: the first or the last ones, by its version. Only tags may go.
+        room = len(tags) if self._max_attributes is None else max(0, self._max_attributes - len(attributes))
+        attributes.update(itertools.islice(tags.items(), room))
         self._emit(
             name,
             planned=record_span_context(item.scenario, item.agent_record_id),

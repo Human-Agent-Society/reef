@@ -871,4 +871,4 @@ def test_many_tags_do_not_push_the_record_out_of_its_span() -> None:
 
     attributes = finished_spans(observer, exporter)["chat m"].attributes
     assert attributes["reef.agent_record_id"] == "r" and attributes["reef.scenario"] == "s"
-    assert attributes["gen_ai.request.model"] == "m" and "reef.tag.t199" in attributes
+    assert attributes["gen_ai.request.model"] == "m" and len(attributes) == 128
