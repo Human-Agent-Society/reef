@@ -1302,6 +1302,35 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
     asyncio.run(run())
 
 
+def test_a_pending_template_keeps_its_deadline_across_the_data_service(tmp_path):
+    from reef.core.work.evaluation import EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, template_item_id
+    from reef.evaluation.service.task_templates import TemplatePendingError
+    from reef.evaluation.service.template_worker import TaskTemplateWorker
+    from tests.support.rollout_worker import OpenEndpoints, TemplateBuilds, e2b_rollout
+
+    class Builder(TemplateBuilds):
+        async def build_for_version(self, owner, scenario, task_name, task_directory, *, task_digest):
+            await self(task_directory)
+
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    builder = Builder(TemplatePendingError(1), None)
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local):
+            local.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+            with closing(remote(server, "evaluation")) as evaluation:
+                worker = TaskTemplateWorker(evaluation, OpenEndpoints(tmp_path / "tasks"), builder, worker_id="w")
+                assert await asyncio.to_thread(worker.run_once)
+                pending = local.read(EVALUATIONS_QUEUE, item_id)
+                assert pending.state == "queued" and "is pending" in pending.error
+                later = pending.available_at
+                taken = local.take(EVALUATIONS_QUEUE, "other", [TASK_TEMPLATE_KIND], now=later)
+                assert taken.attempt_deadline == pending.metadata["attempt_deadline"]["at"]
+
+    asyncio.run(run())
+
+
 def test_evaluation_attempts_metadata_validates_across_data_service_transport(tmp_path):
     from reef.core.evaluation.policy import PolicyModel
     from reef.core.work.evaluation import (

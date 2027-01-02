@@ -56,7 +56,7 @@ from reef.core.work.evaluation import (
     template_item_id,
 )
 from reef.core.work.inference import SERVING_QUEUE
-from reef.core.work.queue import NewWork
+from reef.core.work.queue import HELD_STATES, NewWork
 from reef.evaluation.service.policy import SERVE_POLL_S, SERVE_WAIT_S
 from reef.protocol.base import ReefError
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
@@ -394,7 +394,10 @@ class EvaluationResults:
                         plan.retries,
                         now=now,
                     )
-                started = any(item.state in ("assigned", "running") for item in (*items, *templates.values()))
+                # A pending template is in a worker's hands only for the moment of each check.
+                started = any(item.state in HELD_STATES for item in (*items, *templates.values())) or any(
+                    template.deferred_attempt_count for template in templates.values()
+                )
                 if stored.state == "queued" and started:
                     evaluations.begin(evaluation_id)
                 return

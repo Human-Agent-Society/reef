@@ -37,6 +37,10 @@ RUN_SCOPE = "reef_worker_run_scope"
 #: The metadata key of when the current attempt was taken (``WorkQueue.take``, ``WorkItem.attempt_started_at``): a
 #: JSON object ``{"attempt": the attempt count, "at": finite Unix seconds}``. Only ``take`` writes it.
 ATTEMPT_STARTED_AT = "reef_attempt_started_at"
+#: The metadata key of the deadline that a worker gave the item's counted attempt (``WorkItem.attempt_deadline``): a
+#: JSON object ``{"attempt": the counted attempt, "at": finite Unix seconds}`` (``WorkItem.deadline_entry``).
+#: ``WorkQueue.retry`` removes it with ``DEFERRED_ATTEMPTS``.
+ATTEMPT_DEADLINE = "attempt_deadline"
 #: Metadata keys reserved for ``WorkQueue.take``; callers cannot pass them to fail, give_back, relabel or write.
 TAKE_RESERVED_METADATA = frozenset({RUN_SCOPE, ATTEMPT_STARTED_AT})
 
@@ -196,6 +200,25 @@ class WorkItem:
         if self.attempt_count == 1:
             return self.started_at
         return None
+
+    @property
+    def counted_attempt(self) -> int:
+        """The number of the current attempt of a held item among those that no worker gave back, from 1. It stays the
+        same when a worker gives the item back and another takes it, and grows after a failure or an expired lease."""
+        return self.attempt_count - self.stopped_attempt_count
+
+    @property
+    def attempt_deadline(self) -> float | None:
+        """The deadline of the current counted attempt, in Unix seconds on the queue's clock, or None when no worker
+        set one for it."""
+        recorded = self.metadata.get(ATTEMPT_DEADLINE)
+        if isinstance(recorded, Mapping) and recorded.get("attempt") == self.counted_attempt:
+            return finite_float(recorded.get("at"))
+        return None
+
+    def deadline_entry(self, at: float) -> dict[str, JsonValue]:
+        """The value of ``metadata[ATTEMPT_DEADLINE]`` that gives the current counted attempt the deadline ``at``."""
+        return {"attempt": self.counted_attempt, "at": at}
 
     @property
     def deferred_attempt_count(self) -> int:
@@ -409,6 +432,7 @@ class QueueContract:
 
 
 __all__ = [
+    "ATTEMPT_DEADLINE",
     "ATTEMPT_STARTED_AT",
     "DEFERRED_ATTEMPTS",
     "FINAL_STATES",
