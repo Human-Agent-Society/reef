@@ -1372,6 +1372,7 @@ def test_commands_and_copies_reach_the_container_by_its_id_or_as_harbor_sends_th
         compose.append(command[0])
         return SimpleNamespace(return_code=0, stdout="from compose", stderr=None)
 
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(UnixOps, "_project_containers", containers)
     monkeypatch.setattr(env, "_engine_cmd", engine_command)
     monkeypatch.setattr(DockerEnvironment, "_run_docker_compose_command", run)
@@ -1385,12 +1386,13 @@ def test_commands_and_copies_reach_the_container_by_its_id_or_as_harbor_sends_th
             result = await env.exec("make it", env={"A": "x y=$z"}, user=1000)
             await env.upload_file(tmp_path / "Dockerfile", "/work/Dockerfile")
             await env.upload_dir(tmp_path, "/work")
+            await env.upload_dir("assets", "/work")
             await env.upload_dir(shared, "/work")
         return result.stdout
 
     output = asyncio.run(trial())
     if failing == "lookup":
-        assert output == "from compose" and not engine and compose == ["exec", "cp", "cp", "cp"]
+        assert output == "from compose" and not engine and compose == ["exec", "cp", "cp", "cp", "cp"]
         return
     variables = ["-e", "SET=by the trial", "-e", "A=x y=$z"]
     assert output == "out\n" and "".join(lines) == "out\n"
@@ -1398,10 +1400,11 @@ def test_commands_and_copies_reach_the_container_by_its_id_or_as_harbor_sends_th
         ["exec", "-w", "/work", *variables, "-u", "1000", "c0ffee", *swapped, "bash", "-c", "make it"],
         ["cp", str(tmp_path / "Dockerfile"), "c0ffee:/work/Dockerfile"],
         ["cp", f"{tmp_path}/.", "c0ffee:/work"],
+        ["cp", f"{tmp_path}/assets/.", "c0ffee:/work"],
     ]
     assert lookups == ["trial"]
     # The directory that the container can change always goes Harbor's way.
-    assert compose == (["cp", "cp", "cp"] if failing == "cp" else ["cp"])
+    assert compose == (["cp", "cp", "cp", "cp"] if failing == "cp" else ["cp"])
 
 
 @settings(deadline=None, max_examples=25)
@@ -1438,3 +1441,17 @@ def test_a_command_keeps_its_exit_code_and_a_stopped_client_is_no_success(code: 
             # The engine's client ends with 0 when a signal stops it.
             patch.setattr(env, "_engine_cmd", lambda *arguments: ["true"])
             assert asyncio.run(env.exec(command)).return_code == TERMINATED
+
+
+@pytest.mark.parametrize("options", ["", "errexit"])
+@pytest.mark.parametrize("command", ["kill 0", "trap 'kill 0' EXIT", "kill $PPID; exit 143"])
+def test_a_command_that_stops_its_process_group_is_no_success(command: str, options: str) -> None:
+    from reef.execution.sandbox.docker_trial import SWAP_EXIT_CODES
+
+    # A session of its own keeps the signal away from the test run.
+    ended = subprocess.run(
+        ["sh", "-c", SWAP_EXIT_CODES, "sh", "bash", "-c", command],
+        env={**os.environ, "SHELLOPTS": options},
+        start_new_session=True,
+    )
+    assert ended.returncode == 0, "the swapped code of a command that SIGTERM ended"
