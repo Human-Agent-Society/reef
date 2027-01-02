@@ -8,9 +8,9 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from reef.control.evaluation_progress import planned_rollout, rollout_work, template_work
-from reef.control.evaluations import scheduling as evaluation_scheduling
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.progress import planned_rollout, rollout_work, template_work
+from reef.control.evaluations.settlement import scheduling as evaluation_scheduling
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, EvaluationRollout, candidate_work
 from reef.core.work.queue import NewWork

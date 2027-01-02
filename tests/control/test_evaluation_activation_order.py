@@ -15,9 +15,9 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluations.activations import EvaluationActivations
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.activation.activations import EvaluationActivations
+from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.core.activation import Activate
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError

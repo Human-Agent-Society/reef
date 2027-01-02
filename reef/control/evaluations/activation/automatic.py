@@ -12,11 +12,11 @@ from dataclasses import replace
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
-from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
-from reef.control.evaluations.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC
-from reef.control.evaluations.results import EvaluationResults
-from reef.control.evaluations.tasks import MissingEvaluationTasksError
+from reef.control.evaluations.admission.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.admission.tasks import MissingEvaluationTasksError
+from reef.control.evaluations.progress import CANCELLED_ERROR, evaluation_stop_reason
+from reef.control.evaluations.reruns.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
@@ -24,7 +24,7 @@ from reef.core.work.inference import SERVING_QUEUE
 from reef.protocol.base import ReefError
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX, PENDING_EVALUATIONS, NewArtifact
 from reef.storage.scenario.commits import CommitRecord
-from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationStore, KeyedEvaluationStore, StoredEvaluation
 from reef.storage.scenario.observer import CommitObserver
 
 logger = logging.getLogger(__name__)
@@ -390,6 +390,23 @@ class AutomaticEvaluations:
                         self.automatic_evaluations.pop(key, None)
         return pending_cleanup, cleaned_up
 
+    def recovered_automatic(self, store: EvaluationStore, peers: list[str]) -> set[str]:
+        """The evaluations among ``peers`` that an earlier process started automatically.
+
+        An acknowledged start has no pending journal entry to replay after a restart. Its reserved start ID still
+        distinguishes it from a manual run.
+        """
+        if (
+            not isinstance(store, KeyedEvaluationStore)
+            or not self.access.registry.storage.journals_automatic_evaluations
+        ):
+            return set()
+        return {
+            evaluation_id
+            for evaluation_id, start_id in store.start_ids(peers).items()
+            if start_id.startswith(AUTOMATIC_START_PREFIX)
+        }
+
     def supersede_older_automatic(self, scenario: str, accepted: StoredEvaluation) -> None:
         """Cancel older queued or running automatic evaluations of the same component."""
         _, component = accepted.request.evaluated_artifact()
@@ -397,21 +414,18 @@ class AutomaticEvaluations:
         with self.automatic_lock:
             tracked = set(self.automatic_evaluations.get(key, ()))
         pending_cleanup, cleaned_up = self.retry_pending_cancel_cleanup(scenario, component)
-        recovered: set[str] = set()
         with self.access.locked(scenario) as current:
             store = current.store.evaluations
             active = store.active()
-            # An acknowledged start has no pending journal entry to replay after a restart. Its reserved
-            # start ID still distinguishes it from a manual run. Inspect only untracked active peers.
-            if isinstance(store, KeyedEvaluationStore) and self.access.registry.storage.journals_automatic_evaluations:
-                peers = [
+            # Inspect only untracked active peers.
+            recovered = self.recovered_automatic(
+                store,
+                [
                     item.evaluation_id
                     for item in active
                     if item.request.component == component and item.evaluation_id not in tracked
-                ]
-                for evaluation_id, start_id in store.start_ids(peers).items():
-                    if start_id.startswith(AUTOMATIC_START_PREFIX):
-                        recovered.add(evaluation_id)
+                ],
+            )
         active_tracked = {item.evaluation_id for item in active if item.evaluation_id == accepted.evaluation_id}
         to_cancel: list[str] = []
         for other in active:

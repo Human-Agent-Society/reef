@@ -4,7 +4,7 @@ trajectories of their rollouts.
 ``EvaluationReads`` answers the evaluation read routes (``reef.control.api.routes.evaluations``). It reads the evaluations
 from the scenario's evaluation store, their rollouts from the ``evaluations`` work queue, and the kept calls of each
 rollout from the data store. It changes no evaluation and no rollout: ``ArtifactEvaluations``
-(``artifact_evaluations``) holds the operations that change them. No aiohttp types appear here.
+(``service``) holds the operations that change them. No aiohttp types appear here.
 """
 
 from __future__ import annotations
@@ -16,12 +16,12 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from reef.control.evaluation_pages import RolloutOrders, rollout_page
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.progress import (
     rollout_ended,
 )
-from reef.control.evaluation_reads_calls import EvaluationCallReads
-from reef.control.evaluation_views import attach_call_totals, evaluation_summary, rollout_rows
+from reef.control.evaluations.reads.calls import EvaluationCallReads
+from reef.control.evaluations.reads.pages import RolloutOrders, rollout_page
+from reef.control.evaluations.reads.views import attach_call_totals, evaluation_summary, rollout_rows
 from reef.core.errors import InternalError, ServiceUnavailableError
 from reef.core.work.evaluation import (
     agent_calls_kept,

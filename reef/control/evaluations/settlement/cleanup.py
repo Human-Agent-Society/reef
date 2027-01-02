@@ -6,15 +6,15 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.progress import (
     CANCELLED_ERROR,
     evaluation_progress,
     evaluation_stop_reason,
     rollout_ended,
 )
-from reef.control.evaluation_work import EvaluationWork
-from reef.control.evaluations import polling
-from reef.control.evaluations.polling import SettlementSchedule
+from reef.control.evaluations.settlement import polling
+from reef.control.evaluations.settlement.polling import SettlementSchedule
+from reef.control.evaluations.work import EvaluationWork
 from reef.core.work.evaluation import (
     CAPACITY_WAIT_ERROR,
     EVALUATIONS_QUEUE,

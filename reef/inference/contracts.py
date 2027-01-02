@@ -4,6 +4,7 @@ Who implements what:
 
 - Control and the inference service *use* ``InferenceRuntime``.
 - An inference integration *implements* ``InferenceHandler`` for requests.
+- A runtime whose serving fields depend on the artifact also *implements* ``ArtifactServingConfigurer``.
 - Wire identities, errors, admission, and stream/artifact values live in ``reef.inference.types``.
 - Native engine and client contracts live in ``reef.inference.engine_contracts``.
 """
@@ -184,7 +185,8 @@ class InferenceRuntime(RuntimeEndpoint, ABC):
       ``shared_by_training_scenarios``.
     - Routes and models: ``handler_for``, ``served_model_name``, ``set_scenario_model``, ``artifact_model``,
       ``serve_artifact``.
-    - Serving fields: ``serving_config``, ``evaluation_serving_config``, ``apply_serving_config``.
+    - Serving fields: ``serving_config``, ``evaluation_serving_config``, ``apply_serving_config``. A runtime whose
+      engine fields depend on the artifact also implements ``ArtifactServingConfigurer``.
     - Engine life: ``set_owner_sequence``, ``open``, ``adopt``, ``stop_serving``,
       ``release_unreferenced_artifacts``, ``shutdown``.
     - Status: ``serving_adapter_runtime_load_id``, ``adapter_residency_status``, ``dropped_scenarios``,
@@ -337,7 +339,10 @@ class InferenceRuntime(RuntimeEndpoint, ABC):
         set takes the deployment's value again. The inference worker calls it before each activation, and when only
         the override changed, so a second call with the same values changes nothing. After it, the worker reads the scenario's route again (``served_artifact``), so a runtime may move
         the scenario to another engine. The default has no engine field and does nothing; the handler applies
-        request fields to each request."""
+        request fields to each request.
+
+        The call does not name the artifact that the activation loads. For a scenario with a weight component, a
+        runtime that is also an ``ArtifactServingConfigurer`` gets ``apply_artifact_serving_config`` instead."""
         return
 
     def open(self) -> None:
@@ -555,3 +560,43 @@ class InferenceRuntime(RuntimeEndpoint, ABC):
         nothing.
         """
         return
+
+
+class ArtifactServingConfigurer(ABC):
+    """What an ``InferenceRuntime`` also implements when its engine fields depend on the artifact that it serves.
+
+    Purpose: the same override can be valid for one artifact and invalid for another. The inference worker calls
+    ``apply_artifact_serving_config`` in place of ``InferenceRuntime.apply_serving_config`` when it starts a
+    scenario with a weight component. A scenario without one, and a runtime that is no
+    ``ArtifactServingConfigurer``, keep ``apply_serving_config``.
+    """
+
+    @abstractmethod
+    def apply_artifact_serving_config(
+        self, scenario: str, artifact: Artifact, override: Mapping[str, JsonValue]
+    ) -> None:
+        """Accept the engine fields of ``override`` for ``artifact``, which ``scenario`` serves next.
+
+        ``artifact`` is the weight component that the activation loads (``InferenceRuntime.activate_checkpoint``),
+        and ``override`` is as in ``InferenceRuntime.apply_serving_config``. The worker calls it after
+        ``set_scenario_model``, and before the activation and the start of any artifact beside it. When only the
+        override changed, ``artifact`` is the one that serves already and no activation follows, so the runtime
+        applies the fields now. For another artifact, check the fields against ``artifact`` and leave the engine
+        that serves now as it is until the activation. A second call with the same values changes nothing.
+
+        Raise ``ValueError`` for a value that ``artifact`` does not take. A raise to the worker fails the startup
+        before it activates an artifact or publishes a route. The engine groups also call it on a group whose
+        checkpoint stays beside the active one, after the activation. A raise there fails the startup as any other
+        failed start beside the active artifact does: no route changes, and the activation is not undone.
+        """
+
+
+def apply_startup_config(
+    runtime: InferenceRuntime, scenario: str, artifact: Artifact, override: Mapping[str, JsonValue]
+) -> None:
+    """Apply ``override`` to ``runtime`` before it activates ``artifact`` for ``scenario``: with the artifact when the
+    runtime is an ``ArtifactServingConfigurer``, else by ``InferenceRuntime.apply_serving_config``."""
+    if isinstance(runtime, ArtifactServingConfigurer):
+        runtime.apply_artifact_serving_config(scenario, artifact, override)
+    else:
+        runtime.apply_serving_config(scenario, override)

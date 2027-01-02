@@ -49,7 +49,7 @@ Manages the scenarios and runs their training in the background.
   - `trainers/`: the trainers of a scenario: they turn each training request into the data of a job, and each
     job's progress into commits.
   - `workers/`: background workers for training, serving, sync and cleanup.
-  - `evaluations/`: artifact evaluation admission, scheduling, retry planning, activation, settlement and automatic triggers.
+  - `evaluations/`: artifact evaluations: `service.py` starts them, and `admission/`, `settlement/`, `reruns/`, `activation/` and `reads/` hold the steps.
   - `operations/`: client data, task, harness and recipe operations.
   - `recipe/`: the recipes that control runs on a scenario. It keeps the uploaded recipe directories, and in
     `rounds/` their runs and the loop that opens and decides their rounds.

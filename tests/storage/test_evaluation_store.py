@@ -13,7 +13,7 @@ from hypothesis import strategies as st
 from sqlalchemy.schema import DropTable
 
 from reef.control.assembly import assemble_dispatcher
-from reef.control.evaluation_progress import evaluation_stop_reason
+from reef.control.evaluations.progress import evaluation_stop_reason
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.artifact_selection import validate_component_name
 from reef.core.errors import ScenarioDeletedError

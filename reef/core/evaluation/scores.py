@@ -85,7 +85,7 @@ class RolloutOutcome:
 
     Operations: ``action`` is ``CAUSE_ACTIONS[cause]`` for an unscored rollout, and None otherwise.
 
-    Purpose: the reader of a final rollout item makes it (``reef.control.evaluation_progress.rollout_outcome``). The
+    Purpose: the reader of a final rollout item makes it (``reef.control.evaluations.progress.rollout_outcome``). The
     progress of an evaluation and its rollout views read it.
     """
 

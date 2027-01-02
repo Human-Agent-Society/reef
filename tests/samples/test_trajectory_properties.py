@@ -207,7 +207,7 @@ def test_a_teacher_scoring_the_same_call_uses_exact_sampled_ids_or_skips_failed_
     sample = make_trajectory([record]).with_metadata(teacher=TeacherRequest().as_json())
     template = Mock()
     if reason in ("stop", "length"):
-        (rendered,) = rendered_samples(sample, template)
+        (rendered,) = rendered_samples(sample, template).segments
         assert rendered.training["tokens"] == rendered.training["teacher_tokens"] == prompt + reply
         assert rendered.training["loss_mask"] == [1] * len(reply)
     else:

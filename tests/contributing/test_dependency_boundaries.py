@@ -90,7 +90,6 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
     paths = [
         *(control / name for name in ("artifacts.py", "candidates.py", "serving.py")),
         *control.glob("dispatcher_*.py"),
-        *control.glob("evaluation_*.py"),
         control / "data_access.py",
         REPO_ROOT / "reef/data/worker.py",
         control / "operations/samples.py",
@@ -99,7 +98,7 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         control / "operations/data_sets.py",
         control / "operations/data_tasks.py",
         control / "api/routes/samples.py",
-        *(control / "evaluations").glob("*.py"),
+        *(control / "evaluations").rglob("*.py"),
     ]
     for directory in ("scenario", "trainers", "workers"):
         paths.extend((control / directory).rglob("*.py"))
@@ -118,13 +117,13 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         ("control.trainers.request_job_data", "control.trainers.trainer"),
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
         ("control.scenario.artifact_changes", "control.scenario.training_commits"),
-        ("control.evaluation_reads", "control.scenario"),
-        ("control.evaluations.artifact_evaluations", "control.dispatcher"),
-        ("control.evaluation_reads_calls", "control.scenario"),
-        ("control.evaluation_reads", "control.evaluations.results"),
-        ("control.evaluation_reads_calls", "control.evaluations.results"),
-        ("control.evaluations.settlement", "control.evaluations.results"),
-        ("control.evaluations.retries", "control.evaluations.artifact_evaluations"),
+        ("control.evaluations.reads.reads", "control.scenario"),
+        ("control.evaluations.service", "control.dispatcher"),
+        ("control.evaluations.reads.calls", "control.scenario"),
+        ("control.evaluations.reads.reads", "control.evaluations.settlement.results"),
+        ("control.evaluations.reads.calls", "control.evaluations.settlement.results"),
+        ("control.evaluations.settlement.settlement", "control.evaluations.settlement.results"),
+        ("control.evaluations.reruns.retries", "control.evaluations.service"),
         ("storage.data.item_writes", "storage.data.store"),
         ("storage.sql.coordination.work_queue", "storage.sql.coordination.request_receipts"),
     ],
@@ -133,6 +132,14 @@ def test_operations_do_not_import_their_orchestrator(operation: str, orchestrato
     path = (REPO_ROOT / "reef").joinpath(*operation.split(".")).with_suffix(".py")
     imports = module_imports(path)
     assert not _imports_of(imports, "reef." + orchestrator)
+
+
+def test_evaluation_reads_do_not_import_the_modules_that_change_evaluations() -> None:
+    package = "reef.control.evaluations"
+    for path in sorted((REPO_ROOT / "reef/control/evaluations/reads").glob("*.py")):
+        imports = module_imports(path)
+        for module in ("service", "admission", "settlement", "reruns", "activation"):
+            assert not _imports_of(imports, f"{package}.{module}"), path
 
 
 def control_import_violations(root: Path) -> list[str]:
@@ -154,6 +161,8 @@ def control_import_violations(root: Path) -> list[str]:
         if control / "operations" not in path.parents:
             forbidden.append("reef.control.operations")
         if control / "operations" not in path.parents and control / "evaluations" not in path.parents:
+            # The dispatcher holds the evaluation reads, but never the modules that change evaluations.
+            imported = [target for target in imported if not _imports_of([target], "reef.control.evaluations.reads")]
             forbidden.append("reef.control.evaluations")
         errors.extend(
             f"{path.relative_to(root)} -> {target}" for prefix in forbidden for target in _imports_of(imported, prefix)

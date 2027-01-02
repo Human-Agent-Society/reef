@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from reef.control.evaluation_reads_calls import verifier_files
+from reef.control.evaluations.reads.calls import verifier_files
 from reef.storage.data.items import StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore

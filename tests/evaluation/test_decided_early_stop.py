@@ -17,7 +17,7 @@ import pytest
 from reef.control.api.app import assemble_evaluations
 from reef.control.data_access import DataAccess
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
     DECIDED_STOP_PREFIX,
@@ -25,8 +25,8 @@ from reef.control.evaluation_progress import (
     rollout_cancelled,
     rollout_work,
 )
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.service import ArtifactEvaluations
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
