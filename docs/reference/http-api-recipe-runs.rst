@@ -1518,6 +1518,9 @@ Reads where a training of the run stands. Python: `training <recipe-script-api.r
 - ``rollout_rewards``, for a job on tasks: a list of rewards for each task name. The name of a task of a benchmark is
   its item ID. A rollout without a score gives no reward, so a list can be empty. A job that failed before its rollouts
   ended may report no ``rollout_rewards``.
+- ``trained_steps``, for a job of a built-in weight backend that finished or failed on its own: the training steps that
+  it completed. 0 means that the job trained nothing, for example because every rollout failed. Tinker and Spindle
+  count up to the last saved checkpoint. A job that was cancelled may report no ``trained_steps``.
 - Each metric that is one number, text or boolean, or null, such as ``scored_share`` or ``optimizer_steps``. The names
   depend on the backend and the objective.
 

@@ -302,9 +302,18 @@ class LocalJobComponent(TrainingComponent):
         """Train ``job`` to its end and return its metrics; record each checkpoint with :meth:`save_checkpoint`.
 
         A resumed job finds the checkpoints it saved before in :meth:`saved`
-        and continues after them. Raising ends the job as failed: with the metrics of a
-        ``JobFailedWithMetricsError``, else with none.
+        and continues after them. Raising ends the job as failed, with the metrics of a
+        ``JobFailedWithMetricsError`` if it is one. Either way the result also has ``progress_metrics``.
         """
+
+    def progress_metrics(self, directory: Path) -> Mapping[str, Any]:
+        """What every result of ``run`` reports of the job in ``directory``; a metric of ``run`` itself wins.
+
+        ``trained_steps`` is the step of the job's last saved checkpoint, or 0 for a job that saved none. A component
+        whose checkpoints count no training steps overrides this.
+        """
+        saved = self.saved(directory)
+        return {"trained_steps": saved[-1].step if saved else 0}
 
     def stop_running(self) -> None:
         """Stop jobs that are currently running when the component closes, before joining the job thread."""
@@ -625,6 +634,8 @@ class LocalJobComponent(TrainingComponent):
                     self.unwritten_results[job_id] = result
                 # A job of a closed component did not end: a restart resumes it.
                 if not self.closed and result is not None and not (directory / RESULT_FILE).exists():
-                    write_json(directory / RESULT_FILE, result)
+                    # A failed read of the checkpoints retries as a failed write does: the job itself ended.
+                    metrics = {**self.progress_metrics(directory), **result["metrics"]}
+                    write_json(directory / RESULT_FILE, {**result, "metrics": metrics})
                 self.unwritten_results.pop(job_id, None)
                 self.active_jobs.discard(job_id)
