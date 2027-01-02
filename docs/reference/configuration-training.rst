@@ -407,7 +407,8 @@ Set the optimizer and learning-rate flags in ``options`` too.
    * - ``concurrency``
      - integer
      - ``2``
-     - The rollouts that run at once.
+     - The most rollouts that run at once. When the sandbox provider refuses a sandbox for want of capacity, that
+       rollout fails, and the job runs fewer at once until the provider accepts more.
    * - ``agent``
      - object
      - Terminus 2

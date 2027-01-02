@@ -32,9 +32,11 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from reef.core.cancellation import await_shared, run_to_end
+from reef.core.errors import ReefError
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.tasks.harbor import primary_reward
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
+from reef.execution.slots import SlotLimit
 from reef.harness.harbor.rollouts import CONTEXT_ENDED_TERMINUS, TaskLab, trial_exception_type
 from reef.observability.wandb import release_console_writes
 from reef.protocol.samples.generator import TaskRollout
@@ -228,6 +230,15 @@ def training_rollout_failure_cause(rollout: TaskRollout) -> str:
     return OTHER_FAILURE_CAUSE
 
 
+#: The longest wait of a rollout without a slot before it looks again, in seconds.
+SLOT_LOOK_S = 1.0
+DRIVER_REPLACED_ERROR = "a newer driver of the job replaced this rollout's driver"
+
+
+class SessionClosedError(ReefError):
+    """The session closed before the work had a slot, so the work never started."""
+
+
 class HarborRolloutSession:
     """The Harbor rollouts of one driver of one task job, in Slime's rollout manager.
 
@@ -236,7 +247,8 @@ class HarborRolloutSession:
     sampler log-probs per response token, or 0. ``lab`` runs each rollout; None is reef-eval's Harbor lab. Each rollout
     answers its calls with a ``TrialEngineChat`` of its own over ``chat``. ``run`` gives the Slime fields of one
     rollout and appends its result; a failed rollout gives ``RolloutFields.removed``, and cancelling ``run`` cancels the
-    rollout and waits for its cleanup. At most ``harbor.concurrency`` rollouts and environment builds run at a time.
+    rollout and waits for its cleanup. At most ``harbor.concurrency`` rollouts and environment builds run at a time, and
+    fewer while the sandbox provider refuses more (``slot_limit``): the others wait for a slot in the order of their calls.
     ``close`` closes the chat endpoint and lets the threads end when their work ends.
 
     ``builds`` maps each remote task path to the current build attempt on Slime's event loop. Each entry holds
@@ -266,6 +278,11 @@ class HarborRolloutSession:
         self.results_directory = Path(source.job_directory)
         self.results_lock = threading.Lock()
         self.threads = ThreadPoolExecutor(max_workers=settings.concurrency, thread_name_prefix="task-rollout")
+        self.slot_limit = SlotLimit(settings.concurrency)
+        #: The calls that wait for a slot, first come first served. Only Slime's event loop uses these two.
+        self.next_slot = asyncio.Lock()
+        self.slot_freed = asyncio.Event()
+        self.closed = False
         self.builds: dict[Path, tuple[int, asyncio.Future[tuple[str, str | None]]]] = {}
         self.endpoint = ChatEndpoint(chat)
         self.endpoint.__enter__()
@@ -279,13 +296,25 @@ class HarborRolloutSession:
         )
 
     def close(self) -> None:
+        # A rollout that still waits for a slot would otherwise start on threads that take no more work.
+        self.closed = True
+        self.slot_freed.set()
         self.endpoint.__exit__()
         self.threads.shutdown(wait=False)
 
     async def run(
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None = None
     ) -> RolloutFields:
-        """One rollout of ``task``, called on Slime's event loop."""
+        """One rollout of ``task``, called on Slime's event loop. A rollout or build without a slot when the session
+        closes gives ``RolloutFields.removed`` and no result."""
+        try:
+            return await self.built_rollout(task, task_path, group_index, sampling_params)
+        except SessionClosedError:
+            return RolloutFields.removed(DRIVER_REPLACED_ERROR, self.top_k)
+
+    async def built_rollout(
+        self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None
+    ) -> RolloutFields:
         build_error, build_cause = await self.built(task_path, group_index)
         if build_error:
             return self.finish(
@@ -320,7 +349,7 @@ class HarborRolloutSession:
             error = await self.runner.build_task_environment(task_path, asyncio.Semaphore(1))
         # Harbor and the provider's SDK raise their own types, and one task's build must not stop the other tasks.
         except Exception as exc:
-            return str(exc) or type(exc).__name__, sandbox_exception_cause(exc)
+            return str(exc) or type(exc).__name__, self.noted_cause(sandbox_exception_cause(exc))
         if error:
             return error, "sandbox_start_failed"
         return "", None
@@ -342,7 +371,7 @@ class HarborRolloutSession:
                 group_index,
                 RolloutFields.removed(f"the rollout raised: {exc!r}", self.top_k),
                 None,
-                cause=sandbox_exception_cause(exc),
+                cause=self.noted_cause(sandbox_exception_cause(exc)),
             )
         rollout = task_rollouts.training_rollout(rollout)
         if rollout.reward is None:
@@ -351,7 +380,7 @@ class HarborRolloutSession:
                 group_index,
                 RolloutFields.removed(rollout.error, self.top_k),
                 None,
-                cause=training_rollout_failure_cause(rollout),
+                cause=self.noted_cause(training_rollout_failure_cause(rollout)),
             )
         reward = rollout.reward
         rows = rollout_rows(rollout, task, self.assembly, self.source.job_id)
@@ -392,11 +421,45 @@ class HarborRolloutSession:
             append_rollout_row(self.results_directory, result.to_record())
         return fields
 
-    async def on_own_loop(self, work: Coroutine[Any, Any, ResultT]) -> ResultT:
-        """Await ``work`` on a new event loop on one of the session's threads, without blocking the calling loop.
+    def noted_cause(self, cause: str) -> str:
+        """Return ``cause``, and lower the session's slots when it is a refusal for want of capacity. The work that met
+        the refusal calls it, while it still holds its slot."""
+        if cause == "sandbox_capacity":
+            limit = self.slot_limit.refused()
+            logger.info("the task job runs at most %d of %d rollouts now", limit, self.slot_limit.maximum)
+        return cause
 
-        A cancel of this call cancels ``work`` and waits for its cleanup, also when ``work`` still waits for a thread.
+    async def take_slot(self) -> None:
+        async with self.next_slot:
+            while True:
+                if self.closed:
+                    raise SessionClosedError("the session closed before the work had a slot")
+                if self.slot_limit.take():
+                    break
+                self.slot_freed.clear()
+                # A limit that is due to rise frees a slot without an event.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self.slot_freed.wait(), SLOT_LOOK_S)
+            self.slot_limit.start()
+
+    async def on_own_loop(self, work: Coroutine[Any, Any, ResultT]) -> ResultT:
+        """Await ``work`` in a slot, on a new event loop on one of the session's threads, without blocking the calling
+        loop.
+
+        A cancel of this call cancels ``work`` and waits for its cleanup. Without a slot yet, ``work`` never starts.
         """
+        try:
+            await self.take_slot()
+        except BaseException:
+            work.close()
+            raise
+        try:
+            return await self.on_a_thread(work)
+        finally:
+            self.slot_limit.free()
+            self.slot_freed.set()
+
+    async def on_a_thread(self, work: Coroutine[Any, Any, ResultT]) -> ResultT:
         from reef.harness.harbor.event_loops import end_rollout_loop
 
         loop = asyncio.new_event_loop()
@@ -508,7 +571,7 @@ async def generate_task_rollout(
     """
     session = task_session(args, sample.metadata["token"])
     if session is None:
-        fields = RolloutFields.removed("a newer driver of the job replaced this rollout's driver", head_count(args))
+        fields = RolloutFields.removed(DRIVER_REPLACED_ERROR, head_count(args))
     else:
         fields = await session.run(
             sample.metadata["task"], Path(sample.metadata["path"]), sample.group_index, sampling_params

@@ -20,6 +20,7 @@ from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.tasks.split import TaskSplit, read_split_manifest
 from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.prepared_images import TaskImages
+from reef.execution.sandbox.process import SandboxCapacityError
 from reef.execution.sandbox.task_environment import HARBOR_DOCKER_ENVIRONMENT, HARBOR_MODAL_ENVIRONMENT
 from reef.execution.sandbox.trial_settings import HARBOR_E2B_ENVIRONMENT
 from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
@@ -471,6 +472,45 @@ def test_a_task_whose_environment_does_not_build_runs_no_rollout(reef: StandInRe
     assert [running.rollout_score(rollout) for rollout in rollouts[::2]] == [RolloutScore.failed()] * 2
     assert lab.rollout_starts == [good, good], "no rollout of bad starts"
     assert lab.failed_builds == {"bad": 2}, "the build is tried twice"
+
+
+def test_a_build_refused_for_want_of_capacity_names_itself_and_fails_only_its_own_task(
+    reef: StandInReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Harbor records the refusal on the build's trial and raises nothing.
+    trial = tmp_path / "trial"
+    trial.mkdir()
+    (trial / "result.json").write_text(json.dumps({"exception_info": {"exception_type": "SandboxCapacityError"}}))
+    refused, built = (written_task(tmp_path / "tasks", name) for name in ("refused", "built"))
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        if task_path == refused:
+            return RolloutRow(rewards={}, error="no node for the sandbox", trial_uri=trial.as_uri())
+        return RolloutRow(rewards={"reward": 1.0})
+
+    monkeypatch.setattr(ReefEvalLab, "run", run)
+    lab = ReefEvalLab(tmp_path / "lab")
+    with pytest.raises(SandboxCapacityError, match="no node for the sandbox"):
+        asyncio.run(lab.build_environment(refused, overrides={}))
+    running = runner(reef, tmp_path, lab, environment="e2b")
+    rollouts = running.run_rollouts(
+        [RolloutRequest(running.harness, running.policy_model, str(path)) for path in (refused, refused, built, built)]
+    )
+    error = "the environment of refused did not start: no node for the sandbox"
+    assert [rollout.error for rollout in rollouts] == [error, error, "", ""]
+
+
+def test_a_refusal_without_a_text_still_fails_the_rollouts_of_its_task(reef: StandInReef, tmp_path: Path) -> None:
+    class RefusingLab(StandInLab):
+        async def build_environment(self, task_path, *, overrides) -> str:
+            raise SandboxCapacityError
+
+    task = written_task(tmp_path / "tasks", "t1")
+    lab = RefusingLab({"reward": 1.0})
+    running = runner(reef, tmp_path, lab, environment="e2b")
+    rollouts = running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task))] * 2)
+    assert [rollout.error for rollout in rollouts] == ["the environment of t1 did not start: SandboxCapacityError"] * 2
+    assert lab.calls == []
 
 
 def test_a_build_that_fails_once_is_tried_again_and_the_rollouts_run(reef: StandInReef, tmp_path: Path) -> None:
