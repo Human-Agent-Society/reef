@@ -13,7 +13,8 @@ The runs are the score cache. A run of the same tree, task, repeat
 and evaluation context runs again only when the earlier one failed (the
 environment could not run it) or passed its time limit; the latest other one
 is the cached one. A slow model can also cause a timeout, so its 0 counts only
-beside the runs of the same job, which met the same model.
+beside a run of the same job, which met the same model (``run_pairs`` of the
+evaluator).
 Methods read the history. Only the harness backend writes it, from the
 training thread. The history keeps what happened, also in a job that did not
 commit (its method, its evaluation or its commit failed): such a job runs

@@ -81,6 +81,9 @@ KILL_TIMEOUT_S = 10.0
 #: The seconds that the request to delete a sandbox may take, whatever the options say. The end of a run waits for it, and
 #: the timeout of the sandbox ends one that stays.
 DELETE_TIMEOUT_S = 30.0
+#: How much earlier than its time limit, in seconds, a program can end for the limit: the clock of the sandbox is not the
+#: one of the Reef host.
+CLOCK_SLACK_S = 1.0
 #: The templates that this process found or built (:func:`template_key`), and one lock for each template that it looked
 #: for, so that concurrent opens build a missing one once.
 CONFIRMED_TEMPLATES: set[tuple[str, str]] = set()
@@ -567,6 +570,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
         cwd = f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}"
         process_id: int | None = None
         finished = False
+        deadline: float | None = None
         try:
             self.push(root)
             deadline = time.monotonic() + timeout
@@ -579,6 +583,9 @@ class E2BSession(RemoteSession, RecordedCommandIO):
             finished = True
             return ProcessOutcome(exc.exit_code, exc.stdout, exc.stderr)
         except TimeoutException as exc:
+            # The SDK also raises it for its own requests, such as one of the copy before the program started.
+            if deadline is None or time.monotonic() < deadline - CLOCK_SLACK_S:
+                raise ProgramLaunchError(f"the E2B sandbox could not run the process: {exc}") from exc
             raise ProgramTimeoutError(f"the process ran past its {timeout:g} s limit in the E2B sandbox") from exc
         except Exception as exc:
             raise ProgramLaunchError(f"the E2B sandbox could not run the process: {exc}") from exc

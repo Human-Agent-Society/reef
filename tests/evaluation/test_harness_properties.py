@@ -12,9 +12,10 @@ from hypothesis import strategies as st
 
 from reef.core.model_metadata import ModelMetadata
 from reef.evaluation.harness import runner as runner_module
+from reef.evaluation.harness.evaluator import HarnessCandidate
 from reef.evaluation.harness.policy import ScoreComparison, compare_scores
 from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker
-from reef.evaluation.harness.scoring import ScoredRun, TaskScorer
+from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
 from reef.execution.sandbox.process import (
     LocalExecutor,
@@ -26,9 +27,10 @@ from reef.execution.sandbox.process import (
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
+from reef.harness.tree.tree import TreePatch
 from reef.harness.runs.trajectory import final_assistant_text, reader_for
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
-from tests.support.harness_jobs import PI_SEED, harness_backend
+from tests.support.harness_jobs import PI_SEED, changed_rules, harness_backend
 
 
 # Fixes: 01912698e, 426e0116f
@@ -217,6 +219,53 @@ def test_a_changed_task_directory_never_reuses_the_score_of_its_earlier_files(ve
                 assert [record.score.value for record in records] == [answer for answer in answers for _ in range(2)]
             distinct = {(task, answer) for answers in versions for task, answer in enumerate(answers)}
             assert len(backend.history.runs) == 2 * len(distinct)
+
+
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(
+    st.lists(st.tuples(*[st.sampled_from(["solves", "misses", "hangs"])] * 3), min_size=1, max_size=3),
+    st.lists(st.tuples(st.sampled_from([1, 2]), st.booleans()), min_size=1, max_size=4),
+)
+@example([("solves", "solves", "misses")], [(1, False), (2, True)])
+@example([("solves", "hangs", "misses"), ("misses", "solves", "misses")], [(1, False), (1, True)])
+def test_a_slow_model_never_makes_a_candidate_win_with_a_cached_score(behaviours, jobs):
+    """Each task names what the current tree and two candidates do with it. In a slow job every run passes its limit."""
+    trees = [PI_SEED, *(PI_SEED.apply(TreePatch(changed_rules(f"candidate {number}\n"))) for number in (1, 2))]
+    tasks = [str(task) for task in range(len(behaviours))]
+    with TemporaryDirectory() as root:
+        backend, _ = harness_backend(Path(root), lambda workspace, services: None)
+        with closing(backend):
+            evaluator = backend.evaluator
+            files = [evaluator.policy_harness(tree).plugin for tree in trees]
+            backend.history.add_candidate(PI_SEED, step=1, origin="seed")
+            for tree in trees[1:]:
+                backend.history.add_candidate(tree, step=1, origin="method", parent=PI_SEED.checksum)
+            slow = False
+
+            def batch(requests):
+                scored = {}
+                for index, request in enumerate(requests):
+                    end = "hangs" if slow else behaviours[int(request.task)][files.index(request.harness.plugin)]
+                    failure = FailureObservation(request.task, "timeout", "too slow") if end == "hangs" else None
+                    scored[index] = ScoredRun(RolloutScore.scored(float(end == "solves")), failure)
+                return BatchRuns(len(requests), scored, None)
+
+            evaluator.run_batch = batch
+            for step, (number, slow) in enumerate(jobs, start=1):
+                candidate = HarnessCandidate(
+                    f"{step}", candidate_tree=trees[number], current_tree=PI_SEED, evaluation_tasks=tuple(tasks), step=step
+                )
+                metrics = evaluator.evaluate(candidate).metrics
+                sides = [RolloutScores.from_json(metrics[f"{side}_scores"]) for side in ("candidate", "current")]
+                compared = compare_scores(*sides)
+                solved = [(ends[number] == "solves", ends[0] == "solves") for ends in behaviours]
+                assert compared.wins <= solved.count((True, False))
+                if compared.wins > compared.losses:
+                    assert solved.count((True, False)) > solved.count((False, True))
+                if not slow:
+                    assert compared.wins == solved.count((True, False))
+                    assert compared.losses == solved.count((False, True))
 
 
 @pytest.mark.property
