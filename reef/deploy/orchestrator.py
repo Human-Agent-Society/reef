@@ -15,8 +15,8 @@ import signal
 import socket
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -255,6 +255,133 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     return 0
 
 
+def managed_routing_controller(
+    config: dict[str, Any], processes: list[dict[str, Any]]
+) -> RoutingDeploymentController | None:
+    """The controller of a deployment with a routing manifest, or None for one without. Routing is always owned by
+    this process: it runs the router container and the Reef server together."""
+    if not config_value(config, "reef", "routing_manifest"):
+        return None
+    settings = service_config_from_mapping(config)
+    if settings.routing_deployment.lifecycle != "managed":
+        raise DeployConfigError("external routing runs only with reef serve --service inference")
+    if any(process_executor_selection(config, process).settings.backend != "uni" for process in processes):
+        raise DeployConfigError("managed routing requires uni execution for every process")
+    if len(processes) != 1 or processes[0]["name"] != "reef":
+        raise DeployConfigError("managed routing requires a Reef server that trains nothing and external providers")
+    return RoutingDeploymentController(settings.routing_deployment, settings.routed_service(), DockerComposeRuntime())
+
+
+def prepare_routing(
+    controller: RoutingDeploymentController, config: dict[str, Any], processes: list[dict[str, Any]]
+) -> None:
+    """Prepare managed routing, and point ``config`` and the Reef server's process at the files that it rendered."""
+    controller.prepare()
+    if controller.stop_requested:
+        raise DeployStartupError("routing deployment interrupted during preparation")
+    config["reef"]["routing_manifest"] = str(controller.directory / "manifest.yaml")
+    processes[0].setdefault("env", {})["REEF_ROUTING_CONTROL_FILE"] = str(controller.directory / "control.json")
+
+
+@contextmanager
+def routing_ownership(controller: RoutingDeploymentController) -> Iterator[None]:
+    """Own the signals of a routed deployment from its preparation to its last cleanup, which runs at the exit."""
+    previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+
+    def stop_preparation(signum: int, frame: FrameType | None) -> None:
+        controller.request_stop(force=controller.stop_requested)
+
+    def request_policy_reload(signum: int, frame: FrameType | None) -> None:
+        # Intent only. The controller applies a reload once the deployment is ready, and never after a stop.
+        # Owning SIGHUP from preparation to the last cleanup keeps its default action from killing the owner.
+        controller.request_reload()
+
+    signal.signal(signal.SIGTERM, stop_preparation)
+    signal.signal(signal.SIGINT, stop_preparation)
+    signal.signal(signal.SIGHUP, request_policy_reload)
+    try:
+        yield
+    finally:
+        try:
+            if not controller.closed:
+                controller.shutdown()
+        finally:
+            # The Reef server has stopped by now; its control socket directory can go.
+            try:
+                controller.release_control_directory()
+            except (OSError, RoutingDeploymentError) as exc:
+                log_status(f"routing control directory cleanup incomplete: {exc}")
+            finally:
+                # Only after the last routing cleanup do these signals act on the process as before.
+                for signum, handler in previous.items():
+                    signal.signal(signum, handler)
+
+
+def run_stack(stack: _Stack, run_dir: Path, routing_controller: RoutingDeploymentController | None) -> int:
+    """Start ``stack``, wait until it ends or a signal stops it, and shut it down. Return its exit code."""
+
+    def interrupt_startup(signum: int, frame: FrameType | None) -> None:
+        # Record intent only; raising here would abort shutdown() or replace a startup error.
+        if stack.stop_requested or stack._stopping.is_set() or stack._closed:
+            stack.force_stop_requested = True
+        else:
+            stack.stop_requested = True
+        if routing_controller is not None:
+            routing_controller.request_stop(force=stack.force_stop_requested)
+
+    hangup_received = False
+
+    def stop_on_hangup(signum: int, frame: FrameType | None) -> None:
+        nonlocal hangup_received
+        # A closed terminal hangs up more than once (its shell, then the kernel), and every later write to it
+        # fails. The first hangup is one stop request with the full grace period; later ones are ignored.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        if hangup_received:
+            return
+        hangup_received = True
+        with open(os.devnull, "w") as devnull:
+            for descriptor in terminal_descriptors:
+                os.dup2(devnull.fileno(), descriptor)
+        stack.stop_requested = True
+        if routing_controller is not None:
+            routing_controller.request_stop(force=False)
+
+    # block() installs the steady-state handler only after every process is
+    # ready. Until then, interruption must unwind start() and stop its peers
+    # without raising out of cleanup.
+    previous_sigterm = signal.signal(signal.SIGTERM, interrupt_startup)
+    previous_sigint = signal.signal(signal.SIGINT, interrupt_startup)
+    hangup_stops = hangup_stops_stack(routing_controller)
+    terminal_descriptors = [descriptor for descriptor in (1, 2) if os.isatty(descriptor)]
+    previous_sighup = signal.signal(signal.SIGHUP, stop_on_hangup) if hangup_stops else signal.SIG_DFL
+    try:
+        try:
+            stack.start()
+        except InterruptedError as exc:
+            if routing_controller is None and stack.stop_requested:
+                stack._stopping.set()
+            else:
+                raise DeployStartupError(
+                    f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
+                ) from exc
+        except Exception as exc:
+            raise DeployStartupError(f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log") from exc
+        else:
+            stack.block()
+    except KeyboardInterrupt:
+        # Startup signals unwind the launch tasks before final cleanup.
+        stack._stopping.set()
+    finally:
+        try:
+            stack.shutdown()
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGINT, previous_sigint)
+            if hangup_stops:
+                signal.signal(signal.SIGHUP, previous_sighup)
+    return stack.exit_code
+
+
 def _run_orchestrator(
     config_path: str | None, overrides: dict[str, str] | None = None, *, print_config: bool = False
 ) -> int:
@@ -287,154 +414,39 @@ def _run_orchestrator(
     if local_model_required(config):
         resolve_model_paths(config)
     temp_config_path: Path | None = None
-    routing_controller: RoutingDeploymentController | None = None
-    # Routing is always owned by this process: it runs the router container and the Reef server together.
-    if config_value(config, "reef", "routing_manifest"):
-        settings = service_config_from_mapping(config)
-        if settings.routing_deployment.lifecycle != "managed":
-            raise DeployConfigError("external routing runs only with reef serve --service inference")
-        if any(process_executor_selection(config, process).settings.backend != "uni" for process in processes):
-            raise DeployConfigError("managed routing requires uni execution for every process")
-        if len(processes) != 1 or processes[0]["name"] != "reef":
-            raise DeployConfigError(
-                "managed routing requires a Reef server that trains nothing and external providers"
-            )
-        routing_controller = RoutingDeploymentController(
-            settings.routing_deployment, settings.routed_service(), DockerComposeRuntime()
-        )
-    preparation_sigterm = signal.getsignal(signal.SIGTERM)
-    preparation_sigint = signal.getsignal(signal.SIGINT)
-    # SIGHUP exists only on POSIX. An ordinary deployment sets its own SIGHUP handler around the stack below.
-    preparation_sighup = signal.getsignal(signal.SIGHUP) if routing_controller is not None else signal.SIG_DFL
-
-    def stop_routing_preparation(signum: int, frame: FrameType | None) -> None:
-        if routing_controller is not None:
-            routing_controller.request_stop(force=routing_controller.stop_requested)
-
-    def request_policy_reload(signum: int, frame: FrameType | None) -> None:
-        # Intent only. The controller applies a reload once the deployment is ready, and never after a stop.
-        # Owning SIGHUP from preparation to the last cleanup keeps its default action from killing the owner.
-        if routing_controller is not None:
-            routing_controller.request_reload()
-
-    if routing_controller is not None:
-        signal.signal(signal.SIGTERM, stop_routing_preparation)
-        signal.signal(signal.SIGINT, stop_routing_preparation)
-        signal.signal(signal.SIGHUP, request_policy_reload)
     try:
-        if routing_controller is not None:
-            routing_controller.prepare()
-            if routing_controller.stop_requested:
-                raise DeployStartupError("routing deployment interrupted during preparation")
-            config["reef"]["routing_manifest"] = str(routing_controller.directory / "manifest.yaml")
-            processes[0].setdefault("env", {})["REEF_ROUTING_CONTROL_FILE"] = str(
-                routing_controller.directory / "control.json"
-            )
-        # Processes read the resolved layout, never the public file; a routed Reef server reads the rendered manifest.
-        temp_config_path = _write_resolved_config(config)
-        resolved_config_path = temp_config_path
-        run_dir = Path(config_value(config, "run_dir", default="/tmp/reef-stack") or "/tmp/reef-stack")
-        run_dir.mkdir(parents=True, exist_ok=True)
-        ready_timeout_default = int(config_value(config, "ready_timeout", default="3600") or "3600")
-
-        # Only the arguments a deployment needs: the Reef server serves on the listener bound for reef.port 0.
-        stack_options: dict[str, Any] = {}
-        if routing_controller is not None:
-            stack_options["routing_controller"] = routing_controller
-        if loaded.listener is not None:
-            stack_options["listeners"] = {"reef": loaded.listener}
-        stack = _Stack(
-            config,
-            processes,
-            run_dir,
-            ready_timeout_default,
-            resolved_config_path,
-            source_root=source_root,
-            **stack_options,
-        )
-
-        def interrupt_startup(signum: int, frame: FrameType | None) -> None:
-            # Record intent only; raising here would abort shutdown() or replace a startup error.
-            if stack.stop_requested or stack._stopping.is_set() or stack._closed:
-                stack.force_stop_requested = True
-            else:
-                stack.stop_requested = True
+        routing_controller = managed_routing_controller(config, processes)
+        with nullcontext() if routing_controller is None else routing_ownership(routing_controller):
             if routing_controller is not None:
-                routing_controller.request_stop(force=stack.force_stop_requested)
+                prepare_routing(routing_controller, config, processes)
+            # Processes read the resolved layout, never the public file; a routed Reef server reads the rendered
+            # manifest.
+            temp_config_path = _write_resolved_config(config)
+            run_dir = Path(config_value(config, "run_dir", default="/tmp/reef-stack") or "/tmp/reef-stack")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            ready_timeout_default = int(config_value(config, "ready_timeout", default="3600") or "3600")
 
-        hangup_received = False
-
-        def stop_on_hangup(signum: int, frame: FrameType | None) -> None:
-            nonlocal hangup_received
-            # A closed terminal hangs up more than once (its shell, then the kernel), and every later write to it
-            # fails. The first hangup is one stop request with the full grace period; later ones are ignored.
-            signal.signal(signal.SIGHUP, signal.SIG_IGN)
-            if hangup_received:
-                return
-            hangup_received = True
-            with open(os.devnull, "w") as devnull:
-                for descriptor in terminal_descriptors:
-                    os.dup2(devnull.fileno(), descriptor)
-            stack.stop_requested = True
+            # Only the arguments a deployment needs: the Reef server serves on the listener bound for reef.port 0.
+            stack_options: dict[str, Any] = {}
             if routing_controller is not None:
-                routing_controller.request_stop(force=False)
-
-        # block() installs the steady-state handler only after every process is
-        # ready. Until then, interruption must unwind start() and stop its peers
-        # without raising out of cleanup.
-        previous_sigterm = signal.signal(signal.SIGTERM, interrupt_startup)
-        previous_sigint = signal.signal(signal.SIGINT, interrupt_startup)
-        hangup_stops = hangup_stops_stack(routing_controller)
-        terminal_descriptors = [descriptor for descriptor in (1, 2) if os.isatty(descriptor)]
-        previous_sighup = signal.signal(signal.SIGHUP, stop_on_hangup) if hangup_stops else signal.SIG_DFL
-        try:
-            try:
-                stack.start()
-            except InterruptedError as exc:
-                if routing_controller is None and stack.stop_requested:
-                    stack._stopping.set()
-                else:
-                    raise DeployStartupError(
-                        f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
-                    ) from exc
-            except Exception as exc:
-                raise DeployStartupError(
-                    f"deployment startup failed: {exc}\n  logs: {run_dir.resolve()}/*.log"
-                ) from exc
-            else:
-                stack.block()
-        except KeyboardInterrupt:
-            # Startup signals unwind the launch tasks before final cleanup.
-            stack._stopping.set()
-        finally:
-            try:
-                stack.shutdown()
-            finally:
-                signal.signal(signal.SIGTERM, previous_sigterm)
-                signal.signal(signal.SIGINT, previous_sigint)
-                if hangup_stops:
-                    signal.signal(signal.SIGHUP, previous_sighup)
-        return stack.exit_code
-    finally:
-        try:
-            if routing_controller is not None and not routing_controller.closed:
-                routing_controller.shutdown()
-        finally:
-            if routing_controller is not None:
-                # The Reef server has stopped by now; its control socket directory can go.
-                try:
-                    routing_controller.release_control_directory()
-                except (OSError, RoutingDeploymentError) as exc:
-                    log_status(f"routing control directory cleanup incomplete: {exc}")
-                finally:
-                    # Only after the last routing cleanup do these signals act on the process as before.
-                    signal.signal(signal.SIGTERM, preparation_sigterm)
-                    signal.signal(signal.SIGINT, preparation_sigint)
-                    signal.signal(signal.SIGHUP, preparation_sighup)
-            if temp_config_path is not None:
-                temp_config_path.unlink(missing_ok=True)
+                stack_options["routing_controller"] = routing_controller
             if loaded.listener is not None:
-                loaded.listener.close()
+                stack_options["listeners"] = {"reef": loaded.listener}
+            stack = _Stack(
+                config,
+                processes,
+                run_dir,
+                ready_timeout_default,
+                temp_config_path,
+                source_root=source_root,
+                **stack_options,
+            )
+            return run_stack(stack, run_dir, routing_controller)
+    finally:
+        if temp_config_path is not None:
+            temp_config_path.unlink(missing_ok=True)
+        if loaded.listener is not None:
+            loaded.listener.close()
 
 
 def provider_overrides(

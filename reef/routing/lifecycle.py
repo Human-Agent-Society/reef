@@ -31,6 +31,7 @@ from typing import TypeVar, cast
 
 from aiohttp import web
 
+from reef.core.cancellation import await_shared
 from reef.core.http.payload import UploadAcceptance
 from reef.routing.adapter import RoutingAdapter
 from reef.routing.managed.reef_lifecycle_client import MAX_SOCKET_PATH_BYTES, LifecycleStatus
@@ -194,7 +195,7 @@ class PendingWrites:
         self.idle.clear()
         task.add_done_callback(self.finished)
         # Cancelling a request cannot cancel its already submitted record write.
-        return cast(WriteResult, await asyncio.shield(task))
+        return cast(WriteResult, await await_shared(task))
 
     def finished(self, task: asyncio.Task[object]) -> None:
         self.tasks.pop(task, None)
