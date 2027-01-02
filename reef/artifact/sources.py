@@ -54,6 +54,8 @@ HASH_CHUNK_BYTES = 1 << 20
 #: Small S3 objects that one import downloads at the same time. Most of a small download is waiting for S3, so more
 #: threads are faster, but they delay the requests that the service answers in the same process.
 S3_DOWNLOAD_THREADS = 16
+#: From this many objects on, processes download them. Threads have fewer before the processes have started.
+S3_PROCESS_OBJECTS = 64
 #: An object from this size on is downloaded in parts, and the size of one part without ``download_files``.
 S3_PART_BYTES = 8 << 20
 #: How often one object is asked for while its data stops before the first byte.
@@ -397,22 +399,24 @@ class S3PrefixFiles(SourceFiles):
 
         for path in self.listed:
             (directory / path).parent.mkdir(parents=True, exist_ok=True)
-        small = [path for path in self.listed if self.size_bytes[path] < S3_PART_BYTES]
         large = [path for path in self.listed if self.size_bytes[path] >= S3_PART_BYTES]
+        if (large or len(self.listed) >= S3_PROCESS_OBJECTS) and self.copy_ranges(directory):
+            return
+        small = [path for path in self.listed if self.size_bytes[path] < S3_PART_BYTES]
         transfer_files(_copy, small, S3_DOWNLOAD_THREADS)
-        if not self.copy_ranges(directory, large):
-            for path in large:
-                with (directory / path).open("xb") as file:
-                    file.truncate(self.size_bytes[path])
-            parts = [(path, start) for path in large for start in range(0, self.size_bytes[path], S3_PART_BYTES)]
-            transfer_files(_copy_part, parts, S3_DOWNLOAD_THREADS)
+        for path in large:
+            with (directory / path).open("xb") as file:
+                file.truncate(self.size_bytes[path])
+        parts = [(path, start) for path in large for start in range(0, self.size_bytes[path], S3_PART_BYTES)]
+        transfer_files(_copy_part, parts, S3_DOWNLOAD_THREADS)
 
-    def copy_ranges(self, directory: Path, paths: Sequence[str]) -> bool:
-        """Download the large objects ``paths`` below ``directory`` with ``download_files``, and return whether it
-        could. Threads of this process decrypt one after the other. Each request asks for the listed
-        ETag: raise ``SourceChangedError`` for an object that changed or disappeared since the listing."""
+    def copy_ranges(self, directory: Path) -> bool:
+        """Download each object below ``directory`` with ``download_files``, and return whether it could. Threads of
+        this process decrypt one after the other. Each request asks for the listed ETag: raise ``SourceChangedError``
+        for an object that changed or disappeared since the listing."""
         files = []
-        for path in paths:
+        for path in self.listed:
+            self.checkpoint.check()
             request = {"Bucket": self.bucket, "Key": self.keys[path]}
             try:
                 url = self.client.generate_presigned_url("get_object", Params=request, ExpiresIn=PRESIGNED_SECONDS)
@@ -426,7 +430,7 @@ class S3PrefixFiles(SourceFiles):
         except RangedDownloadError as exc:
             if exc.status in (404, 412):
                 raise SourceChangedError("a listed object changed or disappeared") from None
-            logger.info("threads download the large objects of %s: %s", self.uri, exc)
+            logger.info("threads download the objects of %s: %s", self.uri, exc)
             for file in files:
                 file.target.unlink(missing_ok=True)
             return False
