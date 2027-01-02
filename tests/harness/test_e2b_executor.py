@@ -31,6 +31,7 @@ from reef.execution.sandbox.remote import (
     remote_root,
     unpack,
 )
+from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.run import run_task
 from reef.harness.runs.vendor_install import AdapterProgram
@@ -168,12 +169,10 @@ def test_failed_copy_back_cannot_be_scored_as_a_success(tmp_path, monkeypatch):
 
 
 def test_invalid_archive_does_not_destroy_the_local_run(tmp_path):
-    import tarfile
-
     root = tmp_path / "run"
     root.mkdir()
     (root / "input").write_text("original")
-    with pytest.raises(tarfile.ReadError):
+    with pytest.raises(UntrustedArchiveError):
         unpack(b"interrupted archive", root)
     assert (root / "input").read_text() == "original"
 

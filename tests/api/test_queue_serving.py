@@ -39,6 +39,27 @@ def selection(artifact: str, *, redeploy: int | None = None) -> ServePayload:
     )
 
 
+@pytest.mark.parametrize("database_error", [-3600.0, 3600.0])
+def test_a_request_under_a_live_lease_passes_whatever_the_clock_of_the_data_host_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, database_error: float
+) -> None:
+    async def run() -> None:
+        async with queue_server(tmp_path / "coordination") as (server, queue):
+            monkeypatch.setattr(queue.database, "current_time", lambda: time.time() + database_error)
+            lease = SQLControlLease(queue.database)
+            holder = lease.acquire("control-1")
+            assert holder is not None
+            with closing(remote(server, "control")) as control_queue:
+                request = RemoteServingRequests(control_queue).request
+                item = await asyncio.to_thread(request, "demo", selection("a1"), control_lease_number=holder.number)
+                assert item.state == "queued"
+                lease.release("control-1")
+                with pytest.raises(ControlLeaseConflictError):
+                    await asyncio.to_thread(request, "demo", selection("a2"), control_lease_number=holder.number)
+
+    asyncio.run(run())
+
+
 def test_remote_serving_publishes_recovers_withdraws_and_completes_cleanup(tmp_path: Path) -> None:
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, queue):

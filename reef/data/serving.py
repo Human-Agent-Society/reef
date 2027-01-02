@@ -6,8 +6,6 @@ They never split a route change from its corresponding work-item change.
 
 from __future__ import annotations
 
-import time
-
 from reef.core.http.data import closed_fields, object_value, task_response
 from reef.core.messages import read_bool, read_int, read_number, read_object, read_text
 from reef.core.serving import ServedArtifact
@@ -41,8 +39,8 @@ def serving_operation(
     """Apply one authorized serving operation on the caller's transaction-bound queue.
 
     Only current-request is read-only. Request requires a live Control lease;
-    inference mutations require signed task and owner claims. Server time governs
-    every lease. The HTTP wrapper commits the result receipt with the mutation.
+    inference mutations require signed task and owner claims. The database's clock
+    governs every lease. The HTTP wrapper commits the result receipt with the mutation.
     """
     lease = SQLControlLease(queue.database)
     served = SQLServedModels(queue, lease)
@@ -69,7 +67,7 @@ def serving_operation(
         # Lock the served counter before checking expiry to keep that ordering on PostgreSQL.
         with queue.database.write_served() as (connection, _counter):
             current = lease.held(connection)
-            if current is None or current.number != number or current.expires_at <= time.time():
+            if current is None or current.number != number or current.expires_at <= queue.database.current_time():
                 raise ControlLeaseConflictError("serving request requires the current live Control lease")
             item = served.request(
                 read_text(body, "scenario"),
