@@ -16,6 +16,7 @@ from pathlib import Path
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
+from reef.artifact.temporary_contents import TEMPORARY_CONTENTS, TemporaryContents
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.factory_recovery import (
     RecoveredTrainerState,
@@ -64,7 +65,7 @@ from reef.observability.commits import CommitExperimentObserver, ExperimentRepor
 from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import CommitRecord, parse_scenario_metadata, served_snapshot
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
+from reef.storage.scenario.store import ControlWriter, ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 
@@ -191,6 +192,9 @@ class ScenarioFactory:
         self.local_artifact_dir = local_artifact_dir
         self.experiment_tracker = experiment_tracker
         self.storage = scenario_storage
+        #: This process as the writer of commits, which control assembly sets. None in a process that does not run
+        #: control: it only reads the commits, and leaves the head of the artifact repository alone.
+        self.control_writer: ControlWriter | None = None
         self.experiment_reports = (
             experiment_reports if experiment_reports is not None else ExperimentReportQueue(experiment_tracker)
         )
@@ -249,11 +253,11 @@ class ScenarioFactory:
         (``ArtifactBackend.has_archived_registration``).
         """
         backend = self.backend_factory(scenario)
-        metadata = backend.metadata()
-        registration = None if metadata is None else metadata.get(SCENARIO_METADATA_KEY)
+        head = backend.head()
+        registration = None if head is None else head[1].get(SCENARIO_METADATA_KEY)
         # The deployment declares the components of every scenario.
         components = scenario_components(self.live)
-        if registration is None:
+        if head is None or registration is None:
             if self.backend_factory.has_archived_registration(scenario):
                 raise ScenarioDeletedError(
                     f"scenario {scenario!r} was deleted, and its ID is not used again; create a scenario with a new ID"
@@ -269,14 +273,16 @@ class ScenarioFactory:
             )
             # register() is the atomic registration point. Another caller may have won it, so always rebuild from
             # the durable registration instead of assuming this creation attempt won.
-            metadata = backend.metadata()
-            registration = None if metadata is None else metadata.get(SCENARIO_METADATA_KEY)
-            if registration is None:
+            head = backend.head()
+            registration = None if head is None else head[1].get(SCENARIO_METADATA_KEY)
+            if head is None or registration is None:
                 raise ReefError(f"scenario backend did not persist registration metadata for {scenario!r}")
+        checkpoint_head, metadata = head
         return self.recover_scenario(
             scenario,
             backend,
             registration,
+            checkpoint_head=checkpoint_head,
             components=components,
             registered_components=snapshot_components(metadata),
         )
@@ -287,13 +293,15 @@ class ScenarioFactory:
         backend: RepositoryBackend,
         registration: object,
         *,
+        checkpoint_head: SnapshotRef,
         components: ScenarioComponents,
         registered_components: SnapshotComponents | None,
     ) -> Scenario:
         """Build the scenario ``name`` again from its registration ``registration`` and its committed state.
 
-        ``components`` is what the deployment serves, and ``registered_components`` the component manifest of the
-        registration, or None. The steps:
+        ``checkpoint_head`` is the head snapshot whose metadata holds the registration. ``components`` is what the
+        deployment serves, and ``registered_components`` the component manifest of the registration, or None. The
+        steps:
 
         1. Check the registration: its layout (``check_registered_components``) and the scenario name in it.
         2. Open the scenario's store and recover the head record of its commit history (``ScenarioStore.recover``).
@@ -309,7 +317,6 @@ class ScenarioFactory:
         if not isinstance(registration, Mapping):
             raise ValueError(f"invalid scenario metadata for {name!r}")
         check_registered_components(name, components, registered_components)
-        checkpoint_head = backend.current()
         registered_name, start_artifact, root_source, checkpoint = parse_scenario_metadata(
             registration,
             checkpoint_head=checkpoint_head,
@@ -330,6 +337,9 @@ class ScenarioFactory:
         try:
             self.storage.prepare_scenario(name)
             store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
+            if self.control_writer is not None:
+                # Before the history is read: no commit of an earlier control instance lands after it.
+                store.take_commits(self.control_writer)
             head_record = store.recover(checkpoint=checkpoint)
             commit_number = 0 if head_record is None else head_record.commit_number
             records = committed_records(store, head_record)
@@ -361,7 +371,16 @@ class ScenarioFactory:
                 checkpoint_head=checkpoint_head,
                 served_at_head=served_at_head,
                 checkpoint=checkpoint,
+                repairs_head=self.control_writer is not None,
             )
+            if self.control_writer is not None and self.control_writer.writer_id is not None:
+                repository.temporary_contents = TemporaryContents(
+                    backend.contents, store.states.open(TEMPORARY_CONTENTS), self.control_writer.writer_id
+                )
+                abandoned = repository.temporary_contents.noted_by_others()
+                # The lease after the read: an instance that took over meanwhile can need what it noted.
+                if abandoned and self.control_writer.holds_lease():
+                    repository.temporary_contents.discard_abandoned(abandoned)
             root_artifacts = repository.selection(start_artifact, components.names or (RECORDS_COMPONENT,))
             trainers = self.recovered_trainers(
                 name,

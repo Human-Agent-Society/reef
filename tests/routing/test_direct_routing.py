@@ -315,7 +315,7 @@ def test_automatic_and_pinned_chat_histories_bind_every_preview_provider_call_an
                     router_headers, sent = service.router.selections[-1]
                     assert router_headers["Authorization"] == f"Bearer {SELECTION_TOKEN}"
                     assert router_headers[EXPECTED_HASH_HEADER] == ROUTER_HASH
-                    assert sent == {"model": "reef-entrypoint/coding", "messages": body["messages"]}
+                    assert sent == {"model": "reef-entrypoint/coding", "messages": user_message(text)}
                     assert SERVICE_TOKEN not in json.dumps(router_headers)
                 else:
                     target, reason, rule = model, "explicit_pin", None

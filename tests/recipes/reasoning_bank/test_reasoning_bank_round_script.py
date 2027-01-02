@@ -594,12 +594,9 @@ def test_a_run_whose_record_is_gone_teaches_nothing(start: Any, monkeypatch: pyt
     rounds.accept(recorded_call("i1", "one"), recorded_call("i2", "two"))
     # The first attempt chooses the runs and stops. Retention removes one before the next attempt.
     assert rounds.step(stop_after="PUT /state/src/progress").returncode != 0
-    read_record = rounds.dispatcher.records.read_record
-    monkeypatch.setattr(
-        rounds.dispatcher.records,
-        "read_record",
-        lambda scenario, record_id: None if record_id == "i1" else read_record(scenario, record_id),
-    )
+    records = rounds.dispatcher.lifecycle.registry.require("s").records
+    read = records.read_for_audit
+    monkeypatch.setattr(records, "read_for_audit", lambda s, name: None if name == "i1" else read(s, name))
     notes = rounds.notes(judged("success"), extracted("Two"))
     assert notes["skipped"] == [{"record": "i1", "reason": "the scenario no longer keeps the run"}]
     assert notes["added"] == ["two"]

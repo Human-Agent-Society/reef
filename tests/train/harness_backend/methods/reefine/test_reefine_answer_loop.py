@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 
 import pytest
-from hypothesis import example, given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.training_request import TrainingRequest
@@ -182,6 +182,67 @@ def test_a_reply_whose_outer_json_broke_is_written_again_not_read_by_a_list_nest
     prose = "Notes [draft] follow.\n" + designed(CLAUDE_FILES, requires=CLAUDE_REQUIRES)
     assert reefine_formatting.slipped_json(prose) is None and reefine_formatting.slipped_json(broken) is not None
     assert reefine_formatting.slipped_json("no json here") is None
+
+
+#: What a model writes around its answer, which holds brackets and objects of its own.
+PROSE = st.lists(
+    st.sampled_from(
+        (
+            "{",
+            "}",
+            "[",
+            "]",
+            "{}",
+            "[1]",
+            "async () => {}",
+            '{"triggerTurn": true}',
+            '{"result": "unknown"}',
+            " text. ",
+        )
+    )
+).map(" ".join)
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(before=PROSE, after=PROSE, delivers=st.booleans())
+@example(before="The handler `async () => {}` is empty.", after="", delivers=False)
+@example(before="[", after="]", delivers=False)
+@example(before="[ [", after="] ]", delivers=False)
+@example(before="", after="[" * 2000, delivers=False)
+def test_prose_around_a_review_does_not_hide_its_result(before: str, after: str, delivers: bool) -> None:
+    refusal = {"result": "partial", "delivers": delivers, "covered": [], "uncovered": ["only a rule"]}
+    assert reefine_formatting.parse_review(f"{before}{json.dumps(refusal)}{after}") == refusal
+
+
+def test_a_review_that_refuses_the_change_after_a_code_example_is_obeyed() -> None:
+    refusal = json.dumps({"result": "partial", "delivers": False, "covered": [], "uncovered": ["only a rule"]})
+    model = Model(designed(skill("away")), f"The handler `async () => {{}}` is empty.\n{refusal}")
+    assert answer(model).patch.changes == {}
+
+
+def test_a_plan_after_a_bracket_in_prose_is_read() -> None:
+    plan = json.dumps([{"step": "play a sound", "needs_tool": True}, {"step": "edit", "needs_tool": False}])
+    for reply in (plan, f"As the files say [1], {{}}:\n{plan}", f"{plan}\nSee [2].", f'{{"steps": {plan}}}'):
+        assert reefine_answer.tool_steps(Model(plan=reply), "r", "f") == ["play a sound"]
+
+
+def test_long_data_of_the_request_itself_stays_in_the_prompt() -> None:
+    for separators in ((",", ":"), (", ", ": ")):
+        for key in ("sequence", "data", "result"):
+            text = json.dumps({key: "ACGT" * 300, "unit": "base"}, separators=separators)
+            assert reefine_formatting.media_in_short(text) == text
+
+
+def test_an_answer_whose_review_failed_does_not_replace_a_reviewed_one() -> None:
+    short = json.dumps({"result": "partial", "delivers": True, "covered": ["it runs"], "uncovered": ["no off switch"]})
+    model = Model(designed(skill("first")), short, designed(skill("second")), RuntimeError("HTTP 503"))
+    outcome = answer(model)
+    assert list(outcome.patch.changes) == ["skills/first/SKILL.md"]
+    assert outcome.notes["kept_attempt"] == 1 and outcome.notes["attempts"] == 2
+    # Alone, an answer without a review is kept, and the notes say that no review ran.
+    outcome = answer(Model(designed(skill("only")), RuntimeError("HTTP 503")))
+    assert list(outcome.patch.changes) == ["skills/only/SKILL.md"] and "review_failure" in outcome.notes
 
 
 def test_a_design_that_says_no_file_can_deliver_is_answered_with_no_change_and_its_limits() -> None:

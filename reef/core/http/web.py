@@ -4,6 +4,8 @@ size, authenticates the same way, translates errors the same way, and answers ``
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from pathlib import PurePosixPath
+from urllib.parse import quote
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
@@ -23,6 +25,16 @@ from reef.core.http.public import ROUTES
 #: its whole context: Claude Code with a dozen MCP servers and a few hundred skills sends several MiB, which the
 #: default answered with 413 and the agent reported as a request too large.
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
+#: The most bytes of a file name on Linux file systems.
+MAX_FILE_NAME_BYTES = 255
+
+
+@web.middleware
+async def refuse_nul(request: web.Request, handler: Handler) -> web.StreamResponse:
+    """Refuse a path or a query that holds a NUL character with 400: no ID has one, and PostgreSQL stores none."""
+    if "\0" in request.path or "\0" in request.query_string:
+        raise web.HTTPBadRequest(text="the path and the query must not contain a NUL character")
+    return await handler(request)
 
 
 def add_public_route(
@@ -46,6 +58,21 @@ def add_public_route(
     return registered
 
 
+def attachment_header(name: str) -> dict[str, str]:
+    """The ``Content-Disposition`` header of a download that a client saves as ``name`` (RFC 6266).
+
+    A quoted string cannot hold each name: a control character, a quote or a backslash breaks it, and its charset is not
+    defined. So for such a name ``filename`` has ``_`` in their place, and ``filename*`` has the name itself. A
+    name of more bytes than a file system takes loses the end of its stem.
+    """
+    suffix = ".tar.gz" if name.endswith(".tar.gz") else PurePosixPath(name).suffix
+    stem = name.removesuffix(suffix).encode()[: MAX_FILE_NAME_BYTES - len(suffix.encode())]
+    name = stem.decode(errors="ignore") + suffix
+    plain = "".join(char if " " <= char <= "~" and char not in '"\\' else "_" for char in name)
+    value = f'attachment; filename="{plain}"'
+    return {"Content-Disposition": value if plain == name else f"{value}; filename*=UTF-8''{quote(name, safe='')}"}
+
+
 def service_application(
     tokens: str | Iterable[str] | None = None,
     *,
@@ -54,7 +81,7 @@ def service_application(
     authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """An app behind ``authorizer``, or behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation
-    routes) when ``authorizer`` is None. It reads bodies of up to ``MAX_REQUEST_BYTES``, translates Reef's errors to
+    routes) when ``authorizer`` is None. It refuses a NUL character in a path or a query (``refuse_nul``), reads bodies of up to ``MAX_REQUEST_BYTES``, translates Reef's errors to
     HTTP statuses, marks started responses so post-header errors abort instead of writing a second response, logs the
     request ID of each refusal, and answers ``/healthz``, which needs no credential. When ``health_check`` returns
     ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
@@ -65,6 +92,7 @@ def service_application(
                 sorted_tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer
             ),
             translate_errors,
+            refuse_nul,
         ],
         client_max_size=MAX_REQUEST_BYTES,
         # 100 record IDs of 256 percent-encoded, four-byte characters plus the path.

@@ -976,6 +976,34 @@ def test_a_redeploy_replaces_the_held_selection_and_survives_control_republicati
     assert not worker.run_once() and runtime.redeploys == [False, True]
 
 
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(slots=st.integers(1, 2), scenarios=st.integers(1, 3), becomes_ready=st.booleans())
+@example(slots=1, scenarios=1, becomes_ready=False)
+def test_a_stop_ends_running_starts_and_gives_their_requests_back(slots, scenarios, becomes_ready):
+    """An engine can take an hour to start, and a supervisor kills a process that does not stop in 30 seconds. So a
+    stop waits for no start. Its request is not failed: the next worker serves it. A drain lets a start finish."""
+    names = ("math", "code", "extra")[:scenarios]
+    with startup_history(slots=slots) as (control, worker, runtime, _):
+        for name in names:
+            control.lifecycle.create_scenario(name)
+        worker.start()
+        assert runtime.entered.wait(30)
+        wait_until(lambda: runtime.running == min(slots, scenarios))
+        if becomes_ready:
+            runtime.release.set()
+            assert worker.drain(30)
+        stopping = threading.Thread(target=worker.stop)
+        stopping.start()
+        stopping.join(30)
+        assert not stopping.is_alive() and runtime.running == 0
+        requests = [control.coordination.serving_requests.current_request(name) for name in names]
+        states = [request.state for request in requests]
+        assert {request.error for request in requests} <= {None, "the worker stopped"}
+        finished = len(runtime.activated) if becomes_ready else 0
+        assert sorted(states) == ["finished"] * finished + ["queued"] * (scenarios - finished)
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("stoppable", [1, 2], indirect=True)
 def test_a_saturated_serving_pool_never_exceeds_capacity_and_eventually_publishes_queued_peers(stoppable):

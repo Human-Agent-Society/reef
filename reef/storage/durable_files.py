@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -110,3 +110,35 @@ def fsync_dir(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def fsync_file(path: Path) -> None:
+    """Flush the file ``path`` to stable storage so its data and metadata survive a crash."""
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def raise_error(error: OSError) -> None:
+    raise error
+
+
+def fsync_tree(root: Path, *, skip_files: Collection[Path] = ()) -> None:
+    """Flush every regular file and directory under ``root``, bottom-up, before renaming it into place.
+
+    It raises the ``OSError`` of a directory that it cannot list, whose files it cannot flush.
+    """
+    if os.name == "nt":
+        return
+    skipped = set(skip_files)
+    for directory, _, files in os.walk(root, topdown=False, onerror=raise_error):
+        directory_path = Path(directory)
+        for name in files:
+            file_path = directory_path / name
+            if file_path not in skipped and not file_path.is_symlink():
+                fsync_file(file_path)
+        fsync_dir(directory_path)

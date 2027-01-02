@@ -34,6 +34,7 @@ from reef.train.slime_backend.reef_adapters.executors.config import slime_execut
 from reef.train.slime_backend.reef_adapters.preflight import (
     configure_critic_args_hook,
     configure_rollout_runtime,
+    share_host_cache_memory,
     validate_advantage_computation,
     validate_slime_args,
     validate_training_worker_environment,
@@ -81,6 +82,7 @@ def prepare_slime_arguments(
     # (ReefMegatronTrainRayActor.init).
     validate_training_worker_environment(args, os.environ)
     configure_rollout_runtime(args)
+    share_host_cache_memory(args, remaining)
     # Resolve the executor before any worker starts.
     slime_executor_class(args.reef_executor_backend)
     return args, retention

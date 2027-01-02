@@ -1338,8 +1338,8 @@ def test_a_descriptor_declares_its_stream_rewrites_and_refuses_unknown_names(tmp
         load_descriptor(write_descriptor(tmp_path, invalid))
 
 
-def test_opencode_and_pi_alone_of_the_bundled_adapters_read_their_task_from_stdin() -> None:
-    assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["opencode", "pi"]
+def test_native_opencode_and_pi_alone_of_the_bundled_adapters_read_their_task_from_stdin() -> None:
+    assert [name for name in BUILTIN_ADAPTERS if get_adapter(name).task_on_stdin] == ["native", "opencode", "pi"]
 
 
 def test_no_bundled_adapter_keeps_host_environment_or_has_a_bind_mounted_root() -> None:

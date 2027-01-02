@@ -12,14 +12,15 @@ names these messages.
 
 from __future__ import annotations
 
+import asyncio
 import threading
-import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
 from reef.artifact.artifact import ArtifactConflictError, ArtifactError, ArtifactNotFoundError
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.harness import harness_import
+from reef.control.operations.item_ends import ItemEnds
 from reef.core.errors import InternalError, ScenarioCapacityFullError, ScenarioNotFoundError, ServiceUnavailableError
 from reef.core.work.harness import (
     HARNESS_SYNC_KIND,
@@ -37,7 +38,6 @@ from reef.storage.coordination.work_queue import WorkQueue
 
 #: How long the harness service waits for control to commit an import.
 SYNC_WAIT_SECONDS = 30.0
-SYNC_POLL_SECONDS = 0.1
 
 
 class HarnessImportPendingError(ArtifactError):
@@ -63,7 +63,7 @@ class HarnessImports(ABC):
     """
 
     @abstractmethod
-    def import_files(self, scenario_name: str, request: HarnessSyncRequest) -> HarnessImportAnswer: ...
+    async def import_files(self, scenario_name: str, request: HarnessSyncRequest) -> HarnessImportAnswer: ...
 
 
 class DirectImports(HarnessImports):
@@ -72,8 +72,10 @@ class DirectImports(HarnessImports):
     def __init__(self, dispatcher: Dispatcher) -> None:
         self.dispatcher = dispatcher
 
-    def import_files(self, scenario_name: str, request: HarnessSyncRequest) -> HarnessImportAnswer:
-        return harness_import(self.dispatcher, scenario_name, request.files, request.base_artifact_id)
+    async def import_files(self, scenario_name: str, request: HarnessSyncRequest) -> HarnessImportAnswer:
+        return await asyncio.to_thread(
+            harness_import, self.dispatcher, scenario_name, request.files, request.base_artifact_id
+        )
 
 
 class QueuedImports(HarnessImports):
@@ -87,8 +89,20 @@ class QueuedImports(HarnessImports):
 
     def __init__(self, queue: WorkQueue) -> None:
         self.queue = queue
+        self.ends = ItemEnds(queue, HARNESS_SYNC_QUEUE)
 
-    def import_files(self, scenario_name: str, request: HarnessSyncRequest) -> HarnessImportAnswer:
+    async def import_files(self, scenario_name: str, request: HarnessSyncRequest) -> HarnessImportAnswer:
+        item_id = await asyncio.to_thread(self.queue_import, scenario_name, request)
+        item = (await self.ends.wait([item_id], SYNC_WAIT_SECONDS)).get(item_id)
+        if item is None:
+            raise HarnessImportPendingError(
+                f"control did not commit the import of scenario {scenario_name!r} within {SYNC_WAIT_SECONDS:.0f} s; "
+                "send it again to wait for it"
+            )
+        return import_answer(item)
+
+    def queue_import(self, scenario_name: str, request: HarnessSyncRequest) -> str:
+        """Add the import to control's queue, unless an item of it has not ended; return the item's ID."""
         # The route checked the files; control checks the scenario when it takes the item.
         base_id = request.base_id(scenario_name)
         item_id, number = base_id, 1
@@ -99,17 +113,7 @@ class QueuedImports(HarnessImports):
         self.queue.append(
             HARNESS_SYNC_KIND_CONTRACT.new_work(HARNESS_SYNC_QUEUE, item_id, scenario_name, HARNESS_SYNC_KIND, request)
         )
-        deadline = time.monotonic() + SYNC_WAIT_SECONDS
-        while True:
-            item = self.queue.read(HARNESS_SYNC_QUEUE, item_id)
-            if item is not None and item.final:
-                return import_answer(item)
-            if time.monotonic() >= deadline:
-                raise HarnessImportPendingError(
-                    f"control did not commit the import of scenario {scenario_name!r} within {SYNC_WAIT_SECONDS:.0f} s; "
-                    "send it again to wait for it"
-                )
-            time.sleep(SYNC_POLL_SECONDS)
+        return item_id
 
 
 def import_answer(item: WorkItem) -> HarnessImportAnswer:

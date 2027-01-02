@@ -114,7 +114,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
                 " VALUES ('acme', 'gone', 'coding', '', 'train')"
             )
             connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 4")
-    with closing(open_durable_store()) as store:
+    with closing(open_durable_store(migrate=True)) as store:
         assert read(store) == before
         uses = store.database.uses_table
         with store.database.transaction(read_only=True) as connection:
@@ -126,7 +126,7 @@ def test_a_store_upgrades_the_uses_of_version_4_to_the_order_of_their_items(open
             nodes = {index["name"] for index in tables.get_indexes("data_record_node", schema=schema)}
             assert "data_record_node_scenario_bytes" in nodes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(14,)]
+            assert versions.fetchall() == [(16,)]
         # A new use after the upgrade has its item's sequence too.
         store.create("acme", calls(3))
         assert read(store)[1] == ["coding/call-1", "coding/call-2", "coding/call-3"]
@@ -162,7 +162,7 @@ def test_a_store_makes_the_table_of_the_stored_sets_in_a_database_that_lacks_it(
             assert [item.item_id for item in store.query(owner, ItemFilter(trajectory_set=name))] == ids
             with store.database.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(14,)]
+                assert versions.fetchall() == [(16,)]
 
     check()
 
@@ -178,7 +178,7 @@ def test_a_store_makes_the_table_of_the_segment_reclaims_in_a_database_that_lack
     with closing(open_durable_store()) as store, store.database.transaction(read_only=True) as connection:
         assert sqlalchemy.inspect(connection).has_table("data_segment_reclaim", schema=schema)
         versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-        assert versions.fetchall() == [(14,)]
+        assert versions.fetchall() == [(16,)]
 
 
 def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_store):
@@ -208,7 +208,7 @@ def test_a_store_upgrades_data_set_to_revision_1_from_version_11(open_durable_st
                 assert {"legacy-a": legacy_a.instance_id, "legacy-b": legacy_b.instance_id} == first_ids
             with store.database.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(14,)]
+                assert versions.fetchall() == [(16,)]
     with closing(open_durable_store()) as store:
         updated = store.stored_sets.update(
             "acme",
@@ -250,7 +250,7 @@ def test_a_store_upgrades_data_preconditions_from_version_12(open_durable_store,
             assert store.deleted_items.read("acme", ["gone"])[0].item.metadata_revision == 1
             with store.database.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(14,)]
+                assert versions.fetchall() == [(16,)]
     with closing(open_durable_store()) as store:
         assert store.holds.release(
             "acme", "coding", "benchmark", "math", "train", expected_generation=first_generations["train"]
@@ -326,9 +326,9 @@ def test_a_store_upgrades_the_tables_of_the_version_before_holds(open_durable_st
                 assert ("data_item_by_item_id" in indexes) == (connection.dialect.name == "postgresql")
                 assert "data_item_task_by_sequence" not in indexes
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(14,)]
+                assert versions.fetchall() == [(16,)]
     with closing(open_durable_store()) as store, store.database.transaction() as connection:
-        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 15")
+        connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 17")
     with pytest.raises(ReefError, match="a later Reef wrote them"):
         open_durable_store()
 
@@ -360,7 +360,7 @@ def test_a_store_drops_the_tables_of_the_task_digest_move(open_durable_store):
             indexes = {index["name"] for index in tables.get_indexes("data_item", schema=schema)}
             assert "data_item_task_by_sequence" not in indexes
             versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-            assert versions.fetchall() == [(14,)]
+            assert versions.fetchall() == [(16,)]
 
 
 def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_durable_store):
@@ -401,7 +401,7 @@ def test_a_store_upgrades_the_older_names_of_version_9_to_the_current_ones(open_
             assert store.delete("acme", "gone")
             with store.database.transaction(read_only=True) as connection:
                 versions = connection.exec_driver_sql(f"SELECT version FROM {prefix}data_schema_version")
-                assert versions.fetchall() == [(14,)]
+                assert versions.fetchall() == [(16,)]
             sets = {found.name: found for found in store.stored_sets.read("acme", "trajectory_set")}
             assert sets.keys() == {"samples:math", "samples:code", "samples:eval"}
             assert sets["samples:eval"].source_key == "samples:eval"

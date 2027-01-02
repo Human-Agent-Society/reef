@@ -37,7 +37,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
-from sqlalchemy.schema import CreateSchema
+from sqlalchemy.schema import CreateIndex, CreateSchema
 
 from reef.protocol.base import ReefError
 from reef.storage.coordination.clock import HostClock
@@ -86,6 +86,8 @@ class CoordinationDatabase(CoordinationResource):
     """
 
     open_queues: frozenset[str] | None = None
+    #: The file that the holder of the control lease keeps locked, when every control instance runs on one machine.
+    holder_lock_path: Path | None = None
 
     def __init__(self, tables: CoordinationTables) -> None:
         self.tables = tables
@@ -178,7 +180,8 @@ class CoordinationDatabase(CoordinationResource):
         # indexes here.
         for index in self.tables.work_item.indexes:
             if index.name in ADDED_INDEXES:
-                index.create(connection, checkfirst=True)
+                # The database looks whether it is there: SQLAlchemy does not see an index on an expression in SQLite.
+                connection.execute(CreateIndex(index, if_not_exists=True))
 
     def create_counters(self, connection: Connection, metadata: MetaData) -> None:
         """Make the tables of the counters and retire the one of an earlier Reef (``RETIRED_WORK_SEQUENCE``)."""
@@ -401,6 +404,7 @@ class SQLiteCoordinationDatabase(CoordinationDatabase):
         else:
             directory.mkdir(parents=True, exist_ok=True)
             database = str(directory / "coordination.sqlite3")
+            self.holder_lock_path = directory / "control-holder.lock"
         self.engine = create_engine(
             URL.create("sqlite+pysqlite", database=database),
             connect_args={"timeout": 30, "check_same_thread": False},

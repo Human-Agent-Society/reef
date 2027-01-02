@@ -43,7 +43,7 @@ def register_harness_routes(
     async def import_files(request: web.Request) -> web.Response:
         body = await read_object(request)
         scenario_name = scenario_header(request.headers)
-        answer = await asyncio.to_thread(imports.import_files, scenario_name, HarnessSyncRequest.from_json(body))
+        answer = await imports.import_files(scenario_name, HarnessSyncRequest.from_json(body))
         return web.json_response(answer.to_json(), headers={"x-reef-artifact-id": answer.artifact_id})
 
     async def artifacts(request: web.Request) -> web.Response:

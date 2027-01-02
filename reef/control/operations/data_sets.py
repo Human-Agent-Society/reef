@@ -9,10 +9,20 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.data_access import DataAccess
-from reef.control.operations.data import KINDS, Use, check_uses, item_json, new_use, sync_touched, using_scenarios
+from reef.control.operations.data import (
+    KINDS,
+    DataWrite,
+    Use,
+    check_uses,
+    item_json,
+    new_use,
+    sync_touched,
+    using_scenarios,
+)
 from reef.core.work.data import ITEM_KINDS, MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.deleted_items import ItemLifecycle
 from reef.storage.data.items import DeletedItem, ItemNotFoundError
+from reef.storage.data.metadata import check_item_id
 from reef.storage.data.sets import SetNotFoundError
 from reef.storage.data.store import DELETED_ITEM_TTL_SECONDS
 
@@ -160,7 +170,7 @@ def deleted_listing(
     }
 
 
-def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> DataWrite:
     """Restore the deleted items of ``{"ids": [...]}``, all or none; return them, without content.
 
     The scenarios that the items name in ``scenarios`` are checked as for an update, and each scenario that uses a
@@ -173,9 +183,7 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
         raise ValueError("the body holds only 'ids', an array of item IDs")
     if not 1 <= len(ids) <= MAX_QUERY_LIMIT:
         raise ValueError(f"a restore names 1 to {MAX_QUERY_LIMIT} items")
-    if any(not isinstance(item_id, str) or not item_id for item_id in ids):
-        raise ValueError("an item ID is a non-empty string")
-    item_ids = list(dict.fromkeys(ids))
+    item_ids = list(dict.fromkeys(check_item_id(item_id) for item_id in ids))
     store = data.require_store()
     found = {deleted.item.item_id: deleted.item for deleted in store.deleted_items.read(owner, item_ids)}
     missing = [item_id for item_id in item_ids if item_id not in found]
@@ -187,8 +195,8 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
             uses.setdefault(scenario, []).append(new_use(item.kind))
     check_uses(data, owner, uses)
     restored = store.deleted_items.restore(owner, item_ids)
-    synced = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata for item in restored]))
-    return {"owner": owner, "items": [item_json(item, content=False) for item in restored], "synced": synced}
+    syncs = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata for item in restored]))
+    return DataWrite({"owner": owner, "items": [item_json(item, content=False) for item in restored]}, syncs)
 
 
 def purge_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:

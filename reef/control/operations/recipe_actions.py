@@ -17,6 +17,7 @@ from reef.control.recipe.rounds.access import RoundClosedError
 from reef.control.recipe.rounds.models import STATE_KEY_PATTERN, RecipeRun, RoundResume, check_reason, fingerprint_of
 from reef.control.recipe.rounds.store import round_evaluation, scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.training import round_request_id, train_action_progress
+from reef.control.scenario.history import record_detail
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential
 from reef.core.trajectory.atif import make_trajectory
@@ -85,18 +86,17 @@ def read_record(dispatcher: Dispatcher, credential: RoundCredential, record_id: 
     for a call that the scenario no longer keeps."""
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         open_round(current, credential)
-        detail = dispatcher.records.read_record(credential.scenario, record_id)
-        if detail is None or detail.get("request_type") != RequestType.INFERENCE.value:
-            return detail
         records = current.records
         stored = records.read_for_audit(credential.scenario, record_id)
+        if stored is None:
+            return None
+        detail = record_detail(stored)
+        if stored.item.request_type is not RequestType.INFERENCE:
+            return detail
         calls = records.trajectory(credential.scenario, record_id)
-        read = records.read_many(credential.scenario, calls)
-        trajectory = [
-            {"record": call, "artifact_id": read[call].artifact_id if call in read else None, "kept": call in read}
-            for call in calls
-        ]
-        return {**detail, "call": None if stored is None else call_view(stored.item), "trajectory": trajectory}
+        kept = records.artifact_ids(credential.scenario, calls)
+        trajectory = [{"record": call, "artifact_id": kept.get(call), "kept": call in kept} for call in calls]
+        return {**detail, "call": call_view(stored.item), "trajectory": trajectory}
 
 
 def call_view(record: AgentRecord) -> dict[str, Any] | None:

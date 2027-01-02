@@ -4,27 +4,37 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import weakref
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Any
 
 import psutil
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS
+from reef.harness.capture import wait_for_proxy
+from reef.inference import local_engine
 from reef.inference.engines import process as shared_process
+from reef.inference.engines.process import wait_ready
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings, stop_process
-from reef.inference.startup import StartupFailedError, serving_work
+from reef.inference.startup import StartupFailedError, StartupStoppedError, serving_work
+from tests.support.polling import wait_until
 
 SERVER = """
 import http.server, sys
@@ -86,6 +96,39 @@ def test_an_engine_that_exits_fails_the_start_and_the_next_scenario_starts_it_ag
         assert json.loads(arguments.read_text())[1:] == [str(model), str(model)]
         assert runtime.serving_model == str(model) and health_ok(runtime)
     finally:
+        runtime.shutdown()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ignores_stop", [False, True])
+def test_a_start_ends_its_engine_when_the_serving_work_must_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignores_stop: bool
+) -> None:
+    """The engine writes its process ID and never answers, as a model that loads for minutes."""
+    assert 2 * local_engine.STARTUP_STOP_TIMEOUT_SECONDS < DEFAULT_GRACE_TIMEOUT_SECONDS / 2
+    monkeypatch.setattr(local_engine, "STARTUP_STOP_TIMEOUT_SECONDS", 0.5)
+    ignore = "signal.signal(signal.SIGTERM, signal.SIG_IGN)" if ignores_stop else ""
+    script = (
+        f"import os, pathlib, signal, sys, time\n{ignore}\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\ntime.sleep(120)\n"
+    )
+    runtime, started = engine_runtime(tmp_path, script)
+    stop = threading.Event()
+
+    def stop_after_the_start() -> None:
+        wait_until(lambda: started.exists() and started.read_text() != "")
+        stop.set()
+
+    stopper = threading.Thread(target=stop_after_the_start)
+    stopper.start()
+    try:
+        with serving_work(stop, redeploy=False), pytest.raises(StartupStoppedError):
+            runtime.endpoint_model_name("first", str(tmp_path))
+        assert not psutil.pid_exists(int(started.read_text()))
+        assert runtime.serving_model is runtime.process is None
+    finally:
+        stop.set()
+        stopper.join()
         runtime.shutdown()
 
 
@@ -624,3 +667,173 @@ def test_the_settings_need_the_model_fields_of_the_command() -> None:
                 LocalEngineSettings(command=command, base_url=url)
             with pytest.raises(ValueError, match="needs the fields"):
                 LocalEngineRuntime(command=command, base_url=url, health_path="/health", ready_timeout_seconds=5)
+
+
+class Answering(BaseHTTPRequestHandler):
+    """Another server of this host, or a proxy: it answers ``status`` on every path and counts the requests."""
+
+    status = 200
+    requests = 0
+
+    def do_GET(self) -> None:
+        type(self).requests += 1
+        self.send_response(self.status)
+        self.end_headers()
+
+    def log_message(self, *arguments: object) -> None:
+        pass
+
+
+@contextmanager
+def answering(status: int, tls: ssl.SSLContext | None = None) -> Iterator[tuple[type[Answering], int]]:
+    """Serve ``status`` on a free loopback port, over HTTPS with ``tls``; yield the handler and the port."""
+    handler = type("Handler", (Answering,), {"status": status})
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        if tls is not None:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield handler, server.server_port
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.integration
+def test_another_server_on_the_port_does_not_make_the_engine_ready(tmp_path: Path) -> None:
+    runtime, _ = engine_runtime(tmp_path, "import time; time.sleep(60)")
+    with answering(200) as (_, port):
+        runtime.health_url = f"http://127.0.0.1:{port}/health"
+        with pytest.raises(StartupFailedError, match="another process listens"):
+            runtime.endpoint_model_name("math", str(tmp_path))
+    assert runtime.process is None and runtime.serving_model is None
+
+
+@pytest.mark.property
+@given(scheme=st.sampled_from(["http", "https"]), port=st.none() | st.integers(1, 65535))
+@example("https", None)
+@example("http", None)
+def test_the_owner_check_looks_at_the_port_that_the_url_means(scheme: str, port: int | None) -> None:
+    checked = []
+    runtime = LocalEngineRuntime(
+        command=["engine", "{model_path}", "{served_model_name}"],
+        base_url=f"{scheme}://127.0.0.1" + ("" if port is None else f":{port}"),
+        health_path="/health",
+        ready_timeout_seconds=1,
+    )
+    this_process: Any = SimpleNamespace(pid=7)
+    with pytest.MonkeyPatch.context() as patch:
+        answer = nullcontext(SimpleNamespace(status=200))
+        patch.setattr(urllib.request.OpenerDirector, "open", lambda *arguments, **options: answer)
+        patch.setattr(local_engine, "check_server_owner", lambda *arguments: checked.append(arguments))
+        assert runtime.is_ready(this_process)
+    assert checked == [("127.0.0.1", port or {"http": 80, "https": 443}[scheme], 7)]
+
+
+@pytest.mark.integration
+def test_an_https_engine_is_ready_with_a_certificate_that_only_this_host_trusts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("needs openssl to make a certificate")
+    key, certificate = tmp_path / "key.pem", tmp_path / "certificate.pem"
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=engine",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(certificate),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    with answering(200, context) as (_, port):
+        runtime = LocalEngineRuntime(
+            command=["engine", "{model_path}", "{served_model_name}"],
+            base_url=f"https://127.0.0.1:{port}",
+            health_path="/health",
+            ready_timeout_seconds=1,
+        )
+        this_process: Any = SimpleNamespace(pid=os.getpid())
+        assert not runtime.is_ready(this_process)
+        monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
+        assert runtime.is_ready(this_process)
+
+
+@pytest.mark.property
+@given(failures=st.lists(st.sampled_from([socket.gaierror, OSError, RuntimeError]), max_size=4))
+def test_an_owner_check_that_cannot_run_is_tried_again(failures: list[type[Exception]]) -> None:
+    """An error must not leave ``start``, which would forget the running engine."""
+    runtime = LocalEngineRuntime(
+        command=["engine", "{model_path}", "{served_model_name}"],
+        base_url="http://engine.internal:8000",
+        health_path="/health",
+        ready_timeout_seconds=1,
+    )
+    pending = list(failures)
+
+    def check(*arguments: object) -> None:
+        if pending:
+            raise pending.pop(0)("lookup failed")
+
+    answer = nullcontext(SimpleNamespace(status=200))
+    this_process: Any = SimpleNamespace(pid=7)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(urllib.request.OpenerDirector, "open", lambda *arguments, **options: answer)
+        patch.setattr(local_engine, "check_server_owner", check)
+        answers = [runtime.is_ready(this_process) for _ in range(len(failures) + 1)]
+    assert answers == [False] * len(failures) + [True]
+
+
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(
+    proxy=st.sampled_from([200, 403, 502]),
+    names=st.sets(st.sampled_from(["http_proxy", "HTTP_PROXY", "all_proxy"]), min_size=1),
+    server=st.sampled_from([200, 503]),
+)
+def test_readiness_checks_ask_this_host_whatever_proxy_the_environment_names(
+    proxy: int, names: set[str], server: int
+) -> None:
+    """A proxy must neither hide a server that is ready nor answer for one that is not."""
+    with (
+        answering(proxy) as (asked, proxy_port),
+        answering(server) as (_, port),
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        for name in ("no_proxy", "NO_PROXY"):
+            patch.delenv(name, raising=False)
+        for name in names:
+            patch.setenv(name, f"http://127.0.0.1:{proxy_port}")
+        runtime = LocalEngineRuntime(
+            command=["engine", "{model_path}", "{served_model_name}"],
+            base_url=f"http://127.0.0.1:{port}",
+            health_path="/health",
+            ready_timeout_seconds=1,
+        )
+        ready = server == 200
+        this_process: Any = SimpleNamespace(pid=os.getpid(), is_alive=lambda: True)
+        assert runtime.is_ready(this_process) is ready
+        assert wait_for_proxy(port, 0.02) is ready
+        if ready:
+            wait_ready(runtime.base_url, this_process, 1, path="/health")
+        else:
+            with pytest.raises(RuntimeError, match="timed out"):
+                wait_ready(runtime.base_url, this_process, 0.02, path="/health")
+        assert asked.requests == 0

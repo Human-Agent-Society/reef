@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import tarfile
+import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.control.recipe.sources import (
     MAX_SOURCE_BYTES,
@@ -50,8 +56,10 @@ def test_a_directory_keeps_a_source_by_its_digest_and_refuses_other_bytes(tmp_pa
         (tar_gz({"pkg/__init__.py": b""}, links={"pkg/link.py": "/etc/passwd"}), "not a file or a directory"),
         (tar_gz({"../escape.py": b""}), "does not unpack"),
         (b"not a tar.gz", "does not unpack"),
+        (tar_gz({"long/" + "x" * 300: b""}), "does not unpack"),
+        (tar_gz({"both": b"", "both/file": b""}), "does not unpack"),
     ],
-    ids=["link", "parent", "garbage"],
+    ids=["link", "parent", "garbage", "long-name", "file-and-directory"],
 )
 def test_a_source_unpacks_only_files_and_directories_inside_its_directory(
     tmp_path: Path, data: bytes, message: str
@@ -70,3 +78,30 @@ def test_an_absolute_name_of_a_source_unpacks_inside_its_directory(tmp_path: Pat
     unpack_source(tar_gz(members), tmp_path)
     for name, data in members.items():
         assert (tmp_path / name.lstrip("/")).read_bytes() == data
+
+
+@pytest.mark.property
+@settings(max_examples=150, deadline=None)
+@given(st.integers(0, len(SOURCE)), st.integers(0, len(SOURCE) - 1), st.integers(0, 255))
+@example(len(SOURCE) // 2, 0, SOURCE[0])
+def test_a_damaged_source_unpacks_or_is_refused(length: int, index: int, byte: int) -> None:
+    damaged = bytearray(SOURCE)
+    damaged[index] = byte
+    with tempfile.TemporaryDirectory() as directory:
+        try:
+            unpack_source(bytes(damaged[:length]), Path(directory))
+        except RecipeSourceError as exc:
+            assert "does not unpack" in str(exc)
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.sampled_from([errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EMFILE, errno.EROFS, errno.EACCES]))
+def test_a_machine_that_cannot_write_says_nothing_about_the_source(code: int) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        refused = patch.object(tarfile.TarFile, "makefile", side_effect=OSError(code, "the write failed"))
+        with refused, pytest.raises(OSError) as failure:
+            unpack_source(SOURCE, Path(directory))
+        assert failure.value.errno == code
+        unpack_source(SOURCE, Path(directory))
+        assert (Path(directory) / "src/run.py").read_bytes() == b"print()"

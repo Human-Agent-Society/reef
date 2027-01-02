@@ -115,12 +115,25 @@ def host_uv(cache: Path) -> Path:
     directory = cache / f"host-{UV_VERSION}-{name}"
     with download_locks.setdefault(f"host-{UV_VERSION}-{name}", threading.Lock()):
         if not directory.is_dir():
-            with tempfile.TemporaryDirectory(prefix="uv-host-", dir=cache) as work:
-                with tarfile.open(archive, "r:gz") as tar:
-                    tar.extractall(work, filter="tar")
-                (unpacked,) = Path(work).iterdir()
-                unpacked.replace(directory)
+            unpack_archive(archive, directory)
     return directory / "uv"
+
+
+def unpack_archive(archive: Path, directory: Path) -> None:
+    """Make ``directory`` the one top directory of the ``.tar.gz`` ``archive``, whose checksum the caller verified.
+
+    Another process can do the same at once. A rename makes the directory whole, so the first one stays, and it holds
+    the same files.
+    """
+    with tempfile.TemporaryDirectory(prefix=f"{directory.name}-", dir=directory.parent) as work:
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(work, filter="tar")
+        (unpacked,) = Path(work).iterdir()
+        try:
+            unpacked.replace(directory)
+        except OSError:
+            if not directory.is_dir():
+                raise
 
 
 def uv_cache_directory() -> Path:

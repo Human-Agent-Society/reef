@@ -19,7 +19,7 @@ from reef.core.errors import DeployConfigError
 from reef.core.http.origins import loopback_host
 from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
-from reef.execution.processes import http_readiness_command
+from reef.execution.process_key import own_server_command
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 from reef.inference.types import PROVIDER_APIS, normalize_provider_apis
 
@@ -100,6 +100,24 @@ INFERENCE_COMMANDS = {
         ),
     ),
 }
+
+
+def refuse_training_settings(settings: ServiceSettings) -> None:
+    """Raise ``DeployConfigError`` for a setting that only the engines of a training deployment read, in a deployment
+    that trains no weights."""
+    ignored = {
+        "inference.serving": settings.inference_serving is not None,
+        "inference.serving-config": bool(settings.inference_serving_config),
+        # One adapter asks nothing of the engines.
+        "inference.max-loaded-adapters": settings.inference_max_loaded_adapters not in (None, 1),
+        "inference.prefix-sharing": settings.inference_prefix_sharing is not None,
+    }
+    names = [name for name, is_set in ignored.items() if is_set]
+    if names:
+        raise DeployConfigError(
+            f"{', '.join(names)} need training.backend: without it no engine reads them. Configure a local engine "
+            "with its own inference.options, such as disable-radix-cache of SGLang"
+        )
 
 
 def prepare_inference(config: dict[str, Any], settings: ServiceSettings) -> None:
@@ -287,6 +305,7 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
     if unsupported or "training" in config:
         raise DeployConfigError("set training.backend to train weights; Reef does not start custom process stacks")
     settings = service_config_from_mapping(config)
+    refuse_training_settings(settings)
     if config.get("reef", {}).get("runtime"):
         if not settings.host.strip() or not 1 <= settings.port <= 65535:
             raise DeployConfigError("invalid reef.host or reef.port")
@@ -368,7 +387,7 @@ def reef_server_process(config: Mapping[str, Any], settings: ServiceSettings) ->
         "executor": "uni",
         "command": [python, "-m", "reef.deploy.service_process"],
         "endpoint": endpoint,
-        "ready": http_readiness_command(python, f"{endpoint}/healthz"),
+        "ready": own_server_command(python, f"{endpoint}/healthz"),
         "ready_timeout": config.get("ready_timeout", 30),
     }
 

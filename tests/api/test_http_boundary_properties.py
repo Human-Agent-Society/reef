@@ -84,7 +84,7 @@ def test_head_and_download_agree_on_both_routes_across_repeated_reads(payload):
     def archive(root):
         file = root / "item"
         file.write_bytes(payload)
-        return ItemArchive(file, "application/octet-stream", "0" * 64)
+        return ItemArchive(file, "file", "application/octet-stream", "0" * 64)
 
     async def download(request):
         return await archive_response(request, archive)

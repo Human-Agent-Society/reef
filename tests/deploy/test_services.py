@@ -19,7 +19,7 @@ import hypothesis
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
@@ -45,6 +45,8 @@ from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, St
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import DeployConfigError
+from reef.core.http.auth import create_authentication_middleware, evaluation_token_for
+from reef.core.http.web import add_public_route
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
@@ -69,7 +71,7 @@ from reef.deploy.server import startup as assembly
 from reef.deploy.server.services import build_service_app
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import EvaluationRolloutWorker
-from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
+from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
@@ -78,7 +80,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.job_queue import JobQueueComponent
-from reef.train.service.worker import TrainingJobWorker
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
 from tests.support.artifact_versions import ImportingComponent
@@ -312,12 +314,65 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
         coordination.work_queue.items(JOBS_QUEUE)
 
 
-def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_endpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@hypothesis.settings(max_examples=12, deadline=None)
+@given(job_dead=st.booleans(), check_dead=st.booleans(), stopping=st.booleans())
+@hypothesis.example(job_dead=True, check_dead=False, stopping=False)
+def test_training_health_says_whether_its_workers_run(job_dead: bool, check_dead: bool, stopping: bool) -> None:
+    """A process whose job or check worker ended by itself takes no more work, so ``/healthz`` answers 503. A worker
+    that was told to stop is healthy, so a probe does not interrupt a stop."""
+    workers: list[QueueWorker] = []
+
+    def observe(worker_type: type[QueueWorker]) -> Callable[[QueueWorker], None]:
+        start = worker_type.start
+
+        def observed(worker: QueueWorker) -> None:
+            workers.append(worker)
+            start(worker)
+
+        return observed
+
+    async def health() -> tuple[int, dict[str, object]]:
+        app = build_service_app("training", settings(Path(directory)), environ={})
+        async with TestClient(TestServer(app)) as client:
+            for worker, dead in zip(workers, (job_dead, check_dead), strict=True):
+                if dead:
+                    # End the thread as an error outside its handlers would: the worker was not told to stop.
+                    worker.begin_stop()
+                    assert worker.thread is not None
+                    await asyncio.to_thread(worker.thread.join, 20)
+                    if not stopping:
+                        worker.stopped.clear()
+            answer = await client.get("/healthz")
+            return answer.status, await answer.json()
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        deployment = LiveObjects(training=StubTrainingComponent())
+        monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
+        for worker_type in (TrainingJobWorker, TrainingCheckWorker):
+            monkeypatch.setattr(worker_type, "start", observe(worker_type))
+        status, body = asyncio.run(health())
+    is_healthy = stopping or not (job_dead or check_dead)
+    assert status == (200 if is_healthy else 503)
+    assert body["ok"] is is_healthy
+    assert len(body["workers"]) == 2
+
+
+@hypothesis.settings(max_examples=12, deadline=None)
+@given(tokens=st.lists(st.text("abcxyz019-", min_size=1, max_size=12), max_size=3, unique=True))
+@example(tokens=[])
+@example(tokens=["secret"])
+def test_harness_jobs_of_the_training_service_call_inference_with_the_evaluation_token(tokens: list[str]) -> None:
+    """The key that a harness job gets opens the evaluation routes of the inference service, for any token list."""
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        assert harness_call_status(Path(directory), monkeypatch, tuple(tokens)) == 200
+
+
+def harness_call_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokens: tuple[str, ...]) -> int:
+    """The status of an evaluation call with the key that the training service gives its harness jobs."""
     # The deployment declares weights (a training backend) and a harness (a harness section).
     config = replace(
         settings(tmp_path),
+        tokens=tokens,
         served_url="http://reef-inference:8000",
         training_backend="tests.support.training_deployment:LocalDeployment",
         harness_settings={},
@@ -345,7 +400,22 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
     asyncio.run(run())
     assert len(bindings) == 1
     assert bindings[0].base_url == "http://reef-inference:8000/reef/scenarios/math/components/harness/evaluation"
-    assert bindings[0].api_key is None
+    evaluation_token = evaluation_token_for(tokens)
+    assert bindings[0].api_key == evaluation_token
+    middleware = create_authentication_middleware(tokens, evaluation_tokens=evaluation_token)
+    path = bindings[0].base_url.removeprefix("http://reef-inference:8000") + "/v1/chat/completions"
+
+    async def call_status() -> int:
+        async def answer(request: web.Request) -> web.Response:
+            return web.Response()
+
+        app = web.Application(middlewares=[middleware])
+        add_public_route(app, "inference.post_component_evaluation", answer)
+        headers = {} if bindings[0].api_key is None else {"Authorization": f"Bearer {bindings[0].api_key}"}
+        async with TestClient(TestServer(app)) as client:
+            return (await client.post(path, headers=headers)).status
+
+    return asyncio.run(call_status())
 
 
 def test_the_process_that_trains_reads_the_key_of_the_multimodal_gateway(

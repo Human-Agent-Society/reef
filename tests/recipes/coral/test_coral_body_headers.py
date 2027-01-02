@@ -4,6 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import MutableMapping
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+from starlette.responses import StreamingResponse
 
 from recipes.beta.coral.examples.adapter.journal import CallJournal
 from recipes.beta.coral.examples.adapter.middleware import ReefGatewayMiddleware
@@ -102,3 +111,64 @@ def test_body_mirroring_can_be_disabled(tmp_path):
     )
     _run(mw, json.dumps({"messages": []}).encode(), CORAL_HEADERS)
     assert "extra_headers" not in json.loads(downstream.body)
+
+
+@pytest.mark.property
+@given(st.lists(st.binary(max_size=8), max_size=4), st.integers(1, 3), st.booleans())
+@example([], 1, True)
+def test_a_streamed_reply_waits_for_the_disconnect_of_its_client(
+    chunks: list[bytes], pieces: int, leaves: bool
+) -> None:
+    """After the request body, the app receives what the server sends and nothing else: no message while the client
+    waits for the stream, then its disconnect. A message that is not the server's would repeat without a wait and stop
+    the event loop."""
+    body = json.dumps({"stream": True}).encode()
+    size = len(body) // pieces + 1
+    parts = [body[at : at + size] for at in range(0, len(body), size)]
+    requests = [
+        {"type": "http.request", "body": part, "more_body": number < len(parts)}
+        for number, part in enumerate(parts, 1)
+    ]
+    sent: list[bytes] = []
+    received: list[str] = []
+
+    async def downstream(scope, receive, send):
+        assert json.loads((await receive())["body"])["stream"] is True
+
+        async def stream():
+            for chunk in chunks:
+                await asyncio.sleep(0)
+                yield chunk
+            if leaves:
+                await asyncio.Event().wait()
+
+        async def checked() -> MutableMapping[str, Any]:
+            message = await receive()
+            received.append(message["type"])
+            assert message["type"] == "http.disconnect"
+            return message
+
+        await StreamingResponse(stream())(scope, checked, send)
+
+    async def call() -> None:
+        async def receive() -> MutableMapping[str, Any]:
+            if requests:
+                return requests.pop(0)
+            while not leaves or len(sent) < len(chunks):
+                await asyncio.sleep(0)
+            return {"type": "http.disconnect"}
+
+        async def send(message: MutableMapping[str, Any]) -> None:
+            if message["type"] == "http.response.body" and message.get("more_body"):
+                sent.append(message["body"])
+
+        scope = {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": CORAL_HEADERS}
+        with TemporaryDirectory() as directory:
+            journal = CallJournal(Path(directory) / "j.jsonl")
+            await asyncio.wait_for(
+                ReefGatewayMiddleware(downstream, scenario="s", journal=journal)(scope, receive, send), 10
+            )
+
+    asyncio.run(call())
+    assert sent == chunks
+    assert received == (["http.disconnect"] if leaves else [])

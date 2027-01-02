@@ -16,6 +16,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from contextlib import closing
+from functools import partial
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,6 +41,8 @@ from reef.harness.harbor.terminus import ContextEndedTerminus2
 from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
+from reef.train.slime_backend.engine_chat import PromptReuse
+from reef.train.slime_backend.generated_results import GeneratedResults
 from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
@@ -47,6 +50,7 @@ from reef.train.slime_backend.rollout_state import (
     RolloutFields,
     SampleFields,
     TaskRolloutResult,
+    append_rollout_row,
     apply_fields,
     check_rollout_can_train,
     check_rollout_failure_rate,
@@ -74,6 +78,7 @@ from tests.support.slime_rollout_sessions import (
     post,
     result,
     run_one,
+    run_rows,
     source_of,
 )
 from tests.support.slime_rollouts import read_task_rollout_results
@@ -232,6 +237,8 @@ def test_a_mixed_group_isolates_every_failure_and_preserves_only_verifier_scores
             "sandbox_capacity": 1,
             "verifier_failed": 1,
         },
+        "reusable_prompt_tokens": 0,
+        "recomputed_prompt_share": None,
     }
     raw = [json.loads(line) for line in (tmp_path / "job" / TASK_ROLLOUTS_FILE).read_text().splitlines()]
     assert all(("cause" in line) == (line["reward"] is None) for line in raw)
@@ -745,6 +752,8 @@ def test_the_failure_limit_counts_unscored_rollouts_and_preserves_non_training_m
         "failed_rollouts": failed,
         "failed_by_cause": {"harness_error": unscored, "provider_credit": 2 * unscored, "verifier_failed": unscored},
         "scored_share": (success + unassembled) / total,
+        "reusable_prompt_tokens": 0,
+        "recomputed_prompt_share": None,
     }
     assert list(metrics["failed_by_cause"]) == ["harness_error", "provider_credit", "verifier_failed"]
     # A scored but unassembled rollout reports a reward even when the job stops before training.
@@ -909,3 +918,38 @@ def test_a_rollout_manager_removes_only_the_trials_that_it_did_not_run(tmp_path,
 
 
 HEADS = [[[-0.1, 7, None], [-2.5, 9, None]], [[-0.2, 8, None], [-1.9, 7, None]]]
+
+
+def test_a_job_reports_the_share_of_repeated_prompts_that_the_engines_computed_again(tmp_path, caplog) -> None:
+    source = source_of(tmp_path)
+    records = [
+        TaskRolloutResult("token", "add", 0, 1.0, True, "", reusable_tokens=300, recomputed_tokens=60),
+        TaskRolloutResult("token", "add", 0, None, False, "stopped", reusable_tokens=100, recomputed_tokens=0),
+        # Written by an earlier Reef.
+        TaskRolloutResult("token", "add", 1, 1.0, True, ""),
+    ]
+    assert records[2].to_record().keys().isdisjoint({"reusable_tokens", "recomputed_tokens"})
+    for record in records:
+        append_rollout_row(tmp_path, record.to_record())
+    assert read_task_rollout_results(tmp_path) == tuple(records)
+    assert GeneratedResults(tmp_path, source).final_metrics()["recomputed_prompt_share"] == 0.15
+    assert "sglang-enable-hierarchical-cache" not in caplog.text
+    worse = TaskRolloutResult("token", "add", 1, 1.0, True, "", reusable_tokens=100, recomputed_tokens=40)
+    append_rollout_row(tmp_path, worse.to_record())
+    assert GeneratedResults(tmp_path, source).final_metrics()["recomputed_prompt_share"] == 0.2
+    assert "20% of 500 repeated prompt tokens" in caplog.text and "sglang-enable-hierarchical-cache" in caplog.text
+    with pytest.raises(ValueError, match="reusable"):
+        TaskRolloutResult("token", "add", 0, 1.0, True, "", reusable_tokens=1, recomputed_tokens=2)
+
+
+def test_a_rollout_keeps_what_its_engine_computed_again(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(slime_rollouts, "PromptReuse", partial(PromptReuse, block=1))
+    source = source_of(tmp_path)
+    chat = Chat((200, {**GENERATED, "meta_info": {**GENERATED["meta_info"], "cached_tokens": 3}}))
+    with closing(
+        HarborRolloutSession(source, chat=chat, model="/models/m", top_k=0, lab=AgentLab(turns=2))
+    ) as session:
+        run_rows(session, source)
+    (row,) = read_task_rollout_results(tmp_path / "job")
+    # The second prompt repeats 1, 2, 3 and 7, of which the engine still held three.
+    assert (row.reusable_tokens, row.recomputed_tokens) == (4, 1)

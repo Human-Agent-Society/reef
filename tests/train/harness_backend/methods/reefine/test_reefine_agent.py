@@ -170,6 +170,7 @@ FAKE_PI = textwrap.dedent(
     assert pathlib.Path(sys.argv[sys.argv.index("-e") + 1], "{tools}").exists() == (
         "REEF_AGENT_URL" in os.environ)
     # The run environment is minimal, so the test sets the mode in a file beside the binary.
+    prompt = sys.stdin.read()
     mode_file = pathlib.Path(sys.argv[0]).with_name("mode")
     mode = mode_file.read_text() if mode_file.exists() else ""
     if "REEF_AGENT_URL" in os.environ:
@@ -190,7 +191,7 @@ FAKE_PI = textwrap.dedent(
     else:
         # The candidate harness: its extension calls the TTS route at REEF_SERVICE_URL, as in a user's session.
         status, body = post(os.environ["REEF_SERVICE_URL"] + "/v1/audio/speech",
-                            {{"model": "not/real", "input": sys.argv[-1]}})
+                            {{"model": "not/real", "input": prompt}})
         text = "spoke with status %d" % status
     event = {{"type": "message", "message": {{"role": "assistant", "content": [{{"type": "text", "text": text}}]}}}}
     if mode == "stream-error":
@@ -914,9 +915,9 @@ def read_long_trace(tmp_path, upstream, monkeypatch, trace):
     binary.write_text(
         binary.read_text().replace(
             'if mode == "sleep":',
-            'assert "../scratch/reference/request.md" in sys.argv[-1]\n'
+            'assert "../scratch/reference/request.md" in prompt\n'
             "    import subprocess, shlex\n"
-            '    command = shlex.split(sys.argv[-1].split(": ")[-1])[:-1]\n'
+            '    command = shlex.split(prompt.split(": ")[-1])[:-1]\n'
             '    expected = pathlib.Path("../scratch/reference/request.md").read_bytes()\n'
             "    count = (len(expected.decode()) + 8191) // 8192\n"
             "    chunks = [subprocess.check_output([*command, str(i)]) for i in range(count + 1)]\n"

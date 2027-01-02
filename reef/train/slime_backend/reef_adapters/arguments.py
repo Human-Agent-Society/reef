@@ -41,6 +41,8 @@ class SlimeArguments(Namespace):
     offload_rollout: bool
     # The GPUs of a job's rollout engines; 0 for a job that starts none.
     rollout_num_gpus: int
+    rollout_num_gpus_per_engine: int = 1
+    num_gpus_per_node: int = 8
     megatron_lora_rank: int
     megatron_lora_alpha: int | None
     megatron_lora_target_modules: list[str] | None
@@ -138,6 +140,13 @@ class SlimeArguments(Namespace):
     rollout_max_context_len: int | None
     # The engines' context length that the deployment sets, or None for the model's own.
     sglang_context_length: int | None
+    # SGLang's KV cache in host memory, and the share of the node's free memory that each engine takes for it.
+    sglang_enable_hierarchical_cache: bool = False
+    # Slime's file of several models or engine groups, or None for engines of one size.
+    sglang_config: str | None = None
+    sglang_hicache_size: int = 0
+    sglang_hicache_ratio: float | None = None
+    sglang_hicache_host_memory_fraction: float | None = 0.8
     sglang_router_ip: str
     sglang_router_port: int
     reef_rollout_tensor_dtypes: dict[str, str]

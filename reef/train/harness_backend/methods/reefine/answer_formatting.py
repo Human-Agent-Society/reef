@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,9 +44,14 @@ REQUEST_ATTEMPTS = 3
 
 #: A data: URI whose content is base64, with its media type and that content.
 DATA_URI = re.compile(r"data:([\w.+/-]*)(?:;[^;:,\s]*)*;base64,([\w+/=-]*)")
-#: A long value without a space in JSON text, which is how a trajectory keeps a part that is no text and no image. A
-#: short one fills no prompt.
-LONG_JSON_VALUE = re.compile(r'(?<=":")[\w+/=-]{1000,}(?=")')
+#: The same content in the JSON text that a trajectory keeps of a part that is no text and no image: the data of an audio
+#: or a document part, or the result of an image call. Its keys are in order, so the key after it tells what it is.
+MEDIA_IN_JSON = re.compile(
+    r'"data":"(?P<data>[\w+/=-]+)"(?=,"(?:format|media_type)":")'
+    r'|"result":"(?P<result>[\w+/=-]+)"(?=,(?:"status":"\w*",)?"type":"image_generation_call")'
+)
+#: Where a JSON array or object can start.
+JSON_OPENING = re.compile(r"[\[{]")
 #: A shell variable name: what an env item's check (else its name) must be, and what an extension reads.
 VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: The ``$VAR`` and ``${VAR}`` references a shell check makes.
@@ -322,10 +327,13 @@ def widened_permissions(patch: TreePatch) -> list[str]:
     return reasons
 
 
-def uncovered_count(notes: Mapping[str, Any]) -> int:
-    """How many points an answer's review left uncovered; an answer without a review counts none."""
-    review = notes.get("review")
-    return 0 if review is None else len(review["uncovered"])
+def covers_more(notes: Mapping[str, Any], kept: Mapping[str, Any]) -> bool:
+    """Whether an answer's review left fewer points uncovered than the review of the ``kept`` one. Nobody knows what an
+    answer without a review covers, so it covers more than none, and each reviewed answer covers more than it."""
+    review, kept_review = notes.get("review"), kept.get("review")
+    if review is None or kept_review is None:
+        return review is not None
+    return len(review["uncovered"]) < len(kept_review["uncovered"])
 
 
 def client_text(request: TrainingRequest) -> str:
@@ -373,8 +381,8 @@ def parse_answer(
     every top level key it changes is in ``config_keys``. Every other file is
     dropped with a reason.
     """
-    value = json_in(reply, openers=("{",))
-    if not isinstance(value, Mapping) or not isinstance(value.get("files"), Mapping):
+    value = answer_object(reply)
+    if not isinstance(value.get("files"), Mapping):
         return None
     kept: dict[str, str | None] = {}
     dropped: list[str] = []
@@ -412,14 +420,11 @@ def changed_keys(before: Mapping[str, Any], after: Mapping[str, Any]) -> set[str
 
 def parse_review(reply: str) -> dict[str, Any] | None:
     """The review object in the model's text; ``None`` when there is none or its result is not one of the two words."""
-    value = json_in(reply, openers=("{",))
-    if not isinstance(value, dict):
-        return None
-    review_result = str(value.get("result", "")).strip().lower()
-    if review_result not in REVIEW_RESULTS:
+    value = json_object_in(reply, "result", lambda result: str(result).strip().lower() in REVIEW_RESULTS)
+    if not value:
         return None
     review: dict[str, Any] = {
-        "result": review_result,
+        "result": str(value["result"]).strip().lower(),
         "covered": strings_of(value.get("covered")),
         "uncovered": strings_of(value.get("uncovered")),
     }
@@ -442,8 +447,7 @@ def strings_of(value: Any) -> list[str]:
 
 def design_text(reply: str) -> str | None:
     """The whole text of the reply's ``design``; ``None`` when it wrote none."""
-    value = json_in(reply, openers=("{",))
-    design = value.get("design") if isinstance(value, Mapping) else None
+    design = answer_object(reply).get("design")
     return design.strip() if isinstance(design, str) and design.strip() else None
 
 
@@ -481,7 +485,7 @@ def media_in_short(value: JsonValue) -> JsonValue:
     reads no image from that text, and one screenshot can fill its whole context."""
     if isinstance(value, str):
         text = DATA_URI.sub(lambda uri: file_in_short(uri[1], len(uri[2])), value)
-        return LONG_JSON_VALUE.sub(lambda found: file_in_short("", len(found[0])), text)
+        return MEDIA_IN_JSON.sub(media_in_json_in_short, text)
     if isinstance(value, list):
         return [media_in_short(item) for item in value]
     if not isinstance(value, dict):
@@ -496,6 +500,12 @@ def media_in_short(value: JsonValue) -> JsonValue:
     elif value.get("type") == "image_generation_call" and isinstance(result, str):
         short["result"] = file_in_short("image", len(result))
     return short
+
+
+def media_in_json_in_short(found: re.Match[str]) -> str:
+    """The key and the short value of one ``MEDIA_IN_JSON``."""
+    key = found.lastgroup or "data"
+    return f'"{key}":"{file_in_short("", len(found[key]))}"'
 
 
 def file_in_short(kind: str, characters: int) -> str:
@@ -525,8 +535,7 @@ NO_TEXT_HINT = (
 
 def parse_answer_requires(reply: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The ``requires`` items of the reply's object that pass the shape check, and the refused ones with the reason."""
-    value = json_in(reply, openers=("{",))
-    items = value.get("requires") if isinstance(value, Mapping) else None
+    items = answer_object(reply).get("requires")
     return screened_requires(items if isinstance(items, list) else [])
 
 
@@ -578,26 +587,48 @@ def named_env_check(item: Any) -> Any:
     return item
 
 
-def json_in(reply: str, openers: Sequence[str] = ("[", "{")) -> Any:
-    """The JSON array or object inside the model's text, fences and prose around it dropped; ``None`` when none
-    parses. ``openers`` says which to look for and in what order."""
-    found = json_found(reply, openers)
-    return None if found is None else found[1]
-
-
-def json_found(reply: str, openers: Sequence[str] = ("[", "{")) -> tuple[int, Any] | None:
-    """Where ``json_in``'s value starts in the reply, and the value; ``None`` when none parses."""
+def json_values(reply: str) -> Iterator[tuple[int, Any]]:
+    """Each JSON array and object in the model's text that is inside no other one, with where it starts, in order."""
     decoder = json.JSONDecoder()
-    # The first array, else the first object, decoded in place: prose after it (a bracketed citation, say) is ignored.
-    for opener in openers:
-        for at, char in enumerate(reply):
-            if char != opener:
-                continue
-            try:
-                return at, decoder.raw_decode(reply, at)[0]
-            except ValueError:
-                continue
-    return None
+    opening = JSON_OPENING.search(reply)
+    while opening is not None:
+        try:
+            value, end = decoder.raw_decode(reply, opening.start())
+        except (ValueError, RecursionError):
+            # The second is for brackets too deep to read, which are no answer either.
+            end = opening.end()
+        else:
+            yield opening.start(), value
+        opening = JSON_OPENING.search(reply, end)
+
+
+def objects_in(value: JsonValue) -> Iterator[Mapping[str, Any]]:
+    """The objects of ``value`` that are inside no other object, in order: itself, or those in its arrays."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping):
+            yield item
+        elif isinstance(item, list):
+            pending.extend(reversed(item))
+
+
+def json_object_in(reply: str, key: str, accepts: Callable[[Any], bool] = lambda value: True) -> Mapping[str, Any]:
+    """The last object in the model's text, alone or in arrays, whose ``key`` holds a value that ``accepts`` takes;
+    empty when there is none. Prose around the answer can hold objects too, such as the ``{}`` of a code example, and a
+    model that corrects itself writes its last word last."""
+    found: Mapping[str, Any] = {}
+    for _, value in json_values(reply):
+        for item in objects_in(value):
+            if key in item and accepts(item[key]):
+                found = item
+    return found
+
+
+def answer_object(reply: str) -> Mapping[str, Any]:
+    """The object of a request reply: the one with ``files``, else the one with a ``design`` alone; empty without."""
+    with_files = json_object_in(reply, "files", lambda files: isinstance(files, Mapping))
+    return with_files or json_object_in(reply, "design")
 
 
 def slipped_json(reply: str) -> str | None:
@@ -616,8 +647,8 @@ def slipped_json(reply: str) -> str | None:
     except json.JSONDecodeError as error:
         failure = error
     # The answer is one object, so an array nested in it (its requires list) never stands for the reply.
-    found = json_found(reply, openers=("{",))
-    if found is not None and open_brackets(reply[start : found[0]]) <= 0:
+    found = next((at for at, value in json_values(reply) if isinstance(value, Mapping)), None)
+    if found is not None and open_brackets(reply[start:found]) <= 0:
         return None
     return f"the reply's JSON does not parse ({failure.msg} at line {failure.lineno} column {failure.colno})"
 
