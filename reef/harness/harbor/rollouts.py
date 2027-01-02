@@ -140,7 +140,13 @@ class ReefEvalLab(TaskLab):
         # A Lab binds its asyncio primitives to the loop of its first use, so every rollout gets its own Lab.
         # reef-eval types each override by name; the caller's mapping passes through as it is.
         options: dict[str, Any] = dict(overrides)
-        row = await Lab(self.work_dir).run(str(task_path), dict(agent), tags=dict(tags), key=key, **options)
+        lab = Lab(self.work_dir)
+        try:
+            row = await lab.run(str(task_path), dict(agent), tags=dict(tags), key=key, **options)
+        finally:
+            # reef-eval never closes the connection to its results. Left to the garbage collector, the connections of
+            # earlier rollouts use up the process's open files.
+            lab.store._conn.close()
         row_tags = dict(row.tags)
         rewards = {str(name): float(value) for name, value in dict(row.rewards).items()}
         return RolloutRow(rewards=rewards, error=str(row_tags.get("error") or ""), trial_uri=row.uri)
