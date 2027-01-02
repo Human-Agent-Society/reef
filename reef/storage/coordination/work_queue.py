@@ -35,7 +35,7 @@ from typing import ClassVar, Literal
 FairGroup = Literal["scenario", "id_prefix"]
 
 from reef.core.training_jobs import TrainingAttempt
-from reef.core.work.queue import HELD_STATES, OPEN_STATES, WORK_STATES, NewWork, WorkItem, WorkLogLine
+from reef.core.work.queue import HELD_STATES, OPEN_STATES, WORK_STATES, NewWork, WorkItem, WorkLogLine, WorkOutcome
 from reef.protocol.base import JsonValue, ReefError, require_integer, require_text
 
 logger = logging.getLogger(__name__)
@@ -216,6 +216,19 @@ class WorkBacklog:
             raise ValueError("oldest_ready_age_seconds is None exactly when ready is 0")
         if age is not None and (not math.isfinite(age) or age < 0):
             raise ValueError("oldest_ready_age_seconds is a finite number from 0")
+
+
+class QueueOutcomes(ABC):
+    """Optional read capability for ranking without reading entire work items.
+
+    One snapshot of the matching prefix, including nonfinal items. As with prefix_changes,
+    later insertions and replacements advance the change sequence. Retention reduces the count.
+    Queues without a single-statement read keep their normal change feed.
+    """
+
+    @abstractmethod
+    def prefix_outcomes(self, queue: str, *, scenario: str, kind: str, id_prefix: str) -> tuple[WorkOutcome, ...]:
+        """Read the outcome of each matching item once. The caller supplies the ordering."""
 
 
 class WorkQueue(ABC):
