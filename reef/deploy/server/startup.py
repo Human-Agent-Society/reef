@@ -87,11 +87,14 @@ RoundWorker = TypeVar("RoundWorker", bound=RoundTrialWorker)
 
 @dataclass(frozen=True)
 class StagedDirectories(TemporaryDirectories):
-    """Directories below the existing directory ``root``, where the next process removes those of a killed one."""
+    """Directories below ``root``, which only its owner can open. The next one removes those of a killed process. The first one makes ``root``, so a service that moves no data needs no access to it."""
 
     root: Path
 
     def directory(self) -> AbstractContextManager[Path]:
+        self.root.mkdir(parents=True, exist_ok=True)
+        # The files are private, and the directories below have the usual modes.
+        self.root.chmod(stat.S_IRWXU)
         return staging_directory(self.root)
 
 
@@ -458,17 +461,14 @@ def build_dispatcher(
                 settings.scenario_admission, setting=setting_name("scenario_admission")
             )
         )
-        data_work_dir = Path(settings.artifact_work_dir) / "data"
-        data_work_dir.mkdir(parents=True, exist_ok=True)
-        # The copies are of private data, and the directories below have the usual modes.
-        data_work_dir.chmod(stat.S_IRWXU)
+        temporary = StagedDirectories(Path(settings.artifact_work_dir) / "data")
         # What a killed process left would otherwise stay until the next upload, download, import or export.
-        sweep_staging(data_work_dir)
+        sweep_staging(temporary.root)
         dispatcher = assemble_dispatcher(
             backend_factory,
             live=live,
             local_artifact_dir=Path(settings.artifact_cache_dir) / "staged",
-            temporary=StagedDirectories(data_work_dir),
+            temporary=temporary,
             scenario_storage=scenario_storage,
             record_access=record_access,
             allow_implicit_creation=settings.allow_implicit_scenario_creation,

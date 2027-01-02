@@ -100,8 +100,8 @@ def test_a_data_service_removes_the_copies_of_killed_transfers_when_it_starts(tm
     work_dir.chmod(0o755)
     dispatcher = startup.build_dispatcher(config, environ={}, components=frozenset({"data"}))
     try:
-        assert not copy.exists() and stat.S_IMODE(work_dir.stat().st_mode) == 0o700
+        assert not copy.exists()
         with dispatcher.data.temporary.directory() as directory:
-            assert directory.parent == copy.parent
+            assert directory.parent == copy.parent and stat.S_IMODE(work_dir.stat().st_mode) == 0o700
     finally:
         dispatcher.close()
