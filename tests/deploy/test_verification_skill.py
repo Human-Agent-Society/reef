@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import ModuleType
 
 import psutil
 import pytest
@@ -21,10 +22,12 @@ FEATURES = sorted(path for path in (SKILL / "features").glob("*.md") if path.nam
 LAUNCH = re.search(r"```bash\n(.*?)```", (SKILL / "SKILL.md").read_text(encoding="utf-8"), re.DOTALL)
 
 
-SPEC = importlib.util.spec_from_file_location("verification_instance", SKILL / "instance.py")
-assert SPEC is not None and SPEC.loader is not None
-instance_script = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(instance_script)
+def load_script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("verification_instance", SKILL / "instance.py")
+    assert spec is not None and spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
 
 
 @pytest.fixture
@@ -66,17 +69,19 @@ def test_the_checkout_changes_with_a_new_file_and_with_each_edit_of_it(tmp_path,
     git = ["git", "-C", str(tmp_path), "-c", "user.name=test", "-c", "user.email=test@example.org"]
     subprocess.run([*git, "init", "-q"], check=True)
     subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "start"], check=True)
-    monkeypatch.setattr(instance_script, "ROOT", tmp_path)
-    seen = [instance_script.checkout()]
+    script = load_script()
+    monkeypatch.setattr(script, "ROOT", tmp_path)
+    seen = [script.checkout()]
     for text in ("a = 1", "a = 2"):
         (tmp_path / "new.py").write_text(text)
-        seen.append(instance_script.checkout())
+        seen.append(script.checkout())
     assert len(set(seen)) == 3
 
 
 def test_an_answer_that_is_cut_short_is_a_failed_exchange(monkeypatch):
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")  # The request must not go there.
     monkeypatch.setenv("no_proxy", "")
+    script = load_script()
 
     def answer(server: socket.socket) -> None:
         connection, _ = server.accept()
@@ -85,11 +90,13 @@ def test_an_answer_that_is_cut_short_is_a_failed_exchange(monkeypatch):
             connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhalf")
 
     with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(10)
         thread = threading.Thread(target=answer, args=(server,))
         thread.start()
         instance = {"token": "t", "url": f"http://127.0.0.1:{server.getsockname()[1]}"}
-        exchange = instance_script.call(instance, "GET", "/")
-        thread.join()
+        exchange = script.call(instance, "GET", "/")
+        thread.join(20)
+    assert not thread.is_alive()
     assert exchange["status"] is None
     assert "IncompleteRead" in exchange["body"]
 
