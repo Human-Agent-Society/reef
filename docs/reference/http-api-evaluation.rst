@@ -128,7 +128,9 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
    ``log_probs`` : boolean : false
        Ask every agent call for token IDs and log probabilities: ``logprobs`` and ``return_token_ids``, also
        ``return_prompt_token_ids`` on Chat Completions, and ``message.output_text.logprobs`` on Responses. The stored
-       calls and the ATIF metrics keep them. The provider must support them; Anthropic refuses these fields.
+       calls and the ATIF metrics keep them. The provider must support them; Anthropic refuses these fields. SGLang's
+       own OpenAI server refuses to stream token IDs, so Reef asks it for whole answers and makes the agent's streams
+       from them.
 
    ``sandbox`` : string or null : ``sandbox.tasks.provider``
        The sandbox provider of the tasks, a Harbor environment such as ``e2b``. The old name ``environment`` gets 400.
