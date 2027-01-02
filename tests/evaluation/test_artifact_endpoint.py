@@ -320,7 +320,9 @@ class BatchTokenizer(FakeTokenizer):
 )
 def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(tokenizer, changes, status) -> None:
     """An evaluation blames the agent for a 400, so a 400 must come from the body of the call."""
-    handler = TokenNativeChatHandler("http://engine.invalid", client=SGLangGenerateClient(), model_path=None, tokenizer=tokenizer)
+    handler = TokenNativeChatHandler(
+        "http://engine.invalid", client=SGLangGenerateClient(), model_path=None, tokenizer=tokenizer
+    )
     body = {**CHAT, "messages": [{"role": "user", "content": "query"}], **changes}
     runtime, _ = scripted()
     runtime.handler = handler
