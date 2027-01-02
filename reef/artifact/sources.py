@@ -321,7 +321,7 @@ class S3PrefixFiles(SourceFiles):
         """The bytes ``start`` to ``end`` (exclusive; None for all) of the object of ``path`` in chunks, with a check
         of ``checkpoint`` before each. Each request asks for the listed ETag: raise ``SourceChangedError`` for an
         object that changed or disappeared since the listing. After lost data, ask for the bytes that are missing."""
-        from botocore.exceptions import ClientError
+        from botocore.exceptions import ClientError, FlexibleChecksumError
 
         key, size = self.key(path), self.size_bytes[path]
         offset, end = start, size if end is None else end
@@ -348,6 +348,9 @@ class S3PrefixFiles(SourceFiles):
                     if offset != end:
                         raise ArtifactSourceError(f"failed to read {key} of {self.uri}: its size is another")
                     return
+                except FlexibleChecksumError as exc:
+                    # Comes after the last chunk: the bytes are damaged, and not too few.
+                    raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
                 except self.client_errors as exc:
                     attempts = 0 if offset > first else attempts + 1
                     if offset == end:

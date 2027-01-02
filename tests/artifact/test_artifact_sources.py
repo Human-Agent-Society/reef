@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 import boto3
 import pytest
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError, FlexibleChecksumError
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
@@ -542,6 +542,26 @@ def test_streaming_digest_restarts_from_zero_after_a_short_read_failure(payload,
     refusing = False
     assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
     assert bodies[-1].closed
+
+
+@pytest.mark.parametrize("method", ["sha256", "read_bytes", "stage_files", "copy_into"])
+def test_an_s3_object_with_damaged_bytes_is_refused(tmp_path: Path, method: str) -> None:
+    class DamagedBody(io.BytesIO):
+        """Ends as botocore's ``StreamingChecksumBody`` does when the checksum of S3 is another."""
+
+        def read(self, size: int | None = -1) -> bytes:
+            if not (data := super().read(size)):
+                raise FlexibleChecksumError(error_msg="Expected checksum A did not match calculated checksum B")
+            return data
+
+    class DamagingClient(FakeS3Client):
+        def get_object(self, **request: str) -> dict[str, Any]:
+            return {"Body": DamagedBody(b"bytes")}
+
+    files = S3PrefixFiles("s3://bucket/models", DamagingClient({"models/w": b"bytes"}), (BotoCoreError, ClientError))
+    arguments = {"stage_files": (tmp_path, ["w"]), "copy_into": (tmp_path,)}.get(method, ("w",))
+    with pytest.raises(ArtifactSourceError, match="checksum"):
+        getattr(files, method)(*arguments)
 
 
 @pytest.mark.property
