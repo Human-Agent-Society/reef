@@ -37,18 +37,18 @@ def test_every_item_reaches_a_worker_or_ends_with_the_reason_that_it_cannot(larg
                 queue.append(round_item(number, large=is_large))
 
             def take_all(name: str) -> list[str]:
-                with patch.object(queue_requests, "MAX_REQUEST_BYTES", RESPONSE_BYTES):
-                    client = remote(server, "evaluation")
-                    try:
-                        # A poll that ends an item gives none, so an idle worker polls once for each item and once more.
-                        polls = [
-                            client.take(RECIPE_ROUNDS_QUEUE, name, [RECIPE_ROUND_KIND]) for _ in range(len(large) + 1)
-                        ]
-                    finally:
-                        client.close()
+                client = remote(server, "evaluation")
+                try:
+                    # A poll that ends an item gives none, so a worker polls once for each item and once more.
+                    polls = [
+                        client.take(RECIPE_ROUNDS_QUEUE, name, [RECIPE_ROUND_KIND]) for _ in range(len(large) + 1)
+                    ]
+                finally:
+                    client.close()
                 return [item.id for item in polls if item is not None]
 
-            found = await asyncio.gather(*(asyncio.to_thread(take_all, f"w{number}") for number in range(workers)))
+            with patch.object(queue_requests, "MAX_REQUEST_BYTES", RESPONSE_BYTES):
+                found = await asyncio.gather(*(asyncio.to_thread(take_all, f"w{number}") for number in range(workers)))
             stored = [queue.read(RECIPE_ROUNDS_QUEUE, f"item-{number}") for number in range(len(large))]
             return sorted(item for taken in found for item in taken), {
                 item.id: (item.state, item.error) for item in stored
