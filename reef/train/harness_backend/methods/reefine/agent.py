@@ -351,7 +351,7 @@ class AgentRun:
         sandbox's copy replaces the job's directory when the agent stops."""
         if self.checks:
             lines = "".join(json.dumps(check, ensure_ascii=False) + "\n" for check in self.checks)
-            (self.workspace.output / CHECKS_FILE).write_text(lines, encoding="utf-8")
+            (self.workspace.output / CHECKS_FILE).write_text(lines, encoding="utf-8", errors="backslashreplace")
 
     def executor(self) -> ProgramExecutor:
         """The run's session, which reaches the gateway; the agent's executor before the run starts."""
