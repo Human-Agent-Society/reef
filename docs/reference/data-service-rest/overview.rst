@@ -233,8 +233,29 @@ The SQL upgrade adds ``work_item.submission_mode``, ``work_item.cancelled``,
 ``work_item.queue_sequence``, ``work_request`` and ``work_signing_key`` even when
 HTTP is disabled. Existing work is treated as appended, so a later coalescing request can create a separate queued item.
 Earlier failures retain their prior classification because their cause cannot be inferred from error text.
-Protect the store and its backups because they contain private inputs and
+It also adds ``work_queue_sequence``, the change counter of each queue, which replaces the one counter of all queues.
+See `Upgrade to a counter for each queue`_. Protect the store and its backups because they contain private inputs and
 the signing key. Drain workers before changing transport across a deployment.
+
+Upgrade to a counter for each queue
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Stop every Reef service that opens the coordination store, then start the new version. The first service that starts
+retires the old counter. A service of an earlier version that still runs then fails each change of a queue with
+``a change counter is a non-negative integer``, and stores nothing. So do not start a new standby control next to an
+active one of the earlier version for this upgrade. Services that reach the queues over HTTP need no stop of their own.
+
+To return to an earlier version, stop every service and give the old counter its value again. In PostgreSQL, the
+tables are in the schema ``<storage.record-database-schema>_coordination``. Both names below are for the default
+setting, so change them when yours differs. In SQLite, leave out the schema and use ``MAX`` in place of ``greatest``:
+
+.. code:: sql
+
+   UPDATE reef_records_coordination.coordination_sequence
+   SET value = greatest(
+     -1 - value, (SELECT coalesce(max(value), 0) FROM reef_records_coordination.work_queue_sequence)
+   )
+   WHERE id = 1 AND value < 0;
 
 Authorization is scoped to a deployment and role. All scenarios are visible
 within that role's grants. Shared storage remains necessary for the Control

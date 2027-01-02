@@ -39,7 +39,6 @@ from reef.storage.coordination.work_queue import (
     WorkQueue,
 )
 from reef.storage.sql.coordination.database import (
-    WORK_SEQUENCE,
     PostgresCoordinationDatabase,
     SQLiteCoordinationDatabase,
 )
@@ -620,8 +619,8 @@ def test_renewal_moves_only_expiry_then_reassignment_fences_the_expired_attempt(
     queue = open_coordination(max_attempts={"jobs": 2}).queue
     cases = count()
 
-    def refuse_counter(connection, sequence):
-        raise AssertionError(f"renewal locked counter {sequence}")
+    def refuse_counter(queues):
+        raise AssertionError(f"renewal locked the counters of {queues}")
 
     @settings(max_examples=8, deadline=None)
     @given(st.lists(st.integers(-2, 9), min_size=1, max_size=5), st.sampled_from(["worker", "replacement"]))
@@ -633,7 +632,7 @@ def test_renewal_moves_only_expiry_then_reassignment_fences_the_expired_attempt(
         first = queue.take("jobs", "worker", [item.kind], now=0)
         now, expiry = 0, 10
         with monkeypatch.context() as patch:
-            patch.setattr(queue.database, "counter", refuse_counter)
+            patch.setattr(queue.database, "write_queues", refuse_counter)
             for interval in intervals:
                 now += interval
                 expiry = max(expiry, now + 10)
@@ -694,10 +693,10 @@ def test_the_expired_items_of_all_queues_return_in_one_update(open_coordination)
         ("jobs", "b"): ("queued", None),
         ("checks", "a"): ("failed", 16),
     }
-    # Each returned item is the stored one, and the changes have consecutive numbers.
+    # Each returned item is the stored one, and the changes of a queue have consecutive numbers.
     assert all(queue.read(item.queue, item.id) == item for item in requeued)
     first = live.changed_sequence + 1
-    assert [item.changed_sequence for item in requeued] == [first, first + 1, first + 2]
+    assert [item.changed_sequence for item in requeued if item.queue == "jobs"] == [first, first + 1]
     assert queue.read("jobs", "live") == live
 
 
@@ -783,7 +782,7 @@ def test_repeated_requests_only_write_to_advance_the_deadline(open_coordination,
         raise AssertionError("a queued item already covers the requested time")
 
     with monkeypatch.context() as patch:
-        patch.setattr(queue.database, "write", forbid_write)
+        patch.setattr(queue.database, "write_queues", forbid_write)
         assert request(available_at=90, now=1) == request(available_at=60, now=1) == first
     earlier = request(available_at=5, now=2)
     assert (earlier.id, earlier.available_at) == (first.id, 5)
@@ -853,7 +852,7 @@ def test_bulk_cancel_resumes_after_a_partial_commit_without_renumbering_or_touch
             queue.cancel_items("jobs", requested, "cancelled")
     finally:
         sqlalchemy.event.remove(engine, "before_cursor_execute", interrupt)
-    committed = queue.read_changes("jobs", other.changed_sequence, limit=len(ids))
+    committed = queue.read_changes("jobs", held.changed_sequence, limit=len(ids))
     assert [item.id for item in committed] == requested[:IN_LIST_SIZE]
     assert queue.read("jobs", held.id) == held
     assert queue.cancel_items("jobs", requested, "cancelled") == len(ids) - 1 - len(committed)
@@ -863,11 +862,11 @@ def test_bulk_cancel_resumes_after_a_partial_commit_without_renumbering_or_touch
         ("failed", "cancelled", None, None)
     }
     assert all(item.ended_at is not None and item.cancelled for item in cancelled)
-    changes = queue.read_changes("jobs", other.changed_sequence, limit=len(ids))
+    changes = queue.read_changes("jobs", held.changed_sequence, limit=len(ids))
     assert changes[: len(committed)] == committed
     assert [item.id for item in changes] == list(reversed(ids[1:]))
     assert [item.changed_sequence for item in changes] == list(
-        range(other.changed_sequence + 1, other.changed_sequence + len(ids))
+        range(held.changed_sequence + 1, held.changed_sequence + len(ids))
     )
     with pytest.raises(WorkLeaseLostError):
         queue.extend_lease("jobs", held.id, "w2", now=5)
@@ -1320,7 +1319,7 @@ def test_delete_final_handles_over_one_thousand_kept_and_deleted_ids(open_coordi
     kept, dropped = ([f"{name}-{index}" for index in range(1050)] for name in ("kept", "dropped"))
     queue.append_many([NewWork("jobs", item_id, "s", "job", {}) for item_id in (*kept, *dropped)], now=0)
     table = queue.database.tables.work_item
-    with queue.database.write(WORK_SEQUENCE) as (connection, _counter):
+    with queue.database.connection(write=True) as connection:
         connection.execute(sqlalchemy.update(table).values(state="finished", ended_at=2))
 
     assert queue.maintenance.delete_final(finished_before=10, keep={"jobs": kept}) == len(dropped)
@@ -1375,10 +1374,10 @@ def test_delete_final_takes_no_write_lock_when_no_item_can_go(open_coordination,
     queue = open_coordination().queue
     end_with_log_lines(queue, ["a"], ["a"])
 
-    def refuse_write(sequence):
+    def refuse_write(queues):
         raise AssertionError("delete_final must not take the write lock when no item can go")
 
-    monkeypatch.setattr(queue.database, "write", refuse_write)
+    monkeypatch.setattr(queue.database, "write_queues", refuse_write)
     assert queue.maintenance.delete_final(finished_before=2) == 0
     assert queue.maintenance.delete_final(finished_before=time.time() + 1, keep={"jobs": ["a"]}) == 0
 
@@ -1386,14 +1385,14 @@ def test_delete_final_takes_no_write_lock_when_no_item_can_go(open_coordination,
 def test_delete_final_keeps_an_item_that_is_queued_again_after_the_look(open_coordination, monkeypatch):
     queue = open_coordination().queue
     end_with_log_lines(queue, ["a", "b"], ["a", "b"])
-    write = queue.database.write
+    write = queue.database.write_queues
 
-    def retry_first(sequence):
-        monkeypatch.setattr(queue.database, "write", write)
+    def retry_first(queues):
+        monkeypatch.setattr(queue.database, "write_queues", write)
         queue.retry("jobs", "a")
-        return write(sequence)
+        return write(queues)
 
-    monkeypatch.setattr(queue.database, "write", retry_first)
+    monkeypatch.setattr(queue.database, "write_queues", retry_first)
     assert queue.maintenance.delete_final(finished_before=time.time() + 1) == 1
     assert [(item.id, item.state) for item in queue.items("jobs")] == [("a", "queued")]
     assert len(queue.logs.read("jobs", "a", 1)) == 1 and queue.logs.read("jobs", "b", 1) == ()

@@ -267,7 +267,8 @@ A service that stops loses no work: its work waits in the queues until a process
    * - control
      - Inference and queued work go on. New work and data sync wait. After 30 seconds, a data write returns
        ``synced: false`` and a harness import returns 503; both stay queued
-     - A standby takes over. To upgrade, start the new standby before you stop the active one
+     - A standby takes over. To upgrade, start the new standby before you stop the active one, except for
+       `this upgrade <../reference/data-service-rest/overview.rst#upgrade-to-a-counter-for-each-queue>`__
    * - inference
      - Requests in flight end
      - Another replica starts the engines again, local and remote. Poll

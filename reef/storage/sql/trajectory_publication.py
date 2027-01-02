@@ -161,7 +161,7 @@ class TrajectoryPublisher:
             )
             if not replay:
                 self.store.check_segments(connection, owner, held_segments)
-            # The work row precedes shared data writes. Never take WORK_SEQUENCE here.
+            # The work row precedes shared data writes. Never take a queue counter here.
             current = self.queue.row(connection, claim.queue, claim.id, lock=True)
             if current is None or current.created_sequence != claim.created_sequence:
                 raise WorkLeaseLostError("the claimed work item no longer exists")
