@@ -242,7 +242,9 @@ def test_a_batch_that_fails_writes_no_directory(tmp_path):
     store = SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks"))
     with pytest.raises(OSError, match="batch 1 cannot be read"):
         store.job_directories.write_batches("s:data:1", batches, workers=2)
-    assert list(store.job_directories.directories.root.parent.iterdir()) == [], "the directory store holds no directory"
+    assert list(store.job_directories.directories.root.parent.iterdir()) == [], (
+        "the directory store holds no directory"
+    )
 
 
 def test_failed_progress_stops_unstarted_reads_and_discards_staged_files(tmp_path):
