@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from reef.core.closing import CloseErrors
 from reef.core.errors import ConfigError, InternalError
-from reef.core.plugins import PluginConfigError
+from reef.core.plugin_references import PluginConfigError
 from reef.core.work.queue import TAKE_RESERVED_METADATA, WorkItem
 from reef.execution.work_logs import capture_log
 from reef.protocol.base import JsonValue, failure_text

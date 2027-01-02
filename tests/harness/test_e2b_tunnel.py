@@ -30,7 +30,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.execution.sandbox import relay as relay_module
-from reef.execution.sandbox import remote as remote_module
+from reef.execution.sandbox import tunnel as tunnel_module
 from reef.execution.sandbox.e2b.executor import TRAFFIC_ACCESS_TOKEN_HEADER, E2BExecutor, E2BSession, template_alias
 from reef.execution.sandbox.process import (
     ProcessOutcome,
@@ -39,16 +39,8 @@ from reef.execution.sandbox.process import (
     SandboxUnavailableError,
 )
 from reef.execution.sandbox.relay import Relay
-from reef.execution.sandbox.remote import (
-    RELAY_SCRIPT,
-    LoopbackPort,
-    RelayDestination,
-    TunnelPump,
-    pack,
-    remote_command,
-    remote_root,
-    unpack,
-)
+from reef.execution.sandbox.remote import RELAY_SCRIPT, pack, remote_command, remote_root, unpack
+from reef.execution.sandbox.tunnel import LoopbackPort, RelayDestination, TunnelPump
 from reef.harness.harbor import bridge_client
 from tests.support.polling import wait_until
 
@@ -561,7 +553,7 @@ def test_acknowledgement_loss_after_eof_and_midstream_does_not_poison_the_next_s
         gateway.release.set()
         # Depending on timing, aiohttp can lose its protocol before reading the acknowledgement.
         # Force this once, then let the abort and every later request use the real connection.
-        send = remote_module.ClientSession.post
+        send = tunnel_module.ClientSession.post
 
         def disconnected(*args, **kwargs):
             if not dropped:
@@ -569,7 +561,7 @@ def test_acknowledgement_loss_after_eof_and_midstream_does_not_poison_the_next_s
                 raise AttributeError("protocol gone")
             return send(*args, **kwargs)
 
-        monkeypatch.setattr(remote_module.ClientSession, "post", disconnected)
+        monkeypatch.setattr(tunnel_module.ClientSession, "post", disconnected)
         with pytest.raises(urllib.error.HTTPError) as aborted:
             urllib.request.urlopen(post(f"{local_url}/stream", {}), timeout=10)
         with closing(aborted.value):
@@ -1251,7 +1243,7 @@ def test_answer_deadline_distinguishes_pump_timeout_from_trial_outcome_in_proces
     monkeypatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(relay_module, "ANSWER_SECONDS", 0.05)
-    monkeypatch.setattr(remote_module, "ANSWER_SECONDS", 0.05)
+    monkeypatch.setattr(tunnel_module, "ANSWER_SECONDS", 0.05)
     monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.05)
     payload = json.dumps({"ran": True, "timed_out": "the trial ran past its 4000 s limit"}).encode()
 

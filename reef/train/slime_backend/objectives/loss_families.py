@@ -20,7 +20,8 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from reef.core.errors import InternalError
-from reef.core.plugins import PluginConfigError, class_reference, import_plugin_class
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import class_reference, import_plugin_class
 from reef.train.slime_backend.objectives.base import WORKER_FUNCTION_ARGUMENTS, SlimeAlgorithm
 
 

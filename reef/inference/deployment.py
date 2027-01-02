@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from typing import Any, Self
 
 from reef.core.errors import DeployConfigError
-from reef.core.plugins import Plugin, PluginConfigError
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import Plugin
 from reef.execution.executor.base import Executor
 from reef.execution.executor.placement import (
     DeploymentResources,

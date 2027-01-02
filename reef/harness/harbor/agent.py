@@ -43,7 +43,7 @@ from harbor.models.task.config import MCPServerConfig
 from reef.core.plain_files import write_new_text
 from reef.execution.sandbox import relay as sandbox_relay
 from reef.execution.sandbox.process import ProgramLaunchError
-from reef.execution.sandbox.remote import HOP_BY_HOP, loopback_url
+from reef.execution.sandbox.tunnel import HOP_BY_HOP, loopback_url
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.deps import DEP_RUNTIMES

@@ -47,18 +47,15 @@ from reef.execution.sandbox.remote import (
     SANDBOX_MARGIN_S,
     TUNNEL_PORT_BASE,
     PreflightState,
-    RelayDestination,
     RemoteExecutor,
     RemoteSession,
     protected_command,
     remote_command,
     remote_root,
 )
-from reef.execution.sandbox.task_environment import (
-    E2B_TRIAL_ENVIRONMENT_VARIABLE,
-    e2b_trial_environment,
-    environment_config,
-)
+from reef.execution.sandbox.task_environment import environment_config
+from reef.execution.sandbox.trial_settings import E2B_TRIAL_ENVIRONMENT_VARIABLE, e2b_trial_environment
+from reef.execution.sandbox.tunnel import RelayDestination
 
 __all__ = [
     "CAPACITY_WAIT_SHARE",

@@ -20,7 +20,8 @@ from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyM
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.evaluation.scores import ROLLOUT_FAILURE_CAUSES
 from reef.core.messages import Message
-from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import ConfiguredPlugin, Plugin, PluginReference
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout, TreeHarnessSpec
 from reef.core.work.images import PreparedImage

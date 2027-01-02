@@ -8,7 +8,8 @@ from typing import Any
 
 import yaml
 
-from reef.core.plugins import Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import Plugin, PluginReference
 from reef.harness.adapters.descriptor import (
     _INSTALL_COMMAND_PATH_PATTERN,
     _INSTALL_COMMAND_PATTERN,

@@ -24,7 +24,7 @@ from reef.core.errors import DeployConfigError
 from reef.core.weight_layout import ArtifactFormat
 from reef.deploy import orchestrator
 from reef.deploy.server.serving import ENGINES, NONE, TRAINER, serving_mode, serving_runtime_config
-from reef.execution.sandbox.task_environment import TRIAL_OWNER_ENV
+from reef.execution.sandbox.trial_settings import TRIAL_OWNER_ENV
 from reef.train.slime_backend.launch import SlimeDeployment
 from reef.train.tinker_backend.launch import TinkerDeployment
 from tests.support.training_deployment import LocalDeployment
@@ -242,7 +242,8 @@ def test_evaluation_lease_excludes_a_peer_then_is_released_on_failure_and_normal
 @given(provider=st.sampled_from(["docker", "modal"]), source=st.sampled_from(["key", "owner", "class", "none"]))
 def test_request_overrides_hold_the_trial_lease_across_nested_peers_and_restore_the_previous_owner(provider, source):
     from reef.execution.sandbox.e2b import trial
-    from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, service_trial_sandboxes
+    from reef.execution.sandbox.task_environment import service_trial_sandboxes
+    from reef.execution.sandbox.trial_settings import E2B_TRIAL_ENVIRONMENT_VARIABLE
 
     with TemporaryDirectory() as folder, patch.dict(os.environ), pytest.MonkeyPatch.context() as changes:
         changes.setitem(sys.modules, "e2b", STUB_E2B)

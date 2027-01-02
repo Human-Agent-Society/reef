@@ -9,7 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
-from reef.core.plugins import PluginConfigError, import_plugin_class, resolve_plugin_class
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import import_plugin_class, resolve_plugin_class
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor, deployment_owner
@@ -53,7 +54,7 @@ def host_sandbox() -> type[SandboxExecutor]:
 
 def selects_remote_executor(kind: object) -> bool:
     """Whether ``kind`` selects a cloud sandbox provider: a key of ``REMOTE_EXECUTORS``, or a
-    ``package.module:ClassName`` reference, the third rule of ``reef.core.plugins.plugin_class_reference``."""
+    ``package.module:ClassName`` reference, the third rule of ``reef.core.plugin_references.plugin_class_reference``."""
     return isinstance(kind, str) and (kind in REMOTE_EXECUTORS or ":" in kind)
 
 

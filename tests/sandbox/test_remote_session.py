@@ -21,7 +21,8 @@ from hypothesis import strategies as st
 from reef.execution.sandbox import remote
 from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
 from reef.execution.sandbox.process import ProgramLaunchError
-from reef.execution.sandbox.remote import LoopbackPort, RelayDestination, RemoteExecutor, TunnelPump
+from reef.execution.sandbox.remote import RemoteExecutor
+from reef.execution.sandbox.tunnel import RELAY_SECRET_HEADER, LoopbackPort, RelayDestination, TunnelPump
 from tests.support.local_session import LocalSession
 
 
@@ -143,7 +144,7 @@ def test_parallel_relays_isolate_their_routes_and_preserve_request_and_redirect_
     for tunnel, pump in zip((first, second), session.pumps, strict=True):
         secret_file = session.home / f"reef-relay-{tunnel}.secret"
         assert secret_file.stat().st_mode & 0o777 == 0o600
-        assert secret_file.read_text() == pump.headers[remote.RELAY_SECRET_HEADER] and pump.url.endswith(f":{tunnel}")
+        assert secret_file.read_text() == pump.headers[RELAY_SECRET_HEADER] and pump.url.endswith(f":{tunnel}")
     expected = []
     for method in ("GET", "POST", "PUT", "DELETE", "HEAD"):
         body = b"state" if method in ("POST", "PUT") else b""
@@ -393,3 +394,20 @@ def test_a_pump_creates_its_coroutine_only_if_its_thread_starts(starts, stops):
                 for _ in range(stops):
                     pump.stop()
                 assert pump.loop.is_closed() and not pump.thread.is_alive()
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.sampled_from([AttributeError, TypeError, LookupError]), st.text(max_size=40))
+@example(AttributeError, "readiness failed")
+@example(TypeError, "")
+def test_tunnel_start_reports_unexpected_readiness_failure(error, message):
+    pump = TunnelPump("http://relay.invalid", "local", LoopbackPort(8000))
+    with patch.object(pump, "wait_ready", side_effect=error(message)):
+        try:
+            with pytest.raises(ProgramLaunchError) as caught:
+                pump.start(timeout=5)
+            assert str(caught.value).endswith(message or error.__name__)
+            assert pump.loop.is_closed() and not pump.thread.is_alive()
+        finally:
+            pump.stop()
