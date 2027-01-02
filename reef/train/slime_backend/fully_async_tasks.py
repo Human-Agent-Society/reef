@@ -17,11 +17,12 @@ this module.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Iterable
 from typing import Any
 
 from slime.rollout.base_types import RolloutFnTrainOutput, finalize_rollout_groups, iter_samples
-from slime.rollout.sglang_rollout import GenerateState, generate_and_rm_group
+from slime.rollout.sglang_rollout import GenerateState, generate_and_rm
 from slime.utils.async_utils import get_async_loop, run
 
 from reef.core.cancellation import wait_ended
@@ -94,7 +95,7 @@ class TaskGroupPool:
             first = samples[0]
             # A removed sample leaves its group later, so the group's index is read here.
             group = TaskGroup(first.metadata["prompt_id"], first.metadata["task"], first.group_index)
-            work = generate_and_rm_group(args, samples, sampling_params=state.sampling_params.copy())
+            work = run_group(args, samples, state)
             self.running[asyncio.ensure_future(work)] = group
 
     def record(self, rollout_id: int, groups: list[TaskGroup]) -> None:
@@ -139,6 +140,32 @@ class TaskGroupPool:
 
     def close(self) -> None:
         run(self.end())
+
+
+async def run_group(args: SlimeArguments, samples: list[Any], state: GenerateState) -> list[Any]:
+    """The rollouts of one prompt group, as Slime's ``generate_and_rm_group`` runs them, which end before this does.
+
+    Slime's own function returns at the first rollout that fails or is cancelled, while the others still run or
+    remove their sandboxes. Here the others are cancelled, and the error follows when they have ended.
+    """
+    rollouts = []
+    for index, sample in enumerate(samples):
+        if sample.session_id is None:
+            sample.session_id = str(uuid.uuid4())
+        sampling = state.sampling_params.copy()
+        if args.sglang_enable_deterministic_inference:
+            sampling["sampling_seed"] = state.group_sampling_seeds[index]
+        rollouts.append(asyncio.create_task(generate_and_rm(args, sample, sampling)))
+    try:
+        return list(await asyncio.gather(*rollouts))
+    except BaseException:
+        for rollout in rollouts:
+            # A cancel of the group reached them already, and a second one would interrupt their cleanup.
+            if not rollout.cancelling():
+                rollout.cancel()
+        for rollout in rollouts:
+            await wait_ended(rollout)
+        raise
 
 
 def trained_versions(samples: Iterable[Any]) -> tuple[int, ...]:

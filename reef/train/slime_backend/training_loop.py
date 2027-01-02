@@ -860,9 +860,9 @@ class SlimeJobRunner(SlimeJobs):
                 task_reward = None if progress is None else progress.record(rollout_id, step, self.args, batch)
                 weight_version = None if batch is None else self.rollout_group.weight_version()
                 self.resolve(self.group.async_train(rollout_id, data))
+                trained_steps = step
                 if progress is not None and batch is not None:
                     group_ages = progress.record_groups(batch, step, weight_version)
-                trained_steps = step
                 if self.optimizer_restarted:
                     metrics["optimizer_restarted"] = 1
                     self.optimizer_restarted = False

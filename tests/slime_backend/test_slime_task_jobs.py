@@ -733,6 +733,23 @@ def test_an_overlapping_job_publishes_each_checkpoint_with_its_cursor() -> None:
 
 
 @pytest.mark.integration
+def test_a_step_counts_as_trained_when_its_record_of_groups_fails() -> None:
+    with overlapping_stack() as (root, stack, _, patch):
+        job = task_job(stack, root, count=4)
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+
+        def full_disk(*args, **kwargs):
+            raise OSError("no space left")
+
+        patch.setattr("reef.train.slime_backend.generated_results.GeneratedResults.record_groups", full_disk)
+        with pytest.raises(OSError, match="no space left"):
+            stack.component.run(job, directory)
+        error = read_json(directory / DRIVER_ERROR_FILE)
+        assert error is not None and error["metrics"]["trained_steps"] == 1
+
+
+@pytest.mark.integration
 def test_a_new_task_job_continues_the_plan_of_its_start_checkpoint_or_refuses() -> None:
     with overlapping_stack() as (root, stack, group, patch):
         group.order = lambda running: min(1, running - 1)

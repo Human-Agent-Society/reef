@@ -506,6 +506,7 @@ that end first, while the others go on, set this under ``training.options``:
   the oldest of them.
 - A checkpoint does not wait for running tasks. After a restart, the job runs each task that its last checkpoint did
   not train again from its start. Each task still trains once.
+- Dataset jobs do not support this function, so the job's check refuses them.
 - Rollouts need their own GPUs: the job's check refuses ``colocate``, ``offload-rollout`` and a
   ``flush-cache-interval`` other than 1.
 

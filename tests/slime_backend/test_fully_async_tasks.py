@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,7 +26,7 @@ from slime.utils.async_utils import get_async_loop
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.dataset_source import ReefDatasetSource
 from reef.train.slime_backend.engine_chat import EngineChat
-from reef.train.slime_backend.fully_async_tasks import generate_task_batch
+from reef.train.slime_backend.fully_async_tasks import generate_task_batch, run_group
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
     RolloutCursorState,
@@ -111,6 +112,7 @@ class Job:
             group_rm=False,
             custom_generate_function_path=None,
             custom_rm_path=None,
+            sglang_enable_deterministic_inference=False,
             rollout_sample_hook_path=None,
             rollout_sample_filter_path=None,
             rollout_data_transport="object-store",
@@ -264,6 +266,42 @@ def test_the_running_groups_end_with_their_driver(tmp_path, ending) -> None:
         job.pool.close()
         assert runs.cleaned == (6 if ending == "broken rollout" else 4)
         assert not job.pool.running and not job.pool.ending
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ending", ["a rollout fails", "cancel"])
+def test_a_group_ends_only_after_each_of_its_rollouts_removed_its_sandbox(monkeypatch, ending) -> None:
+    removed: list[int] = []
+    running = asyncio.Event()
+
+    async def rollout(args: SlimeArguments, sample: Any, sampling_params: dict[str, Any]) -> Any:
+        if sample.index == 0 and ending == "a rollout fails":
+            await running.wait()
+            raise RuntimeError("one rollout failed")
+        try:
+            if sample.index == 1:
+                running.set()
+            await asyncio.Event().wait()
+        finally:
+            # The second sandbox takes longer, and a second cancel would interrupt its removal.
+            for _ in range(10 * sample.index):
+                await asyncio.sleep(0)
+            removed.append(sample.index)
+
+    async def run_and_end() -> None:
+        samples = [SimpleNamespace(index=index, session_id=None) for index in range(2)]
+        args = SlimeArguments(sglang_enable_deterministic_inference=False)
+        group = asyncio.ensure_future(run_group(args, samples, SimpleNamespace(sampling_params={})))
+        await running.wait()
+        if ending == "cancel":
+            group.cancel()
+        await asyncio.wait({group})
+        assert removed == ([0, 1] if ending == "cancel" else [1])
+        with pytest.raises(asyncio.CancelledError if ending == "cancel" else RuntimeError):
+            group.result()
+
+    monkeypatch.setattr("reef.train.slime_backend.fully_async_tasks.generate_and_rm", rollout)
+    asyncio.run(run_and_end())
 
 
 @pytest.mark.integration
