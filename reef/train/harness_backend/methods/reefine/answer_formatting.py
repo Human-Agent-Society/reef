@@ -15,6 +15,7 @@ from reef.core.trajectory.atif import recorded_payload
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.parts import Format, TreeLayout
 from reef.harness.tree.tree import HarnessTree, TreePatch
+from reef.protocol.base import JsonValue
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.requirements import MAX_REQUIRES, parse_requires
 from reef.train.harness_backend.methods.reefine.harness_facts import harness_facts
@@ -41,6 +42,8 @@ REVIEW_ITEMS = 20
 #: How many answers a request may get: the first, then one more each time the review finds the last one short.
 REQUEST_ATTEMPTS = 3
 
+#: The start of a data: URI whose content is base64, and its media type.
+DATA_URI = re.compile(r"data:([^;,]*)(?:;[^;,]*)*;base64,")
 #: A shell variable name: what an env item's check (else its name) must be, and what an extension reads.
 VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: The ``$VAR`` and ``${VAR}`` references a shell check makes.
@@ -470,16 +473,43 @@ def undeclared_env(patch: TreePatch, requires: Sequence[Mapping[str, Any]], layo
     return found
 
 
+def media_in_short(value: JsonValue) -> JsonValue:
+    """``value``, a provider payload, with each file that it holds as base64 replaced by its type and size. A model
+    reads no image from that text, and one screenshot can fill its whole context."""
+    if isinstance(value, str):
+        uri = DATA_URI.match(value)
+        return value if uri is None else file_in_short(uri[1], len(value) - uri.end())
+    if isinstance(value, list):
+        return [media_in_short(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    short = {key: media_in_short(item) for key, item in value.items()}
+    # The forms beside a data: URI: Anthropic's source, OpenAI's audio, and the image that a Responses tool made.
+    data, audio, result = value.get("data"), value.get("input_audio"), value.get("result")
+    if value.get("type") == "base64" and isinstance(data, str):
+        short["data"] = file_in_short(str(value.get("media_type")), len(data))
+    elif isinstance(audio, dict) and isinstance(sound := audio.get("data"), str):
+        short["input_audio"] = {**audio, "data": file_in_short(str(audio.get("format")), len(sound))}
+    elif value.get("type") == "image_generation_call" and isinstance(result, str):
+        short["result"] = file_in_short("image", len(result))
+    return short
+
+
+def file_in_short(kind: str, characters: int) -> str:
+    """What a prompt shows for a file of ``characters`` characters of base64."""
+    return f"[{kind or 'file'}, {characters * 3 // 4} bytes, not shown]"
+
+
 def failures_text(traces: Sequence[Trace]) -> str:
     """The job's traces as a prompt reads them: one object per trace with the request as served (the trace's last
     captured exchange; the task of a run, whose trace has no trajectory), the trace's score and its feedback
-    verbatim (``null`` where there is none)."""
+    verbatim (``null`` where there is none). A file in the request is named, not shown (``media_in_short``)."""
     # A trace holds the request as served, the reported score and the feedback. This function only writes the three as
     # prompt text, for a run that the backend rolled out too.
     views = []
     for trace in traces:
         document = trace.trajectory()
-        served = trace.task if document is None else recorded_payload(TrajectorySample(document))
+        served = trace.task if document is None else media_in_short(dict(recorded_payload(TrajectorySample(document))))
         views.append({"request": served, "score": trace.score, "feedback": trace.feedback})
     return json.dumps(views, indent=2, default=str)
 
