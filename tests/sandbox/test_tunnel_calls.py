@@ -128,12 +128,14 @@ def test_the_relay_keeps_departures_only_for_a_pump_that_asks(monkeypatch):
     relay = Relay("secret")
     for asks in (False, True):
         if asks:
-            assert relay.take_departed() == []
+            assert relay.take_departed(0) is None
         pending = relay.enqueue("GET", "/", {}, b"")
         assert relay.take()["id"] == pending.id
         relay.close(pending, left=True)
         assert relay.departed == ([pending.id] if asks else [])
-    assert relay.take_departed() == [pending.id] and relay.take_departed() == []
+    # Reef did not get the first answer, so its next request names the same count.
+    assert relay.take_departed(0) == relay.take_departed(0) == {"departed": [pending.id], "count": 1}
+    assert relay.take_departed(1) is None
     never_taken = relay.enqueue("GET", "/", {}, b"")
     relay.close(never_taken, left=True)
     assert not relay.departed and not relay.waiting

@@ -302,7 +302,8 @@ class Relay:
     the open requests that ``/next`` can give out, oldest first. ``given`` maps each open request that ``/next`` gave
     out, and that has no reply piece yet, to the monotonic time it went out and the request. No ID is in both
     ``waiting`` and ``given``. ``departed`` holds the IDs of the requests that Reef took and whose process left, until
-    ``/departed`` gives them out; it stays empty while nobody asks (``tells_departures``). ``lock`` guards them all,
+    Reef knows that (``take_departed``); it stays empty while nobody asks (``tells_departures``), and
+    ``forgotten`` counts the ones that it held before. ``lock`` guards them all,
     ``request_ready`` signals a new waiting request, and ``process_left`` a new departure.
 
     Purpose: ``local_handler`` adds a request and removes it when its answer ends; ``tunnel_handler`` gives requests
@@ -316,6 +317,7 @@ class Relay:
         self.open: dict[str, Pending] = {}
         self.given: dict[str, tuple[float, dict[str, str | dict[str, str]]]] = {}
         self.departed: list[str] = []
+        self.forgotten = 0
         self.tells_departures = False
         self.lock = threading.Lock()
         self.request_ready = threading.Condition(self.lock)
@@ -348,14 +350,20 @@ class Relay:
                 self.departed.append(pending.id)
                 self.process_left.notify()
 
-    def take_departed(self) -> list[str]:
-        """The IDs of the requests whose process left since the last call, or none when none left within
-        ``POLL_SECONDS``."""
+    def take_departed(self, known: int) -> dict[str, int | list[str]] | None:
+        """The ``departed`` requests and their ``count`` so far, or None when no process left within ``POLL_SECONDS``.
+
+        ``known`` is the count of the last answer that Reef got, 0 or more. The relay forgets the departures up to it,
+        and tells the others again: their answer can be lost.
+        """
         with self.lock:
             self.tells_departures = True
-            self.process_left.wait_for(lambda: self.departed, POLL_SECONDS)
-            departed, self.departed = self.departed, []
-            return departed
+            forgotten = min(max(known - self.forgotten, 0), len(self.departed))
+            self.forgotten += forgotten
+            self.departed = self.departed[forgotten:]
+            if not self.process_left.wait_for(lambda: bool(self.departed), POLL_SECONDS):
+                return None
+            return {"departed": list(self.departed), "count": self.forgotten + len(self.departed)}
 
     def take(self) -> dict[str, str | dict[str, str]] | None:
         """The oldest waiting request, or None when none waits within ``POLL_SECONDS``. A given request without a
@@ -524,10 +532,11 @@ class Relay:
                 if self.path == "/ready":
                     self.answer(200)
                     return
-                if self.path not in ("/next", "/departed"):
+                departures = re.fullmatch(r"/departed/([0-9]{1,18})", self.path)
+                if self.path != "/next" and departures is None:
                     self.answer(404)
                     return
-                message = relay.take() if self.path == "/next" else relay.take_departed()
+                message = relay.take() if departures is None else relay.take_departed(int(departures[1]))
                 if not message:
                     self.answer(204)
                     return

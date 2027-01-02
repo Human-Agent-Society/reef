@@ -393,13 +393,18 @@ class TunnelPump:
 
     async def follow_departures(self, tunnel: ClientSession) -> None:
         """End the call of each process that left. This needs no place in ``room``, which such calls can fill."""
+        known = 0
         while True:
             try:
-                departed = await self.ask_relay(tunnel, "/departed")
-                if departed is not None:
+                answer = await self.ask_relay(tunnel, f"/departed/{known}")
+                if answer is not None:
+                    if not isinstance(answer, dict):
+                        raise ValueError("the relay gave out no departures")
+                    departed = answer.get("departed")
                     if not isinstance(departed, list) or not all(isinstance(item, str) for item in departed):
                         raise ValueError("the relay gave out no departures")
                     self.end_departed(departed)
+                    known = int(answer["count"])
             except (ClientError, OSError, ValueError, RuntimeError):
                 await asyncio.sleep(1)
 
