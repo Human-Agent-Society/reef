@@ -53,7 +53,6 @@ from reef.core.evaluation.requests import (
     request_settings,
 )
 from reef.core.http.records import RECIPE_CALL_PREFIX
-from reef.core.labels import check_labels
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, item_position, rollout_of
 from reef.execution.sandbox.task_environment import package_capabilities
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
@@ -174,10 +173,6 @@ class ArtifactEvaluations:
                 raise ValueError("serving_config must be an object on a manual evaluation")
             body = dict(body)
             body.pop("serving_config")
-        labels = None
-        if isinstance(body, Mapping) and "labels" in body:
-            labels = check_labels(body["labels"])
-            body = {key: value for key, value in body.items() if key != "labels"}
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
             return self.admission.accept(
@@ -187,7 +182,6 @@ class ArtifactEvaluations:
                 state="running",
                 recipe_call=recipe_call,
                 override=override,
-                labels=labels,
             )
 
         start_id = check_evaluation_start_id(body["start_id"])
@@ -195,8 +189,6 @@ class ArtifactEvaluations:
         identity: dict[str, object] = dict(payload)
         if override is not None:
             identity["serving_config"] = override
-        if labels is not None:
-            identity["labels"] = labels
         canonical = json.dumps(identity, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
         with self.access.locked(scenario) as current:
@@ -233,7 +225,6 @@ class ArtifactEvaluations:
                 recipe_call=recipe_call,
                 start=(start_id, fingerprint),
                 override=override,
-                labels=labels,
             )
         self.results.settle(scenario, stored.evaluation_id)
         return stored

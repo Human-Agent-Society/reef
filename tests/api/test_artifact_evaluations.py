@@ -282,7 +282,14 @@ def test_an_evaluation_answers_the_labels_of_its_start(
                 unkeyed = await answered(202, "POST", route, {**base, **serving, "labels": labels})
                 assert (await answered(200, "GET", f"{route}/{unkeyed['evaluation_id']}"))["labels"] == labels
             automatic = {"harness": {"name": "terminus-2"}, "labels": labels}
-            await answered(400, "POST", "/reef/scenarios/s/update", {"artifact_evaluation": automatic})
+            update = "/reef/scenarios/s/update"
+            for invalid in (None, {"Title": "Nightly math"}, {"title": 1}):
+                await answered(400, "POST", update, {"artifact_evaluation": {**automatic, "labels": invalid}})
+            stored = await answered(200, "POST", update, {"artifact_evaluation": automatic})
+            assert stored["artifact_evaluation"]["labels"] == labels
+            # A Reef that knows no labels of settings can still read settings without them.
+            plain = await answered(200, "POST", update, {"artifact_evaluation": {**automatic, "labels": {}}})
+            assert "labels" not in plain["artifact_evaluation"]
 
     asyncio.run(run())
 

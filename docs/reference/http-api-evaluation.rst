@@ -169,8 +169,7 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        cannot change after the start.
 
 ``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400. An automatic
-evaluation takes no ``labels``.
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
 
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
@@ -210,7 +209,8 @@ or ``nop``, it takes no ``log_probs`` either.
        evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
    ``labels`` : object
-       The labels of the request, ``{}`` without any.
+       The labels of the request, or of the ``artifact_evaluation`` settings that started an automatic evaluation.
+       ``{}`` without any.
 
 **Errors:**
 

@@ -464,7 +464,6 @@ class EvaluationAdmission:
         recipe_call: EvaluationRecipeCall | None = None,
         start: tuple[str, str] | None = None,
         override: Mapping[str, JsonValue] | None = None,
-        labels: Mapping[str, str] | None = None,
     ) -> StoredEvaluation:
         """Check and store the evaluation of ``artifact_id`` with ``settings``, started by ``recipe_call`` or not
         (None), and add its rollouts to the queue. When ``artifact_id`` is None, the evaluation runs the harness of
@@ -473,8 +472,7 @@ class EvaluationAdmission:
 
         An evaluation on the model that the scenario serves raises ``ModelNotReadyError`` while that model is about to
         be replaced (``check_model_stays``). A client's evaluation is stored ``running``; an automatic one ``queued``, until a worker takes one of its
-        rollouts. On e2b, the template worker gets the owner that the scenario's record stores. ``labels`` go to the
-        store as they are (``EvaluationStore.create``).
+        rollouts. On e2b, the template worker gets the owner that the scenario's record stores.
         """
         guarded = start is not None or self.pins(settings)
         with self.access.locked(scenario) if guarded else nullcontext() as current:
@@ -488,7 +486,7 @@ class EvaluationAdmission:
             weights = inputs.weights
             if not guarded or weights is None or not weights.snapshot.ref.durable:
                 # Keep process-local views and served-model transitions under their original lock.
-                return self.publish(scenario, inputs, state, recipe_call, start, labels)
+                return self.publish(scenario, inputs, state, recipe_call, start, settings.labels)
 
         # Only durable repository I/O can cross the gap. No scenario, evaluation store or
         # database session is used outside its lock. The returned artifact holds its checkout lease.
@@ -519,7 +517,7 @@ class EvaluationAdmission:
                 or fresh.task_digests != inputs.task_digests
             ):
                 raise ServiceUnavailableError("evaluation inputs changed during weight retrieval")
-            return self.publish(scenario, fresh, state, recipe_call, start, labels, local=local)
+            return self.publish(scenario, fresh, state, recipe_call, start, settings.labels, local=local)
 
     def capture(
         self,
