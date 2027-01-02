@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.evaluations.progress import (
@@ -217,6 +217,24 @@ def test_an_open_rollout_that_stays_open_changes_no_decision(sandbox, limit, dec
         snapshot = RunningRollouts({item.id: item for item in items}, parts=Counter(map(rollout_part, items)))
         assert_counts_agree(request, snapshot, plans[-1])
     assert plans[0] == plans[1]
+
+
+@settings(deadline=None)
+@given(st.sampled_from([0.1, 0.25, 0.5]), st.integers(0, 12), st.integers(-1, 2), st.integers(0, 3))
+@example(0.5, 4, 2, 0)  # Ten ended rollouts: the first number that the limit applies to.
+def test_the_counts_stop_at_the_same_failure_as_the_rollouts(limit, scored, past, waiting):
+    """``past`` puts the number of rollouts without a score just below, at or just above the limit."""
+    edge = next(failed for failed in range(200) if failed + 1 > limit * (scored + failed + 1))
+    unscored = max(0, edge + past)
+    kinds = ["scored"] * scored + ["unscored"] * unscored
+    items = [ended_rollout(position, "docker", kind) for position, kind in enumerate(kinds)]
+    items += [queued(*divmod(position, 2), "docker") for position in range(len(kinds), len(kinds) + waiting + 1)]
+    request = evaluation_request((len(items) + 3) // 2, 2, "docker", max_failed_fraction=limit)
+    plan = plan_settlement(request, RULE, queued(0, 0, "docker"), items, {})
+    snapshot = RunningRollouts({item.id: item for item in items}, parts=Counter(map(rollout_part, items)))
+    assert_counts_agree(request, snapshot, plan)
+    counted = plan_snapshot(StoredEvaluation("e", "owner", request, "running", 0.0), snapshot)
+    assert (counted is None) == (not isinstance(plan, PendingRollouts))
 
 
 @st.composite
