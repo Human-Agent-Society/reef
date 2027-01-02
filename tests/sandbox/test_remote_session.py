@@ -396,16 +396,18 @@ def test_a_pump_creates_its_coroutine_only_if_its_thread_starts(starts, stops):
                 assert pump.loop.is_closed() and not pump.thread.is_alive()
 
 
-def test_tunnel_start_reports_unexpected_readiness_failure(monkeypatch):
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.sampled_from([AttributeError, TypeError, LookupError]), st.text(max_size=40))
+@example(AttributeError, "readiness failed")
+@example(TypeError, "")
+def test_tunnel_start_reports_unexpected_readiness_failure(error, message):
     pump = TunnelPump("http://relay.invalid", "local", LoopbackPort(8000))
-
-    async def unavailable(tunnel):
-        raise AttributeError("readiness failed")
-
-    monkeypatch.setattr(pump, "wait_ready", unavailable)
-    try:
-        with pytest.raises(ProgramLaunchError, match="readiness failed"):
-            pump.start(timeout=5)
-    finally:
-        pump.stop()
-    assert pump.loop.is_closed() and not pump.thread.is_alive()
+    with patch.object(pump, "wait_ready", side_effect=error(message)):
+        try:
+            with pytest.raises(ProgramLaunchError) as caught:
+                pump.start(timeout=5)
+            assert str(caught.value).endswith(message or error.__name__)
+            assert pump.loop.is_closed() and not pump.thread.is_alive()
+        finally:
+            pump.stop()
