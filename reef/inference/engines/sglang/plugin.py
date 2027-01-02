@@ -19,7 +19,7 @@ REEF_SGLANG_PLUGIN_ENV = "SGLANG_REEF_PLUGIN"
 
 # Linux 5.14. SGLang uses it by its number too, because Python's ``mmap`` does not name it.
 MADV_POPULATE_WRITE = 23
-# What one thread fills at a time. On a GPU host 8 threads filled 16 GiB in 0.5 s, and one in 1.4 s.
+# What one thread fills at a time. On a GPU host 8 threads filled 16 GiB in 1.3 s, 16 threads in 2, and SGLang in 6.4.
 POPULATE_BYTES = 256 * 2**20
 POPULATE_THREADS = 8
 
@@ -319,18 +319,17 @@ def install_optional_host_cache() -> None:
 def populated_memory(size: int) -> mmap.mmap:
     """Anonymous memory of ``size`` bytes that has all its pages, for a device to pin.
 
-    Threads fill it, in huge pages where the host has them. The mapping is private, because Linux gives shared memory
-    no huge pages by default. A process that this one forks does not get the mapping, so no write here can move a page
-    away from the one that the device uses. Raises ``OSError`` where the kernel cannot do this.
+    Threads fill it. The mapping is private, which fills faster than shared memory. A process that this one forks does
+    not get the mapping, so no write here can move a page away from the one that the device uses. Raises ``OSError``
+    where the kernel cannot do this.
+
+    It does not ask for huge pages. A host with enough free ones gives them 2 to 3 times faster, but one whose free
+    memory is fragmented first moves other pages away, which took more than 10 times as long.
     """
     libc = ctypes.CDLL(None, use_errno=True)
     libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     memory = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     memory.madvise(mmap.MADV_DONTFORK)
-    try:
-        memory.madvise(mmap.MADV_HUGEPAGE)
-    except OSError:
-        logger.info("This kernel has no transparent huge pages; the host cache uses small pages")
     start = ctypes.addressof(ctypes.c_char.from_buffer(memory))
 
     def populate(offset: int) -> None:
@@ -347,7 +346,7 @@ def populated_memory(size: int) -> mmap.mmap:
 def install_fast_host_memory() -> None:
     """Allocate the KV cache in host memory with :func:`populated_memory`.
 
-    SGLang fills shared memory in small pages from one thread, at about 2 GiB/s, and the cache can be twice as large as
+    SGLang fills shared memory from one thread, at about 1 to 2 GiB/s, and the cache can be twice as large as
     the KV cache of the GPU. An engine with ``SGLANG_HUGEPAGE_SIZE`` keeps SGLang's own allocation.
     """
     from sglang.srt.mem_cache.pool_host import common
