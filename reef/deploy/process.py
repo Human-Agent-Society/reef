@@ -100,7 +100,8 @@ class ProcessWorker:
         return self.run_dir / f"{name}.log"
 
     def standby_file(self, name: str) -> Path:
-        return self.run_dir / f"{name}.standby"
+        # Two deployments can share a run directory during an upgrade, so each supervisor has its own file.
+        return self.run_dir / f"{name}.{os.getpid()}.standby"
 
     def _is_alive(self, name: str) -> bool:
         proc = self._procs.get(name)
@@ -287,6 +288,7 @@ class ProcessWorker:
                 except subprocess.TimeoutExpired:
                     log_status(f"{name}: leader pid {proc.pid} could not be reaped after SIGKILL")
             self._pid_file(name).unlink(missing_ok=True)
+            self.standby_file(name).unlink(missing_ok=True)
         for descriptor in self.routing_owner_descriptors:
             os.close(descriptor)
         self.routing_owner_descriptors.clear()

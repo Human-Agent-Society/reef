@@ -75,7 +75,8 @@ def test_a_standby_wait_does_not_use_up_the_readiness_timeout(
             came_up = True
         except TimeoutError:
             came_up = False
-    own_times = (boot, load) if wait else (boot + load,)
+    # A wait too short to change the sum is no wait.
+    own_times = (boot, load) if boot + wait > boot else (boot + load,)
     margin = LONGEST_LOOK + 0.25
     if max(own_times) < TIMEOUT - margin:
         assert came_up
@@ -96,8 +97,8 @@ def test_the_supervisor_reads_the_wait_of_its_own_process_only(tmp_path: Path) -
         "time.sleep(120)\n"
     )
     process = {"name": "reef", "command": [sys.executable, "-c", script], "cwd": str(tmp_path)}
-    (tmp_path / "reef.standby").write_text("")
     worker = ProcessWorker({}, [process], tmp_path, 60, tmp_path / "config.yaml")
+    worker.standby_file("reef").write_text("")
     try:
         worker.start()
         assert worker.seconds_since_standby("reef") is None
@@ -111,6 +112,7 @@ def test_the_supervisor_reads_the_wait_of_its_own_process_only(tmp_path: Path) -
         wait_until(lambda: (worker.seconds_since_standby("reef") or 0) > first)
     finally:
         worker.shutdown(grace=0)
+    assert not worker.standby_file("reef").exists()
 
 
 def test_a_wait_for_the_control_lease_is_reported_and_a_free_lease_is_not(
