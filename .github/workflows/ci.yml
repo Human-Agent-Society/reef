@@ -699,6 +699,7 @@ jobs:
               "huggingface-hub",
               "idna",
               "litellm",
+              "orjson",
               "pyyaml",
               "reef-client",
               "reef-eval",
