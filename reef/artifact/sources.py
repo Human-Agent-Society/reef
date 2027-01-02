@@ -186,6 +186,13 @@ class DirectorySource(DirectoryFiles, SourceFiles):
     def version(self) -> str:
         return self.source_version
 
+    def sha256(self, path: str) -> str:
+        digest = hashlib.sha256()
+        with self.file(path).open("rb") as file:
+            for chunk in self.chunks(file.read):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def copy_into(self, directory: Path) -> None:
         for relative in self.paths():
             self.checkpoint.check()

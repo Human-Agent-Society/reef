@@ -33,6 +33,8 @@ from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
     ArtifactSources,
+    Checkpoint,
+    DirectorySource,
     DownloadedSnapshot,
     FileReader,
     HuggingFaceRevision,
@@ -665,3 +667,27 @@ def test_a_model_is_a_directory_of_this_host_or_a_hugging_face_repository(tmp_pa
         with pytest.raises(ArtifactSourceError, match="is no directory on this host and no Hugging Face repository"):
             model_directory(model)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("reads", range(1, 5))
+def test_a_directory_import_stops_while_it_copies_and_while_it_checks_its_copy(tmp_path: Path, reads: int) -> None:
+    """Two files of one chunk: two reads copy them, and two read them again."""
+
+    class Stop(Checkpoint):
+        left = 2 * reads
+
+        def check(self) -> None:
+            self.left -= 1
+            if not self.left:
+                raise InterruptedError
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("a", "b"):
+        (source / name).write_bytes(b"data")
+    (tmp_path / "copy").mkdir()
+    files = DirectorySource(source, source_version="v", link=False)
+    # One check comes before each read, also the read that finds the end of the file.
+    files.checkpoint = Stop()
+    with pytest.raises(InterruptedError):
+        files.stage_files(tmp_path / "copy", ["a", "b"])
