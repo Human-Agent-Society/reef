@@ -29,7 +29,7 @@ class Coordination:
 def job(
     item_id: str, *, scenario: str = "s", kind: str = "training_job:tinker", serial_key: str | None = "s"
 ) -> NewWork:
-    return NewWork("jobs", item_id, scenario, kind, {"input": item_id}, serial_key=serial_key)
+    return NewWork("jobs", item_id, scenario, kind, {"backend": item_id}, serial_key=serial_key)
 
 
 class FailingWorker(QueueWorker):

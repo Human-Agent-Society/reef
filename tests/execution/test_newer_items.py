@@ -12,7 +12,7 @@ from hypothesis import strategies as st
 
 from reef.core.messages import DeclarativeMessage, declared_fields
 from reef.core.work.catalog import QUEUES
-from reef.core.work.data import DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataSyncRequest
+from reef.core.work.data import DATA_SYNC_KIND_CONTRACT, DATA_SYNC_QUEUE, DataExportRequest, DataSyncRequest
 from reef.core.work.evaluation import EvaluationRollout
 from reef.core.work.inference import ServeRequest
 from reef.core.work.jobs import CheckPayload, JobCheckPayload, JobPayload
@@ -63,6 +63,12 @@ def test_a_key_inside_a_nested_message_has_a_path() -> None:
     check = {**JobCheckPayload.constants, "job_id": "j1", "job": {**job, "priority": 1}}
     assert CheckPayload.unknown_keys(check) == ("job.priority",)
     assert CheckPayload.unknown_keys({**check, "job": job}) == ()
+    selected = {"owner": "o", "uri": "file:///a", "set": {"kind": "benchmark", "name": "b"}}
+    assert DataExportRequest.unknown_keys(selected) == ()
+    newer = {**selected, "since": 1, "set": {**selected["set"], "split": "test"}}
+    assert DataExportRequest.unknown_keys(newer) == ("since", "set.split")
+    assert ServeRequest.unknown_keys({"beside": {"a": {"component": "c", "selection": {}}}}) == ()
+    assert ServeRequest.unknown_keys({"beside": {"a": {"component": "c", "share": 0.1}}}) == ("beside.share",)
 
 
 @pytest.mark.property

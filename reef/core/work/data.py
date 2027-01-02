@@ -374,7 +374,10 @@ class DataExportRequest(Message):
     @classmethod
     def unknown_keys(cls, value: Mapping[str, JsonValue]) -> tuple[str, ...]:
         """The keys that ``from_json`` refuses."""
-        return tuple(sorted(value.keys() - {"owner", "uri", *EXPORT_OPTIONAL_KEYS, "set"}))
+        selected = value.get("set")
+        in_set = ExportSet.unknown_keys(selected) if isinstance(selected, Mapping) else ()
+        unknown = sorted(value.keys() - {"owner", "uri", *EXPORT_OPTIONAL_KEYS, "set"})
+        return (*unknown, *(f"set.{key}" for key in in_set))
 
     @classmethod
     def of_body(cls, owner: str, body: Mapping[str, JsonValue]) -> Self:
