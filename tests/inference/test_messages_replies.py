@@ -1,4 +1,4 @@
-"""A text Messages call is converted without LiteLLM, and LiteLLM's conversion of the same call is the reference."""
+"""A Messages call is converted without LiteLLM, and LiteLLM's conversion of the same call is the reference."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
 
 from reef.core.errors import UpstreamStatusError
-from reef.inference import dialects
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE
-from reef.inference.dialects import MESSAGES_PATH, ConvertedCall, MessagesCall, model_call
+from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH, MessagesCall, model_call
 from reef.inference.messages_replies import MessagesEvents
 from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
-from tests.support.chat_backend import MESSAGES_BODY, SHELL, USAGE, ChatBackend, chunk
+from tests.support.chat_backend import BODIES, MESSAGES_BODY, SHELL, USAGE, ChatBackend, chunk
+from tests.support.litellm_reference import litellm_answer
 
 ARTIFACT = InferenceArtifact("r1", serving_config={"top_p": 0.9})
 DONE = b"data: [DONE]\n\n"
@@ -28,13 +28,14 @@ WORDS = st.text(st.characters(exclude_categories=["Cs"]), min_size=1, max_size=1
 def run_call(backend: ChatBackend, payload: dict[str, Any], *, reference: bool) -> tuple[Any, dict[str, Any]]:
     """The reply to ``payload``, folded when it is a stream, and the recorded body. ``reference`` uses LiteLLM."""
     call = model_call(backend, MESSAGES_PATH, payload, model_name="engine-name", serving_config={"top_p": 0.9})
-    assert isinstance(call, MessagesCall) and call.text_prompt is not None
+    assert isinstance(call, MessagesCall)
 
     async def run() -> Any:
-        if not payload.get("stream"):
-            return await (ConvertedCall.send(call, ARTIFACT) if reference else call.send(ARTIFACT))
-        opened = await (ConvertedCall.open_stream(call, ARTIFACT) if reference else call.open_stream(ARTIFACT))
-        return await read_message(opened)
+        streams = bool(payload.get("stream"))
+        if reference:
+            answer = await litellm_answer(call, ARTIFACT, streams=streams)
+            return folded(answer) if streams else answer
+        return await read_message(await call.open_stream(ARTIFACT)) if streams else await call.send(ARTIFACT)
 
     return asyncio.run(run()), call.recorded
 
@@ -83,8 +84,12 @@ def folded(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 def comparable(reply: dict[str, Any]) -> dict[str, Any]:
     """``reply`` without what the two conversions may choose: LiteLLM keeps empty text blocks, names no stop sequence
-    in a stream, and gives a streamed message its own ID."""
-    content = [block for block in reply["content"] if block != {"type": "text", "text": ""}]
+    in a stream, gives a streamed message its own ID, and does not sign thinking."""
+    content = [
+        {name: value for name, value in block.items() if name != "signature"}
+        for block in reply["content"]
+        if block != {"type": "text", "text": ""}
+    ]
     usage = {name: count for name, count in reply["usage"].items() if count}
     return {
         name: {**reply, "content": content, "usage": usage}[name]
@@ -107,11 +112,25 @@ REPLIES = st.fixed_dictionaries(
         "finish": st.sampled_from(["stop", "length", "tool_calls", "content_filter"]),
     }
 )
-TEXT_BLOCK = WORDS.map(lambda text: {"type": "text", "text": text})
+#: LiteLLM leaves out a block of white space alone.
+TEXT_BLOCK = WORDS.filter(str.strip).map(lambda text: {"type": "text", "text": text})
+IMAGES = st.sampled_from(
+    [
+        {"type": "image", "source": {"type": "url", "url": "http://images.invalid/a.png"}},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+    ]
+)
 TURNS = st.lists(
     st.one_of(
+        st.lists(st.one_of(TEXT_BLOCK, IMAGES), min_size=1, max_size=3).map(
+            lambda blocks: [{"role": "user", "content": blocks}]
+        ),
         st.one_of(WORDS, st.lists(TEXT_BLOCK, min_size=1, max_size=3)).map(lambda c: [{"role": "user", "content": c}]),
-        st.tuples(WORDS, st.dictionaries(WORDS, WORDS, max_size=2), WORDS).map(
+        st.tuples(
+            WORDS,
+            st.dictionaries(WORDS, WORDS, max_size=2),
+            st.one_of(WORDS, st.lists(st.one_of(TEXT_BLOCK, IMAGES), min_size=1, max_size=3)),
+        ).map(
             lambda turn: [
                 {
                     "role": "assistant",
@@ -156,6 +175,10 @@ def test_the_backend_and_the_record_get_what_litellm_gave_them(options, streams)
     for reference in (True, False):
         backend = ChatBackend()
         recorded.append(run_call(backend, payload, reference=reference)[1])
+        for message in backend.bodies[0]["messages"]:
+            message.setdefault("content", None)  # LiteLLM leaves it out of a turn with calls alone.
+            for call in message.get("tool_calls", ()):  # LiteLLM escapes characters that JSON does not have to.
+                call["function"]["arguments"] = json.loads(call["function"]["arguments"])
         bodies.append(backend.bodies)
     assert bodies[0] == bodies[1] and recorded[0] == recorded[1]
 
@@ -343,26 +366,28 @@ MALFORMED = st.one_of(
 )
 
 
+@pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
 @settings(max_examples=200, deadline=None)
 @given(choice=MALFORMED, streams=st.booleans())
 @example(choice=None, streams=False)
 @example(choice={"message": {"tool_calls": [{"function": {"name": "f", "arguments": "[" * 100_000}}]}}, streams=False)
 @example(choice={"message": {"tool_calls": [{"function": {"name": "f", "arguments": "9" * 5_000}}]}}, streams=False)
-def test_any_answer_of_a_backend_is_a_message_or_its_failure(choice, streams):
+def test_any_answer_of_a_backend_is_a_reply_or_its_failure(path, choice, streams):
     """A malformed answer is the backend's 502 or the error event of a stream, never a failure of Reef itself."""
     backend = ChatBackend(frames=[chunk({"content": "a"}), chunk(choices=[choice]), DONE])
     backend.choice = choice
-    call = model_call(backend, MESSAGES_PATH, MESSAGES_BODY, model_name=None, serving_config={})
+    call = model_call(backend, path, BODIES[path], model_name=None, serving_config={})
 
     async def read() -> bytes:
         return b"".join([part async for part in (await call.open_stream(ARTIFACT)).chunks])
 
     if streams:
         last = [json.loads(frame_data(frame)) for frame in SSEFrameDecoder().feed(asyncio.run(read()))][-1]
-        assert last["type"] in ("message_stop", "error")
+        assert last["type"] in ("message_stop", "response.completed", "response.incomplete", "error")
         return
     try:
-        assert asyncio.run(call.send(ARTIFACT))["type"] == "message"
+        reply = asyncio.run(call.send(ARTIFACT))
+        assert reply.get("type") == "message" or reply["object"] == "response"
     except UpstreamStatusError as exc:
         assert exc.status == 502
 
@@ -395,13 +420,3 @@ def test_reasoning_is_read_from_each_form_that_backends_use():
             {"type": "thinking", "thinking": "why", "signature": LOCAL_THINKING_SIGNATURE},
             {"type": "text", "text": "so"},
         ]
-
-
-def test_a_text_call_does_not_reach_litellm(monkeypatch):
-    def unexpected() -> None:
-        raise AssertionError("a text call must not load LiteLLM")
-
-    monkeypatch.setattr(dialects, "LOADED_LITELLM", [])
-    monkeypatch.setattr(dialects, "load_litellm", unexpected)
-    for fields in ({}, {"stream": True}):
-        assert run_call(ChatBackend(), {**MESSAGES_BODY, **fields}, reference=False)[0]["content"]

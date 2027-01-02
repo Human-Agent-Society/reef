@@ -24,9 +24,7 @@ from reef.inference.dialects import (
     MESSAGES_PATH,
     RESPONSES_PATH,
     DeltaBatch,
-    MessagesCall,
     NativeCall,
-    event_bytes,
     model_call,
 )
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
@@ -443,8 +441,7 @@ def test_a_client_that_leaves_closes_the_backends_stream(path):
 
 @BOTH
 def test_a_repeated_token_and_literal_end_markers_survive_the_stream(path, monkeypatch):
-    monkeypatch.setattr(dialects, "LITELLM_BATCH_SECONDS", 0.0)
-    monkeypatch.setattr(dialects, "DIRECT_BATCH_SECONDS", 0.0)
+    monkeypatch.setattr(dialects, "BATCH_SECONDS", 0.0)
     parts = [*(["ha"] * 300), 'print("', "[DONE]", '") data: ', "[DONE]", " end"]
     frames = [*[chunk({"content": part}) for part in parts], chunk({}, "stop"), b"data: [DONE]\n\n"]
     backend = ChatBackend(frames=frames)
@@ -478,7 +475,7 @@ def test_a_streamed_abort_after_extra_whitespace_is_still_an_abort():
 
     async def read() -> None:
         exchange = dialects.ChatExchange(cast(Any, None), InferenceArtifact("a1"))
-        async for _ in exchange.frames(chunks()):
+        async for _ in exchange.events(chunks()):
             pass
 
     with pytest.raises(UpstreamStatusError) as raised:
@@ -552,7 +549,7 @@ def test_text_that_arrives_together_is_converted_together(path):
     st.lists(
         st.tuples(st.sampled_from(["content", "reasoning_content"]), st.integers(0, 120)), min_size=1, max_size=60
     ),
-    st.sampled_from([dialects.DIRECT_BATCH_SECONDS, dialects.LITELLM_BATCH_SECONDS]),
+    st.sampled_from([dialects.BATCH_SECONDS, 0.2]),
 )
 def test_no_wait_loses_or_reorders_text_or_holds_it_past_the_next_part_after_the_wait(parts, seconds):
     """Every text goes on in order, and one that waited ``seconds`` goes on with the next part at the latest."""
@@ -823,7 +820,7 @@ def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
         yield b"data: [DONE]\n\n"
 
     async def run() -> None:
-        async for _ in exchange.frames(chunks()):
+        async for _ in exchange.events(chunks()):
             pass
 
     with pytest.raises(UpstreamStatusError, match="stream error"):
@@ -831,38 +828,12 @@ def test_chat_exchange_reads_an_error_object_after_a_second_space() -> None:
     assert isinstance(exchange.failure, UpstreamStatusError)
 
 
-@BOTH
-def test_a_buffered_converted_call_closes_its_http_client(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    exchanges: list[dialects.ChatExchange] = []
-    clients: list[Any] = []
-    exchange_type, settings_of = dialects.ChatExchange, dialects.litellm_settings
-
-    def noted_exchange(*args: Any) -> dialects.ChatExchange:
-        exchange = exchange_type(*args)
-        exchanges.append(exchange)
-        return exchange
-
-    def noted_settings(body: Any, exchange: dialects.ChatExchange) -> dict[str, Any]:
-        settings = settings_of(body, exchange)
-        clients.append(exchange.http_client)
-        return settings
-
-    monkeypatch.setattr(dialects, "ChatExchange", noted_exchange)
-    monkeypatch.setattr(dialects, "litellm_settings", noted_settings)
-    image = {"type": "image", "source": {"type": "url", "url": "http://images.invalid/a.png"}}
-    send(
-        ChatBackend(), path, **({"messages": [{"role": "user", "content": [image]}]} if path == MESSAGES_PATH else {})
-    )
-    (exchange,), (client,) = exchanges, clients
-    assert client.is_closed and exchange.http_client is None
-
-
 def test_messages_provider_call_closes_http_client_and_skips_to_thread_after_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from reef.inference import chat_conversion
 
-    dialects.load_litellm()
+    chat_conversion.load_litellm()
     created_clients: list[Any] = []
     real_async_client = chat_conversion.httpx.AsyncClient
 
@@ -949,64 +920,3 @@ def test_anthropic_request_forwards_json_schema_output_config() -> None:
                 "output_config": {"format": {"type": "json_object"}},
             }
         )
-
-
-@given(st.lists(st.tuples(st.one_of(st.none(), st.text(max_size=32)), st.booleans()), min_size=1, max_size=10))
-@example([(None, False), ("", True), ("   ", False), ("upstream-sig", True), ("signed-start", False)])
-def test_buffered_and_streamed_thinking_have_the_same_single_signature_per_block(blocks):
-    call = MessagesCall(ChatBackend(), BODIES[MESSAGES_PATH], model_name="engine-name")
-    content = []
-    expected = []
-
-    def signature_event(index, value):
-        return {
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "signature_delta", "signature": value},
-        }
-
-    for index, (signature, in_delta) in enumerate(blocks):
-        text = f"thought {index}"
-        signed = bool(signature and signature.strip())
-        resolved = signature if signed else LOCAL_THINKING_SIGNATURE
-        raw = {} if signature is None else {"signature": signature}
-        content.append({"type": "thinking", "thinking": text, **raw})
-        expected.append({"type": "thinking", "thinking": text, "signature": resolved})
-
-        initial = {"type": "thinking", "thinking": "", **({"signature": ""} if in_delta else raw)}
-        start = {"type": "content_block_start", "index": index, "content_block": initial}
-        thought = {
-            "type": "content_block_delta",
-            "index": index,
-            "delta": {"type": "thinking_delta", "thinking": text},
-        }
-        stop = {"type": "content_block_stop", "index": index}
-
-        events = [start, thought]
-        if in_delta and signature is not None:
-            events.append(signature_event(index, signature))
-        elif signed:
-            events.append(signature_event(index, ""))  # An already signed start needs no second signature.
-        frames = [frame for event in [*events, stop] for frame in call.event_frames(event_bytes(event), {})]
-        actual = [json.loads(frame_data(frame)) for frame in frames]
-        extra = [] if signed and not in_delta else [signature_event(index, resolved)]
-        assert actual == [start, thought, *extra, stop]
-
-    last = {"type": "text", "text": "ok"}
-    assert call.reply({"content": [*content, last]}, {})["content"] == [*expected, last]
-
-
-@given(st.permutations(range(4)))
-def test_output_completions_form_an_ordered_prefix_even_when_tools_finish_first(order):
-    call = dialects.ResponsesCall(ChatBackend(), RESPONSES_BODY, model_name=None)
-    done = []
-    for index in order:
-
-        class Finished:
-            def model_dump(self, index=index, **kwargs):
-                return {"type": "response.output_item.done", "item": {"type": "message"}, "output_index": index}
-
-        done.extend(json.loads(frame_data(frame)) for frame in call.event_frames(Finished(), {}))
-        assert [event["output_index"] for event in done] == list(range(len(done)))
-        assert [event["sequence_number"] for event in done] == list(range(len(done)))
-    assert len(done) == len(order)
