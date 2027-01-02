@@ -22,6 +22,8 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.deploy.process import DEFAULT_GRACE_TIMEOUT_SECONDS
+from reef.inference import local_engine
 from reef.inference.engines import process as shared_process
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings, stop_process
 from reef.inference.startup import StartupFailedError, StartupStoppedError, serving_work
@@ -91,9 +93,18 @@ def test_an_engine_that_exits_fails_the_start_and_the_next_scenario_starts_it_ag
 
 
 @pytest.mark.integration
-def test_a_start_ends_its_engine_when_the_serving_work_must_stop(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ignores_stop", [False, True])
+def test_a_start_ends_its_engine_when_the_serving_work_must_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignores_stop: bool
+) -> None:
     """The engine writes its process ID and never answers, as a model that loads for minutes."""
-    script = "import os, pathlib, sys, time\npathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\ntime.sleep(120)\n"
+    assert 2 * local_engine.STARTUP_STOP_TIMEOUT_SECONDS < DEFAULT_GRACE_TIMEOUT_SECONDS / 2
+    monkeypatch.setattr(local_engine, "STARTUP_STOP_TIMEOUT_SECONDS", 0.5)
+    ignore = "signal.signal(signal.SIGTERM, signal.SIG_IGN)" if ignores_stop else ""
+    script = (
+        f"import os, pathlib, signal, sys, time\n{ignore}\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\ntime.sleep(120)\n"
+    )
     runtime, started = engine_runtime(tmp_path, script)
     stop = threading.Event()
 
