@@ -11,8 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from reef.storage.data.item_writes import replaced_trajectory_digest
-from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import ListChange, changed_lists
+from reef.storage.data.sets import StoredSet
 from reef.storage.data.trajectory_writes import (
     TRAJECTORY_SETS_KEY,
     ContentReplacement,
@@ -20,25 +21,31 @@ from reef.storage.data.trajectory_writes import (
     TrajectoryWrites,
     check_publication,
     check_replacement_condition,
+    joining_items,
 )
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK
+from reef.storage.sql.data.stored_sets import SQLStoredSets, checked_set
 from reef.storage.sql.data.writes import ItemWrites, PendingCreate, UnlockedRowError
 from reef.storage.sql.tables import batches
+
+#: The kind of the sets that this module writes.
+TRAJECTORY_SET = "trajectory_set"
 
 
 class SQLTrajectoryWrites(TrajectoryWrites):
     """The ``TrajectoryWrites`` of a SQL data store.
 
-    Values: ``database`` is the data store's database, and ``item_writes`` the writes of its items, whose uses, sets
-    and deletes this class shares.
+    Values: ``database`` is the data store's database, ``item_writes`` the writes of its items, whose uses, sets and
+    deletes this class shares, and ``stored_sets`` its stored sets.
 
     Purpose: ``SQLDataStore`` gives it as ``DataStore.trajectory_writes``.
     """
 
-    def __init__(self, database: SQLDataDatabase, item_writes: ItemWrites) -> None:
+    def __init__(self, database: SQLDataDatabase, item_writes: ItemWrites, stored_sets: SQLStoredSets) -> None:
         self.database = database
         self.item_writes = item_writes
+        self.stored_sets = stored_sets
 
     def publish(
         self,
@@ -116,6 +123,22 @@ class SQLTrajectoryWrites(TrajectoryWrites):
         if last:
             writes.item_deletes.delete_rows(connection, owner, last)
         return tuple(joined.get(item.item_id, item) for item in stored)
+
+    def create_set(
+        self, owner: str, name: str, source_key: str, attributes: Mapping[str, Any], items: Sequence[NewItem]
+    ) -> tuple[StoredSet, bool]:
+        checked = checked_set(owner, TRAJECTORY_SET, name, source_key, attributes)
+        pending = self.item_writes.prepare_create(owner, joining_items([name], items), None)
+        has_segments = any(row["segment_id"] is not None for row in pending.values.values())
+        # The locks come in the order of ``write_publication``: the segments, ``HOLDS_LOCK``, then those of the items.
+        with self.database.transaction(segment_access="read" if has_segments else None) as connection:
+            stored, made = self.stored_sets.create_within(connection, owner, TRAJECTORY_SET, name, source_key, checked)
+            if made and pending.prepared:
+                for item in self.item_writes.write_creates_within(connection, owner, pending):
+                    if not item.inserted:
+                        # It would keep its metadata, which does not name the set.
+                        raise ItemConflictError(f"item {item.item_id!r} of {owner!r} is stored already")
+            return stored, made
 
     def replace_content(
         self,

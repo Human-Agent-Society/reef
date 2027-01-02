@@ -10,7 +10,7 @@ from typing import Any, Literal
 from reef.core.work.data import MAX_ITEMS_PER_CREATE, check_owner
 from reef.storage.data.items import NewItem, StoredItem
 from reef.storage.data.metadata import ListChange, changed_lists, check_item_id
-from reef.storage.data.sets import SET_KEYS, check_expected_instances
+from reef.storage.data.sets import SET_KEYS, StoredSet, check_expected_instances
 from reef.storage.data.task_collections import check_names
 
 #: The metadata key that lists the sets of a trajectory.
@@ -65,6 +65,24 @@ class TrajectoryWrites(ABC):
             ItemConflictError: the owner stores an ID of ``items`` with another digest.
             ItemNotFoundError: the owner stores no item for an ID of ``add_ids``.
             SetRevisionConflictError: a set of ``expected_instance_ids`` does not have that instance.
+        """
+
+    @abstractmethod
+    def create_set(
+        self, owner: str, name: str, source_key: str, attributes: Mapping[str, Any], items: Sequence[NewItem]
+    ) -> tuple[StoredSet, bool]:
+        """Make the stored trajectory set ``name`` with ``items``, in one transaction, and return it with True.
+
+        ``items`` are at most ``MAX_ITEMS_PER_CREATE`` new trajectories, which the store stores as ``DataStore.create``
+        does, and each joins the set (``publish`` adds stored trajectories to a set). When the owner has a trajectory set with ``source_key`` or ``name`` already, the
+        store writes nothing and returns that set with False, as ``StoredSets.create`` does. So of several writers of
+        one source, also in several processes, one writes its whole set, and the others read which one.
+
+        Raises:
+            ValueError: an argument breaks the rules of ``StoredSets.create`` or ``DataStore.create``, or an item is
+                not a trajectory.
+            ItemConflictError: the owner stores an ID of ``items`` already, also with the same content, which may be in
+                other sets. Nothing is stored.
         """
 
     @abstractmethod
@@ -141,12 +159,7 @@ def check_publication(
         raise ValueError(f"a publication holds 1 to {MAX_ITEMS_PER_CREATE} trajectories")
     if len(set(ids)) != len(ids):
         raise ValueError("a publication names each trajectory once, in items, add_ids or retire_ids")
-    join = {TRAJECTORY_SETS_KEY: ListChange(added=names)}
-    joined = []
-    for item in items:
-        if item.metadata.get("kind") != "trajectory":
-            raise ValueError(f"item {item.item_id!r} of a publication is not a trajectory")
-        joined.append(replace(item, metadata={**item.metadata, **changed_lists(item.metadata, join)}))
+    joined = joining_items(names, items)
     expected = (
         {}
         if expected_instance_ids is None
@@ -154,7 +167,16 @@ def check_publication(
             expected_instance_ids, [{"kind": "trajectory", TRAJECTORY_SETS_KEY: list(names)}]
         )
     )
-    return TrajectoryPublication(names, tuple(joined), added, retired, expected)
+    return TrajectoryPublication(names, joined, added, retired, expected)
+
+
+def joining_items(sets: Sequence[str], items: Sequence[NewItem]) -> tuple[NewItem, ...]:
+    """``items`` with ``sets`` added to the metadata of each; ``ValueError`` when one is not a trajectory."""
+    join = {TRAJECTORY_SETS_KEY: ListChange(added=tuple(sets))}
+    for item in items:
+        if item.metadata.get("kind") != "trajectory":
+            raise ValueError(f"item {item.item_id!r} is not a trajectory, so it joins no trajectory set")
+    return tuple(replace(item, metadata={**item.metadata, **changed_lists(item.metadata, join)}) for item in items)
 
 
 def check_replacement_condition(expected_digest: object, unused_by: object) -> tuple[str, ...]:
@@ -172,4 +194,5 @@ __all__ = [
     "TrajectoryWrites",
     "check_publication",
     "check_replacement_condition",
+    "joining_items",
 ]
