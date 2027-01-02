@@ -36,9 +36,8 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
-from uuid import uuid4
 
-from reef.core.plain_files import copy_plain_tree
+from reef.core.plain_files import copy_plain_tree, remove_any_tree
 from reef.execution.processes import CURRENT_PROCESS_SCOPE
 from reef.execution.sandbox.environment import execute
 from reef.execution.sandbox.process import (
@@ -114,31 +113,6 @@ def files_below(root: Path) -> Iterator[str]:
             path = os.path.join(directory, name)
             if os.path.isfile(path):
                 yield Path(path).relative_to(root).as_posix()
-
-
-def remove_any_tree(root: Path) -> None:
-    """Remove the directory ``root``, whatever its permissions are and however deep it is.
-
-    ``shutil.rmtree`` enters one directory within another, so a deep enough tree stops it. This moves each directory up
-    to ``root`` before it enters it.
-    """
-    root.chmod(stat.S_IRWXU)
-    waiting = [root]
-    while waiting:
-        directory = waiting.pop()
-        with os.scandir(directory) as entries:
-            for entry in list(entries):
-                if entry.is_dir(follow_symlinks=False):
-                    # The move of a directory also writes its entry for the one above.
-                    os.chmod(entry.path, stat.S_IRWXU)
-                    moved = root / f"reef-removed-{uuid4().hex}"
-                    os.rename(entry.path, moved)
-                    waiting.append(moved)
-                else:
-                    os.unlink(entry.path)
-        if directory != root:
-            directory.rmdir()
-    root.rmdir()
 
 
 def remove_run_root(root: Path) -> None:

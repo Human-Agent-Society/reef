@@ -24,6 +24,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
 
+from reef.core.plain_files import keep_plain_files
 from reef.evaluation.harness.history import RUNS_DIR
 from reef.execution.sandbox.environment import download_directory
 from reef.execution.sandbox.process import ProgramExecutor, ProgramLaunchError, ProgramTimeoutError
@@ -236,6 +237,8 @@ def run_agent(
             outcome = AgentOutcome(None, False, str(exc), round(time.monotonic() - started, 1))
     finally:
         gateway.stop()
+    # The agent can leave a link there, which Reef would follow on this host.
+    keep_plain_files(workspace.output)
     keep_session(descriptor, home, workspace.output / SESSION_FILE)
     services.calls.note("agent", f"the coding agent {outcome.describe()}", failed=not outcome.succeeded)
     return outcome

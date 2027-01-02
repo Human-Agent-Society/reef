@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = ROOT / "reef"
 #: The module that holds the safe forms of ``asyncio.shield`` and of waiting for a cancelled task.
 CANCELLATION_MODULE = "reef/core/cancellation.py"
+#: The module whose ``CallServer`` lets many connections wait to be accepted.
+CALL_SERVER_MODULE = "reef/execution/sandbox/relay.py"
 UNSAFE_EXTRACT_FILTERS = (None, "fully_trusted")
 
 
@@ -118,6 +120,14 @@ def is_shield(node: ast.expr) -> bool:
     )
 
 
+def imports_http_server(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.ImportFrom)
+        and node.module == "http.server"
+        and any(alias.name in ("HTTPServer", "ThreadingHTTPServer") for alias in node.names)
+    )
+
+
 def suppresses_cancel(node: ast.Call) -> bool:
     if ast.unparse(node.func) not in ("suppress", "contextlib.suppress"):
         return False
@@ -193,6 +203,16 @@ def inspect_source(source: str, path: str) -> list[Finding]:
                     node.col_offset + 1,
                     "suppressing CancelledError also swallows the cancel of the caller; use cancel_and_wait() of "
                     f"{CANCELLATION_MODULE}",
+                )
+            )
+        elif path != CALL_SERVER_MODULE and imports_http_server(node):
+            findings.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    "the servers of http.server lose connections when more than 5 wait; use CallServer of "
+                    f"{CALL_SERVER_MODULE}",
                 )
             )
         elif isinstance(node, ast.AsyncFunctionDef):

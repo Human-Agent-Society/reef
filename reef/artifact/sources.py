@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -38,9 +39,12 @@ from huggingface_hub.errors import (
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.composite import link_or_copy
 from reef.artifact.files import ArtifactFiles, DirectoryFiles, path_order
+from reef.artifact.ranged_downloads import RangedDownloadError, RemoteFile, download_files, reached_directly
 from reef.core.config import config_option
 from reef.core.errors import ResourceConflictError
 from reef.core.plugins import ConfiguredPlugin, PluginSettings
+
+logger = logging.getLogger(__name__)
 
 #: The one file of a reference artifact: the Hugging Face revision whose files are the artifact's content.
 REFERENCE_FILE = "hf-reference.json"
@@ -50,6 +54,8 @@ HASH_CHUNK_BYTES = 1 << 20
 #: Small S3 objects that one import downloads at the same time. Most of a small download is waiting for S3, so more
 #: threads are faster, but they delay the requests that the service answers in the same process.
 S3_DOWNLOAD_THREADS = 16
+#: How long the signed URLs of one download stay valid. A temporary credential can end earlier.
+PRESIGNED_SECONDS = 6 * 3600
 #: Files of the Hub that one import stages at the same time, as many as ``snapshot_download`` downloads.
 HUB_DOWNLOAD_THREADS = 8
 
@@ -371,8 +377,34 @@ class S3PrefixFiles(SourceFiles):
         small = [path for path in self.listed if self.size_bytes[path] < in_parts.multipart_threshold]
         large = [path for path in self.listed if self.size_bytes[path] >= in_parts.multipart_threshold]
         transfer_files(partial(_download, config=in_one_thread), small, S3_DOWNLOAD_THREADS)
-        for path in large:
-            _download(path, in_parts)
+        if not self.copy_ranges(directory, large):
+            for path in large:
+                _download(path, in_parts)
+
+    def copy_ranges(self, directory: Path, paths: Sequence[str]) -> bool:
+        """Download the large objects ``paths`` below ``directory`` with ``download_files``, and return whether it
+        could. boto3 uses threads of this process, which decrypt one after the other. Each request asks for the listed
+        ETag: raise ``SourceChangedError`` for an object that changed or disappeared since the listing."""
+        files = []
+        for path in paths:
+            request = {"Bucket": self.bucket, "Key": self.keys[path]}
+            try:
+                url = self.client.generate_presigned_url("get_object", Params=request, ExpiresIn=PRESIGNED_SECONDS)
+            except self.client_errors as exc:
+                raise ArtifactSourceError(f"failed to read {self.keys[path]} of {self.uri}: {exc}") from exc
+            if not reached_directly(url):
+                return False
+            files.append(RemoteFile(url, directory / path, self.size_bytes[path], {"If-Match": self.etags[path]}))
+        try:
+            download_files(files, check=self.checkpoint.check, ca_file=os.environ.get("AWS_CA_BUNDLE"))
+        except RangedDownloadError as exc:
+            if exc.status in (404, 412):
+                raise SourceChangedError("a listed object changed or disappeared") from None
+            logger.info("boto3 downloads the objects of %s: %s", self.uri, exc)
+            for file in files:
+                file.target.unlink(missing_ok=True)
+            return False
+        return True
 
     def key(self, path: str) -> str:
         """The object key of ``path``; ``FileNotFoundError`` unless ``path`` is one of ``paths()``."""
