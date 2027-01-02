@@ -36,6 +36,7 @@ def worker_args(tmp_path: Path, **overrides: object) -> SlimeArguments:
         "rewards_normalization": True,
         "n_samples_per_prompt": 2,
         "rollout_batch_size": 1,
+        "rollout_num_gpus": 0,
         "over_sampling_batch_size": None,
         "group_rm": False,
         "reward_key": None,
