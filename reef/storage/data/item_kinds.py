@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import orjson
+
 from reef.core.evaluation.policy import ARTIFACT_KINDS
 from reef.core.records_types import stored_record_artifact_id
 from reef.core.trajectory.atif_calls import call_shape
@@ -324,13 +326,26 @@ def record_digest(content: Mapping[str, Any], request_values: RequestValues | No
     return json_digest(digested) if encoded is None else hashlib.sha256(b"".join(encoded)).hexdigest()
 
 
+def value_json(value: object) -> list[bytes]:
+    """The parts of the UTF-8 ``canonical_json`` of ``value``. The long lists of integers in the response of a call, its
+    token IDs, are encoded by orjson, which writes them the same and about 8 times faster."""
+    if type(value) is dict and all(type(key) is str for key in value):
+        return object_json(value, {})
+    if type(value) is list and len(value) > 100 and set(map(type, value)) == {int}:
+        try:
+            return [orjson.dumps(value)]
+        except orjson.JSONEncodeError:
+            pass  # An integer over 64 bits.
+    return [canonical_json(value).encode("utf-8")]
+
+
 def object_json(members: Mapping[str, Any], encoded: Mapping[str, Sequence[bytes]]) -> list[bytes]:
     """The parts, in order, of the UTF-8 ``canonical_json`` of ``members``, an object with string keys. ``encoded``
     holds the parts of some of its values by key; the others are encoded here."""
     parts = [b"{"]
     for position, key in enumerate(sorted(members)):
         parts.append(f"{',' if position else ''}{canonical_json(key)}:".encode())
-        parts.extend(encoded[key] if key in encoded else (canonical_json(members[key]).encode("utf-8"),))
+        parts.extend(encoded[key] if key in encoded else value_json(members[key]))
     parts.append(b"}")
     return parts
 

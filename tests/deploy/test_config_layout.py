@@ -181,6 +181,15 @@ def test_null_is_rejected_where_the_field_is_not_optional(tmp_path, section, fie
         orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")
 
 
+def test_recording_token_ids_is_on_until_a_deployment_turns_it_off():
+    def record_token_ids(*flags: str) -> bool:
+        config = normalize_service_config(_apply_overrides({"reef": {}}, _parse_overrides(list(flags))))
+        return service_config_from_mapping(config).inference_record_token_ids
+
+    assert record_token_ids() is True
+    assert record_token_ids("--inference.record-token-ids", "false") is False
+
+
 def test_null_is_kept_for_optional_fields(tmp_path):
     raw = {"inference": {"upstream-url": "http://localhost:8000", "upstream-api-key": None}}
     config, _ = orchestrator.resolve_deployment_config(raw, None, tmp_path / "config.yaml")

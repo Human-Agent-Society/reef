@@ -46,9 +46,8 @@ def patch_of(original: Any, rendered: Any) -> dict[str, Any] | None:
     patch ``{"-": true}`` removes it), or ``{"[]": {index: patch}}`` (patch these items of a list of the same
     length). Values are compared by their canonical JSON, so ``1`` and ``True`` differ.
     """
-    if canonical_json(original) == canonical_json(rendered):
-        return None
     if isinstance(original, Mapping) and isinstance(rendered, Mapping):
+        # A value that only one of them has is not encoded: the token IDs of a call can be a megabyte of JSON.
         changes: dict[str, Any] = {}
         for key, value in original.items():
             if key not in rendered:
@@ -60,7 +59,9 @@ def patch_of(original: Any, rendered: Any) -> dict[str, Any] | None:
         for key in rendered:
             if key not in original:
                 changes[key] = {"-": True}
-        return {"~": changes}
+        return {"~": changes} if changes else None
+    if canonical_json(original) == canonical_json(rendered):
+        return None
     if isinstance(original, list) and isinstance(rendered, list) and len(original) == len(rendered):
         items = {}
         for index, (value, rendered_value) in enumerate(zip(original, rendered, strict=True)):
