@@ -378,13 +378,19 @@ class ProcessWorker:
         return any(self._process_tree_alive(name, proc) for name, proc in self._procs.items())
 
     def read_log(self, name: str, offset: int = 0) -> tuple[bytes, int]:
-        """Read one chunk and report the current log length. Both offsets count bytes since this start."""
+        """Read one chunk and report the current log length. Both offsets count bytes since this start.
+
+        A rotation that empties the file (``copytruncate`` of logrotate) leaves it shorter than what was read. The next
+        byte to read is then the first one of the file, and the offsets go on counting from before the rotation."""
         path = self._log_file(name)
         start = self.log_starts.get(name)
         if start is None or not path.exists():
             return b"", offset
         with path.open("rb") as handle:
-            size = os.fstat(handle.fileno()).st_size - start
+            length = os.fstat(handle.fileno()).st_size
+            if length < start + offset:
+                start = self.log_starts[name] = -offset
+            size = length - start
             handle.seek(start + offset)
             return handle.read(min(65536, max(0, size - offset))), size
 

@@ -61,7 +61,7 @@ FAKE_AGENT = textwrap.dedent(
     if mode == "fail":
         sys.exit(3)
     seen = {{
-        "prompt": sys.argv[-1],
+        "prompt": sys.stdin.read(),
         "rules": pathlib.Path(sys.argv[sys.argv.index("-e") + 1], "rules.md").read_text(),
         "skill": pathlib.Path(sys.argv[sys.argv.index("-e") + 1], "skills/plan/SKILL.md").is_file(),
         "tools": sorted(tool["name"] for tool in call("/tools")[1]["tools"]),

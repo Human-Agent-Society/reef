@@ -478,7 +478,7 @@ def test_a_component_without_a_seed_pins_one_untrained_adapter_for_its_jobs_from
         assert train(component, batch(2, "second"), reference(objective)).state == "finished"
         assert started_from(client) == [UNTRAINED.state_path, UNTRAINED.state_path]
         assert client.initializations == 1
-        assert TinkerCheckpoint.read(component.state_dir / "base") == UNTRAINED
+        assert TinkerCheckpoint.read(component.untrained_dir(MODEL)) == UNTRAINED
         assert component.start_at(Path(component.base_start)) == FRESH
     finally:
         component.close()

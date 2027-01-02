@@ -46,7 +46,7 @@ def test_local_git_lfs_writes_fsync_objects_config_and_refs(tmp_path: Path, monk
     fsynced_dirs: list[Path] = []
     fsynced_files: list[Path] = []
     real_fsync_dir = durable_files.fsync_dir
-    real_fsync_file = git_lfs_local.fsync_file
+    real_fsync_file = durable_files.fsync_file
 
     def spy_fsync_dir(directory: Path) -> None:
         fsynced_dirs.append(directory.resolve())
@@ -57,7 +57,7 @@ def test_local_git_lfs_writes_fsync_objects_config_and_refs(tmp_path: Path, monk
         real_fsync_file(file_path)
 
     monkeypatch.setattr(durable_files, "fsync_dir", spy_fsync_dir)
-    monkeypatch.setattr(git_lfs_local, "fsync_file", spy_fsync_file)
+    monkeypatch.setattr(durable_files, "fsync_file", spy_fsync_file)
 
     remote = tmp_path / "artifacts.git"
     expected_config = dict(git_lfs_clone.git_fsync_config())
@@ -275,7 +275,7 @@ def test_fsync_local_refs_flushes_ref_files_and_changed_packed_refs_before_dirs(
     run_git("--git-dir", str(remote), "pack-refs", "--all")
 
     events: list[tuple[str, Path]] = []
-    real_fsync_file = git_lfs_local.fsync_file
+    real_fsync_file = durable_files.fsync_file
     real_fsync_dir = durable_files.fsync_dir
 
     def record_file(path: Path) -> None:
@@ -286,7 +286,7 @@ def test_fsync_local_refs_flushes_ref_files_and_changed_packed_refs_before_dirs(
         events.append(("dir", path.resolve()))
         real_fsync_dir(path)
 
-    monkeypatch.setattr(git_lfs_local, "fsync_file", record_file)
+    monkeypatch.setattr(durable_files, "fsync_file", record_file)
     monkeypatch.setattr(durable_files, "fsync_dir", record_dir)
 
     # Archiving deletes the packed ref (rewriting packed-refs) and creates a loose archived ref.
@@ -394,7 +394,7 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
 
     fsynced_files: list[Path] = []
     fsynced_dirs: list[Path] = []
-    real_fsync_file = git_lfs_local.fsync_file
+    real_fsync_file = durable_files.fsync_file
     real_fsync_dir = durable_files.fsync_dir
 
     def spy_file(path: Path) -> None:
@@ -405,7 +405,7 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         fsynced_dirs.append(path.resolve())
         real_fsync_dir(path)
 
-    monkeypatch.setattr(git_lfs_local, "fsync_file", spy_file)
+    monkeypatch.setattr(durable_files, "fsync_file", spy_file)
     monkeypatch.setattr(durable_files, "fsync_dir", spy_dir)
 
     # Second store with a copy of the same bytes reuses the stored LFS object.
@@ -471,7 +471,7 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         events.append(("dir", path.resolve()))
         real_fsync_dir(path)
 
-    monkeypatch.setattr(git_lfs_local, "fsync_file", record_file)
+    monkeypatch.setattr(durable_files, "fsync_file", record_file)
     monkeypatch.setattr(durable_files, "fsync_dir", record_dir)
     monkeypatch.setattr("reef.artifact.git_lfs.link_or_copy", shutil.copy2)
     source_tree = tmp_path / "cache-source"
@@ -924,7 +924,7 @@ def test_ref_durability_orders_both_creation_and_deletion_before_ancestors(survi
                 path.touch()
                 files.add(path)
         events = []
-        patch.setattr(git_lfs_local, "fsync_file", events.append)
+        patch.setattr(durable_files, "fsync_file", events.append)
         patch.setattr(durable_files, "fsync_dir", events.append)
         git_lfs_local.fsync_local_refs(root, names, fsync_packed_refs=packed_changed)
         assert len(events) == len(files) + len(directories)

@@ -177,8 +177,9 @@ def clip_record_text(text: str, cap: int = RECORD_TEXT_CAP) -> str:
     dropped.
 
     The record holds model traffic and proposals before the tree boundary
-    saw them, so the boundary's credential tripwire runs here too."""
-    text = redact_secret_shaped(text)
+    saw them, so the boundary's credential tripwire runs here too. A half of a surrogate pair, which the stores cannot
+    keep, becomes a question mark."""
+    text = redact_secret_shaped(text.encode("utf-8", "replace").decode("utf-8"))
     if len(text) <= cap:
         return text
     return f"{text[:cap]}... [clipped {len(text) - cap} chars]"
