@@ -27,7 +27,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from abc import ABC, abstractmethod
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +44,7 @@ from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS
 from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, environment_config
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
+from reef.harness.harbor.rollout_slots import RolloutSlots
 from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import RolloutTurn, TaskRollout
@@ -148,22 +149,6 @@ class ReefEvalLab(TaskLab):
             task_path, {"name": "nop"}, key=uuid.uuid4().hex, tags={}, overrides={**overrides, "install_only": True}
         )
         return row.error
-
-
-async def stop_tasks(tasks: Sequence[asyncio.Task[Any]]) -> None:
-    """Cancel those of ``tasks`` that still run and wait for their cleanup. A task that a cancel has already reached,
-    such as the cancel of a ``gather`` that awaits it, gets no second one, which would interrupt its cleanup. A cancel
-    of this call raises after that cleanup, so it does not interrupt a trial that stops its sandbox; a second cancel
-    does."""
-    for task in tasks:
-        if not task.cancelling():
-            task.cancel()
-    cleanup = asyncio.gather(*tasks, return_exceptions=True)
-    try:
-        await asyncio.shield(cleanup)
-    except asyncio.CancelledError:
-        await cleanup
-        raise
 
 
 async def with_logging_flushed(work: Awaitable[ResultT]) -> ResultT:
@@ -577,62 +562,54 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """
         if group_size <= 0 or len(requests) % group_size:
             raise ValueError("rollout requests must form whole groups of a positive size")
-        for request in requests:
-            if request.harness != self.harness:
-                raise ValueError(f"this runner runs the Harbor agent {self.agent_name!r} with no plugin")
-            if request.model != self.policy_model:
-                raise ValueError(f"this runner serves {self.policy_model or 'no model'}, not {request.model}")
-            if request.record_dir is not None:
-                raise ValueError("this runner keeps each trial under its work_dir, not in a request's record_dir")
-            if not (Path(request.task) / "task.toml").is_file():
-                raise TaskRolloutError(f"{request.task} is not a Harbor task directory: no task.toml")
-            if self.task_images is not None:
-                # The lookup raises for a task that the images do not list, before any rollout or build starts.
-                self.task_images.for_task(Path(request.task))
-        task_paths = [Path(request.task) for request in requests]
-        build_task_paths = {
-            task_path: count
-            for task_path, count in Counter(task_paths).items()
-            if count > 1 and self.builds_environment_first(task_path)
+        task_paths = self.checked_task_paths(requests)
+
+        # A ready entry names either a shared build or the index of one trial. A build releases
+        # its waiting copies to the back of the queue, leaving slots free for unrelated trials.
+        deferred: dict[Path, list[int]] = {
+            path: []
+            for path, count in Counter(task_paths).items()
+            if count > 1 and self.builds_environment_first(path)
         }
-        builds: dict[Path, asyncio.Task[str]] = {}
+        ready: deque[Path | int] = deque()
+        if admit_next is None and deferred:
+            ready.extend(deferred)
+            for index, path in enumerate(task_paths):
+                if path in deferred:
+                    deferred[path].append(index)
+                else:
+                    ready.append(index)
+        else:
+            ready.extend(range(len(task_paths)))
 
-        pending = iter(enumerate(task_paths))
+        batch = RolloutSlots(slots)
         results: list[TaskRollout | None] = [None] * len(task_paths)
-        closed = False
+        building: dict[Path, asyncio.Event] = {}
+        errors: dict[Path, str] = {}
 
-        async def run_one() -> None:
-            nonlocal closed
-            # Take the next request only after acquiring a slot. No await separates the admission check
-            # and the decision to launch. A slow rollout therefore holds just its own slot.
-            async with slots:
-                if closed:
+        async def run_one(job: Path | int) -> None:
+            if isinstance(job, Path):
+                errors[job] = await self.build_task_environment(job, asyncio.Semaphore(1))
+                ready.extend(deferred.pop(job))
+                return
+            if admit_next is not None and job and job % group_size == 0 and not admit_next():
+                ready.clear()
+                return
+            task_path = task_paths[job]
+            if task_path in deferred:
+                # With a cutoff, each admitted request reserves its slot through the build.
+                # The first request builds in its own slot. Later copies wait without rebuilding.
+                if task_path not in building:
+                    building[task_path] = asyncio.Event()
+                    errors[task_path] = await self.build_task_environment(task_path, asyncio.Semaphore(1))
+                    building[task_path].set()
+                else:
+                    await building[task_path].wait()
+                if batch.stopping():
                     return
-                index, task_path = next(pending)
-                if admit_next is not None and index and index % group_size == 0 and not admit_next():
-                    closed = True
-                    return
-                if task_path not in build_task_paths:
-                    results[index] = await self.run_async(task_path)
-                    return
-                if admit_next is not None:
-                    # Every admitted request keeps its slot until completion, even when another request
-                    # owns the build. The shared build runs in its owner's slot, so it never waits for us.
-                    if task_path not in builds:
-                        builds[task_path] = asyncio.create_task(
-                            self.build_task_environment(task_path, asyncio.Semaphore(1))
-                        )
-                    results[index] = await run_built(task_path, await builds[task_path])
-                    return
-
-            # Eager builds use the shared semaphore themselves, so wait for them outside the pool.
-            build_error = await builds[task_path]
-            async with slots:
-                results[index] = await run_built(task_path, build_error)
-
-        async def run_built(task_path: Path, build_error: str) -> TaskRollout:
+            build_error = errors.get(task_path, "")
             if build_error:
-                return TaskRollout(
+                results[job] = TaskRollout(
                     task_path=task_path,
                     name=task_path.name,
                     rollout_id=uuid.uuid4().hex,
@@ -644,20 +621,34 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
                     report_agent_record_ids=(),
                     trial_uri=None,
                 )
-            return await self.run_async(task_path)
+            else:
+                results[job] = await self.run_async(task_path)
 
         with contextlib.nullcontext() if self.policy_model is None else self.shared_capture_proxy():
-            # The builds start once the capture proxy runs, so a proxy that does not start leaves no build behind.
-            if admit_next is None:
-                for task_path in build_task_paths:
-                    builds[task_path] = asyncio.create_task(self.build_task_environment(task_path, slots))
-            rollouts = [asyncio.create_task(run_one()) for _ in task_paths]
-            try:
-                await asyncio.gather(*rollouts)
-                return [result for result in results if result is not None]
-            finally:
-                # When one rollout raises, the batch has no result: the others stop before the caller goes on.
-                await stop_tasks([*rollouts, *builds.values()])
+            await batch.run(ready, run_one)
+        return [result for result in results if result is not None]
+
+    def checked_task_paths(self, requests: Sequence[RolloutRequest]) -> list[Path]:
+        """Check every request and each distinct task directory before a batch starts."""
+        harness = self.harness
+        checked: dict[str, Path] = {}
+        task_paths: list[Path] = []
+        for request in requests:
+            if request.harness != harness:
+                raise ValueError(f"this runner runs the Harbor agent {self.agent_name!r} with no plugin")
+            if request.model != self.policy_model:
+                raise ValueError(f"this runner serves {self.policy_model or 'no model'}, not {request.model}")
+            if request.record_dir is not None:
+                raise ValueError("this runner keeps each trial under its work_dir, not in a request's record_dir")
+            if request.task not in checked:
+                path = Path(request.task)
+                if not (path / "task.toml").is_file():
+                    raise TaskRolloutError(f"{request.task} is not a Harbor task directory: no task.toml")
+                if self.task_images is not None:
+                    self.task_images.for_task(path)
+                checked[request.task] = path
+            task_paths.append(checked[request.task])
+        return task_paths
 
     def trial_environment(self, task_path: Path) -> HarborEnvironmentConfig:
         """The environment config of each trial and environment build of the task at ``task_path``: the time limits
@@ -687,7 +678,10 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         """
         error = ""
         environment = self.trial_environment(task_path)
-        for _ in range(2):
+        for attempt in range(2):
+            if attempt:
+                # Deliver any pending cancellation of the batch before starting a second sandbox.
+                await asyncio.sleep(0)
             async with slots:
                 error = await self.lab.build_environment(task_path, overrides={"environment": environment})
             if not error:
