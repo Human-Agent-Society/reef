@@ -37,7 +37,12 @@ def test_native_training_options_become_slime_flags_unread():
         "--use-critic",
         "--colocate",
         "--sglang-mem-fraction-static=0.5",
+        "--reef-optional-host-cache",
     ]
+    # A deployment that sets the cache decides, also when it turns it off, which leaves no argument of its own.
+    for enabled, flags in ((False, []), (True, ["--sglang-enable-hierarchical-cache"])):
+        options = {"sglang-enable-hierarchical-cache": enabled}
+        assert slime_arguments({"training_backend_options": options}) == flags
 
 
 def test_relative_paths_in_the_slime_options_resolve_against_the_working_directory(tmp_path, monkeypatch):
@@ -70,6 +75,7 @@ def test_relative_paths_in_the_slime_options_resolve_against_the_working_directo
         "/data/gsm8k.jsonl",
         "--custom-rm-path=recipes.demo.reward:score",
         "--seq-length=4096",
+        "--reef-optional-host-cache",
     ]
 
 

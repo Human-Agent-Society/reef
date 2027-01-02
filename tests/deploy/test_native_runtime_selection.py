@@ -10,6 +10,7 @@ from reef.config.settings import ServiceSettings
 from reef.core.errors import RuntimeConfigError
 from reef.inference.null import NullInferenceRuntime
 from reef.inference.registry import BUILTIN_FACTORIES, RuntimeFactory
+from reef.train.slime_backend.arguments import OPTIONAL_HOST_CACHE_FLAG
 from reef.train.slime_backend.settings import SlimeSettings
 from tests.support.config_helpers import connect_training_objects
 from tests.support.runtime_stubs import StubTrainingComponent
@@ -66,7 +67,11 @@ def test_slime_without_serving_builds_the_component_and_a_null_runtime(created):
         assert isinstance(runtime, NullInferenceRuntime)
         # A relative model path reaches the drivers as an absolute path, against this process's working directory.
         # The arguments name no loss family: each job's driver adds the family of the job's objective.
-        assert settings.arguments == ("--global-batch-size=8", f"--hf-checkpoint={Path.cwd() / 'model'}")
+        assert settings.arguments == (
+            "--global-batch-size=8",
+            f"--hf-checkpoint={Path.cwd() / 'model'}",
+            OPTIONAL_HOST_CACHE_FLAG,
+        )
         assert settings.teacher_options == {}
         assert (settings.ray_address, settings.namespace) == ("ray://head:10001", "training-cluster")
         assert settings.train_timeout_s == 14400.0
