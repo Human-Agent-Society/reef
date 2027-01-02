@@ -59,6 +59,26 @@ def _unsafe_extractall(node: ast.Call) -> bool:
     return state in ("missing", "unsafe")
 
 
+def is_splitlines(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "splitlines"
+
+
+def reads_bytes(node: ast.expr) -> bool:
+    """Whether ``node`` is ``data.read_bytes().splitlines()``, whose lines end only at CR and LF."""
+    return isinstance(node, ast.Call) and ".read_bytes()" in ast.unparse(node.func)
+
+
+def splits_wire_text(node: ast.AST) -> ast.expr | None:
+    """The ``splitlines()`` call below ``node`` that splits decoded bytes, or whose lines ``node`` reads as JSON."""
+    if isinstance(node, ast.Call) and is_splitlines(node) and ".decode(" in ast.unparse(node.func):
+        return node
+    loops = [node] if isinstance(node, ast.For) else getattr(node, "generators", [])
+    for loop in loops:
+        if is_splitlines(loop.iter) and not reads_bytes(loop.iter) and "json.loads(" in ast.unparse(node):
+            return loop.iter
+    return None
+
+
 def _is_time_sleep(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Call)
@@ -109,6 +129,17 @@ def inspect_source(source: str, path: str) -> list[Finding]:
     tree = ast.parse(source, filename=path)
     findings: list[Finding] = []
     for node in ast.walk(tree):
+        split = splits_wire_text(node)
+        if split is not None:
+            findings.append(
+                Finding(
+                    path,
+                    split.lineno,
+                    split.col_offset + 1,
+                    "str.splitlines() also splits at U+2028 and U+0085, which JSON strings can hold; split the bytes, or "
+                    'use split("\\n")',
+                )
+            )
         if isinstance(node, ast.Call) and _unsafe_extractall(node):
             findings.append(
                 Finding(

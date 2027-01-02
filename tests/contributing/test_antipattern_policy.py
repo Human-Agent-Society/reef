@@ -71,3 +71,16 @@ def test_each_served_app_cancels_the_handler_of_a_client_that_disconnects() -> N
         for call in calls:
             flags = [ast.unparse(option.value) for option in call.keywords if option.arg == "handler_cancellation"]
             assert flags == ["True"], f"{path}:{call.lineno}"
+
+
+def test_antipattern_policy_refuses_unicode_line_splits_of_json_and_event_streams() -> None:
+    source = """
+rows = [json.loads(line) for line in text.splitlines() if line]
+for line in path.read_text().splitlines():
+    rows.append(json.loads(line))
+lines = frame.decode().splitlines()
+rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+rows = [json.loads(line) for line in text.split("\\n")]
+names = [line.strip() for line in output.splitlines()]
+"""
+    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [2, 3, 5]
