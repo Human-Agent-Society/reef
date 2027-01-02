@@ -140,6 +140,37 @@ class SQLStoredSets(StoredSets):
         with self.database.transaction(read_only=True) as connection:
             return self.rows(connection, owner, kind, names=names, source_key=source_key)
 
+    def locked_set(
+        self,
+        connection: Connection,
+        owner: str,
+        kind: str,
+        name: str,
+        expected_revision: int | None,
+        expected_instance_id: str | None,
+    ) -> StoredSet | None:
+        """Lock this owner's sets and check the expected identity and revision in this transaction."""
+        self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+        found = self.rows(connection, owner, kind, names=[name], source_key=None)
+        current = found[0] if found else None
+        if expected_revision is not None and (
+            current is None
+            or current.revision != expected_revision
+            or (expected_instance_id is not None and current.instance_id != expected_instance_id)
+        ):
+            if expected_instance_id is not None:
+                actual = "absent" if current is None else current.etag
+                expected = f'"{expected_instance_id}:{expected_revision}"'
+                raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {actual}, not {expected}")
+            if current is None:
+                raise SetRevisionConflictError(
+                    f"{kind} {name!r} of {owner!r} is absent, not at revision {expected_revision}"
+                )
+            raise SetRevisionConflictError(
+                f"{kind} {name!r} of {owner!r} is at revision {current.revision}, not {expected_revision}"
+            )
+        return current
+
     def update(
         self,
         owner: str,
@@ -156,25 +187,7 @@ class SQLStoredSets(StoredSets):
         check_expected_version(expected_revision, expected_instance_id)
         table = self.database.stored_sets_table
         with self.database.transaction() as connection:
-            self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
-            found = self.rows(connection, owner, kind, names=[name], source_key=None)
-            current = found[0] if found else None
-            if expected_revision is not None and (
-                current is None
-                or current.revision != expected_revision
-                or (expected_instance_id is not None and current.instance_id != expected_instance_id)
-            ):
-                if expected_instance_id is not None:
-                    actual = "absent" if current is None else current.etag
-                    expected = f'"{expected_instance_id}:{expected_revision}"'
-                    raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {actual}, not {expected}")
-                if current is None:
-                    raise SetRevisionConflictError(
-                        f"{kind} {name!r} of {owner!r} is absent, not at revision {expected_revision}"
-                    )
-                raise SetRevisionConflictError(
-                    f"{kind} {name!r} of {owner!r} is at revision {current.revision}, not {expected_revision}"
-                )
+            current = self.locked_set(connection, owner, kind, name, expected_revision, expected_instance_id)
             if current is None:
                 return None
             next_revision = current.revision + 1
@@ -201,25 +214,7 @@ class SQLStoredSets(StoredSets):
         check_expected_version(expected_revision, expected_instance_id)
         table = self.database.stored_sets_table
         with self.database.transaction() as connection:
-            self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
-            found = self.rows(connection, owner, kind, names=[name], source_key=None)
-            current = found[0] if found else None
-            if expected_revision is not None and (
-                current is None
-                or current.revision != expected_revision
-                or (expected_instance_id is not None and current.instance_id != expected_instance_id)
-            ):
-                if expected_instance_id is not None:
-                    actual = "absent" if current is None else current.etag
-                    expected = f'"{expected_instance_id}:{expected_revision}"'
-                    raise SetRevisionConflictError(f"{kind} {name!r} of {owner!r} is {actual}, not {expected}")
-                if current is None:
-                    raise SetRevisionConflictError(
-                        f"{kind} {name!r} of {owner!r} is absent, not at revision {expected_revision}"
-                    )
-                raise SetRevisionConflictError(
-                    f"{kind} {name!r} of {owner!r} is at revision {current.revision}, not {expected_revision}"
-                )
+            current = self.locked_set(connection, owner, kind, name, expected_revision, expected_instance_id)
             if (
                 current is not None
                 and current.source_key is not None
