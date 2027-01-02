@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -13,6 +14,7 @@ from reef.control.evaluations.progress import (
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
+    rollout_outcome,
     rollout_timed_out,
 )
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -20,6 +22,7 @@ from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
+    STOP_RUN_BYPASS_METADATA,
     item_position,
     rollout_item_id,
 )
@@ -60,7 +63,7 @@ class RerunSelection:
     """
 
     rollouts: tuple[WorkItem, ...]
-    marks: tuple[tuple[str, str, str | int | bool], ...]
+    marks: tuple[tuple[str, str, str | int | float | bool], ...]
     bypass_decided_stop: bool
 
     def __post_init__(self) -> None:
@@ -78,6 +81,8 @@ class RerunSelection:
                 valid = value is False or (type(value) is int and value > 0)
             elif key == RETRY_STOP_REASON_METADATA:
                 valid = value is False or value in ("decided_stop", "cancelled")
+            elif key == STOP_RUN_BYPASS_METADATA:
+                valid = type(value) is float and math.isfinite(value)
             else:
                 valid = False
             if not valid:
@@ -140,7 +145,21 @@ def plan_rerun(
                 + (" and no timed-out rollout" if timed_out else "")
             )
 
-    marks: list[tuple[str, str, str | int | bool]] = []
+    marks: list[tuple[str, str, str | int | float | bool]] = []
+    # A provider refusal that this request leaves in place is accepted: without this mark, the next settle would stop
+    # the evaluation for it again. A new refusal still stops it. The marks are on the same items as a decided stop's.
+    chosen = {item.id for item in again}
+    accepted = [
+        float(item.ended_at)
+        for item in items
+        if item.id not in chosen
+        and item.ended_at is not None
+        and rollout_ended(item)
+        and rollout_outcome(item).action == "stop_run"
+    ]
+    if accepted:
+        marked = dict.fromkeys(item.id for item in (items[0], *again))
+        marks.extend((item_id, STOP_RUN_BYPASS_METADATA, max(accepted)) for item_id in marked)
     stop_reason = evaluation_stop_reason(stored)
     bypass = False
     if operation == "resume":

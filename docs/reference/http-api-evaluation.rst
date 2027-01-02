@@ -122,7 +122,8 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
 
    ``stop_when_decided`` : boolean : false
        With the ``evaluated`` activation rule: stop as soon as the rollouts that are left cannot reach
-       ``min_scored_share``. A resume turns this off for the evaluation.
+       ``min_scored_share``, or cannot give a mean score because every rollout of one benchmark of a collection with
+       ``average`` ``benchmark`` ended with no score. A resume turns this off for the evaluation.
 
    ``log_probs`` : boolean : false
        Ask every agent call for token IDs and log probabilities: ``logprobs`` and ``return_token_ids``, also
@@ -969,7 +970,8 @@ not need to read ``error``. The cause also decides whether the failed attempt ru
   ``storage.work-max-attempts``, 3 by default).
 - ``count``: another attempt would fail the same way. The rollout ends with no score.
 - ``stop_run``: the deployment's provider refused it, so each rollout would meet the same refusal. The rollout ends
-  with no score, and does not run again.
+  with no score, and does not run again. The evaluation stops: it fails with an ``error`` that names the cause, and its
+  remaining rollouts do not run. Fix the account or the key, retry the evaluation, and then resume it.
 
 .. list-table::
    :header-rows: 1
@@ -1440,7 +1442,8 @@ rows. If retention removed one, check the recovery error, cancel the pending ope
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
         -d '{"max_concurrent_rollouts": 4, "timed_out": true}'
 
-After ``max_failed_fraction`` stopped an evaluation, retry it and then resume it.
+After ``max_failed_fraction`` or a ``stop_run`` cause stopped an evaluation, retry it and then resume it. A resume alone
+keeps the failed rollouts as they are.
 
 Resume an evaluation
 --------------------

@@ -56,6 +56,9 @@ DECIDED_ERROR = "stopped: activation outcome decided"
 ROLLOUTS_LOST_ERROR = "Reef no longer keeps its rollouts"
 #: The start of the error of an evaluation that the failure check stopped.
 FAILURE_STOP_PREFIX = "too many rollouts failed:"
+#: The start of the error of an evaluation that stopped because a rollout failed for a reason that each rollout would
+#: meet, such as a provider key with no credit (the action ``stop_run`` of ``CAUSE_ACTIONS``).
+STOP_RUN_PREFIX = "rollouts failed for a cause that stops the evaluation:"
 #: The start of the error of an evaluation stopped because its activation outcome was mathematically decided.
 DECIDED_STOP_PREFIX = "activation outcome decided:"
 #: The ``trial_exception`` of a rollout whose agent ran out of the task's time (``RolloutResult``).
@@ -446,6 +449,7 @@ __all__ = [
     "FAILURE_STOP_PREFIX",
     "ROLLOUTS_LOST_ERROR",
     "STOPPED_ERROR",
+    "STOP_RUN_PREFIX",
     "archived_attempt_metadata",
     "current_rollout_attempt",
     "evaluation_progress",

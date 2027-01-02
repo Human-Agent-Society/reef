@@ -87,7 +87,7 @@ class RerunPlan:
     receipt: str | None
     fingerprint: str
     limit: int | None
-    marks: tuple[tuple[str, str, str | int | bool], ...]
+    marks: tuple[tuple[str, str, str | int | float | bool], ...]
     bypass_decided_stop: bool
     pending_start: bool
     release_automatic: bool

@@ -30,12 +30,15 @@ from reef.control.evaluations.service import ArtifactEvaluations
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
+from reef.core.evaluation.scores import CAUSE_ACTIONS, ROLLOUT_FAILURE_CAUSES
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
+    STOP_RUN_BYPASS_METADATA,
     EvaluationRollout,
     RolloutResult,
     rollout_item_id,
@@ -237,6 +240,8 @@ def make_harness_eval(
         name="s1",
         activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
         store=SimpleNamespace(evaluations=store, states=database.state_storage()),
+        # A candidate artifact: its scores never activate it.
+        artifact_catalog=Mock(isolated_artifact=Mock(return_value=True)),
     )
     for index in range(queued_count):
         queue.append(first_rollout_work(evaluation_id, index))
@@ -385,3 +390,86 @@ def test_resume_recovers_cancelled_work_only_after_bypass_is_durable(monkeypatch
             cancelled = present(queue.read(EVALUATIONS_QUEUE, item_id))
             assert (cancelled.state, cancelled.error) == ("failed", CANCELLED_ERROR)
             assert DECIDED_STOP_BYPASS_METADATA not in cancelled.metadata
+
+
+def fail_rollout(queue: WorkQueue, cause: str) -> str:
+    """Take the next rollout and fail it for good with ``cause``, as the evaluation worker does. Return its ID."""
+    claimed = present(queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]))
+    record = {FAILURE_CAUSE_METADATA: {"attempt": claimed.attempt_count, "cause": cause}}
+    queue.fail(EVALUATIONS_QUEUE, claimed.id, "worker-1", "refused", retryable=False, metadata=record)
+    return claimed.id
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("cause", ROLLOUT_FAILURE_CAUSES)
+def test_one_failure_stops_the_evaluation_exactly_for_a_stop_run_cause(cause: str) -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval(queued_count=2, stop_when_decided=False)
+    fail_rollout(queue, cause)
+    evaluations.results.settle("s1", evaluation_id)
+    row = present(store.read(evaluation_id))
+    later = [queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, index, 0)) for index in (1, 2, 3)]
+    if CAUSE_ACTIONS[cause] != "stop_run":
+        assert row.state == "running" and all(present(item).state == "queued" for item in later)
+        return
+    assert (row.state, row.stop_reason) == ("failed", "failure_stop")
+    assert f"1 with {cause}, of 1 ended" in present(row.error)
+    # The queued rollout is cancelled, and the ones that had not started never reach the queue.
+    assert rollout_cancelled(present(later[0])) and later[1:] == [None, None]
+    assert queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]) is None
+
+
+@pytest.mark.integration
+def test_a_retry_and_a_resume_after_a_provider_refusal_finish_the_evaluation() -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval(stop_when_decided=False)
+    fail_rollout(queue, "provider_credit")
+    evaluations.results.settle("s1", evaluation_id)
+    evaluations.run_again("s1", evaluation_id, "retry")
+    finish_rollouts(queue, evaluation_id, 1, RolloutScore.scored(1.0))
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).stop_reason == "failure_stop", "the stopped rollouts wait for a resume"
+    evaluations.run_again("s1", evaluation_id, "resume")
+    for _ in TASK_NAMES[1:]:
+        claimed = present(queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]))
+        queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(RolloutScore.scored(1.0)).to_json())
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).state == "finished"
+
+
+@pytest.mark.integration
+def test_a_resume_accepts_the_earlier_provider_refusals_and_a_new_one_stops_again() -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval(stop_when_decided=False)
+    refused = fail_rollout(queue, "provider_access")
+    evaluations.results.settle("s1", evaluation_id)
+    evaluations.run_again("s1", evaluation_id, "resume")
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).state == "running"
+    mark = present(queue.read(EVALUATIONS_QUEUE, refused)).metadata[STOP_RUN_BYPASS_METADATA]
+    with pytest.raises(ValueError, match="not a worker annotation"):
+        checked_metadata(
+            EVALUATIONS_CONTRACT, present(queue.read(EVALUATIONS_QUEUE, refused)), {STOP_RUN_BYPASS_METADATA: mark}
+        )
+    fail_rollout(queue, "provider_access")
+    evaluations.results.settle("s1", evaluation_id)
+    row = present(store.read(evaluation_id))
+    assert (row.state, row.stop_reason) == ("failed", "failure_stop")
+    assert "1 with provider_access, of 2 ended" in present(row.error)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("average", ["task", "benchmark"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_benchmark_without_a_score_decides_only_a_mean_of_benchmarks(average: str, enabled: bool) -> None:
+    mix = EvaluationCollection(
+        name="mix",
+        average=cast(Any, average),
+        benchmarks=(("bench_a", TASK_NAMES[:1]), ("bench_b", TASK_NAMES[1:])),
+    )
+    evaluations, queue, store, evaluation_id = make_harness_eval(collection=mix, stop_when_decided=enabled)
+    finish_rollouts(queue, evaluation_id, 1, RolloutScore.failed())
+    evaluations.results.settle("s1", evaluation_id)
+    row = present(store.read(evaluation_id))
+    if not enabled or average == "task":
+        assert row.state == "running"
+        return
+    assert (row.state, row.stop_reason) == ("failed", "decided_stop")
+    assert "benchmark 'bench_a'" in present(row.error)

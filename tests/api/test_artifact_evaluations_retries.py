@@ -706,7 +706,7 @@ def test_retry_after_a_failure_stop_leaves_unstarted_rollouts_for_resume(per_tas
 
 
 @pytest.mark.integration
-def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_by_auxiliary_calls(
+def test_one_402_refusal_stops_an_evaluation_when_auxiliary_calls_follow_it(
     dispatcher_stack,
     tmp_path: Path,
 ) -> None:
@@ -717,7 +717,7 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
         empty). Invariant: only answered (tool-less) calls are recorded in ``artifact_ids`` and ``models``; refused
         calls raise before ``super().inference`` runs.
 
-        Purpose: used by this circuit-breaker test to model a provider that rejects main-loop calls with payment
+        Purpose: used by this test to model a provider that rejects main-loop calls with payment
         refusals while answering auxiliary title calls. ``inference(artifact, path, payload)`` raises
         ``UpstreamStatusError(..., status=402, limit=UpstreamLimit.PAYMENT)`` iff ``bool(payload.get("tools"))`` is
         True, and otherwise delegates to ``ArtifactHandler.inference`` to record the call and return a 200 reply.
@@ -733,7 +733,7 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
 
         Values: ``runs`` is a non-negative int (initially 0) counting how many times ``run`` was invoked.
 
-        Purpose: used by this circuit-breaker test to reproduce a harness (such as OpenCode) whose main-loop call hits
+        Purpose: used by this test to reproduce a harness (such as OpenCode) whose main-loop call hits
         HTTP 402 and whose trailing title call returns 200 before the trial finishes without an error. ``run`` requires
         ``agent["kwargs"]["api_base"]`` as a base URL string, increments ``runs``, posts two ``/chat/completions``
         requests (the first with a non-empty ``tools`` list, the second without ``tools``) while suppressing
@@ -783,12 +783,13 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
                 "harness": {"name": "terminus-2"},
                 "rollouts_per_task": 6,
                 "max_concurrent_rollouts": 1,
-                "max_failed_fraction": 0.5,
             }
             accepted = await (await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)).json()
             answer = await finished(client, accepted["evaluation_id"])
             assert answer["state"] == "failed"
-            assert answer["error"] == "too many rollouts failed: 10 of 10 ended (100%), over the limit of 50%"
+            assert answer["error"] == (
+                "rollouts failed for a cause that stops the evaluation: 1 with provider_credit, of 1 ended"
+            )
             assert "stop_reason" not in answer, "the reason is not in the HTTP answer"
             with dispatcher.lifecycle.access.locked("s") as current:
                 assert current.store.evaluations.read(accepted["evaluation_id"]).stop_reason == "failure_stop"
@@ -798,8 +799,8 @@ def test_max_failed_fraction_stops_an_evaluation_when_402_refusals_are_followed_
                 answer["progress"]["scored"],
                 answer["progress"]["failed"],
                 answer["progress"]["cancelled"],
-            ) == (12, 10, 0, 10, 0)
-            assert lab.runs == 10
+            ) == (12, 1, 0, 1, 0)
+            assert lab.runs == 1
 
     asyncio.run(run())
 
