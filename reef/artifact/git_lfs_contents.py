@@ -19,14 +19,10 @@ from reef.artifact.artifact import (
     ArtifactSourceError,
 )
 from reef.artifact.contents import StoredContents
-from reef.artifact.git_client import GitClient, RefUpdate
-from reef.artifact.git_lfs_workspace import (
-    COMMAND_BATCH_SIZE,
-    LFS_ATTRIBUTES,
-    GitWorkspace,
-    LocalLFSObjects,
-    text_change,
-)
+from reef.artifact.git_client import COMMAND_BATCH_SIZE, GitClient, RefUpdate
+from reef.artifact.git_lfs_objects import LFS_ATTRIBUTES, LocalLFSObjects
+from reef.artifact.git_lfs_tree import text_change
+from reef.artifact.git_lfs_workspace import GitWorkspace
 from reef.core.snapshot import SnapshotRef
 
 logger = logging.getLogger(__name__)
@@ -162,7 +158,7 @@ class GitLFSContents(StoredContents):
         The files keep every name, also ``.gitattributes`` and the manifest's: the backend's own LFS attributes
         are at the commit's root, outside the content. Weight files are LFS objects, so Git LFS keeps one object
         for equal bytes, whatever content or snapshot holds them. A weight file with no other name becomes its
-        object by a hard link (``GitWorkspace.link_lfs_objects``). So the caller must not change such a file in
+        object by a hard link (``link_lfs_objects``). So the caller must not change such a file in
         place afterwards; it may remove the file or replace it by a rename. The repository gets the LFS objects
         before the ref moves (``GitWorkspace.upload_objects``), so content that exists has its objects there.
         """

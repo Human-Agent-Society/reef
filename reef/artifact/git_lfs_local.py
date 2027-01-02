@@ -164,6 +164,18 @@ def object_directory_states(repository: Path) -> dict[str, tuple[int, int, int]]
     return states
 
 
+def changed_object_shards(
+    repository: Path, updates: Sequence[RefUpdate], before: Mapping[str, tuple[int, int, int]]
+) -> set[str]:
+    """Use the same directories for the first flush and for a journal entry if it fails.
+
+    Include each commit's shard even when a coarse filesystem clock obscures a write.
+    """
+    touched = {update.commit[:2] for update in updates if update.commit is not None}
+    touched.update(name for name, state in object_directory_states(repository).items() if before.get(name) != state)
+    return touched
+
+
 def fsync_local_push(
     repository: Path,
     updates: Sequence[RefUpdate],
@@ -179,10 +191,7 @@ def fsync_local_push(
     objects = repository / "objects"
     if not os.path.isdir(objects):
         return
-    after_objects = object_directory_states(repository)
-    touched = {update.commit[:2] for update in updates if update.commit is not None}
-    touched.update(name for name, state in after_objects.items() if before_objects.get(name) != state)
-    for shard in sorted(touched):
+    for shard in sorted(changed_object_shards(repository, updates, before_objects)):
         shard_dir = objects / shard
         if os.path.isdir(shard_dir):
             durable_files.fsync_dir(shard_dir)
@@ -293,13 +302,9 @@ def capture_pending_fsync(
     deduped = flush_updates(updates)
     shards: frozenset[str] | None
     try:
-        after_objects = object_directory_states(repository)
+        shards = frozenset(changed_object_shards(repository, deduped, before_objects))
     except OSError:
         shards = None
-    else:
-        touched = {update.commit[:2] for update in deduped if update.commit is not None}
-        touched.update(name for name, state in after_objects.items() if before_objects.get(name) != state)
-        shards = frozenset(touched)
     if before_packed_refs is None:
         packed_refs = True
     else:

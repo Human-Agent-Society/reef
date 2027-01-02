@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend, encoded_scenario
+from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
+from reef.artifact.git_lfs_refs import encoded_scenario
 
 
 # Fixes: e44e7f6f4
