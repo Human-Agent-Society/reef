@@ -507,3 +507,77 @@ def test_sql_batches_and_the_live_index_link_mixed_system_spellings_without_rewr
             assert saved == record.payload
             restored = replace(record, payload=saved)
             assert make_trajectory([restored]).trajectory["steps"] == make_trajectory([record]).trajectory["steps"]
+
+
+def read_differently(marker: str) -> list[tuple[str, JsonValue]]:
+    """Messages, each with the field of its conversation, that a model reads as different ones for each ``marker``."""
+    text = {"type": "text", "text": "a"}
+    result = {"type": "tool_result", "tool_use_id": "t", "content": "x"}
+    blocks: list[JsonValue] = [text, result] if marker == "b" else [result, text]
+    return [
+        ("input", {"type": "custom_tool_call", "call_id": "c", "name": "apply_patch", "input": marker}),
+        ("input", {"type": "custom_tool_call_output", "call_id": "c", "output": marker}),
+        ("input", {"type": "local_shell_call_output", "id": "c", "output": marker}),
+        ("input", {"type": "web_search_call", "action": {"type": "search", "query": marker}}),
+        ("input", {"type": "item_reference", "id": marker}),
+        ("input", {"id": marker}),
+        ("input", {"type": "compaction", "encrypted_content": marker}),
+        ("input", {"type": "reasoning", "summary": [], "encrypted_content": marker}),
+        ("input", {"type": "reasoning", "content": [{"type": "reasoning_text", "text": marker}]}),
+        ("input", {"type": "additional_tools", "role": "developer", "tools": [{"name": marker}]}),
+        ("messages", {"role": "user", "name": marker, "content": "hi"}),
+        ("messages", {"role": f"role {marker}", "content": "hi"}),
+        ("messages", {"role": "assistant", "content": None, "function_call": {"name": marker}}),
+        ("messages", {"role": "assistant", "content": None, "refusal": marker}),
+        ("system", {"role": "user", "content": [{**result, "is_error": marker == "b"}]}),
+        ("system", {"role": "user", "content": blocks}),
+        ("system", {"role": "assistant", "content": [{"type": "redacted_thinking", "data": marker}]}),
+    ]
+
+
+#: Fields that do not change what a model reads, by the field of the conversation: a client can add or drop them.
+SPELLINGS: dict[str, dict[str, JsonValue]] = {
+    "input": {"status": "completed"},
+    "messages": {"annotations": [], "audio": None},
+    "system": {"id": "msg_1"},
+}
+
+
+def call_with(field: str, item: JsonValue) -> dict[str, JsonValue]:
+    """A call whose conversation holds ``item``: in the Messages form with a system prompt for ``system``, else in
+    the list ``field``."""
+    items: list[JsonValue] = [{"role": "user", "content": "go"}, item, {"role": "user", "content": "on"}]
+    return {"system": "Be brief.", "messages": items} if field == "system" else {field: items}
+
+
+@settings(deadline=None, max_examples=60)
+@given(
+    kind=st.integers(0, len(read_differently("")) - 1),
+    other=st.text(st.characters(exclude_categories=["Cs"]), min_size=1, max_size=5).filter(lambda text: text != "b"),
+)
+@example(kind=1, other="tests failed")
+@example(kind=14, other="a")
+def test_requests_link_as_one_exactly_when_a_model_reads_the_same(kind: int, other: str) -> None:
+    """Codex sends ``apply_patch`` calls and results as items that have no ATIF form. Two attempts that differed in them
+    alone counted as one request sent twice, and the second one was read back with the content of the first."""
+    field, first = read_differently("b")[kind]
+    _, second = read_differently(other)[kind]
+    assert isinstance(first, dict)
+    payloads = [call_with(field, item) for item in (first, {**SPELLINGS[field], **first}, second)]
+    records = [
+        AgentRecord(f"r{i}", "s", RequestType.INFERENCE, payload, i, artifact_id="a")
+        for i, payload in enumerate(payloads)
+    ]
+
+    original, respelled, different = (call_key(payload) for payload in payloads)
+    assert original is not None and respelled is not None and different is not None
+    assert respelled == original
+    assert different.list_sha256 != original.list_sha256
+    with TemporaryDirectory() as directory:
+        tasks = LocalTaskFileStore(Path(directory) / "tasks")
+        with closing(SQLiteDataStore(None, tasks)) as store:
+            items = [record_item(record) for record in (records[0], records[2])]
+            for item in items:
+                store.create("o", [item])
+            contents = [store.read("o", item.item_id).content for item in items]
+    assert [content["payload"] for content in contents if isinstance(content, dict)] == [payloads[0], payloads[2]]
