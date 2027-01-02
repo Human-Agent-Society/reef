@@ -47,15 +47,11 @@ from reef.core.work.evaluation import (
 from reef.core.work.images import PreparedImage
 from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service.harnesses import TREE_AGENT_TIMEOUT_S, TreeHarness
+from reef.evaluation.service.lease import MovableAttempt, run_while_held, stop_sandboxes
+from reef.evaluation.service.policy import check_finish_timeout
 from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.template_worker import TaskTemplateWorker
-from reef.evaluation.service.worker import (
-    EvaluationRolloutWorker,
-    MovableAttempt,
-    check_finish_timeout,
-    run_while_held,
-    stop_sandboxes,
-)
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import ServiceWorkers, WorkerStoppedError
 from reef.protocol.base import JsonValue, MessageError, ReefError
 from reef.protocol.evaluation.scores import FAILED, RolloutScore
@@ -101,8 +97,8 @@ def queued_item(queue: WorkQueue, item_id: str) -> WorkItem:
 @pytest.fixture
 def quick_handoffs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Short checks of the lease, and short pauses between the stops of moving sandboxes."""
-    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
-    monkeypatch.setattr("reef.evaluation.service.worker.HANDOFF_STOP_FIRST_PAUSE_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.lease.HANDOFF_STOP_FIRST_PAUSE_S", 0.01)
 
 
 @pytest.mark.integration
@@ -412,7 +408,7 @@ def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_bac
 ) -> None:
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
         tmp_path = Path(directory)
-        monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+        monkeypatch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
         # Each rollout has one attempt: a stop that counted as an attempt would leave it none.
         queue = SQLWorkQueue(SQLiteCoordinationDatabase(None), max_attempts={EVALUATIONS_QUEUE: 1})
         in_time, at_cutoff, fresh = held_rollout(0, "in-time"), held_rollout(1, "at-cutoff"), held_rollout(2, "fresh")
@@ -484,7 +480,7 @@ def test_a_stopping_worker_keeps_the_rollout_that_finishes_in_time_and_gives_bac
 
 @pytest.mark.integration
 def test_cutoff_releases_rollout_and_template_to_independent_successors(tmp_path, monkeypatch):
-    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
     queue = memory_coordination().work_queue
     value = held_rollout(2, "add")
     add_rollout(queue, value)

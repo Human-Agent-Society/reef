@@ -30,10 +30,10 @@ from reef.evaluation.harness.scoring import VerifierRewardScorer
 from reef.evaluation.service.calls import SERVICE_FAILURE_SHARE
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness
+from reef.evaluation.service.lease import run_while_held
 from reef.evaluation.service.rollout_preparer import PreparedRollout, RolloutPreparer
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder, TaskTemplateBuilder
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
-from reef.evaluation.service.worker import run_while_held
 from reef.execution.sandbox.e2b.executor import ensure_template
 from reef.execution.sandbox.e2b.trial import TemplateNotPreparedError, build_task_template
 from reef.execution.sandbox.prepared_images import TaskImages
