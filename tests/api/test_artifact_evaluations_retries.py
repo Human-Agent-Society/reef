@@ -19,6 +19,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -1491,17 +1492,7 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     evaluations = assemble_evaluations(dispatcher)
     evaluation_reads = evaluations.reads
-    reads: list[str] = []
-
-    def no_rollouts(evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
-        reads.append(evaluation_id)
-        return ()
-
-    monkeypatch.setattr(evaluation_reads, "rollouts", no_rollouts)
-    # An evaluation that runs asks the queue for the rollouts that changed since its last read.
-    monkeypatch.setattr(
-        evaluation_reads, "running_rollouts", lambda evaluation_id, scenario: no_rollouts(evaluation_id, scenario)
-    )
+    queue = dispatcher.coordination.work_queue
 
     async def run() -> None:
         server = TestServer(create_app(dispatcher, tokens=TOKEN, evaluations=evaluations))
@@ -1513,13 +1504,23 @@ def test_the_list_reads_an_ended_evaluation_without_rollouts_once(
             running = evaluation_reads.get("s", accepted["evaluation_id"])
             with dispatcher.lifecycle.access.locked("s") as current:
                 ended = current.store.evaluations.fail(running.evaluation_id, error="x", finished_at=time.time())
+            # Reproduce retention in the queue so the full read and the change feed see the same empty set.
+            (item,) = queue.items(EVALUATIONS_QUEUE, scenario="s")
+            queue.cancel_items(EVALUATIONS_QUEUE, [item.id], CANCELLED_ERROR)
+            queue.maintenance.delete_final(finished_before=float("inf"))
+            assert queue.read(EVALUATIONS_QUEUE, item.id) is None
+            full = Mock(wraps=queue.items)
+            changes = Mock(wraps=queue.prefix_changes)
+            monkeypatch.setattr(queue, "items", full)
+            monkeypatch.setattr(queue, "prefix_changes", changes)
             for _ in range(2):
                 assert evaluation_reads.status_json("s", [ended])[0]["progress"] is None
-            assert reads == [ended.evaluation_id]
+            full.assert_called_once()
+            changes.assert_not_called()
             # An evaluation that runs can get its rollouts later: each list reads them.
             for _ in range(2):
                 assert evaluation_reads.status_json("s", [running])[0]["progress"] is None
-            assert reads == [ended.evaluation_id] * 3
+            assert changes.call_count == 2
 
     asyncio.run(run())
 
