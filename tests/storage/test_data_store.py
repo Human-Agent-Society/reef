@@ -52,6 +52,7 @@ from reef.storage.scenario.record_items import (
     record_item,
 )
 from reef.storage.sql.data import store as sql_data
+from reef.storage.sql.data import writes as sql_writes
 from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
 from reef.storage.sql.tables import IN_LIST_SIZE
@@ -288,7 +289,7 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
 
 
 def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store, monkeypatch, tmp_path):
-    """Another writer cannot put an item of another kind in the place of a previous trajectory before its delete.
+    """Another writer puts an item of another kind in the place of a previous trajectory before its row is locked.
     The replacement then publishes nothing, so that the new revision does not stand beside that item."""
     task = tmp_path / "old"
     task.mkdir()
@@ -296,8 +297,7 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
     (task / "instruction.md").write_text("hi\n")
     with closing(open_durable_store()) as writer, closing(open_durable_store()) as other:
         writer.create("acme", [trajectory("old")])
-        deletes = writer.item_writes.item_deletes
-        delete_rows = deletes.delete_rows
+        lock_uses = writer.uses.lock_uses
 
         def successor() -> None:
             other.delete("acme", "old")
@@ -306,14 +306,15 @@ def test_a_replacement_deletes_only_the_rows_that_it_checked(open_durable_store,
         with ThreadPoolExecutor(1) as pool:
             jobs = []
 
-            def delete_after_successor(connection, owner, rows, *, permanent=False):
-                jobs.append(pool.submit(successor))
-                # SQLite makes the other writer wait for this transaction.
-                if not isinstance(writer, SQLiteDataStore):
-                    jobs[0].result(timeout=60)
-                return delete_rows(connection, owner, rows)
+            def lock_after_successor(*args):
+                if not jobs:
+                    jobs.append(pool.submit(successor))
+                    # SQLite makes the other writer wait for this transaction.
+                    if not isinstance(writer, SQLiteDataStore):
+                        jobs[0].result(timeout=60)
+                return lock_uses(*args)
 
-            monkeypatch.setattr(deletes, "delete_rows", delete_after_successor)
+            monkeypatch.setattr(writer.uses, "lock_uses", lock_after_successor)
             if isinstance(writer, SQLiteDataStore):
                 writer.replace_trajectories("acme", iter([trajectory("new")]), ["old"])
             else:
@@ -1386,9 +1387,7 @@ def test_a_postgres_data_store_takes_its_own_database():
     assert "postgresql:///data" not in repr(settings)
 
 
-def test_a_postgres_delete_between_insert_and_read_retries_only_the_missing_rows(
-    postgres_config, tmp_path, monkeypatch
-):
+def test_a_postgres_delete_between_insert_and_read_writes_the_create_again(postgres_config, tmp_path, monkeypatch):
     url, schema = postgres_config
     with (
         closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
@@ -1409,7 +1408,7 @@ def test_a_postgres_delete_between_insert_and_read_retries_only_the_missing_rows
         monkeypatch.setattr(store, "write_new_items", delete_conflict)
         rows = store.create("acme", [trajectory(name) for name in ("gone", "kept", "new")])
         assert [row.inserted for row in rows] == [True, False, True]
-        assert attempts == [["gone", "kept", "new"], ["gone"]]
+        assert attempts == [["gone", "kept", "new"]] * 2
         assert store.count("acme", ItemFilter()) == 3
 
 
@@ -1753,24 +1752,20 @@ def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_co
     """Two creates that insert the same new IDs in different orders deadlock, and the sequences are the order in which
     readers page the items and the uses."""
     url, schema = postgres_config
-    with (
-        closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store,
-        pytest.MonkeyPatch.context() as patch,
-    ):
+    with closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store:
         owner = uuid.uuid4().hex
         if stored:
             store.create(owner, [trajectory(name) for name in sorted(stored)])
-        orders = []
-        in_lock_order = store.in_lock_order
+        statements = []
 
-        def record_order(connection, values):
-            rows = in_lock_order(connection, values)
-            orders.append([row["item_id"] for row in rows])
-            return rows
+        def record_ids(connection, cursor, statement, parameters, *args):
+            if "INSERT INTO" in statement and "data_item " in statement.replace('"', ""):
+                statements.append([value for key, value in parameters.items() if key.startswith("item_id")])
 
-        patch.setattr(store, "in_lock_order", record_order)
+        sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_ids)
         created = store.create(owner, [trajectory(name, scenarios={"coding": "train"}) for name in names])
-        assert orders == [sorted(names)]
+        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_ids)
+        assert statements == [sorted(names)]
         assert [item.item_id for item in created] == list(names)
         new = [name for name in names if name not in stored]
         assert [item.item_id for item in store.query(owner, ItemFilter())] == [*sorted(stored), *new]
@@ -1804,3 +1799,113 @@ def test_creates_of_the_same_new_ids_in_opposite_orders_do_not_deadlock(postgres
         results = [job.result(timeout=60) for job in jobs]
         assert [[item.item_id for item in result] for result in results] == [["a", "b"], ["b", "a"]]
         assert sum(item.inserted for result in results for item in result) == 2
+
+
+@pytest.mark.parametrize("conflict", ["items", "scenarios", "previous"])
+def test_replacements_in_several_batches_do_not_deadlock(postgres_config, tmp_path, monkeypatch, conflict):
+    """Each batch writes one trajectory. Another write takes the same items, scenarios or previous item in the other
+    order, and both writes meet after their first insert."""
+    monkeypatch.setattr(sql_writes, "GROUP_COMMIT_ITEMS", 1)
+    url, schema = postgres_config
+    first_writes = threading.Barrier(2)
+
+    def named(name: str) -> NewItem:
+        return trajectory(name, scenarios={name[0]: "train"} if conflict == "scenarios" else {})
+
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(PostgresDataStore(url, files, schema=schema)) as one,
+        closing(PostgresDataStore(url, files, schema=schema)) as two,
+        ThreadPoolExecutor(2) as pool,
+    ):
+        one.create("acme", [trajectory("old")])
+        for store in (one, two):
+            insert = store.write_new_items
+
+            def meet_after_first_insert(connection, values, insert=insert):
+                written = insert(connection, values)
+                with suppress(threading.BrokenBarrierError):
+                    first_writes.wait(1)
+                return written
+
+            monkeypatch.setattr(store, "write_new_items", meet_after_first_insert)
+        if conflict == "previous":
+            rows = two.rows
+
+            def meet_after_lock(connection, owner, item_ids, *, lock=False, content=True):
+                found = rows(connection, owner, item_ids, lock=lock, content=content)
+                if lock:
+                    with suppress(threading.BrokenBarrierError):
+                        first_writes.wait(1)
+                return found
+
+            monkeypatch.setattr(two, "rows", meet_after_lock)
+            jobs = [
+                pool.submit(one.replace_trajectories, "acme", [named("a")], ["old"]),
+                pool.submit(two.trajectory_writes.publish, "acme", ["s"], [named("a")], ["old"], []),
+            ]
+        else:
+            suffixes = ("", "") if conflict == "items" else ("1", "2")
+            jobs = [
+                pool.submit(store.replace_trajectories, "acme", [named(name + suffix) for name in names], [])
+                for store, names, suffix in zip((one, two), ("ab", "ba"), suffixes, strict=True)
+            ]
+        for job in jobs:
+            # The publication can find that the replacement removed its item.
+            with suppress(ItemNotFoundError):
+                job.result(timeout=60)
+
+
+@settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(st.permutations(["a", "b", "B", "c"]))
+@example(["b", "a", "B", "c"])
+def test_a_restore_inserts_in_id_order(postgres_config, names):
+    """A create can insert the same IDs at the same time, so both writes need one order."""
+    url, schema = postgres_config
+    with closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store:
+        owner = uuid.uuid4().hex
+        store.create(owner, [trajectory(name) for name in names])
+        for name in names:
+            store.delete(owner, name)
+        store.deleted_items.restore(owner, names)
+        with store.transaction(read_only=True) as connection:
+            rows = connection.scalars(
+                sqlalchemy.select(store.items_table.c.item_id)
+                .where(store.items_table.c.owner == owner)
+                .order_by(sqlalchemy.literal_column("ctid"))
+            )
+            assert list(rows) == sorted(names)
+
+
+@settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(st.permutations("abcd"), st.integers(1, 4))
+@example(["d", "c", "b", "a"], 1)
+def test_a_replacement_inserts_in_id_order_and_numbers_in_the_order_given(postgres_config, names, batch_items):
+    url, schema = postgres_config
+    with (
+        closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        patch.setattr(sql_writes, "GROUP_COMMIT_ITEMS", batch_items)
+        owner = uuid.uuid4().hex
+        inserted, insert = [], store.write_new_items
+
+        def record_rows(connection, values):
+            inserted.extend(row["item_id"] for row in values)
+            return insert(connection, values)
+
+        patch.setattr(store, "write_new_items", record_rows)
+        # A repeated trajectory keeps its use. One with a set gets a second use from the hold.
+        store.create(owner, [trajectory("b", scenarios={"coding": "train"})])
+        inserted.clear()
+        store.holds.hold(owner, "held", "trajectory_set", "s", "train")
+        new = [trajectory(name, scenarios={"coding": "train"}, trajectory_sets=["s"]) for name in names if name != "b"]
+        repeated = trajectory("b", scenarios={"coding": "train"})
+        place = names.index("b")
+        store.replace_trajectories(owner, [*new[:place], repeated, *new[place:]], [])
+        assert inserted == sorted(names)
+        order = [name for name in names if name != "b"]
+        assert [item.item_id for item in store.query(owner, ItemFilter())] == ["b", *order]
+        for scenario, used in (("coding", ["b", *order]), ("held", order)):
+            page = store.uses.page(owner, scenario, kinds=("trajectory",))
+            assert [use.item.item_id for use in page] == used

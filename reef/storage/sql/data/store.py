@@ -30,7 +30,7 @@ connections, the locks and the SQL of their dialect.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from operator import itemgetter
 from pathlib import Path
 from queue import LifoQueue
@@ -361,12 +361,8 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
         return self.item_reads.record_trajectories(owner, item_ids)
 
-    def in_lock_order(
-        self, connection: Connection, values: Sequence[Mapping[str, Any]]
-    ) -> Sequence[Mapping[str, Any]]:
-        """The ``data_item`` rows ``values`` in the order in which an insert can take them without a deadlock. A row
-        whose place changes names its sequence, so the sequences keep the order of ``values``."""
-        return list(values)
+    def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
+        return connection.begin_nested()
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
@@ -379,7 +375,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
         # lists, whose order gives the sequences that the rows do not name. A skipped row returns nothing, so the item
         # ID names each result.
-        rows = self.in_lock_order(connection, values)
+        sequences = self.reserve_sequences(connection, [row["item_id"] for row in values])
+        by_id = {row["item_id"]: row for row in values}
+        rows: Sequence[Mapping[str, Any]] = values
+        if sequences:
+            rows = [{**by_id[item_id], "sequence": number} for item_id, number in sequences.items()]
         written = connection.execute(
             statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
         )
@@ -687,20 +687,17 @@ class PostgresDataStore(SQLDataStore):
             finally:
                 self.finish_delete_mark(connection, committed=committed)
 
-    def in_lock_order(
-        self, connection: Connection, values: Sequence[Mapping[str, Any]]
-    ) -> Sequence[Mapping[str, Any]]:
+    def reserve_sequences(self, connection: Connection, item_ids: Sequence[str]) -> dict[str, int]:
         # An insert waits for another transaction that inserted the same ID, until that one ends. So two transactions
         # that insert the same IDs must take them in one order, which is the ID order.
-        ordered = sorted(values, key=itemgetter("item_id"))
-        if ordered == list(values):
-            return ordered
-        sequence = self.items_table.c.sequence
+        ordered = sorted(item_ids)
+        if ordered == list(item_ids):
+            return {}
         table = connection.dialect.identifier_preparer.format_table(self.items_table)
-        next_sequence = func.nextval(func.pg_get_serial_sequence(table, sequence.name))
-        reserved = sorted(connection.scalars(select(next_sequence).select_from(func.generate_series(1, len(values)))))
-        sequences = {row["item_id"]: number for row, number in zip(values, reserved, strict=True)}
-        return [{**row, sequence.name: sequences[row["item_id"]]} for row in ordered]
+        next_sequence = func.nextval(func.pg_get_serial_sequence(table, self.items_table.c.sequence.name))
+        reserved = sorted(connection.scalars(select(next_sequence).select_from(func.generate_series(1, len(ordered)))))
+        sequences = dict(zip(item_ids, reserved, strict=True))
+        return {item_id: sequences[item_id] for item_id in ordered}
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)
