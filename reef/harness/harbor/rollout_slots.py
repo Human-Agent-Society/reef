@@ -4,6 +4,8 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection
 
+from reef.core.cancellation import run_to_end
+
 
 async def stop_tasks(tasks: Collection[asyncio.Task[None]]) -> None:
     """Cancel each unfinished trial or build once. A new cancellation of the caller
@@ -13,12 +15,7 @@ async def stop_tasks(tasks: Collection[asyncio.Task[None]]) -> None:
     for task in tasks:
         if not task.cancelling():
             task.cancel()
-    cleanup = asyncio.gather(*tasks, return_exceptions=True)
-    try:
-        await asyncio.shield(cleanup)
-    except asyncio.CancelledError:
-        await cleanup
-        raise
+    await run_to_end(asyncio.gather(*tasks, return_exceptions=True))
 
 
 class RolloutSlots:

@@ -40,7 +40,7 @@ from aiohttp import (
     TCPConnector,
 )
 
-from reef.core.cancellation import wait_ended
+from reef.core.cancellation import run_to_end
 from reef.core.values import strict_json_object
 from reef.routing.adapter import RoutingAdapter, RoutingDecision
 from reef.routing.manifest import (
@@ -417,15 +417,8 @@ class RoutingPreviewClient(TargetSelector):
             raise ValueError("Scenario is not part of the routing snapshot")
         if payload.get("model") != routing.snapshot.automatic_model:
             raise ValueError("routing preview selects only automatic requests; explicit targets resolve locally")
-        building = asyncio.create_task(asyncio.to_thread(preview_body, scenario, payload))
-        try:
-            body = await asyncio.shield(building)
-        except asyncio.CancelledError:
-            # The worker still holds the caller's payload. Drain it before returning ownership.
-            await wait_ended(building)
-            if not building.cancelled():
-                building.exception()
-            raise
+        # The worker holds the caller's payload until it ends, so a cancelled caller waits for it.
+        body = await run_to_end(asyncio.to_thread(preview_body, scenario, payload))
         headers = {
             "Authorization": "Bearer " + self.settings.token,
             "Content-Type": "application/json",

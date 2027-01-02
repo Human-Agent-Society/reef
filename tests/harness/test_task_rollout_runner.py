@@ -1101,19 +1101,22 @@ class CleaningLab(TemplateLab):
     def __init__(self) -> None:
         super().__init__()
         self.trials = 0
+        self.started = asyncio.Event()
         self.stopping = asyncio.Event()
+        self.release = asyncio.Event()
         self.stopped = 0
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         self.trials += 1
         if self.trials == 1:
-            await asyncio.sleep(0.01)
+            await self.started.wait()
             raise RuntimeError("the lab is gone")
+        self.started.set()
         try:
             await asyncio.Event().wait()
         finally:
             self.stopping.set()
-            await asyncio.sleep(0.05)
+            await self.release.wait()
             self.stopped += 1
 
 
@@ -1222,9 +1225,14 @@ def test_a_failed_batch_waits_until_its_other_rollouts_stopped_also_when_it_is_c
         lab = CleaningLab()
         run = runner(reef, work_dir, lab)
         batch = asyncio.ensure_future(run.run_rollouts_async(batch_of(run, work_dir, 2), asyncio.Semaphore(2)))
-        await lab.stopping.wait()
+        await asyncio.wait_for(lab.stopping.wait(), timeout=5)
         if is_cancelled:
+            # Deliver two distinct cancellations while the sibling is still in its cleanup.
             batch.cancel()
+            await asyncio.sleep(0)
+            batch.cancel()
+            await asyncio.sleep(0)
+        lab.release.set()
         with pytest.raises(asyncio.CancelledError if is_cancelled else RuntimeError):
             await batch
         return lab.stopped
