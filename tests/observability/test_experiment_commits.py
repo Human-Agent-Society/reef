@@ -12,6 +12,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact, ArtifactRepository
+from reef.core import threads
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.snapshot import SnapshotRef
 from reef.observability.base import (
@@ -24,6 +25,7 @@ from reef.observability.commits import CommitExperimentObserver, ExperimentRepor
 from reef.storage.scenario.commits import CommitRecord
 from reef.storage.scenario.observer import RecordObserver
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.threads import FailingThread
 
 
 class RecordingTracker(ExperimentTracker):
@@ -207,6 +209,24 @@ def training_event(commit_number: int) -> TrainingExperimentEvent:
         metrics={},
         outcome="committed",
     )
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(st.integers(1, 4))
+def test_experiment_reports_deliver_once_after_thread_start_failure(failures: int) -> None:
+    tracker = RecordingTracker()
+    reports = ExperimentReportQueue(tracker)
+    event = training_event(1)
+    with pytest.MonkeyPatch.context() as fault:
+        fault.setattr(threads, "Thread", FailingThread)
+        for _ in range(failures):
+            with pytest.raises(RuntimeError, match="cannot start thread"):
+                reports.put(event)
+            assert reports.thread is None and reports.events.empty()
+    reports.put(event)
+    reports.close()
+    assert tracker.events == [event]
 
 
 @pytest.mark.property

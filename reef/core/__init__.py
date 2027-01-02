@@ -18,6 +18,7 @@ Job data values are defined in ``reef.protocol.training.job_data``.
 ``messages`` defines the service message base and field readers.
 ``cancellation`` waits for work that a cancelled coroutine must not leave behind.
 ``closing`` runs the steps that close several resources and keeps the error of each one.
+``threads`` starts daemon threads before their owners store them for shutdown.
 ``recipe_rounds/`` reads a recipe directory, writes the Harbor task of one round and reads its tests' result.
 ``reasoning`` splits a sampled reply into its
 reasoning and its answer for ``reef.inference.chat`` and ``reef.integration.tinker.sampling``;

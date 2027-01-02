@@ -17,10 +17,11 @@ import logging
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import replace
 
+from reef.core.threads import start_daemon_thread
 from reef.core.work.queue import MAX_LOG_LINES, MAX_LOG_MESSAGE, WorkItem, WorkLogLine
 from reef.protocol.base import failure_text
 from reef.storage.coordination.work_queue import WorkConflictError, WorkQueue
@@ -161,7 +162,7 @@ class AttemptLog:
         with self.lock:
             if not force and self.next_flush_at is not None and time.monotonic() < self.next_flush_at:
                 if self.pending:
-                    FLUSHER.hold(self)
+                    FLUSHER.hold_again(self)
                 return []
             lines, self.pending = self.pending, []
             if not lines:
@@ -174,7 +175,7 @@ class AttemptLog:
         self.retry_count = 0
         self.next_flush_at = None
         if self.pending:
-            FLUSHER.hold(self)
+            FLUSHER.hold_again(self)
         else:
             FLUSHER.discard(self)
 
@@ -261,7 +262,7 @@ class AttemptLog:
             self.retry_count = retries
             self.next_flush_at = time.monotonic() + retry_delay_seconds
             self.pending = lines + self.pending
-            FLUSHER.hold(self)
+            FLUSHER.hold_again(self)
         logger.warning(
             "could not keep %d log lines of %s; retrying in %.1fs (%d/%d) (%s): %s",
             len(lines),
@@ -292,8 +293,13 @@ class Flusher:
         with self.lock:
             self.held.add(log)
             if self.thread is None:
-                self.thread = threading.Thread(target=self.run, name="reef-work-logs", daemon=True)
-                self.thread.start()
+                self.thread = start_daemon_thread("reef-work-logs", self.run)
+
+    def hold_again(self, log: AttemptLog) -> None:
+        """Hold ``log`` after a flush that left lines. When the thread cannot start, the log stays held: the next
+        line of any attempt starts the thread."""
+        with suppress(RuntimeError):
+            self.hold(log)
 
     def discard(self, log: AttemptLog) -> None:
         """Remove ``log`` from ``held`` if present."""
@@ -334,7 +340,11 @@ class WorkLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         log = CURRENT_LOG.get()
         if log is not None:
-            log.add(record)
+            try:
+                log.add(record)
+            except RuntimeError:
+                # The log keeps the line and the next line starts the flusher again, so no logging call fails the work.
+                self.handleError(record)
 
 
 HANDLER = WorkLogHandler()

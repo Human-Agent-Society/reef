@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from reef.control.evaluations.activation.activations import EvaluationActivations
 from reef.control.evaluations.settlement import polling
 from reef.control.evaluations.settlement.polling import SettlementCursor, SettlementSchedule
+from reef.core.threads import start_daemon_thread
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, PREPARATION_PREFIX
 from reef.core.work.inference import SERVING_QUEUE
 from reef.protocol.base import ReefError
@@ -52,10 +53,7 @@ class ResultReader:
         if self.thread is not None:
             return
         self.stopped.clear()
-        self.thread = threading.Thread(
-            target=self.read_results, args=(steps,), name="reef-evaluation-results", daemon=True
-        )
-        self.thread.start()
+        self.thread = start_daemon_thread("reef-evaluation-results", self.read_results, steps)
 
     def close(self) -> None:
         """Stop the thread. Queued rollouts stay in the queue; another instance of the service ends them."""

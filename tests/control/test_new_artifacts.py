@@ -6,6 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from queue import SimpleQueue
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -733,6 +734,52 @@ def test_automatic_work_after_an_uncertain_commit_follows_the_journal_in_order(o
             reading.result(timeout=5)
         assert delivered == expected
         assert not session.states.open(PENDING_EVALUATIONS).state_document_keys()
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(st.integers(1, 5))
+def test_automatic_reader_failure_stops_results_and_keeps_waiting_publications(count):
+    from reef.control.assembly import assemble_dispatcher
+    from reef.core import threads
+    from tests.support.coordination import memory_coordination
+
+    started = []
+
+    class FailAutomaticReader(threading.Thread):
+        def start(self) -> None:
+            if self.name == "reef-new-artifacts":
+                raise RuntimeError("cannot start automatic reader")
+            super().start()
+            started.append(self)
+
+    observer = NewArtifacts()
+    publications = [NewArtifact("s", f"artifact-{i}", None, str(i)) for i in range(count)]
+    for publication in publications:
+        observer.queue.put(publication)
+    with (
+        TemporaryDirectory() as directory,
+        assemble_dispatcher(
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+            local_artifact_dir=Path(directory) / "artifacts",
+        ) as dispatcher,
+        pytest.MonkeyPatch.context() as patch,
+        contextlib.closing(assemble_evaluations(dispatcher, new_artifacts=observer)) as evaluations,
+    ):
+        with pytest.MonkeyPatch.context() as fault:
+            fault.setattr(threads, "Thread", FailAutomaticReader)
+            with pytest.raises(RuntimeError, match="cannot start automatic reader"):
+                evaluations.open()
+        (poller,) = started
+        assert not poller.is_alive()
+        assert evaluations.reader is None and evaluations.results.reader.thread is None
+
+        delivered = SimpleQueue()
+        patch.setattr(evaluations.automatic, "deliver", delivered.put)
+        evaluations.open()
+        assert [delivered.get(timeout=5) for _ in publications] == publications
+    assert delivered.empty()
 
 
 def test_shutdown_waits_for_the_current_automatic_delivery_and_starts_no_more(idle_dispatcher, monkeypatch):
