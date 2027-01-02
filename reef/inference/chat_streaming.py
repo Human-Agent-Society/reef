@@ -172,6 +172,15 @@ def frame_ends_stream(path: str, frame: bytes) -> bool:
     return False
 
 
+def read_event(data: str) -> object:
+    """The JSON value of the ``data`` of one event. ``ValueError`` when it is none."""
+    try:
+        return orjson.loads(data)
+    except orjson.JSONDecodeError:
+        # ``json`` also reads an infinite log-prob, and its error names what is wrong.
+        return json.loads(data)
+
+
 async def sse_json_event_batches(chunks: AsyncIterator[bytes]) -> AsyncIterator[list[dict[str, Any]]]:
     """Decode SSE JSON events and consume the transport through EOF, including after ``[DONE]``. Each item is the
     non-empty list of the events that one chunk completes, in order.
@@ -186,11 +195,7 @@ async def sse_json_event_batches(chunks: AsyncIterator[bytes]) -> AsyncIterator[
     """
 
     def decode_event(payload: str) -> dict[str, Any]:
-        try:
-            value = orjson.loads(payload)
-        except orjson.JSONDecodeError:
-            # ``json`` also reads an infinite log-prob, and its error names what is wrong.
-            value = json.loads(payload)
+        value = read_event(payload)
         if not isinstance(value, dict):
             raise ValueError("native stream event must be a JSON object")
         if isinstance(value.get("error"), Mapping):

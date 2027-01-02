@@ -342,7 +342,7 @@ Your model
    * - Slime
      - ``--model``
      - A Hugging Face repository, or the directory of a model on this host. Reef reads its architecture from its
-       config: Llama, Mistral, Qwen2 and Qwen3 models need no architecture flag.
+       config: Llama, Qwen2 and Qwen3 models need no architecture flag.
    * - Slime
      - ``inference.num-gpus``; ``actor-num-gpus-per-node`` and ``num-gpus-per-node`` of ``training.options``
      - The GPUs that serve, the GPUs that train, and their sum

@@ -43,7 +43,9 @@ from reef.storage.sql.coordination.database import (
     PostgresCoordinationDatabase,
     SQLiteCoordinationDatabase,
 )
+from reef.storage.sql.coordination.schema import id_prefix
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.coordination.work_queue_claims import ClaimRequest
 from reef.storage.sql.tables import IN_LIST_SIZE
 from tests.support.guide_code_blocks import code_blocks
 from tests.support.work_queue import FAILURE_MESSAGES, CapacityWorker, FailingWorker, job, stored_message, warnings_of
@@ -58,16 +60,19 @@ def test_a_work_queue_that_an_earlier_reef_made_gets_the_later_indexes(backend, 
         return SQLiteCoordinationDatabase(tmp_path / "c")
 
     def index_names(database) -> set[str]:
+        # Not the inspector of SQLAlchemy, which leaves out the indexes on expressions in SQLite.
+        names, schema = "SELECT name FROM sqlite_master", database.tables.work_item.schema
+        if schema is not None:
+            names = f"SELECT indexname FROM pg_indexes WHERE schemaname = '{schema}'"
         with database.connection() as connection:
-            schema = database.tables.work_item.schema
-            return {index["name"] for index in sqlalchemy.inspect(connection).get_indexes("work_item", schema=schema)}
+            return set(connection.exec_driver_sql(names).scalars())
 
     with closing(opened()) as database:
         SQLWorkQueue(database).append(job("j1"))
         # The tables of an earlier Reef: the same work_item, without the later indexes. SQLite has no index of the IDs
         # in code point order: its primary key is in that order.
         added = {"work_item_by_state", "work_item_by_lease", "work_item_by_scenario", "work_item_active_by_serial"}
-        added.add("work_item_held_by_serial")
+        added |= {"work_item_held_by_serial", "work_item_fair_by_id_prefix", "work_item_fair_by_scenario"}
         if backend == "postgres":
             added.add("work_item_by_id")
         prefix = "" if database.tables.work_item.schema is None else f"{database.tables.work_item.schema}."
@@ -1228,10 +1233,91 @@ def test_the_fair_group_of_an_id_is_its_first_two_parts_when_it_has_three(open_c
         "é:ü:0": "é:ü",
     }
     with queue.database.read() as connection:
-        dialect = connection.dialect.name
+        sqlite = connection.dialect.name == "sqlite"
         for item_id, group in groups.items():
-            key = queue.claims._group_key(sqlalchemy.literal(item_id), dialect)
+            key = id_prefix(sqlalchemy.literal(item_id), sqlite=sqlite)
             assert connection.execute(sqlalchemy.select(key)).scalar_one() == group, item_id
+
+
+@pytest.mark.property
+def test_a_claim_reads_the_first_items_of_the_order_of_its_groups(open_coordination):
+    """The order by its definition: the item at place ``n`` of its group comes when the group holds ``n`` items more."""
+    queue = open_coordination().queue
+    table = queue.database.tables.work_item
+    cases = count()
+    item = st.tuples(
+        st.sampled_from(["a", "a:", "b:", "B:", "é:", "a:x:", "a:y:", ":", "::"]),
+        st.sampled_from(["s1", "s2", "S1"]),
+        st.sampled_from(["queued", "queued", "queued", "assigned", "running", "finished"]),
+        st.sampled_from(["job", "job", "other"]),
+        st.sampled_from([0.0, 0.0, 99.0]),
+        st.sampled_from([None, None, "k1", "k2"]),
+        st.sampled_from([False, False, True]),
+    )
+
+    def group_of(item_id, scenario, fair_group):
+        parts = item_id.split(":", 2)
+        groups = {None: "", "scenario": scenario, "id_prefix": ":".join(parts[: max(1, len(parts) - 1)])}
+        return groups[fair_group]
+
+    @settings(max_examples=60, deadline=None)
+    @given(
+        st.lists(item, max_size=12),
+        st.randoms(use_true_random=False),
+        st.sampled_from([None, "scenario", "id_prefix"]),
+        st.integers(1, 5),
+        st.booleans(),
+    )
+    def check(drawn, rnd, fair_group, size, named):
+        name = f"fair-{next(cases)}"
+        rows = [(f"{prefix}{number}", *rest) for number, (prefix, *rest) in enumerate(drawn)]
+        # The place in the queue: a retried item can come before an earlier one.
+        turns = rnd.sample(range(100), len(rows))
+        queue.append_many([NewWork(name, row[0], row[1], row[3], {}, serial_key=row[5]) for row in rows], now=0)
+        with queue.database.connection(write=True) as connection:
+            for (item_id, _, state, _, available, _, _), turn in zip(rows, turns, strict=True):
+                connection.execute(
+                    sqlalchemy.update(table)
+                    .where(table.c.queue == name, table.c.item_id == item_id)
+                    .values(state=state, available_at=available, queue_sequence=turn)
+                )
+        held = [row for row in rows if row[2] in HELD_STATES]
+        levels = {}
+        for row in held:
+            key = group_of(row[0], row[1], fair_group)
+            levels[key] = levels.get(key, 0) + 1
+        taken = []
+        for number in sorted(range(len(rows)), key=turns.__getitem__):
+            item_id, scenario, state, kind, available, serial, chosen = rows[number]
+            blocked = serial is not None and (
+                any(row[5] == serial for row in held)
+                or any(row[5] == serial and row[2] in OPEN_STATES for row in rows[:number])
+            )
+            if state != "queued" or kind != "job" or available > 5 or blocked or chosen is not named:
+                continue
+            key = group_of(item_id, scenario, fair_group)
+            levels[key] = levels.get(key, 0) + 1
+            taken.append((0 if fair_group is None else levels[key], turns[number], item_id))
+        picked = [row[0] for row in rows if row[6]]
+        claim = ClaimRequest(
+            name, "w", ["job"], None, None, () if named else picked, fair_group, picked if named else None
+        )
+        query = queue.claims.in_order(fair_group, named, sqlalchemy.select(table.c.item_id), size)
+        with queue.database.read() as connection:
+            found = connection.execute(query, queue.claims.look(claim, 5.0)).scalars().all()
+        assert found == [item_id for _, _, item_id in sorted(taken)[:size]]
+        first = queue.take(
+            name,
+            "w",
+            ["job"],
+            now=5.0,
+            fair_group=fair_group,
+            exclude_item_ids=claim.exclude_item_ids,
+            item_ids=claim.item_ids,
+        )
+        assert (None if first is None else first.id) == (found[0] if found else None)
+
+    check()
 
 
 def test_take_fair_group_order_and_query_plan():
@@ -1275,7 +1361,7 @@ def test_take_fair_group_order_and_query_plan():
         captured: list[tuple[str, tuple[object, ...]]] = []
 
         def record_statement(conn, cursor, statement, parameters, context, executemany):
-            if "WITH active_counts" in statement:
+            if "active_counts" in statement:
                 captured.append((statement, tuple(parameters)))
 
         sqlalchemy.event.listen(database.engine, "before_cursor_execute", record_statement)
@@ -1306,12 +1392,17 @@ def test_take_fair_group_order_and_query_plan():
                 with database.read() as connection:
                     plan_rows = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
                 plan_text = "\n".join(str(row) for row in plan_rows)
+                # It steps through the groups and reads the first items of each, in the index of the groups.
+                index = f"work_item_fair_by_{fair_group}"
+                group = "scenario" if fair_group == "scenario" else "<expr>"
+                assert f"{index} (queue=? AND state=? AND {group}>?)" in plan_text
+                assert plan_text.count(f"{index} (queue=? AND state=? AND {group}=?)") == 2
+                # By state it reads only the held items, in the two parts of ``active_counts``.
                 assert "MATERIALIZE active_counts" in plan_text
-                assert "work_item_by_queue_order (queue=? AND state=?)" in plan_text
+                assert plan_text.count("work_item_by_queue_order (queue=? AND state=?)") == 2
                 assert "work_item_by_scenario" not in plan_text
+                assert "SCAN work_item" not in plan_text
                 assert "work_item_active_by_serial (queue=? AND serial_key=? AND created_sequence<?)" in plan_text
-                assert "SCAN active_counts" not in plan_text
-                assert "AUTOMATIC COVERING INDEX (group_key=?) LEFT-JOIN" in plan_text
         finally:
             sqlalchemy.event.remove(database.engine, "before_cursor_execute", record_statement)
 

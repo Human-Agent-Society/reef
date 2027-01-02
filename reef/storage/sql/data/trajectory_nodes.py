@@ -23,6 +23,7 @@ from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent, re
 from reef.core.trajectory.payloads import atif_agent
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.segments import SegmentLine, SegmentPartition
+from reef.storage.sql.data.entry_marks import entry_marks, marks_of, read_entry_marks, same_entries
 from reef.storage.sql.data.token_ids import (
     CallTokenIds,
     StoredTokenIds,
@@ -83,6 +84,8 @@ def trajectory_node_table(metadata: MetaData, name: str, *scope_columns: Column[
         Column("call_json", Text, nullable=segments),
         Column("tokens_json", Text),
         Column("token_marks", Text),
+        Column("inherited_count", BigInteger),
+        Column("entry_marks", Text),
         Column("body_bytes", BigInteger, nullable=False),
         Column("record_count", BigInteger, nullable=False),
         *segment_columns,
@@ -92,18 +95,36 @@ def trajectory_node_table(metadata: MetaData, name: str, *scope_columns: Column[
     )
 
 
-class NodeContent(NamedTuple):
-    """What the trajectory nodes hold for one record's payload: the ``entries_json`` of the nodes on its path, root
-    first, the ``shape_json`` of its root, and the ``call_json`` and the token IDs of its own node."""
+class EntryPart(NamedTuple):
+    """The first ``length`` of the entries in ``entries_json``, a part of the entries of a path."""
 
-    entry_parts: tuple[str, ...]
+    entries_json: str
+    length: int
+
+
+def first_entries(parts: tuple[EntryPart, ...], count: int) -> tuple[EntryPart, ...]:
+    """The first ``count`` entries of ``parts``, in parts."""
+    kept: list[EntryPart] = []
+    for part in parts:
+        if count <= 0:
+            break
+        kept.append(part._replace(length=min(part.length, count)))
+        count -= part.length
+    return tuple(kept)
+
+
+class NodeContent(NamedTuple):
+    """What the trajectory nodes hold for one record's payload: its entries, in parts from the nodes on its path, the
+    ``shape_json`` of its root, and the ``call_json`` and the token IDs of its own node."""
+
+    entry_parts: tuple[EntryPart, ...]
     shape_json: str
     call_json: str
     token_ids: CallTokenIds | None = None
 
     def atif_call(self) -> AtifCall:
         """The record's ATIF call, parsed anew, so that no two records share an object."""
-        entries = tuple(entry for part in self.entry_parts for entry in json.loads(part))
+        entries = tuple(entry for part in self.entry_parts for entry in json.loads(part.entries_json)[: part.length])
         shape = json.loads(self.shape_json)
         call = json.loads(self.call_json)
         if self.token_ids is not None:
@@ -193,15 +214,20 @@ class TrajectoryNodes:
     """The trajectory nodes of one store's records, in one scoped node table (RFC #1054).
 
     Values: ``nodes`` is a ``ScopedTable`` whose table has the columns ``node_sequence``, ``parent_sequence``,
-    ``scenario``, ``agent_record_id``, ``entry_count``, ``list_sha256``, ``reply_count``, ``reply_sha256``,
-    ``entries_json``, ``shape_json``, ``call_json``, ``body_bytes`` and ``record_count``. Each row of the scope is
+    ``scenario``, ``agent_record_id``, ``entry_count``, ``inherited_count``, ``entry_marks``, ``list_sha256``,
+    ``reply_count``, ``reply_sha256``, ``entries_json``, ``shape_json``, ``call_json``, ``body_bytes`` and
+    ``record_count``. Each row of the scope is
     the node of one record whose payload has a message list, keyed by the record's sequence, which no later record
     reuses. The node holds the record's ATIF call (``reef.core.trajectory.atif_calls.atif_call``):
 
     * ``parent_sequence`` is ``NULL`` or a node of the scope with the same ``scenario`` and the same trajectory
-      hash, a smaller sequence and an ``entry_count`` at most this node's. The entries of a node are the entries of
-      its parent followed by the JSON list ``entries_json``; ``entry_count`` counts them and ``list_sha256`` is
-      the call's ``CallKey.list_sha256`` (``reef.core.trajectory.index``).
+      hash, a smaller sequence and an ``entry_count`` at most this node's. ``entry_count`` counts the entries of a
+      node and ``list_sha256`` is the call's ``CallKey.list_sha256`` (``reef.core.trajectory.index``).
+    * The entries of a node are the first ``inherited_count`` entries of its parent, followed by the JSON list
+      ``entries_json``. Two requests with one hash can have messages that differ in what the hash leaves out, so a
+      node inherits only entries that are equal (``reef.storage.sql.data.entry_marks``), and ``entry_marks`` are the
+      marks of its own. In the nodes of an earlier Reef both are NULL: such a node inherits all entries of its
+      parent, and no node inherits from it.
     * The shape and the tools of a node are those of its root: ``shape_json`` of a root is the JSON of the call's
       ``shape`` and ``agent``, and ``shape_json`` of any other node is ``NULL``.
     * ``call_json`` is the JSON of the call's ``reply`` and ``call``: its reply and its other request and response
@@ -517,6 +543,7 @@ class TrajectoryNodes:
         values: list[dict[str, Any]] = []
         children: dict[int, int] = {}
         token_ids: dict[int, tuple[int | None, CallTokenIds]] = {}
+        marks = {node.node_sequence: marks_of(node.payload, node.key, node.shape) for node in new_nodes}
         for node in new_nodes:
             shape = node.shape
             # A reader goes over the nodes in sequence order, so a parent comes before its child. A writer that took
@@ -541,8 +568,6 @@ class TrajectoryNodes:
                     ),
                     node.declared_parent,
                 )
-            start = 0 if parent is None else parent.entry_count
-            entries_json = trajectory_json(atif_entries(node.payload, shape, start))
             shape_json = None
             if parent is None:
                 agent = atif_agent(node.payload["tools"], shape.provider) if shape.has_tools else None
@@ -560,7 +585,6 @@ class TrajectoryNodes:
                     "list_sha256": node.key.list_sha256,
                     "reply_count": node.key.reply_count,
                     "reply_sha256": node.key.reply_sha256,
-                    "entries_json": entries_json,
                     "shape_json": shape_json,
                     "call_json": node.call_json,
                     "record_count": 1,
@@ -578,7 +602,12 @@ class TrajectoryNodes:
                 )
             )
         stored_ids = self.stored_token_ids(connection, token_ids)
-        for row in values:
+        inherited = self.inherited_entries(connection, values, marks)
+        for node, row in zip(new_nodes, values, strict=True):
+            start = inherited[node.node_sequence]
+            row["inherited_count"] = start
+            row["entry_marks"] = entry_marks(marks[node.node_sequence], start)
+            row["entries_json"] = trajectory_json(atif_entries(node.payload, node.shape, start))
             texts = NodeTexts(row["entries_json"], row["shape_json"], row["call_json"], None)
             sequence = row["node_sequence"]
             row.update(token_columns(texts, stored_ids[sequence] if sequence in token_ids else None))
@@ -595,6 +624,45 @@ class TrajectoryNodes:
                     .where(self.nodes.condition(), table.c.node_sequence.in_(batch))
                     .values(record_count=table.c.record_count + count)
                 )
+
+    def inherited_entries(
+        self, connection: Connection, rows: Sequence[Mapping[str, Any]], marks: Mapping[int, Sequence[str]]
+    ) -> dict[int, int]:
+        """How many entries each new node of ``rows`` inherits from its parent, by sequence: the longest start that is
+        equal in both. ``marks`` holds the ``marks_of`` each new node.
+
+        Nearly every call finds it in the marks of its parent. Only a request that changed earlier than the entries
+        that its parent stores itself needs the nodes above."""
+        table = self.nodes.table
+        parents = {int(row["parent_sequence"]) for row in rows if row["parent_sequence"] is not None}
+        nodes: dict[int, RowMapping] = {}
+        for batch in batches(sorted(parents - marks.keys())):
+            found = connection.execute(
+                select(
+                    table.c.node_sequence, table.c.parent_sequence, table.c.inherited_count, table.c.entry_marks
+                ).where(self.nodes.condition(), table.c.node_sequence.in_(batch))
+            ).mappings()
+            nodes.update((int(row["node_sequence"]), row) for row in found)
+        inherited: dict[int, int] = {}
+        for row in rows:
+            sequence, above = int(row["node_sequence"]), row["parent_sequence"]
+            own, limit = marks[sequence], int(row["entry_count"])
+            count = 0 if above is None else None
+            if above in marks:
+                # A parent of the same write, so its marks are whole.
+                count = same_entries(own, marks[above], 0, limit)
+            while count is None:
+                if above not in nodes:
+                    path = self.paths(connection, [above], "inherited_count", "entry_marks")
+                    nodes.update((int(node["node_sequence"]), node) for node in path)
+                node = nodes[above]
+                if node["entry_marks"] is None:
+                    break
+                start = int(node["inherited_count"])
+                count = same_entries(own, read_entry_marks(node["entry_marks"]), start, limit)
+                limit, above = min(limit, start), node["parent_sequence"]
+            inherited[sequence] = count or 0
+        return inherited
 
     def paths(
         self, connection: Connection, node_sequences: Iterable[int], *columns: str | ColumnElement[Any]
@@ -650,24 +718,32 @@ class TrajectoryNodes:
     def contents(self, connection: Connection, node_sequences: Iterable[int]) -> dict[int, NodeContent]:
         """The content of each node of ``node_sequences``: the entries of its path, its root's shape and its call."""
         wanted = set(node_sequences)
-        rows = self.paths(connection, wanted, *self.content_columns())
+        rows = self.paths(connection, wanted, "entry_count", "inherited_count", *self.content_columns())
         texts = self.texts(connection, rows)
         token_ids = resolved_token_ids(rows, texts, wanted)
-        paths: dict[int, tuple[tuple[str, ...], str]] = {}
+        paths: dict[int, tuple[tuple[EntryPart, ...], str]] = {}
+        entry_counts: dict[int, int] = {}
         contents: dict[int, NodeContent] = {}
         # A parent has a smaller sequence than its children, so it comes first.
         for row in rows:
             sequence = int(row["node_sequence"])
             parent = row["parent_sequence"]
             entries_json, shape_json, call_json, _ = texts[sequence]
+            entry_count = entry_counts[sequence] = int(row["entry_count"])
             if parent is None:
                 if shape_json is None:
                     raise ValueError(f"the root node {sequence} has no shape")
-                paths[sequence] = ((entries_json,), shape_json)
+                paths[sequence] = ((EntryPart(entries_json, entry_count),), shape_json)
             else:
                 above, root_shape_json = paths[int(parent)]
+                count = row["inherited_count"]
+                if count is None or count == entry_counts[int(parent)]:
+                    count = entry_counts[int(parent)]
+                else:
+                    above = first_entries(above, count)
+                own = entry_count - count
                 # A retry adds no entry. This also keeps old stores with chains of retries cheap to read.
-                paths[sequence] = (above if entries_json == "[]" else (*above, entries_json), root_shape_json)
+                paths[sequence] = ((*above, EntryPart(entries_json, own)) if own else above, root_shape_json)
             if sequence in wanted:
                 contents[sequence] = NodeContent(*paths[sequence], call_json, token_ids.get(sequence))
         return contents
