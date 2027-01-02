@@ -18,11 +18,10 @@ from reef.core.chat_requests import (
     anthropic_assistant_message,
     anthropic_prompt,
     prompt_text_parts,
-    responses_prompt,
-    responses_reply,
     strip_billing_header_blocks,
 )
 from reef.core.errors import unfinished_reason
+from reef.core.responses_requests import ResponsesPrompt, responses_reply
 from reef.core.trajectory import payloads
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, linked_form, value_bytes
@@ -192,10 +191,10 @@ def same_history_message(
         return True
     if value_bytes(previous) == value_bytes(current):
         return True
-    read = canonical_json(linked_form(current, provider, separator="\n"))
-    if read == canonical_json(linked_form(previous, provider, separator="\n")):
+    read = canonical_json(linked_form(dict(current), provider, separator="\n"))
+    if read == canonical_json(linked_form(dict(previous), provider, separator="\n")):
         return True
-    return previous_is_reply and read == canonical_json(linked_form(previous, provider))
+    return previous_is_reply and read == canonical_json(linked_form(dict(previous), provider))
 
 
 @dataclass
@@ -548,7 +547,7 @@ def training_exchange(
     if isinstance(response, Mapping) and not response.get("training"):
         try:
             if provider == OPENAI_RESPONSES and isinstance(response.get("output"), list):
-                prompt = responses_prompt(payload)
+                prompt = ResponsesPrompt(payload).body()
                 output = response["output"]
                 replies = [responses_reply(output)] if output else []
             elif provider == ANTHROPIC and "content" in response:

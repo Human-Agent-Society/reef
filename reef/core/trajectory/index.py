@@ -35,6 +35,7 @@ from typing import Any
 from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.trajectory.atif_calls import CallShape, call_shape, plain_message
 from reef.core.trajectory.payloads import ANTHROPIC, ELEMENTS, atif_message, content_left_out, reply_messages, step
+from reef.core.trajectory.spelling import split_spelling
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -66,12 +67,14 @@ def atif_form(value: Any, provider: str, *, system: bool = False, separator: str
     ]
 
 
-def linked_form(value: object, provider: str, *, system: bool = False, separator: str = "") -> JsonValue:
+def linked_form(value: JsonValue, provider: str, *, system: bool = False, separator: str = "") -> JsonValue:
     """What tells one request value or reply message from another one: its ``atif_form``, and after it an object with
     the content that this form leaves out (``content_left_out``), when there is some. Two messages that a model reads
-    as different ones have different forms, but for the places where a text is split into parts."""
-    form = atif_form(value, provider, system=system, separator=separator)
-    left_out = content_left_out(value, provider) if isinstance(value, Mapping) and not system else {}
+    as different ones have different forms, but for the places where a text is split into parts. What belongs to one call
+    alone (``split_spelling``) is in no form."""
+    shared = split_spelling(value, is_system=system).value
+    form = atif_form(shared, provider, system=system, separator=separator)
+    left_out = content_left_out(shared, provider) if isinstance(shared, Mapping) and not system else {}
     return [*form, {"left_out": left_out}] if left_out else form
 
 
@@ -103,13 +106,20 @@ def identity_sha256(identity: Mapping[str, Any]) -> str:
     return sha256_text("trajectory:" + canonical_json(identity) + order)
 
 
+def stored_value_sha256(value: JsonValue, *, system: bool) -> str:
+    """The hash of the request value ``value`` as a store keeps it for every call that sends it: its canonical JSON
+    without the parts that belong to one call (``split_spelling``)."""
+    return sha256_text(canonical_json(split_spelling(value, is_system=system).value))
+
+
 @dataclass(frozen=True)
 class RequestValue:
     """One request value of a call: its ATIF form and the hash of that form.
 
     Values: ``form`` is the ``linked_form`` of the request value, a JSON value. ``provider_json`` is the
     UTF-8 ``canonical_json`` of the provider value itself, or None when the maker did not keep it; it takes no part
-    in a comparison. ``sha256`` hashes the canonical form plus the order of any tool calls. The constructor
+    in a comparison. ``stored_sha256`` is the ``stored_value_sha256`` of the provider value, or None as ``provider_json``.
+    ``sha256`` hashes the canonical form plus the order of any tool calls. The constructor
     computes it, so it always fits the form.
 
     Purpose: ``call_key`` makes one for each request value of a payload, or takes it from a ``RequestValues``.
@@ -118,6 +128,7 @@ class RequestValue:
 
     form: Any
     provider_json: bytes | None = field(default=None, compare=False, repr=False)
+    stored_sha256: str | None = field(default=None, compare=False, repr=False)
     sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -248,7 +259,11 @@ class RecentRequestValues(RequestValues):
         # The writer's caller can change ``value`` after the write. The kept form must not change with it, so it comes
         # from a copy. ``copy.deepcopy`` would raise ``RecursionError`` for a deep value that JSON can encode.
         copied = pickle.loads(name[2])
-        made = RequestValue(linked_form(copied, provider, system=system), canonical_json(copied).encode("utf-8"))
+        made = RequestValue(
+            linked_form(copied, provider, system=system),
+            canonical_json(copied).encode("utf-8"),
+            stored_value_sha256(copied, system=system),
+        )
         size = kept_bytes(name[2], made)
         if size > self.max_bytes:
             return made

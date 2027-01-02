@@ -600,8 +600,8 @@ def test_ordered_request_lookup_upgrades_existing_nodes_and_preserves_parent_lin
             )
             connection.exec_driver_sql(f"UPDATE {prefix}data_schema_version SET version = 13")
 
-    for _ in range(2):
-        with closing(open_durable_store()) as store:
+    for migrate in (True, False):
+        with closing(open_durable_store(migrate=migrate)) as store:
             with store.database.transaction(read_only=True) as connection:
                 indexes = {
                     index["name"]: index["column_names"]

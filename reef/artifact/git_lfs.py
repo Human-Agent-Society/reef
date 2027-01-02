@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.artifact.artifact import (
-    ARTIFACT_ID_METADATA_KEY,
     MANIFEST_FILE,
     Artifact,
     ArtifactConflictError,
@@ -42,7 +41,7 @@ from reef.artifact.git_lfs_contents import (
     read_manifest,
     token_config,
 )
-from reef.artifact.git_lfs_local import file_state, fsync_local_refs, fsync_tree
+from reef.artifact.git_lfs_local import file_state, fsync_local_refs
 from reef.artifact.git_lfs_objects import LFS_ATTRIBUTES, LocalLFSObjects
 from reef.artifact.git_lfs_refs import HUB_REFS, REEF_REFS, REF_LAYOUTS, RefLayout, encoded_scenario, read_remote_refs
 from reef.artifact.git_lfs_tree import removal, same_file, text_change, tree_change
@@ -297,14 +296,6 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         self._workspace.fetch_commits((head,))
         bound = self._workspace.ls_remote(*self.binding_refs(self.stored_snapshot(head).storage_metadata))
         return self.push_snapshot(head, bound, None)
-
-    def metadata(self) -> Mapping[str, object] | None:
-        try:
-            snapshot = self.current()
-        except ArtifactNotFoundError:
-            return None
-        metadata = self.stored_snapshot(snapshot.revision).storage_metadata
-        return {key: value for key, value in metadata.items() if key != ARTIFACT_ID_METADATA_KEY}
 
     def current(self) -> SnapshotRef:
         commit = self._workspace.ls_remote(self.ref_name).get(self.ref_name)
@@ -610,7 +601,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                         linked_unreadable.append(target)
                 for path, text in files.items():
                     (tree / path).write_text(text, encoding="utf-8")
-                fsync_tree(tree, skip_files=linked_unreadable)
+                durable_files.fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
                 durable_files.fsync_dir(destination.parent)
             pin_checkout(destination)

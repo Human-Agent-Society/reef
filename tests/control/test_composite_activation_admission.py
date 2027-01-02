@@ -12,8 +12,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
-from reef.artifact.files import ArtifactFiles
+from reef.artifact.components import ComponentSpec
 from reef.artifact.sources import REFERENCE_FILE, DirectorySource, HuggingFaceRevision
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.scenario import Scenario
@@ -23,6 +22,7 @@ from reef.evaluation.activation import NeverActivate
 from reef.protocol.base import ReefError
 from tests.support.component_trainers import (
     HARNESS,
+    IMPORTING_HARNESS,
     WEIGHTS,
     ComponentJobs,
     component_files,
@@ -247,19 +247,6 @@ def store(tmp_path: Path) -> Path:
     directory = stores / str(len(list(stores.iterdir())))
     directory.mkdir()
     return directory
-
-
-class HarnessText(ArtifactLayout):
-    """A harness layout of one ``harness.txt``."""
-
-    def check(self, files: ArtifactFiles) -> None:
-        if files.paths() != (f"{HARNESS}.txt",):
-            raise ValueError(f"a harness artifact holds only {HARNESS}.txt")
-
-
-#: The harness component of a deployment whose harness takes imports in the layout ``HarnessText``; its weights
-#: take none.
-IMPORTING_HARNESS = ComponentSpec(files=TextFileTree(), layout=HarnessText())
 
 
 class PinnedSource(DirectorySource):

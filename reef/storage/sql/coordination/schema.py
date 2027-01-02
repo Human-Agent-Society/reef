@@ -22,6 +22,7 @@ from sqlalchemy import (
     Column,
     ColumnElement,
     Float,
+    FromClause,
     Index,
     Integer,
     MetaData,
@@ -75,9 +76,12 @@ ADDED_INDEXES = frozenset(
         "work_item_by_scenario",
         "work_item_by_id",
         "work_item_active_by_serial",
+        "work_item_held_by_serial",
         "work_item_by_ended",
         "work_item_by_queue_changed",
         "work_item_by_queue_created",
+        "work_item_fair_by_id_prefix",
+        "work_item_fair_by_scenario",
     }
 )
 
@@ -90,8 +94,32 @@ BACKLOG_VIEW = "reef_queue_backlog_v1"
 def ready_item(item: Table, moment: ColumnElement[float]) -> ColumnElement[bool]:
     """Whether a row of ``item``, the ``work_item`` table, waits for no more than a worker at ``moment``.
 
-    True exactly when the item is queued, is available at ``moment``, and has no earlier open item of its serial key.
+    True exactly when the item is queued, is available at ``moment``, and its serial key has no earlier open item and
+    no held one. A held item can be later than this one when this one was final and a retry queued it again.
     """
+    held = item.alias("held_of_key")
+    return and_(
+        first_of_key(item, moment),
+        not_(
+            and_(
+                item.c.serial_key.is_not(None),
+                exists(
+                    select(held.c.item_id).where(
+                        held.c.queue == item.c.queue,
+                        held.c.serial_key == item.c.serial_key,
+                        held.c.serial_key.is_not(None),
+                        # A literal, as in ``first_of_key``.
+                        literal_column("held_of_key.state IN ('assigned', 'running')"),
+                    )
+                ),
+            )
+        ),
+    )
+
+
+def first_of_key(item: Table, moment: ColumnElement[float]) -> ColumnElement[bool]:
+    """Whether a row of ``item`` is queued, is available at ``moment``, and has no earlier open item of its serial
+    key."""
     earlier = item.alias("earlier")
     blocked = exists(
         select(earlier.c.item_id).where(
@@ -110,15 +138,37 @@ def ready_item(item: Table, moment: ColumnElement[float]) -> ColumnElement[bool]
     )
 
 
+def queue_order(item: FromClause) -> ColumnElement[int]:
+    """The place of a row of ``item``, the ``work_item`` table or an alias of it, in the order of its queue."""
+    return func.coalesce(item.c.queue_sequence, item.c.created_sequence)
+
+
+def id_prefix(item_id: ColumnElement[str], *, sqlite: bool) -> ColumnElement[str]:
+    """The ``"id_prefix"`` group of an item ID (``WorkQueue.take``), for SQLite when ``sqlite``, else for PostgreSQL.
+
+    The numbers and texts are literals, so the database finds the index of this expression also for a prepared
+    statement."""
+    position = func.instr if sqlite else func.strpos
+    zero, one, colon = literal_column("0", Integer), literal_column("1", Integer), literal_column("':'", Text)
+    first = position(item_id, colon, type_=Integer)
+    second = position(func.substr(item_id, first + one), colon, type_=Integer)
+    return case(
+        (first == zero, item_id),
+        (second == zero, func.substr(item_id, one, first - one)),
+        else_=func.substr(item_id, one, first + second - one),
+    )
+
+
 def backlog_view_query(item: Table) -> SelectBase:
     """The query of ``BACKLOG_VIEW``: one row for each queue of ``item`` that has an open item.
 
     The columns are ``queue`` and the fields of ``WorkBacklog`` for all scenarios and kinds of the queue, at the time
-    of the statement on the database's clock.
+    of the statement on the database's clock. An item whose serial key has a later held item counts as ready here and as
+    waiting in ``WorkBacklog``: the view keeps its first definition.
     """
     moment = sqlalchemy.cast(extract("epoch", func.statement_timestamp()), Float)
     look = (
-        select(item.c.queue, item.c.state, item.c.available_at, ready_item(item, moment).label("ready"))
+        select(item.c.queue, item.c.state, item.c.available_at, first_of_key(item, moment).label("ready"))
         .where(item.c.state.in_(("queued", "assigned", "running")))
         .subquery("look")
     )
@@ -265,6 +315,35 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         sqlite_where=active_serial,
         postgresql_where=active_serial,
     )
+    held_serial = sqlalchemy.and_(
+        work_item.c.state.in_(("assigned", "running")),
+        work_item.c.serial_key.is_not(None),
+    )
+    Index(
+        "work_item_held_by_serial",
+        work_item.c.queue,
+        work_item.c.serial_key,
+        sqlite_where=held_serial,
+        postgresql_where=held_serial,
+    )
+    # The queued items of each fair group in their order, so a fair claim reads the first ones of a group only.
+    queued = work_item.c.state == literal_column("'queued'")
+    fair_groups = (
+        ("work_item_fair_by_id_prefix", id_prefix(work_item.c.item_id, sqlite=sqlite)),
+        ("work_item_fair_by_scenario", work_item.c.scenario),
+    )
+    for name, group in fair_groups:
+        # Each entry has the same state. With it, SQLite does not prefer ``work_item_by_queue_order``, which has the
+        # items of all groups. PostgreSQL drops a condition on the state, and then cannot use the columns after it.
+        keys = (work_item.c.state, group) if sqlite else (group.collate("C"),)
+        Index(
+            name,
+            work_item.c.queue,
+            *keys,
+            queue_order(work_item),
+            sqlite_where=queued,
+            postgresql_where=queued,
+        )
     if not sqlite:
         # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has
         # the database's collation, whose order is another one; SQLite's is that order already.

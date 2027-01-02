@@ -29,9 +29,8 @@ dependencies = [
     "harbor==0.31.0",
     "httpx",  # The Data Service client (reef.data.client) and the scenario stores that read through it.
     "idna",  # Non-transitional UTS 46 / IDNA2008 Host header normalization (reef.core.http.origins).
-    # Converts Messages and Responses calls to Chat Completions (reef.inference.dialects). Before 1.109.5 it loses text
-    # of a stream when the model writes "[DONE]" (BerriAI/litellm#47832). From 1.115.0 it gives its logging worker an
-    # ``on_discard`` callback, which the Slime rollouts' thread logging worker passes on.
+    # Converts Chat Completions calls for providers of the other two APIs (reef.inference.chat_conversion). From 1.115.0
+    # it gives its logging worker an ``on_discard`` callback, which the Slime rollouts' thread logging worker passes on.
     "litellm>=1.115.0",
     "orjson>=3.10",  # Token IDs of engine requests and the events of token streams (reef.inference).
     "pyyaml",
@@ -44,10 +43,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Ray 2.57 is the first version that stops an engine's child processes when its actor dies: before it, a vLLM engine
+# core stays on the GPU.
 # Python-side inference adapters; install native SGLang in its GPU environment.
-sglang = ["requests", "ray[default]", "sglang-router>=0.3.2", "psutil>=5.9"]
+sglang = ["requests", "ray[default]>=2.57", "sglang-router>=0.3.2", "psutil>=5.9"]
 # Python-side vLLM adapter; install native vLLM in its GPU environment.
-vllm = ["requests", "ray[default]", "psutil>=5.9"]
+vllm = ["requests", "ray[default]>=2.57", "psutil>=5.9"]
 tinker = [
     "tinker==0.43.0",
     # Converts Tinker checkpoints into PEFT adapters for a local engine (pulls torch).
@@ -88,7 +89,7 @@ slime = [
     "pylatexenc",
     "qwen_vl_utils",
     "requests",
-    "ray[default]",
+    "ray[default]>=2.57",
     "safetensors",
     "sglang-router>=0.3.2",
     "tensorboard",

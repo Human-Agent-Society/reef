@@ -564,6 +564,20 @@ def test_the_place_of_a_tool_block_between_texts_counts_and_the_split_of_a_text_
     assert len({key("|", "abc"), key("a", "|", "bc"), key("ab", "|", "c"), key("abc", "|")}) == 4
 
 
+def test_a_cache_mark_in_a_block_of_any_type_does_not_split_a_conversation() -> None:
+    source = {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}
+    block: dict[str, JsonValue] = {"type": "document", "source": source}
+    marked = {**block, "cache_control": {"type": "ephemeral"}}
+    nested, nested_marked = (
+        {"type": "tool_result", "tool_use_id": "t", "content": [part]} for part in (block, marked)
+    )
+    plain, other = (
+        call_key(call_with("system", {"role": "user", "content": content}))
+        for content in ([nested, block], [nested_marked, marked])
+    )
+    assert plain is not None and plain == other
+
+
 @settings(deadline=None, max_examples=60)
 @given(
     kind=st.integers(0, len(read_differently("")) - 1),

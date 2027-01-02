@@ -106,7 +106,8 @@ class TinkerJobComponent(LocalJobComponent, ABC):
     training worker stores each checkpoint in the artifact store.
     ``config.state_dir`` holds ``base/`` (the base start of the deployment's model), ``models/<digest>/`` (the base
     start of each other model that a scenario names), ``imported/<digest>/`` (starts taken from
-    snapshots) and ``jobs/`` (see ``LocalJobComponent``). ``base/`` holds the files of the backend's default start
+    snapshots), ``untrained/<digest>/`` (``TinkerTrainingComponent.untrained_dir``) and ``jobs/`` (see
+    ``LocalJobComponent``). ``base/`` holds the files of the backend's default start
     (``facts.default_start()``), which ``base_start`` writes without a call to the service: a job from it starts a
     new model of the base model (``FreshStart``). ``models/<digest>/`` holds the files of another model's start
     (``facts.model_start``), which ``model_base_start`` writes in the same way. The constructor writes nothing. A
@@ -484,9 +485,9 @@ class TinkerTrainingComponent(TinkerJobComponent):
     - With ``config.seed``, the service makes the LoRA from the seed for each such job (``FreshStart``). Every job
       from the default start thus begins with equal weights.
     - With ``config.seed`` null, the service chooses the initial adapter. The component then saves one untrained
-      adapter on the service (``TinkerClient.initialize``) as the checkpoint manifest of the model's base directory
-      (``base_dir``), when the first job from that base root runs, and each such job restores it. Every job from
-      the base root of one model in one ``state_dir`` thus begins with equal weights here too.
+      adapter on the service (``TinkerClient.initialize``) as the checkpoint manifest in ``untrained/<digest>/``
+      (``untrained_dir``), when the first job from that base root runs, and each such job restores it. Every job from
+      the base root of one model, rank and service in one ``state_dir`` thus begins with equal weights here too.
 
     Serving reads each saved checkpoint from its artifact: Tinker's sampler
     (``reef.inference.tinker``) reads the manifest, and a serving runtime that
@@ -515,13 +516,19 @@ class TinkerTrainingComponent(TinkerJobComponent):
             return FreshStart(base.model)
         return super().start_at(directory)
 
+    def untrained_dir(self, model: str) -> Path:
+        """The directory of the untrained adapter of ``model``, named by the inputs of the model's base root: a
+        deployment that changes its model, rank or service reads no adapter of the configuration before."""
+        inputs = json.dumps(dict(self.facts.model_start(model).inputs), sort_keys=True)
+        return self._root / "untrained" / hashlib.sha256(inputs.encode()).hexdigest()
+
     def training_start(self, start: TinkerCheckpoint | FreshStart) -> TinkerCheckpoint | FreshStart:
         """``start`` for a checkpoint, and for a new LoRA with a seed. Without a seed, a new LoRA is the untrained
-        adapter that the manifest of the model's base directory (``base_dir``) names, which the first call saves on
-        the service."""
+        adapter that the manifest in ``untrained_dir`` of its model names, which the first call saves on the
+        service."""
         if isinstance(start, TinkerCheckpoint) or self.seed is not None:
             return start
-        directory = self.base_dir(start.base_model)
+        directory = self.untrained_dir(start.base_model)
         with self._base_lock:
             if not (directory / MANIFEST).is_file():
                 self.clients.client(start.base_model).initialize().write(directory)

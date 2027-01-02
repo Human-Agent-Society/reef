@@ -27,13 +27,6 @@ class EngineClients(ABC):
     def handler(self, served: ServedArtifact) -> InferenceHandler:
         """The handler that calls the engine at ``served.url``; ``LookupError`` when no engine answers there."""
 
-    @property
-    def converts_calls(self) -> bool:
-        """Whether Reef converts calls in some dialect for these engines (``InferenceRuntime.client_apis``), so that the
-        inference service loads the converter when it starts. The default is False: the first converted call loads it.
-        """
-        return False
-
 
 class FixedEngineClients(EngineClients):
     """One handler for every ``ServedArtifact``: an embedding application's own handler.

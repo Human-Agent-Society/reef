@@ -288,39 +288,51 @@ class ArtifactChanges:
         listed = self.commits.snapshot_queries.artifacts(self.commits.commit_number, self.artifacts.component_names())
         return any((row["artifact_id"], row["component"]) == (artifact_id, component) for row in listed)
 
-    def store_import(self, imported: Artifact, component: str) -> Artifact:
+    def check_import(self, imported: Artifact, component: str) -> Path:
         """The second step of an import, without a lock of the scenario: admit ``imported``, a local artifact that
-        ``component``'s layout checked (``ScenarioComponents.validate``), and store its files as content of the
-        artifact store. Return the artifact of that content (``Artifact.content``), which has the ID of ``imported``.
-
-        The content is for one ``commit_import``. The caller discards it afterwards (``discard_import``). A store that
-        fails can still have made the content, as when the answer of a push is lost, so this call discards it then.
-        Raise ``CommitPendingError`` before the store while a training result waits for its commit, so a refused
-        import writes nothing; ``commit_import`` checks this again under the lock."""
+        ``component``'s layout checked (``ScenarioComponents.validate``). Return the directory of its files."""
         if imported.local_path is None:
             raise ReefError(f"scenario {self.commits.name!r}: an import needs its local files")
         self.artifacts.binding.components.validate(imported.local_path, component)
+        return imported.local_path
+
+    def name_import(self, imported: Artifact) -> Artifact:
+        """The third step of an import, under the scenario's lock: the artifact of the content that will hold the files
+        of ``imported`` (``Artifact.content``), which has the ID of ``imported``.
+
+        The name is noted (``TemporaryContents``), so the next control instance discards the content when this one ends
+        before ``discard_import``. Raise ``CommitPendingError`` while a training result waits for its commit, so a
+        refused import writes nothing; ``commit_import`` checks this again."""
         self.artifacts.require_no_pending_commit("import an artifact")
         name = f"staged:{imported.artifact_id}:{uuid.uuid4().hex}"
-        stored = Artifact(imported.ref, None, metadata=imported.storage_metadata, content=name)
-        try:
-            self.commits.repository.backend.contents.store(name, imported.local_path)
-        except (ArtifactError, OSError):
-            self.discard_import(stored)
-            raise
-        return stored
+        self.commits.repository.temporary_contents.note(name)
+        return Artifact(imported.ref, None, metadata=imported.storage_metadata, content=name)
 
-    def discard_import(self, stored: Artifact) -> None:
-        """Discard the content of ``store_import``; a snapshot made of it keeps its files. A failure is logged."""
+    def store_import(self, stored: Artifact, directory: Path) -> None:
+        """The fourth step of an import, without a lock of the scenario: store the files of ``directory`` as the content
+        of ``stored``, which ``name_import`` returned. The content is for one ``commit_import``. The caller discards it
+        afterwards, also when this call fails: a store that fails can still have made the content, as when the answer
+        of a push is lost."""
+        self.commits.repository.backend.contents.store(str(stored.content), directory)
+
+    def discard_import(self, stored: Artifact) -> bool:
+        """Discard the content of ``store_import``, without a lock of the scenario; a snapshot made of it keeps its
+        files. Return whether the content is gone: a failure is logged. Then ``forget_import`` removes the note."""
         try:
             self.commits.repository.backend.contents.discard(str(stored.content))
         except (ArtifactError, OSError):
             logger.warning("scenario %s: could not discard the stored content %s", self.commits.name, stored.content)
+            return False
+        return True
+
+    def forget_import(self, stored: Artifact) -> None:
+        """Remove the note of ``name_import``, under the scenario's lock, after the discard of the content."""
+        self.commits.repository.temporary_contents.forget(str(stored.content))
 
     def commit_import(
         self, stored: Artifact, component: str, *, source: Mapping[str, str], parent_artifact_id: str | None = None
     ) -> ComponentArtifact:
-        """The last step of an import: publish ``stored``, the artifact that ``store_import`` returned, beside the
+        """The last step of an import: publish ``stored``, whose files ``store_import`` stored, beside the
         chain, and append the ``"import"`` record (``ArtifactOperations.publish_import``). The snapshot takes the
         files by the name of the content, so none is read or sent while the locks are held.
 

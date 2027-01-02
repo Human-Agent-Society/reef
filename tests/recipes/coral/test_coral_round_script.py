@@ -10,10 +10,14 @@ import math
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.trajectory.atif import trajectory_reward
+from reef.core.trajectory.rendering import trained_turns
 from reef.protocol.training.job_data import JobData, trajectory_groups
 from reef.train.entropic_advantages import comparison_set_advantages
 from tests.support.records import inference, report
@@ -280,6 +284,47 @@ def test_an_attempt_trains_each_call_of_its_conversations_once(reef: ServedReef,
         for sample in reef.wait_for_job().samples
     }
     assert calls == {("i-a0", "i-a1"), ("i-a0", "i-a1", "i-a2"), ("i-a0", "i-a2")}
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=5)
+@given(
+    st.lists(st.lists(st.sampled_from(["v1", "v2"]), min_size=1, max_size=3), min_size=1, max_size=3),
+    st.integers(1, 2),
+)
+@example([["v1", "v1"], ["v1"]], 2)
+def test_an_attempt_trains_its_own_calls_of_the_conversation_that_its_agent_keeps(
+    earlier: list[list[str]], own: int
+) -> None:
+    """Three agents each keep one conversation over their attempts. The calls of the ``earlier`` attempts ran on other
+    versions or on this one; those of the last attempt, ``own`` calls, ran on ``v2``, and only their replies train."""
+    with TemporaryDirectory() as directory:
+        reef = ServedReef(Path(directory) / "reef")
+        try:
+            last = {}
+            for agent in "abc":
+                messages = [{"role": "user", "content": f"You are {agent}."}]
+                for number, versions in enumerate([*earlier, ["v2"] * own]):
+                    calls = [f"{agent}-{number}-{turn}" for turn in range(len(versions))]
+                    for name, version in zip(calls, versions, strict=True):
+                        message = {"role": "assistant", "content": f"Reply of {name}."}
+                        response = {"choices": [{"message": message, "finish_reason": "stop"}]}
+                        called = inference(name, scenario="s", messages=list(messages), response=response)
+                        reef.dispatcher.records.accept_record(replace(called, artifact_id=version))
+                        messages += [message, {"role": "user", "content": f"After {name}."}]
+                    last[agent] = calls
+                coral = {"commit_hash": agent, "parent_hash": "p", "calls": last[agent]}
+                reef.dispatcher.records.accept_record(
+                    report(f"r-{agent}", last[agent][-1], scenario="s", score=0.5, metadata={"coral": coral})
+                )
+            run_round(Path(directory), reef, "beta/coral", {"group_size": 3, "job_samples": 3}, serving_artifact="v2")
+            samples = reef.wait_for_job(30).samples
+            assert [calls for _, _, calls, _ in trained(samples)] == list(last.values())
+            for sample, calls in zip(samples, last.values(), strict=True):
+                conversation, positions = trained_turns(sample.trajectory)
+                assert [conversation[at]["content"] for at in positions] == [f"Reply of {name}." for name in calls]
+        finally:
+            reef.close()
 
 
 @pytest.mark.integration

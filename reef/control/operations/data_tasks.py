@@ -13,7 +13,7 @@ from typing import Any
 from harbor.models.task.task import Task as HarborTaskLoader
 
 from reef.control.data_access import DataAccess
-from reef.control.operations.data import check_uses, item_json, new_use, sync_touched, using_scenarios
+from reef.control.operations.data import DataWrite, check_uses, item_json, new_use, sync_touched, using_scenarios
 from reef.control.operations.tasks import MAX_TASKS_PER_UPLOAD, unpack_task_archive
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.core.work.data import check_owner, check_set_instances
@@ -30,7 +30,7 @@ def create_task_items(
     metadata: Mapping[str, Any],
     *,
     set_instances: Mapping[str, Mapping[str, str]] | None = None,
-) -> dict[str, Any]:
+) -> DataWrite:
     """Create a task item for each Harbor task of the tar.gz ``archive``, each with ``metadata``; return them.
     ``set_instances`` is as in ``store_task_items``.
 
@@ -41,7 +41,7 @@ def create_task_items(
         return create_task_directories(data, owner, directories, metadata, set_instances=set_instances)
 
 
-def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]) -> DataWrite:
     """Create task items by reference from ``{"tasks": [{"name", "digest"}], "metadata": {...}, "set_instances":
     {...}}``; return them.
 
@@ -80,7 +80,7 @@ def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]
 
 def replace_task_item(
     data: DataAccess, owner: str, item_id: str, archive: Path, *, expected_digest: str | None = None
-) -> dict[str, Any]:
+) -> DataWrite:
     """Replace the files of the task item ``item_id`` of ``owner`` with the one task directory of the tar.gz
     ``archive``, then sync the scenarios that use it; return ``{owner, item, synced}``, without content.
 
@@ -100,7 +100,7 @@ def replace_task_item(
 
 def replace_task_reference(
     data: DataAccess, owner: str, item_id: str, body: Mapping[str, Any], *, expected_digest: str | None = None
-) -> dict[str, Any]:
+) -> DataWrite:
     """Replace the files of the task item ``item_id`` of ``owner`` by reference, from ``{"digest": ...}``; return
     ``{owner, item, synced}`` as ``replace_task_item`` does.
 
@@ -123,7 +123,7 @@ def replace_task_files(
     files: Path | TaskFilesReference,
     *,
     expected_digest: str | None = None,
-) -> dict[str, Any]:
+) -> DataWrite:
     """Give the task item ``item_id`` of ``owner`` the files ``files`` (``DataStore.replace_task``), then sync the
     scenarios that use it; return ``{owner, item, synced}``, without content.
 
@@ -135,8 +135,8 @@ def replace_task_files(
         item = store.replace_task(owner, item_id, files)
     else:
         item = store.replace_task(owner, item_id, files, expected_digest=expected_digest)
-    synced = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata]))
-    return {"owner": owner, "item": item_json(item, content=False), "synced": synced}
+    syncs = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata]))
+    return DataWrite({"owner": owner, "item": item_json(item, content=False)}, syncs)
 
 
 def check_task_directories(directories: Iterable[Path]) -> None:
@@ -155,8 +155,7 @@ def create_task_directories(
     metadata: Mapping[str, Any],
     *,
     set_instances: Mapping[str, Mapping[str, str]] | None = None,
-    wait: bool = True,
-) -> dict[str, Any]:
+) -> DataWrite:
     """Create a task item for each Harbor task directory of ``directories``, named after it, each with ``metadata``;
     return ``{owner, items, synced}`` as ``create_items`` does. ``set_instances`` is as in ``store_task_items``.
 
@@ -165,7 +164,7 @@ def create_task_directories(
     """
     check_task_directories(directories)
     tasks = [(directory.name, directory) for directory in directories]
-    return store_task_items(data, owner, tasks, metadata, set_instances=set_instances, wait=wait)
+    return store_task_items(data, owner, tasks, metadata, set_instances=set_instances)
 
 
 def store_task_items(
@@ -175,8 +174,7 @@ def store_task_items(
     metadata: Mapping[str, Any],
     *,
     set_instances: Mapping[str, Mapping[str, str]] | None = None,
-    wait: bool = True,
-) -> dict[str, Any]:
+) -> DataWrite:
     """Create a task item for each ``(name, files)`` of ``tasks``, with the ID ``name``, the files ``files`` and
     ``metadata``; then sync the scenarios that use them. Return ``{owner, items, synced}`` as ``create_items`` does.
 
@@ -184,8 +182,7 @@ def store_task_items(
     instance ID that the client read for each of some benchmarks of ``metadata`` (``check_expected_instances``,
     RFC #2953): the store then stores the tasks only while each benchmark has that instance, else
     ``SetRevisionConflictError``. Raise ``ValueError`` for other metadata or ``set_instances``, for a scenario that
-    cannot use the tasks (``check_uses``), and as ``DataStore.create``; nothing is stored then. ``wait`` is as in
-    ``sync_touched``.
+    cannot use the tasks (``check_uses``), and as ``DataStore.create``; nothing is stored then.
     """
     check_owner(owner)
     if not isinstance(metadata, Mapping) or metadata.get("kind", "task") != "task":
@@ -207,5 +204,5 @@ def store_task_items(
     else:
         stored = store.create(owner, items, expected_instance_ids=expected)
     used = using_scenarios(store, owner, [{**metadata, "kind": "task", "scenarios": scenarios}])
-    synced = sync_touched(data, owner, used, wait=wait)
-    return {"owner": owner, "items": [item_json(item, content=False) for item in stored], "synced": synced}
+    receipt = {"owner": owner, "items": [item_json(item, content=False) for item in stored]}
+    return DataWrite(receipt, sync_touched(data, owner, used))

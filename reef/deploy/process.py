@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
@@ -24,6 +25,7 @@ import yaml
 from reef.core.config import interpolate_config
 from reef.execution import owner_guard
 from reef.execution.listener import LISTENER_FD_ENV
+from reef.execution.process_key import PROCESS_KEY_ENV
 from reef.execution.standby import STANDBY_FILE_ENV, seconds_since_standby
 
 DEFAULT_GRACE_TIMEOUT_SECONDS = 30
@@ -91,6 +93,8 @@ class ProcessWorker:
         self._log_fps: dict[str, TextIO] = {}
         self.log_starts: dict[str, int] = {}
         self._names = [process["name"] for process in processes]
+        #: The random key of each process, which its readiness probe expects (``reef.execution.process_key``).
+        self.process_keys = {name: uuid.uuid4().hex for name in self._names}
         self.routing_owner_descriptors: list[int] = []
 
     def _pid_file(self, name: str) -> Path:
@@ -119,6 +123,7 @@ class ProcessWorker:
             env["PYTHONPATH"] = _with_path_entry(env.get("PYTHONPATH"), self.source_root)
         for k, v in (process.get("env") or {}).items():
             env[k] = interpolate_config(self.config, str(v))
+        env[PROCESS_KEY_ENV] = self.process_keys[process["name"]]
         cuda = process.get("cuda")
         if cuda is not None:
             env["CUDA_VISIBLE_DEVICES"] = interpolate_config(self.config, str(cuda))
@@ -373,13 +378,19 @@ class ProcessWorker:
         return any(self._process_tree_alive(name, proc) for name, proc in self._procs.items())
 
     def read_log(self, name: str, offset: int = 0) -> tuple[bytes, int]:
-        """Read one chunk and report the current log length. Both offsets count bytes since this start."""
+        """Read one chunk and report the current log length. Both offsets count bytes since this start.
+
+        A rotation that empties the file (``copytruncate`` of logrotate) leaves it shorter than what was read. The next
+        byte to read is then the first one of the file, and the offsets go on counting from before the rotation."""
         path = self._log_file(name)
         start = self.log_starts.get(name)
         if start is None or not path.exists():
             return b"", offset
         with path.open("rb") as handle:
-            size = os.fstat(handle.fileno()).st_size - start
+            length = os.fstat(handle.fileno()).st_size
+            if length < start + offset:
+                start = self.log_starts[name] = -offset
+            size = length - start
             handle.seek(start + offset)
             return handle.read(min(65536, max(0, size - offset))), size
 
