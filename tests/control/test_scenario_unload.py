@@ -462,6 +462,8 @@ def test_creations_at_the_same_time_keep_the_scenario_limit(
                 answered.release()
                 return "refused"
             except OSError:
+                if not name.startswith("bad"):
+                    raise
                 return "failed"
             return "created"
 
