@@ -95,10 +95,10 @@ def rollout_call_metadata(
     return calls
 
 
-class EvaluationCallReads(EvaluationWork):
+class EvaluationCallReads:
     """Read one evaluation and export the calls and trajectories of its rollouts.
 
-    The source supplies evaluation records and their owners. The queue holds rollout work.
+    The source supplies evaluation records and their owners. ``work`` looks up the rollouts in the queue.
     The optional data store holds each owner's calls. All three belong to one deployment.
     The scored rollout processor uses these reads directly. ``EvaluationReads`` adds status and list operations for the HTTP routes.
 
@@ -111,13 +111,17 @@ class EvaluationCallReads(EvaluationWork):
 
     def __init__(self, source: EvaluationSource, queue: WorkQueue, store: DataStore | None) -> None:
         self.source = source
-        super().__init__(queue)
+        self.work = EvaluationWork(queue)
         self.store = store
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The evaluation ``evaluation_id`` of ``scenario``, or None."""
         with self.source.evaluation_store(scenario) as store:
             return store.read(evaluation_id)
+
+    def rollouts(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
+        """The rollout items of one evaluation, in task and repeat order (``EvaluationWork.rollouts``)."""
+        return self.work.rollouts(evaluation_id, scenario, payload=payload)
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a
@@ -234,7 +238,7 @@ class EvaluationCallReads(EvaluationWork):
         none when the attempt has no such conversation. It reads no other conversation."""
         if self.get(scenario, evaluation_id) is None:
             return None
-        item = self.queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, task_index, repeat))
+        item = self.work.queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, task_index, repeat))
         if item is None:
             return []
         if chosen is not None:
@@ -295,7 +299,7 @@ class EvaluationCallReads(EvaluationWork):
         result of ``item``; yield nothing if the item is no longer stored.
         """
         if not item.payload:
-            stored = self.queue.read(EVALUATIONS_QUEUE, item.id)
+            stored = self.work.queue.read(EVALUATIONS_QUEUE, item.id)
             if stored is None:
                 return iter(())
             item = replace(item, payload=stored.payload)

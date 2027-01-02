@@ -408,7 +408,9 @@ def compare_evaluations(tmp_path: Path, score: float, round_first: bool) -> None
             source={"uri": given.as_uri(), "version": ""},
             directory=stored,
         ).artifact_id
-        results = EvaluationResults(dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, 3600)
+        results = EvaluationResults(
+            dispatcher.lifecycle.access, dispatcher.evaluation_reads.work, dispatcher.serving, 3600
+        )
         passed = PolicyEvaluation(
             harness=PolicyHarness("pi"),
             model=PolicyModel("served"),

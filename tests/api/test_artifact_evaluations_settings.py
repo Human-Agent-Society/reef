@@ -472,14 +472,12 @@ def exercise_interrupted_start(
             if terminal:
                 assert not store.active()
                 assert store.read(interrupted.evaluation_id).error == "worker failed"
-                assert interrupted.evaluation_id not in reader.automatic.automatic_evaluations.get(
-                    ("s", "weights"), ()
-                )
+                assert interrupted.evaluation_id not in reader.automatic.ownership.running.get(("s", "weights"), ())
                 return outcome
             [replayed] = store.active()
             assert replayed.evaluation_id == interrupted.evaluation_id
             assert journal.state_document(second.key) is None
-            assert replayed.evaluation_id in reader.automatic.automatic_evaluations["s", "weights"]
+            assert replayed.evaluation_id in reader.automatic.ownership.running["s", "weights"]
             store.begin(replayed.evaluation_id)
             if resume:
                 evaluations.cancel("s", replayed.evaluation_id)
@@ -990,7 +988,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 evaluation_id = evaluations.start("s", body).evaluation_id
                 assert await asyncio.to_thread(entered[0].wait, 30)
                 evaluations.cancel("s", evaluation_id)
-                assert evaluations.reads.preparation(evaluation_id).cancelled
+                assert evaluations.reads.work.preparation(evaluation_id).cancelled
                 # Replay a cancellation interrupted between its terminal write and its progress write.
                 evaluations.results.close()
                 with dispatcher.lifecycle.access.locked("s") as current:
@@ -1031,7 +1029,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                         lambda: time.time() + (1000000 if threading.get_ident() == sweeping else 0),
                     )
                     dispatcher.lifecycle.sweeper.sweep()
-                assert evaluations.reads.preparation(evaluation_id).state == "finished"
+                assert evaluations.reads.work.preparation(evaluation_id).state == "finished"
                 evaluations.cancel("s", evaluation_id)
                 evaluations.run_again("s", evaluation_id, "resume")
                 assert await asyncio.to_thread(entered[2].wait, 30)

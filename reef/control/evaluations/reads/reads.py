@@ -192,7 +192,7 @@ class EvaluationReads(EvaluationCallReads):
         if stored is None:
             return None
         page = rollout_page(
-            self,
+            self.work,
             self.rollout_orders,
             scenario,
             stored,
@@ -231,7 +231,7 @@ class EvaluationReads(EvaluationCallReads):
         if stored is None:
             return None
         if stored.finished_at is None:
-            items = self.running_rollouts(evaluation_id, scenario)
+            items = self.work.running_rollouts(evaluation_id, scenario)
         else:
             items = self.rollouts(evaluation_id, scenario, payload=False)
         return self.rollout_views(scenario, stored, items, calls=calls)
@@ -435,11 +435,11 @@ class EvaluationReads(EvaluationCallReads):
             elif entry is not None:
                 progress = entry.progress
             elif stored.finished_at is None:
-                progress = self.running_progress(scenario, stored, now)
+                progress = self.work.running_progress(scenario, stored, now)
             else:
-                self.forget_rollouts(stored.evaluation_id, scenario)
+                self.work.forget_rollouts(stored.evaluation_id, scenario)
                 items = self.rollouts(stored.evaluation_id, scenario, payload=False)
-                progress = self.progress(stored, items, now)
+                progress = self.work.progress(stored, items, now)
                 current = self.get(scenario, stored.evaluation_id)
                 if current is None or current.finished_at != stored.finished_at:
                     yield {**status, "progress": None}, False
