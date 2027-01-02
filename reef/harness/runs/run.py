@@ -26,6 +26,7 @@ finding.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import sys
@@ -241,7 +242,13 @@ def launch_agent(
         writable_paths=(*state, *writable),
         readonly_paths=(*(home / PurePosixPath(relative) for relative in files), *readonly),
     )
-    if stdin is not None and outcome.exit_code in SHELL_LAUNCH_FAILURES and not outcome.stdout:
+    # The shell starts its own error with its $0, whose directory a cloud sandbox changes. Without such an error the
+    # agent ran, and the exit code is its own.
+    if (
+        stdin is not None
+        and outcome.exit_code in SHELL_LAUNCH_FAILURES
+        and re.search(rf"^/.*/{re.escape(STDIN_FILE)}: ", outcome.stderr, re.MULTILINE)
+    ):
         raise ProgramLaunchError(f"could not run harness binary: {outcome.stderr.strip()}")
     return outcome
 
@@ -336,7 +343,7 @@ def run_task(
             raise TaskRunError(str(exc)) from exc
         with session_copy(root / descriptor.trajectory_path) as sessions:
             trajectory = reader(sessions)
-        written = {STDIN_FILE, *(str(PurePosixPath(relative)) for relative in files)}
+        written = {*([] if stdin is None else [STDIN_FILE]), *(str(PurePosixPath(relative)) for relative in files)}
         residue = tuple(
             sorted(
                 relative

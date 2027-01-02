@@ -845,3 +845,19 @@ def test_deepseek_reads_the_highest_log_generation_per_session(tmp_path: Path) -
     expected = ["current", "other session"]
     assert [event["message"]["content"][0]["text"] for event in reader(tmp_path)] == expected
     assert [document["steps"][0]["message"] for document in reader.to_atif(tmp_path)] == expected
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from([0, 1, 2, 125, 126, 127]), st.sampled_from(["", "tool: not found"]))
+@example(127, "")
+def test_an_agent_that_ran_keeps_its_exit_code_and_only_a_missing_one_cannot_start(code: int, stderr: str) -> None:
+    body = f"#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.stderr.write({stderr!r})\nsys.exit({code})\n"
+    with tempfile.TemporaryDirectory() as directory:
+        binary = fake_binary(Path(directory), body)
+        assert run_task(get_adapter("pi"), pi_files(), "task", binary=binary).exit_code == code
+        broken = Path(directory) / "broken"
+        broken.write_text("#!/missing/interpreter\n", encoding="utf-8")
+        broken.chmod(0o755)
+        for missing in (Path(directory) / "missing", broken):
+            with pytest.raises(TaskRunError, match="could not run harness binary"):
+                run_task(get_adapter("pi"), pi_files(), "task", binary=str(missing))
