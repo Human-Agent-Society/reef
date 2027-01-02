@@ -11,6 +11,11 @@ from typing import Any
 BILLING_HEADER = "x-anthropic-billing-header:"
 
 
+def is_billing_header(block: object) -> bool:
+    """Whether the system ``block`` is a billing header: an object whose ``text`` starts with ``BILLING_HEADER``."""
+    return isinstance(block, Mapping) and str(block.get("text")).startswith(BILLING_HEADER)
+
+
 def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT]:
     """Return ``blocks`` without mapping entries whose ``text`` starts with ``BILLING_HEADER``.
 
@@ -18,11 +23,7 @@ def strip_billing_header_blocks[BlockT](blocks: Sequence[BlockT]) -> list[BlockT
     elements in their original order. Matching checks ``str(block.get("text")).startswith(BILLING_HEADER)`` with exact
     case and no whitespace trimming.
     """
-    return [
-        block
-        for block in blocks
-        if not (isinstance(block, Mapping) and str(block.get("text")).startswith(BILLING_HEADER))
-    ]
+    return [block for block in blocks if not is_billing_header(block)]
 
 
 #: The first line of a user message that was a system message in the middle of the conversation.
