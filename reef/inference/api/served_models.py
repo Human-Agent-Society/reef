@@ -21,6 +21,7 @@ from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.errors import ServiceUnavailableError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
 from reef.core.serving import ServedArtifact
+from reef.core.values import finite_json
 from reef.core.work.inference import ACTIVE, CACHE_SECONDS
 from reef.inference.types import RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue, ReefError
@@ -247,7 +248,7 @@ class ServedModelsCache:
 async def read_object(request: web.Request) -> dict[str, Any]:
     """The request's JSON object; 400 for a body that is not one."""
     try:
-        payload = await request.json()
+        payload = await request.json(loads=finite_json)
     except (json.JSONDecodeError, LookupError, RecursionError) as exc:
         raise ValueError("request body must be valid JSON") from exc
     if not isinstance(payload, dict):
