@@ -13,8 +13,9 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from bisect import bisect_left
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE, ReefError
@@ -331,10 +332,11 @@ class EngineChat(RolloutChat):
             part = self.engine_reply(request, routing_key=routing_key)
             parts.append(part)
             tokens += part.tokens
-            if part.finish != "abort" or not self.continue_aborted:
-                return part if len(parts) == 1 else self.joined(parts, part.finish)
+            reply = part if len(parts) == 1 else self.joined(parts, sampling)
+            if reply.finish != "abort" or not self.continue_aborted:
+                return reply
             if len(tokens) >= limit:
-                return self.joined(parts, "length")
+                return replace(reply, finish="length")
             # A paused engine holds the next request until it has the new weights.
             if not part.tokens:
                 time.sleep(ABORT_RETRY_SECONDS)
@@ -366,20 +368,40 @@ class EngineChat(RolloutChat):
             answer["text"], tokens, log_probs, finish, heads, () if version is None else (str(version),)
         )
 
-    def joined(self, parts: list[EngineReply], finish: str) -> EngineReply:
-        """One reply of the ``parts`` of an interrupted call, in order."""
+    def joined(self, parts: list[EngineReply], sampling: Mapping[str, Any]) -> EngineReply:
+        """One reply of the ``parts`` of an interrupted call, in order, which ends at the first stop string.
+
+        The engines look for a stop string only in the tokens of one request, and it can have tokens in two parts.
+        """
         tokens = [token for part in parts for token in part.tokens]
+        finish = parts[-1].finish
+        option = sampling.get("stop") or ()
+        stops = (option,) if isinstance(option, str) else tuple(option)
         with self.render_lock:
+
+            def has_stop(length: int) -> bool:
+                # As in the engines, a special token can complete a stop string.
+                text = self.tokenizer.decode(tokens[:length], skip_special_tokens=False)
+                return any(stop in text for stop in stops)
+
+            if stops and has_stop(len(tokens)):
+                finish = "stop"
+                tokens = tokens[: bisect_left(range(len(tokens)), True, key=has_stop)]
             # A character can have tokens in two parts, so the parts' texts do not add up to the reply's text.
             text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+        if not sampling.get("no_stop_trim"):
+            text = text[: min((text.index(stop) for stop in stops if stop in text), default=len(text))]
         heads = None
         if self.topk_logprobs:
             kept = [part.heads for part in parts if part.heads is not None]
-            heads = [row for ids, _ in kept for row in ids], [row for _, values in kept for row in values]
+            heads = (
+                [row for ids, _ in kept for row in ids][: len(tokens)],
+                [row for _, values in kept for row in values][: len(tokens)],
+            )
         return EngineReply(
             text,
             tokens,
-            [value for part in parts for value in part.log_probs],
+            [value for part in parts for value in part.log_probs][: len(tokens)],
             finish,
             heads,
             tuple(dict.fromkeys(version for part in parts for version in part.weight_versions)),

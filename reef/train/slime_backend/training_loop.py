@@ -548,6 +548,7 @@ class SlimeJobRunner(SlimeJobs):
                 or not isinstance(publication["metrics"], Mapping)
                 or publication["objective"] != rollout.objective
                 or not same_checkpoint_state(publication["algorithm_state"], rollout.algorithm_state)
+                or not same_checkpoint_state(publication.get("rollout_cursor"), rollout.rollout_cursor)
             ):
                 raise ValueError("the recovered rollout disagrees with the checkpoint publication")
             # Keep a conflicting saved start or link intact for a transfer retry.
@@ -857,9 +858,10 @@ class SlimeJobRunner(SlimeJobs):
                     batch = TaskBatch.read(directory, token=tasks.token, rollout_id=rollout_id)
                 cursor = None if batch is None else batch.cursor
                 task_reward = None if progress is None else progress.record(rollout_id, step, self.args, batch)
-                if progress is not None and batch is not None:
-                    group_ages = progress.record_groups(batch, step, self.rollout_group.weight_version())
+                weight_version = None if batch is None else self.rollout_group.weight_version()
                 self.resolve(self.group.async_train(rollout_id, data))
+                if progress is not None and batch is not None:
+                    group_ages = progress.record_groups(batch, step, weight_version)
                 trained_steps = step
                 if self.optimizer_restarted:
                     metrics["optimizer_restarted"] = 1

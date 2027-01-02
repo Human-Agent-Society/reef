@@ -670,15 +670,17 @@ def test_a_step_that_trains_again_replaces_its_old_record_of_groups(torn) -> Non
         directory.mkdir(parents=True)
         train = stack.group.async_train
 
-        def die_at_step_three(rollout_id, *args, **kwargs):
-            if rollout_id == 2:
+        def die_at_step_four(rollout_id, *args, **kwargs):
+            if rollout_id == 3:
                 raise RuntimeError("the workers died")
             return train(rollout_id, *args, **kwargs)
 
         with patch.context() as failure:
-            failure.setattr(stack.group, "async_train", die_at_step_three)
+            failure.setattr(stack.group, "async_train", die_at_step_four)
             with pytest.raises(RuntimeError, match="the workers died"):
                 stack.component.run(job, directory)
+        # The step that failed has no rows.
+        assert [row["step"] for row in trained_rows(directory)] == [1, 1, 2, 2, 3, 3]
         with (directory / TRAINED_GROUPS_FILE).open("a") as rows:
             rows.write(torn)
         # The groups of step 3 finish in another order this time.
@@ -710,6 +712,24 @@ def test_a_recovered_overlapping_rollout_publishes_its_cursor_without_training_a
             restarted.component.run(job, directory)
             assert sorted(group.trained) == [f"task-{index}" for index in range(6)]
             assert [step for step, _ in restarted.group.train_calls] == [1, 2]
+
+
+@pytest.mark.integration
+def test_an_overlapping_job_publishes_each_checkpoint_with_its_cursor() -> None:
+    with overlapping_stack() as (root, stack, _, _):
+        job = task_job(stack, root, count=6, save_interval=1)
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        published: dict[int, int] = {}
+
+        def publish(job_id, checkpoint) -> None:
+            cursor = SlimeStart.read(Path(checkpoint.path)).rollout_cursor
+            assert cursor is not None
+            published[checkpoint.step] = RolloutCursorState.from_record(cursor).finished(6)
+
+        stack.component.publish_checkpoint = publish
+        stack.component.run(job, directory)
+        assert published == {1: 2, 2: 4, 3: 6}
 
 
 @pytest.mark.integration

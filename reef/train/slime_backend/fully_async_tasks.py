@@ -61,7 +61,7 @@ class TaskGroupPool:
             self.token = self.source.token
         try:
             self.start_groups(args)
-            while len(complete := [task for task in self.running if task.done()]) < args.rollout_batch_size:
+            while len(complete := self.complete()) < args.rollout_batch_size:
                 unfinished = [task for task in self.running if not task.done()]
                 if len(self.running) < args.rollout_batch_size:
                     raise RuntimeError(f"the task job has {len(self.running)} groups left, which fill no batch")
@@ -80,6 +80,13 @@ class TaskGroupPool:
             self.cancel()
             raise
         return samples
+
+    def complete(self) -> list[asyncio.Task[list[Any]]]:
+        """The groups that ended, in the order in which they started. The error of one that failed is raised here."""
+        complete = [task for task in self.running if task.done()]
+        for task in complete:
+            task.result()
+        return complete
 
     def start_groups(self, args: SlimeArguments) -> None:
         state = GenerateState(args)

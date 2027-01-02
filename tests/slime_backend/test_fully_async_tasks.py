@@ -252,6 +252,8 @@ def test_the_running_groups_end_with_their_driver(tmp_path, ending) -> None:
             assert job.pool.pause(drain=False)
             job.pool.resume()
         elif ending == "broken rollout":
+            # The other groups never complete, and the batch does not wait for them.
+            runs.held["t5"] = asyncio.Event()
             with pytest.raises(RuntimeError, match="rollout function is broken"):
                 job.batch(1)
         elif ending == "new driver":
@@ -259,7 +261,9 @@ def test_the_running_groups_end_with_their_driver(tmp_path, ending) -> None:
             job.start_driver("second", RolloutCursorState.from_record(recorded.cursor))
             assert {group.task for group in job.batch(1)[0].groups} == {"t2", "t3"}
         job.pool.close()
-        assert runs.cleaned == 4 and not job.pool.running and not job.pool.ending
+        assert (
+            runs.cleaned == 4 + (runs.started["t5"] if "t5" in runs.held else 0) and not job.pool.running and not job.pool.ending
+        )
 
 
 @pytest.mark.integration
@@ -288,7 +292,6 @@ class Utf8Tokenizer:
     """One token per UTF-8 byte, so that a character can have tokens in two parts of a reply."""
 
     def decode(self, tokens: list[int], *, skip_special_tokens: bool) -> str:
-        assert skip_special_tokens
         return bytes(tokens).decode(errors="replace")
 
 
@@ -312,6 +315,7 @@ class UpdatingChat(EngineChat):
         self.reply = reply.encode()
         self.cuts = list(cuts)
         self.version = 1
+        self.sampled: list[str] = []
 
     def render(self, messages, template_kwargs) -> list[int]:
         return [1, 2, 3]
@@ -332,6 +336,8 @@ class UpdatingChat(EngineChat):
         version, meta = self.version, {}
         if finish == "abort":
             self.version += 1
+        if tokens:
+            self.sampled.append(str(version))
         if tokens or finish != "abort":
             pairs = [[-(sampled + index + 1) / 8, token, None] for index, token in enumerate(tokens)]
             heads = [[[value, token, None], [-9.0, 0, None]] for value, token, _ in pairs]
@@ -368,10 +374,29 @@ def test_a_call_that_weight_updates_interrupt_equals_an_uninterrupted_one_and_na
     assert answer["training"] == whole["training"]
     assert answer["choices"] == whole["choices"] and answer["usage"] == whole["usage"]
     # Only an update that came after the first token of the reply leaves more than one version.
-    assert version == (versions or [version])[-1]
-    assert versions is None or (len(versions) > 1 and versions == sorted(set(versions), key=int))
+    assert versions is None or len(versions) > 1
+    assert (versions or [version]) == chat.sampled and version == chat.sampled[-1]
     if chat.version == 1:
         assert versions is None and version == "1"
+
+
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(st.lists(st.integers(0, 6), min_size=1, max_size=4), st.booleans(), st.sampled_from(["END", ["zz", "END"]]))
+@example([4], False, "END")
+@example([6], True, "END")
+def test_a_stop_string_that_a_weight_update_cuts_still_ends_the_reply(cuts, keep_stop, stop) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("reef.train.slime_backend.engine_chat.ABORT_RETRY_SECONDS", 0)
+        # These engines miss the stop string, as SGLang does when its tokens belong to two requests.
+        chat = UpdatingChat("abcENDtail", cuts, continue_aborted=True)
+        reply = chat.sample(
+            [1, 2, 3], {"max_new_tokens": 30, "stop": stop, "no_stop_trim": keep_stop}, routing_key=None
+        )
+    assert bytes(reply.tokens) == b"abcEND" and reply.finish == "stop"
+    assert reply.text == ("abcEND" if keep_stop else "abc")
+    assert reply.heads is not None
+    assert len(reply.log_probs) == len(reply.heads[0]) == len(reply.heads[1]) == 6
 
 
 @pytest.mark.integration
