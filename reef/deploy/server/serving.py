@@ -141,7 +141,9 @@ class EngineProfile:
         if not isinstance(self.options, Mapping):
             raise ValueError("options must be an object")
         try:
-            native_arguments(self.options, reserved=set(INFERENCE_RESERVED_OPTIONS))
+            # Only the full batch flag is configurable. Keep its abbreviations reserved.
+            other = {name: value for name, value in self.options.items() if name != "max-loras-per-batch"}
+            native_arguments(other, reserved=set(INFERENCE_RESERVED_OPTIONS))
         except DeployConfigError as exc:
             raise ValueError(f"options: {exc}") from exc
         if any(name.startswith("sglang-") for name in self.options):
