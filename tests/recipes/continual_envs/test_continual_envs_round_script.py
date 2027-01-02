@@ -325,6 +325,40 @@ def test_a_run_that_ends_cancels_the_runs_of_the_generation_service(start: Calla
 
 
 @pytest.mark.integration
+def test_a_run_that_ends_cancels_the_run_of_a_start_whose_answer_was_lost(start: Callable[..., Rounds]) -> None:
+    service = NamedTasks(("one", "two"), ("three",), polls_to_end=99)
+    rounds = start(service)
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    rounds.accept(*failed_window("c", "d"))
+    for _ in range(2):
+        rounds.end_job({}, error="unknown option")
+        rounds.platform.answers["lost start"] = service_module.ATTEMPTS
+        rounds.step()
+    assert len(service.started) == 2 and [lost["sent"] for lost in rounds.progress()["starts"]] == [True]
+    rounds.platform.answers.clear()
+    rounds.end_job({}, error="unknown option")
+    rounds.step()
+    assert rounds.run_state()[0] == "finished"
+    assert len(service.started) == 2 and "run-2" in service.cancelled
+
+
+@pytest.mark.integration
+def test_a_run_ends_after_one_call_to_a_service_that_does_not_answer(start: Callable[..., Rounds]) -> None:
+    service = NamedTasks(("one", "two"), ("three",), ("four",), polls_to_end=99)
+    rounds = start(service)
+    rounds.accept(*failed_window("a", "b"), *failed_window("c", "d"))
+    drain(rounds, lambda: rounds.job() is not None and len(rounds.progress()["runs"]) >= 2)
+    for number in range(3):
+        rounds.end_job({}, error="unknown option")
+        if number == 2:
+            rounds.platform.answers["cancel"] = 503
+        rounds.step()
+    assert rounds.run_state() == ("finished", "3 jobs in a row failed: unknown option")
+    assert rounds.platform.calls["cancel"] == service_module.ATTEMPTS
+
+
+@pytest.mark.integration
 def test_a_full_pool_starts_no_window(start: Callable[..., Rounds]) -> None:
     service = NamedTasks(("one", "two"), ("three",))
     rounds = start(service, pool_capacity=2)
@@ -602,8 +636,8 @@ def test_a_start_goes_out_as_it_was_after_retention_removed_its_records(
     rounds = start(service)
     rounds.accept(*failed_window("a", "b"))
     if start_was == "accepted":
-        # The third save has the ID of the run. It stops before the value that makes it count.
-        rounds.stop_after("PUT", "/state/src/progress", 5)
+        # The fourth save has the ID of the run. It stops before the value that makes it count.
+        rounds.stop_after("PUT", "/state/src/progress", 7)
     else:
         rounds.platform.answers["runs"] = 429
     rounds.step()

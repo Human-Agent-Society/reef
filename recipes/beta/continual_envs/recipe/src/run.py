@@ -109,7 +109,8 @@ progress: dict[str, Any] = {
     # Each window that has a start, a run or tasks to register, by its number: {source, records}, the numbers of pieces
     # of the documents source-<window>, which its run reads, and records-<window>, the records of each source folder.
     "windows": {},
-    # Each start that waits for a run: {window, attempt, failures, after}.
+    # Each start that waits for a run: {window, attempt, failures, after, sent}. ``sent`` says that a call went out
+    # whose answer is not known: the service may have the run.
     "starts": [],
     # Each run that works or has tasks to take: {window, attempt, failures, run_id, stage, seen, since, taken}.
     "runs": [],
@@ -160,13 +161,39 @@ def end_job() -> None:
 
 
 def end_run() -> None:
-    """End the run after its last failed job, and cancel the runs of the generation service that it leaves."""
-    for record in progress["runs"]:
-        try:
-            service.cancel(record["run_id"])
-        except ServiceError as exc:
-            print(f"the run {record['run_id']} is not cancelled: {exc}")
+    """End the run after its last failed job, and cancel the runs of the generation service that it leaves: those that
+    work, and those of a start whose answer was lost, which the same start finds."""
+    try:
+        for record in progress["runs"]:
+            cancel_run(record["run_id"])
+        for start in progress["starts"]:
+            if start.get("sent"):
+                source = store.load_document(
+                    f"source-{start['window']}", progress["windows"][str(start["window"])]["source"]
+                )
+                try:
+                    run = started_run(start, source)
+                except ServiceDownError:
+                    raise
+                except ServiceError as exc:
+                    print(f"the service gave no run of window {start['window']} to cancel: {exc}")
+                    continue
+                cancel_run(run.run_id)
+    except ServiceDownError as exc:
+        # Each further call would wait as long: the run ends, and the service keeps what is left.
+        print(f"the generation service does not answer, so its runs are not cancelled: {exc}")
     reef.finish(f"{FAILED_JOBS} jobs in a row failed: {progress['job_error']}")
+
+
+def cancel_run(run_id: str) -> None:
+    """Cancel the run ``run_id``. ``ServiceDownError`` when the service does not answer; another failure, such as of a
+    run that ended, is printed."""
+    try:
+        service.cancel(run_id)
+    except ServiceDownError:
+        raise
+    except ServiceError as exc:
+        print(f"the run {run_id} is not cancelled: {exc}")
 
 
 # ---------------------------------------------------------------------------------------------------- 2. the traffic
@@ -216,7 +243,7 @@ def make_windows(read: dict[str, Session]) -> None:
             "source": store.save_document(f"source-{window_number}", source),
             "records": store.save_document(f"records-{window_number}", records),
         }
-        progress["starts"].append({"window": window_number, "attempt": 0, "failures": 0, "after": 0.0})
+        progress["starts"].append({"window": window_number, "attempt": 0, "failures": 0, "after": 0.0, "sent": False})
     else:
         print(f"window {window_number} builds no task: it has no failed session that fits")
     progress["waiting"] = []
@@ -266,6 +293,8 @@ def started_run(start: dict[str, Any], source: dict[str, Any]) -> Any:
     """The run of ``start`` on ``source``. A conflict (409) says that its request ID has another body: ``spec``,
     ``params`` or ``targets`` changed after a start whose answer was lost. The next attempt has a new request ID."""
     for _ in range(2):
+        start["sent"] = True
+        store.save(progress)
         try:
             return service.start(
                 request_id=start_request_id(str(config["generator"]), source, start["attempt"]),
@@ -276,7 +305,9 @@ def started_run(start: dict[str, Any], source: dict[str, Any]) -> Any:
                 targets=config["targets"],
             )
         except RefusedError as exc:
+            start["sent"] = False
             if exc.status != 409:
+                store.save(progress)
                 raise
             start["attempt"] += 1
             store.save(progress)
