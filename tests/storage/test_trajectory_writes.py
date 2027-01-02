@@ -649,6 +649,10 @@ def test_a_new_set_has_all_its_items_or_does_not_exist(store):
     assert state(store) == before and store.stored_sets.read("acme", "trajectory_set") == (made,)
     empty, created = store.trajectory_writes.create_set("acme", "t", "other", {}, [])
     assert created and members(store, empty.name) == set()
+    # A set can have more trajectories than one create takes.
+    many = [trajectory(f"many/{index}") for index in range(MAX_ITEMS_PER_CREATE + 1)]
+    assert store.trajectory_writes.create_set("acme", "many", "many", {}, many)[1]
+    assert store.count("acme", ItemFilter(kind="trajectory", trajectory_set="many")) == len(many)
 
 
 @pytest.mark.parametrize("bytes_for_segment", [1, 1 << 30])
