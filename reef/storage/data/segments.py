@@ -257,8 +257,8 @@ class LocalSegmentStore(SegmentStore):
 class LocalDirectoryStore(DirectoryStore):
     """Keeps each directory ``key`` in a local directory, as ``<root>/<key>``, with the URI ``file://<absolute path>``.
 
-    The store writes a directory in ``staging_directory`` and renames it into place. Each write and delete removes the
-    copies of writers that were killed. Only the processes of one host, or of one shared volume, can share it.
+    The store writes a directory in a ``staging_directory`` beside it and renames it into place. Each write and delete
+    removes the copies beside its key whose writers were killed. Only the processes of one host, or of one shared volume, can share it.
 
     Purpose: the ``directories`` of a ``LocalSegmentStore``, and the job data directories of a data store without a
     segment store.
@@ -278,7 +278,7 @@ class LocalDirectoryStore(DirectoryStore):
         target = self.directory_path(key)
         if not target.is_dir():
             target.parent.mkdir(parents=True, exist_ok=True)
-            with staging_directory(self.root) as staging:
+            with staging_directory(target.parent) as staging:
                 try:
                     os.replace(shutil.copytree(source, staging / target.name), target)
                 except OSError:
@@ -302,11 +302,11 @@ class LocalDirectoryStore(DirectoryStore):
         keeps the record, and a later cleanup tries again. Files that the removal leaves stay under ``.deleted``
         until the next delete removes them.
         """
-        sweep_staging(self.root)
+        source = self.directory_path(key)
+        sweep_staging(source.parent)
         deleted = self.root / ".deleted"
         for leftover in deleted.iterdir() if deleted.is_dir() else ():
             shutil.rmtree(leftover, ignore_errors=True)
-        source = self.directory_path(key)
         if not source.exists():
             return
         deleted.mkdir(parents=True, exist_ok=True)

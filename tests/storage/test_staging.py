@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import example, given, settings
@@ -57,7 +59,7 @@ def test_the_next_write_or_delete_removes_only_the_copies_of_killed_writers(kill
             with process:
                 assert process.stdout is not None and process.stdout.readline() == b"copied\n"
                 process.kill()
-        filling = [writers.enter_context(staging_directory(root)) for _ in range(live)]
+        filling = [writers.enter_context(staging_directory(root / "jobs")) for _ in range(live)]
         for directory in filling:
             (directory / "part").write_bytes(b"y")
         if delete:
@@ -65,7 +67,7 @@ def test_the_next_write_or_delete_removes_only_the_copies_of_killed_writers(kill
         else:
             store.write_directory("jobs/b", source)
         # A directory and its lock file for each live writer.
-        assert len(staged(root)) == 2 * live
+        assert len(staged(root / "jobs")) == 2 * live
         assert all((directory / "part").read_bytes() == b"y" for directory in filling)
 
 
@@ -105,4 +107,42 @@ def test_a_failed_fill_leaves_nothing(tmp_path):
     with pytest.raises(RuntimeError), staging_directory(tmp_path) as directory:
         (directory / "part").write_bytes(b"y")
         raise RuntimeError("the fill failed")
+    assert staged(tmp_path) == []
+
+
+def test_a_sweep_removes_a_directory_that_came_back_after_its_lock_file_went(tmp_path):
+    with staging_directory(tmp_path) as live:
+        orphan = tmp_path / STAGING_DIRECTORY / "orphan"
+        orphan.mkdir()
+        sweep_staging(tmp_path)
+        assert not orphan.exists() and live.is_dir()
+    assert staged(tmp_path) == []
+
+
+def test_a_directory_is_written_on_the_file_system_of_its_key(tmp_path, monkeypatch):
+    """``job-data`` can be a mount of its own, which no rename crosses."""
+    source = tmp_path / "source"
+    source.mkdir()
+    mount = tmp_path / "other-disk"
+    mount.mkdir()
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "job-data").symlink_to(mount)
+    real_replace = os.replace
+
+    def replace(old, new):
+        if Path(old).resolve().is_relative_to(mount) != Path(new).resolve().is_relative_to(mount):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_replace(old, new)
+
+    monkeypatch.setattr(os, "replace", replace)
+    uri = LocalDirectoryStore(root).write_directory("job-data/a", source)
+    assert uri == (mount / "a").as_uri() and staged(mount) == []
+
+
+def test_windows_gets_no_lock_file(tmp_path, monkeypatch):
+    with monkeypatch.context() as windows:
+        windows.setattr(staging_module, "os", SimpleNamespace(name="nt"))
+        with staging_directory(tmp_path) as directory:
+            assert staged(tmp_path) == [directory]
     assert staged(tmp_path) == []
