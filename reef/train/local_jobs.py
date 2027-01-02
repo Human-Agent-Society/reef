@@ -22,7 +22,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.protocol.base import JsonValue, ReefError
@@ -227,6 +227,9 @@ class LocalJobComponent(TrainingComponent):
     process recorded and left unended runs the job here, from its checkpoints.
     """
 
+    #: The packages that train a job and whose version does not name their source (``training_software``).
+    source_packages: ClassVar[tuple[str, ...]] = ("reef",)
+
     def __init__(self, facts: TrainingBackendFacts, jobs_root: Path) -> None:
         super().__init__(facts)
         self.jobs_root = jobs_root
@@ -274,6 +277,7 @@ class LocalJobComponent(TrainingComponent):
         """
         if self.job_thread is not None:
             return
+        training_software(self.source_packages)
         if resume_existing:
             with self.jobs_lock:
                 unfinished = [
@@ -349,7 +353,7 @@ class LocalJobComponent(TrainingComponent):
                     "path": checkpoint.path,
                     "artifact_path": checkpoint.artifact_path,
                     "metrics": dict(checkpoint.metrics),
-                    "software": training_software(),
+                    "software": training_software(self.source_packages),
                     "directory": str(directory),
                 }
             )

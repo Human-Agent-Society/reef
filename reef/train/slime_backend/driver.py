@@ -61,10 +61,12 @@ from reef.train.slime_backend.jobs import (
     RELEASE_FAILED_EXIT_STATUS,
     ROLE_CONFIG_FILE,
     UNRELEASED_DRIVER_FILE,
+    SlimeJobs,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE
 from reef.train.slime_backend.runner import SlimeWorkers
 from reef.train.slime_backend.settings import settings_from_json
+from reef.train.software import training_software
 from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 P = ParamSpec("P")
@@ -107,6 +109,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not serving:
         settings = replace(settings, arguments=(*settings.arguments, NO_ROLLOUT_ENGINES))
 
+    # The workers import the packages that this names, so it comes before their start.
+    training_software(SlimeJobs.source_packages)
     closing = False
     # Made before the start, so the driver releases what an interrupted start took.
     workers = SlimeWorkers()

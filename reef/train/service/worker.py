@@ -131,7 +131,7 @@ from reef.train.service.job_queue import (
     job_to_check,
     resolved_job,
 )
-from reef.train.software import TRAINING_SOFTWARE_KEY, training_software
+from reef.train.software import TRAINING_SOFTWARE_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -262,7 +262,6 @@ class TrainingJobWorker(QueueWorker):
         A ``LocalJobComponent`` starts with ``resume_existing=False``: the jobs queue decides which worker runs each
         job, and ``submit`` continues a job that another process left unended.
         """
-        training_software()
         if self.thread is None:
             if isinstance(self.component, LocalJobComponent):
                 self.component.start_jobs(resume_existing=False)

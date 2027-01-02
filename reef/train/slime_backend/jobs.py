@@ -108,6 +108,8 @@ class SlimeJobs(LocalJobComponent):
     """
 
     facts: SlimeFacts
+    #: An image patches Slime and Megatron after it installs them.
+    source_packages = ("reef", "slime", "slime_plugins", "megatron")
 
     def __init__(self, args: SlimeArguments, *, lora: bool) -> None:
         self.args = args

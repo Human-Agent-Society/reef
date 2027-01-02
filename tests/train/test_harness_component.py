@@ -260,7 +260,7 @@ def test_adopted_outcome_supports_continuation_from_rebased_tree(tmp_path: Path,
                 "artifact_path": str(tree_dir),
                 "metrics": {"score": 1.0},
                 "directory": str(job_dir),
-                "software": training_software(),
+                "software": training_software(("reef",)),
             }
         ]
     finally:

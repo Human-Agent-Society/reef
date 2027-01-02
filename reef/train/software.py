@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import platform
 from collections.abc import Iterable, Mapping
 from functools import cache
@@ -17,6 +18,8 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from reef.protocol.base import JsonValue
+
+logger = logging.getLogger(__name__)
 
 #: The metric that holds ``training_software``.
 TRAINING_SOFTWARE_KEY = "training_software"
@@ -43,13 +46,11 @@ DISTRIBUTIONS = frozenset(
         "vllm",
     }
 )
-#: The packages of the distributions whose version does not name their source.
-SOURCE_PACKAGES = {"megatron-core": ("megatron",), "reef-infra": ("reef",), "slime": ("slime", "slime_plugins")}
 
 
 def source_digest(locations: Iterable[str]) -> str | None:
     """The SHA-256 of the names and contents of the Python files under ``locations``, the directories of one package, or
-    None when there is no file. It does not depend on where the package is installed."""
+    None when there is no file or one cannot be read. It does not depend on where the package is installed."""
     files: dict[str, Path] = {}
     for location in locations:
         for path in Path(location).rglob("*.py"):
@@ -58,17 +59,26 @@ def source_digest(locations: Iterable[str]) -> str | None:
     if not files:
         return None
     digest = hashlib.sha256()
-    for name, path in sorted(files.items()):
-        digest.update(f"{name}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+    try:
+        for name, path in sorted(files.items()):
+            digest.update(f"{name}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\n".encode())
+    except OSError:
+        # Python can still import the other files, so training goes on without this digest.
+        logger.warning("cannot read the source of a training package", exc_info=True)
+        return None
     return digest.hexdigest()
 
 
 def git_commit(distribution: Distribution) -> str | None:
-    """The Git commit that pip installed ``distribution`` from, or None for another source (PEP 610)."""
+    """The Git commit that pip installed ``distribution`` from, or None for another source and for a record
+    that cannot be read (PEP 610)."""
     text = distribution.read_text("direct_url.json")
     if text is None:
         return None
-    origin = json.loads(text).get("vcs_info")
+    try:
+        origin = json.loads(text)["vcs_info"]
+    except (ValueError, LookupError, TypeError):
+        return None
     return str(origin["commit_id"]) if isinstance(origin, Mapping) and "commit_id" in origin else None
 
 
@@ -82,12 +92,12 @@ def package_locations(package: str) -> tuple[str, ...]:
 
 
 @cache
-def training_software() -> dict[str, JsonValue]:
+def training_software(packages: tuple[str, ...]) -> dict[str, JsonValue]:
     """The versions of Python and of the installed ``DISTRIBUTIONS`` by name, the ``commits`` of those that pip
-    installed from Git, and the ``sources`` digests of the installed ``SOURCE_PACKAGES``.
+    installed from Git, and the ``sources`` digests of ``packages``, the installed ones among them.
 
-    It reads every source file of these packages, once in a process. A service calls it when it starts, before someone
-    can change them."""
+    It reads every source file of ``packages``, once in a process. A process that trains calls it before it starts,
+    while nobody can have changed them."""
     versions: dict[str, JsonValue] = {"python": platform.python_version()}
     commits: dict[str, JsonValue] = {}
     for distribution in distributions():
@@ -100,8 +110,7 @@ def training_software() -> dict[str, JsonValue]:
         if commit is not None:
             commits[name] = commit
     sources: dict[str, JsonValue] = {}
-    # A service without Slime does not look for the packages of Slime.
-    for package in (package for name, packages in SOURCE_PACKAGES.items() if name in versions for package in packages):
+    for package in packages:
         digest = source_digest(package_locations(package))
         if digest is not None:
             sources[package] = digest

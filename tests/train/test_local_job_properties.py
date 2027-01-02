@@ -590,7 +590,7 @@ def test_every_relocated_run_reads_the_prior_weights_and_only_appends_its_own_or
                 "artifact_path": str(artifact),
                 "metrics": {"step": step},
                 "directory": str(directory),
-                "software": training_software(),
+                "software": training_software(("reef",)),
             }
             assert read_json(log) == {"checkpoints": [*prior, entry]}
             if legacy and step == 1:

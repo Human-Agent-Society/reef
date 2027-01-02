@@ -11,7 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reef.core.training_jobs import SavedCheckpoint
-from reef.train import local_jobs, software
+from reef.train import local_jobs
 from reef.train.software import git_commit, source_digest, training_software
 from tests.support.job_queue import StepComponent
 
@@ -48,7 +48,9 @@ def test_the_first_directory_of_a_package_gives_the_module(tmp_path) -> None:
 
 def test_a_service_that_takes_a_job_over_keeps_the_software_of_its_checkpoints(tmp_path, monkeypatch) -> None:
     for step, version in enumerate(("1", "2"), start=1):
-        monkeypatch.setattr(local_jobs, "training_software", lambda version=version: {"versions": {"torch": version}})
+        monkeypatch.setattr(
+            local_jobs, "training_software", lambda packages, version=version: {"versions": {"torch": version}}
+        )
         service = StepComponent(tmp_path)
         service.save_checkpoint(tmp_path / "job", SavedCheckpoint(step, "start", "artifact", {"loss": 0.5}))
         service.close()
@@ -60,18 +62,17 @@ def test_a_service_that_takes_a_job_over_keeps_the_software_of_its_checkpoints(t
 
 
 def test_the_software_names_this_python_and_the_source_of_reef() -> None:
-    named = training_software()
+    named = training_software(("reef", "no_such_package"))
     assert "python" in named["versions"]
     assert len(named["sources"]["reef"]) == 64
+    assert named["sources"].keys() == {"reef"}
     assert source_digest([]) is None
 
 
-def test_a_service_without_slime_does_not_look_for_its_packages(monkeypatch) -> None:
-    looked_for = []
-    monkeypatch.setattr(software, "distributions", list)
-    monkeypatch.setattr(software, "package_locations", looked_for.append)
-    assert training_software.__wrapped__()["sources"] == {}
-    assert looked_for == []
+def test_a_source_that_cannot_be_read_has_no_digest(tmp_path) -> None:
+    write(tmp_path, {"a.py": b""})
+    (tmp_path / "gone.py").symlink_to(tmp_path / "missing")
+    assert source_digest([str(tmp_path)]) is None
 
 
 @pytest.mark.parametrize(
@@ -79,6 +80,7 @@ def test_a_service_without_slime_does_not_look_for_its_packages(monkeypatch) -> 
     [
         (None, None),
         ('{"url": "file:///src", "dir_info": {"editable": true}}', None),
+        ("{", None),
         ('{"url": "https://host/slime.git", "vcs_info": {"vcs": "git", "commit_id": "8a53b680"}}', "8a53b680"),
     ],
 )
