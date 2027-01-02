@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -119,9 +119,16 @@ class EvaluationCallReads:
         with self.source.evaluation_store(scenario) as store:
             return store.read(evaluation_id)
 
-    def rollouts(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
+    def rollouts(
+        self,
+        evaluation_id: str,
+        scenario: str,
+        *,
+        payload: bool = True,
+        states: Collection[str] | None = None,
+    ) -> tuple[WorkItem, ...]:
         """The rollout items of one evaluation, in task and repeat order (``EvaluationWork.rollouts``)."""
-        return self.work.rollouts(evaluation_id, scenario, payload=payload)
+        return self.work.rollouts(evaluation_id, scenario, payload=payload, states=states)
 
     def call_store(self, scenario: str) -> tuple[DataStore, str] | None:
         """The data store that keeps the evaluation calls of ``scenario``, and the scenario's owner; None for a

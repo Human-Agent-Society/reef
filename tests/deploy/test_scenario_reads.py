@@ -199,6 +199,8 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             assert progress()["running"] == 1
             finished = queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(score).to_json()})
             assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, score)
+            scored = reader.rollouts("e1", "math", payload=False, states=(finished.state,))
+            assert [item.id for item in scored] == [finished.id]
             # The last completion counts exactly at the window edge, then ages out without a queue write.
             with monkeypatch.context() as poll:
                 clock = Mock()
