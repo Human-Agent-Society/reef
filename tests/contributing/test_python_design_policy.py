@@ -147,6 +147,50 @@ def test_design_check_reports_every_owned_protocol_and_ignores_dependencies_and_
     assert policy.main() == 0
 
 
+def test_overlapping_scopes_inspect_each_file_once_and_keep_each_rules_ownership(tmp_path, monkeypatch, capsys):
+    source = (
+        b"from typing import TYPE_CHECKING, Callable, Protocol\n"
+        b"callback: Callable[[], None]\n"
+        b"object.__setattr__(obj, 'x', 1)\n"
+        b"getattr(obj, 'x')\n"
+    )
+    expected = {
+        "reef/both/sample.py": {"PYD001", "PYD003", "PYD005", "PYD006", "PYD007"},
+        "reef/design/sample.py": {"PYD003", "PYD005", "PYD007"},
+        "reef/required/sample.py": {"PYD001", "PYD005", "PYD006", "PYD007"},
+        "reef/elsewhere/sample.py": {"PYD005"},
+        "reef/both/third_party/sample.py": {"PYD001", "PYD003", "PYD006", "PYD007"},
+        "recipes/demo/examples/sample.py": {"PYD001", "PYD005"},
+        "reef/both/broken.py": {"PYD000"},
+        "docs/unreadable.py": {"PYD000"},
+    }
+    for relative in expected:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes({"broken.py": b"def", "unreadable.py": b"\xff"}.get(path.name, source))
+
+    monkeypatch.setattr(policy, "ROOT", tmp_path)
+    monkeypatch.setattr(policy, "BASELINE", tmp_path / "baseline.txt")
+    policy.BASELINE.write_text("")
+    shared = (tmp_path / "reef/both", tmp_path / "recipes")
+    monkeypatch.setattr(policy, "DESIGN_ROOTS", (*shared, tmp_path / "reef/design"))
+    monkeypatch.setattr(policy, "REQUIRED_ROOTS", (*shared, tmp_path / "reef/required"))
+    inspected = []
+    inspect_file = policy.inspect_file
+
+    def tracked(path, **options):
+        inspected.append(path.relative_to(tmp_path).as_posix())
+        return inspect_file(path, **options)
+
+    monkeypatch.setattr(policy, "inspect_file", tracked)
+    assert policy.main() == 1
+    assert sorted(inspected) == sorted(expected)
+    diagnostics = capsys.readouterr().out.splitlines()[:-1]
+    assert [(line.split(":")[0], line.split()[1]) for line in diagnostics] == sorted(
+        ((path, code) for path, codes in expected.items() for code in codes), key=lambda item: (item[1], item[0])
+    )
+
+
 def test_design_policy_enforces_post_init_setattr_ban_in_reef() -> None:
     bad = """
 from dataclasses import dataclass

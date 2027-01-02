@@ -434,26 +434,22 @@ def _read_baseline() -> set[str]:
 
 
 def main() -> int:
-    callable_findings = [
-        finding
-        for path in _python_files(DESIGN_ROOTS)
-        if not _is_example(path)
-        for finding in inspect_file(path)
-        if finding.code not in UNSUPPRESSIBLE
-    ]
-    required_findings = [
-        finding
-        for path in _python_files(REQUIRED_ROOTS)
-        for finding in inspect_file(path, check_callables=False)
-        if finding.code != "PYD005"
-    ]
-    protocol_findings = [
-        finding
-        for path in _protocol_python_files()
-        for finding in inspect_file(path, check_callables=False)
-        if finding.code in {"PYD000", "PYD005"}
-    ]
-    findings = sorted({*callable_findings, *required_findings, *protocol_findings})
+    # The scopes overlap, but examples and imported fixtures participate in different checks. Inspect the
+    # union once with all applicable rules, then keep a finding if any of its scopes would report it.
+    design = set(_python_files(DESIGN_ROOTS))
+    required = design if REQUIRED_ROOTS == DESIGN_ROOTS else set(_python_files(REQUIRED_ROOTS))
+    callables = {path for path in design if not _is_example(path)}
+    protocol = set(_protocol_python_files())
+    findings = sorted(
+        {
+            finding
+            for path in sorted(callables | required | protocol)
+            for finding in inspect_file(path, check_callables=path in callables)
+            if (path in callables and finding.code not in UNSUPPRESSIBLE)
+            or (path in required and finding.code != "PYD005")
+            or (path in protocol and finding.code in {"PYD000", "PYD005"})
+        }
+    )
     actual = {finding.fingerprint for finding in findings if finding.code not in UNSUPPRESSIBLE}
     expected = _read_baseline()
     unexpected = [
