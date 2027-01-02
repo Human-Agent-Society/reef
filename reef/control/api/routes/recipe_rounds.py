@@ -38,6 +38,7 @@ from reef.control.recipe.rounds.models import StateNamespace, round_phase_of
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.core.errors import MissingResourceError, RequestStatusError
 from reef.core.http.auth import RoundCredential, RoundPhase, holds_service_token, round_credential
+from reef.core.http.json_answer import json_response, page_response
 from reef.core.http.payload import query_int, read_object
 from reef.core.http.web import add_public_route
 from reef.core.work.data import MAX_QUERY_LIMIT
@@ -101,12 +102,12 @@ def register_run_routes(app: web.Application, dispatcher: Dispatcher) -> None:
         scenario = request.match_info["scenario"]
         start = await asyncio.to_thread(check_recipe_run, dispatcher.live, scenario, body)
         run = await asyncio.to_thread(start_recipe_run, dispatcher.lifecycle.access, scenario, start)
-        return web.json_response(run.document(), status=201)
+        return json_response(run.document(), status=201)
 
     async def get_runs(request: web.Request) -> web.Response:
         require_service_token(request)
         body = await asyncio.to_thread(read_runs, request.match_info["scenario"], request.match_info.get("run_id"))
-        return web.json_response(body, headers={"Cache-Control": "no-store"})
+        return json_response(body, headers={"Cache-Control": "no-store"})
 
     async def get_output(request: web.Request) -> web.Response:
         require_service_token(request)
@@ -121,13 +122,13 @@ def register_run_routes(app: web.Application, dispatcher: Dispatcher) -> None:
         body = await asyncio.to_thread(
             read_round_output, dispatcher.lifecycle.access, scenario, run_id, round_number, attempt
         )
-        return web.json_response(body, headers={"Cache-Control": "no-store"})
+        return json_response(body, headers={"Cache-Control": "no-store"})
 
     async def post_stop(request: web.Request) -> web.Response:
         require_service_token(request)
         scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
         run = await asyncio.to_thread(stop_recipe_run, dispatcher.lifecycle.access, scenario, run_id)
-        return web.json_response(run.document())
+        return json_response(run.document())
 
     add_public_route(app, "recipe_runs.post_start", post_start)
     add_public_route(app, "recipe_runs.get_runs", get_runs)
@@ -159,12 +160,12 @@ def register_state_routes(app: web.Application, dispatcher: Dispatcher) -> None:
 
     async def get_round(request: web.Request) -> web.Response:
         record = await asyncio.to_thread(read_round, credential_of(request))
-        return web.json_response(record, headers={"Cache-Control": "no-store"})
+        return json_response(record, headers={"Cache-Control": "no-store"})
 
     async def get_state(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await asyncio.to_thread(read_state, credential, owner_of(request), request.match_info.get("key"))
-        return web.json_response(body, headers={"Cache-Control": "no-store"})
+        return json_response(body, headers={"Cache-Control": "no-store"})
 
     async def put_state(request: web.Request) -> web.Response:
         credential = credential_of(request)
@@ -174,14 +175,14 @@ def register_state_routes(app: web.Application, dispatcher: Dispatcher) -> None:
             raise ValueError("the body is an object with the one key value")
         key = request.match_info["key"]
         await asyncio.to_thread(write_state, credential, owner, key, body["value"])
-        return web.json_response({"key": key, "value": body["value"]})
+        return json_response({"key": key, "value": body["value"]})
 
     async def delete_state(request: web.Request) -> web.Response:
         credential = credential_of(request)
         owner = owner_of(request)
         key = request.match_info["key"]
         await asyncio.to_thread(write_state, credential, owner, key, None)
-        return web.json_response({"key": key, "value": None})
+        return json_response({"key": key, "value": None})
 
     add_public_route(app, "recipe_rounds.get_round", get_round)
     add_public_route(app, "recipe_rounds.get_state_keys", get_state)
@@ -212,7 +213,7 @@ def register_data_routes(app: web.Application, dispatcher: Dispatcher) -> None:
             # An unknown type is a ValueError, which answers HTTP 400.
             request_type=None if request_type is None else RequestType(request_type),
         )
-        return web.json_response(page, headers={"Cache-Control": "no-store"})
+        return await page_response(page, headers={"Cache-Control": "no-store"})
 
     async def get_record(request: web.Request) -> web.Response:
         credential = credential_of(request)
@@ -220,22 +221,22 @@ def register_data_routes(app: web.Application, dispatcher: Dispatcher) -> None:
         record = await asyncio.to_thread(recipe_actions.read_record, dispatcher, credential, record_id)
         if record is None:
             raise MissingResourceError(f"scenario {credential.scenario!r} keeps no record {record_id!r}")
-        return web.json_response(record, headers={"Cache-Control": "no-store"})
+        return json_response(record, headers={"Cache-Control": "no-store"})
 
     async def post_set(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_sets.register_set, dispatcher, credential, body))
+        return json_response(await asyncio.to_thread(recipe_sets.register_set, dispatcher, credential, body))
 
     async def get_set(request: web.Request) -> web.Response:
         credential = credential_of(request)
         made = await asyncio.to_thread(recipe_sets.registered_set, dispatcher, credential, request.match_info["key"])
-        return web.json_response(made, headers={"Cache-Control": "no-store"})
+        return json_response(made, headers={"Cache-Control": "no-store"})
 
     async def post_tasks(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_tasks.register_tasks, dispatcher, credential, body))
+        return json_response(await asyncio.to_thread(recipe_tasks.register_tasks, dispatcher, credential, body))
 
     async def get_tasks(request: web.Request) -> web.Response:
         credential = credential_of(request)
@@ -246,7 +247,7 @@ def register_data_routes(app: web.Application, dispatcher: Dispatcher) -> None:
         page = await asyncio.to_thread(
             recipe_tasks.list_tasks, dispatcher, credential, benchmark, after=after, limit=limit
         )
-        return web.json_response(page, headers={"Cache-Control": "no-store"})
+        return json_response(page, headers={"Cache-Control": "no-store"})
 
     async def get_task_archive(request: web.Request) -> web.StreamResponse:
         credential = credential_of(request)
@@ -272,40 +273,38 @@ def register_action_routes(app: web.Application, dispatcher: Dispatcher) -> None
             raise ValueError("the body is an object with the one key artifact_id")
         artifact_id = require_text(body["artifact_id"], "artifact_id")
         record = await asyncio.to_thread(recipe_artifacts.propose, dispatcher, credential, artifact_id)
-        return web.json_response(record)
+        return json_response(record)
 
     async def post_train(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_actions.train, dispatcher, credential, body))
+        return json_response(await asyncio.to_thread(recipe_actions.train, dispatcher, credential, body))
 
     async def get_training(request: web.Request) -> web.Response:
         credential = credential_of(request)
         progress = await asyncio.to_thread(recipe_actions.training, dispatcher, credential, request.match_info["key"])
-        return web.json_response(progress, headers={"Cache-Control": "no-store"})
+        return json_response(progress, headers={"Cache-Control": "no-store"})
 
     async def get_artifact_tree(request: web.Request) -> web.Response:
         credential = credential_of(request)
         artifact_id = request.match_info["artifact_id"]
         tree = await asyncio.to_thread(recipe_artifacts.read_tree, dispatcher, credential, artifact_id)
-        return web.json_response(tree, headers={"Cache-Control": "no-store"})
+        return json_response(tree, headers={"Cache-Control": "no-store"})
 
     async def post_artifact(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(
-            await asyncio.to_thread(recipe_artifacts.import_artifact, dispatcher, credential, body)
-        )
+        return json_response(await asyncio.to_thread(recipe_artifacts.import_artifact, dispatcher, credential, body))
 
     async def post_resume(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_actions.resume_when, dispatcher, credential, body))
+        return json_response(await asyncio.to_thread(recipe_actions.resume_when, dispatcher, credential, body))
 
     async def post_finish(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_actions.finish, dispatcher, credential, body))
+        return json_response(await asyncio.to_thread(recipe_actions.finish, dispatcher, credential, body))
 
     add_public_route(app, "recipe_rounds.post_propose", post_propose)
     add_public_route(app, "recipe_rounds.post_train", post_train)
@@ -328,7 +327,7 @@ def register_evaluation_routes(
     async def post_evaluation(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
-        return web.json_response(
+        return json_response(
             await asyncio.to_thread(recipe_evaluations.evaluate, dispatcher, evaluations, credential, body)
         )
 
@@ -348,7 +347,7 @@ def register_evaluation_routes(
             after=after,
             limit=limit,
         )
-        return web.json_response(read, headers={"Cache-Control": "no-store"})
+        return json_response(read, headers={"Cache-Control": "no-store"})
 
     async def get_evaluation_rollout(request: web.Request) -> web.Response:
         credential = credential_of(request)
@@ -370,7 +369,7 @@ def register_evaluation_routes(
             repeat,
             messages=messages == "true",
         )
-        return web.json_response(read, headers={"Cache-Control": "no-store"})
+        return json_response(read, headers={"Cache-Control": "no-store"})
 
     add_public_route(app, "recipe_rounds.post_evaluation", post_evaluation)
     add_public_route(app, "recipe_rounds.get_evaluation", get_evaluation)
