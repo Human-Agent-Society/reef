@@ -334,7 +334,11 @@ class WorkLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         log = CURRENT_LOG.get()
         if log is not None:
-            log.add(record)
+            try:
+                log.add(record)
+            except RuntimeError:
+                # The log keeps the line and the next line starts the flusher again, so no logging call fails the work.
+                self.handleError(record)
 
 
 HANDLER = WorkLogHandler()
