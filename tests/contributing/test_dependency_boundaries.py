@@ -805,7 +805,9 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
         "residency.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
         "deployment.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
         "registry.py": ("reef.inference.contracts", "reef.inference.types"),
+        "engine_session.py": ("reef.inference.engine_contracts",),
         "serving.py": (
+            "reef.inference.engine_session",
             "reef.inference.contracts",
             "reef.inference.engine_contracts",
             "reef.inference.residency",
