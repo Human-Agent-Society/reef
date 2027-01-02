@@ -21,6 +21,7 @@ from hypothesis import strategies as st
 from reef.core.work.queue import (
     ATTEMPT_STARTED_AT,
     DEFERRED_ATTEMPTS,
+    HELD_STATES,
     OPEN_STATES,
     RUN_SCOPE,
     NewWork,
@@ -66,6 +67,7 @@ def test_a_work_queue_that_an_earlier_reef_made_gets_the_later_indexes(backend, 
         # The tables of an earlier Reef: the same work_item, without the later indexes. SQLite has no index of the IDs
         # in code point order: its primary key is in that order.
         added = {"work_item_by_state", "work_item_by_lease", "work_item_by_scenario", "work_item_active_by_serial"}
+        added.add("work_item_held_by_serial")
         if backend == "postgres":
             added.add("work_item_by_id")
         prefix = "" if database.tables.work_item.schema is None else f"{database.tables.work_item.schema}."
@@ -1420,6 +1422,58 @@ def test_backlogs_require_nonnegative_integer_counts_and_an_age_exactly_when_rea
             dataclasses.replace(active, oldest_ready_age_seconds=invalid_age)
 
 
+@pytest.mark.property
+@settings(max_examples=150, deadline=None)
+@given(
+    keys=st.lists(st.sampled_from([None, "serial-1", "serial-2"]), min_size=1, max_size=5),
+    steps=st.lists(
+        st.tuples(st.sampled_from(["take", "finish", "fail", "give_back", "retry", "expire"]), st.integers(0, 4)),
+        max_size=16,
+    ),
+)
+@example(keys=["serial-1"] * 2, steps=[("take", 0), ("fail", 0), ("take", 0), ("retry", 0), ("take", 0)])
+@example(keys=["serial-1"] * 2, steps=[("take", 0), ("finish", 0), ("retry", 0), ("take", 0), ("expire", 0)])
+def test_a_serial_key_never_has_two_held_items_and_no_item_waits_for_good(keys, steps):
+    with closing(SQLiteCoordinationDatabase(None)) as database:
+        queue = SQLWorkQueue(database, lease_seconds=10)
+        names = [f"item-{number}" for number in range(len(keys))]
+        for name, key in zip(names, keys, strict=True):
+            queue.append(NewWork("jobs", name, "math", "job", {}, key), now=0.0)
+        now = 1.0
+
+        def take():
+            ready = queue.backlog("jobs", now=now)
+            assert ready == WorkQueue.backlog(queue, "jobs", now=now)
+            taken = queue.take("jobs", "w", ["job"], now=now)
+            assert (taken is not None) == (ready.ready > 0)
+            held = [item.serial_key for item in queue.items("jobs", states=HELD_STATES) if item.serial_key]
+            assert len(held) == len(set(held))
+            return taken
+
+        for step, number in steps:
+            name = names[number % len(names)]
+            held = queue.read("jobs", name).state in HELD_STATES
+            if step == "take":
+                take()
+            elif step == "finish" and held:
+                queue.finish("jobs", name, "w", {}, now=now)
+            elif step == "fail" and held:
+                queue.fail("jobs", name, "w", "broken", retryable=False, now=now)
+            elif step == "give_back" and held:
+                queue.give_back("jobs", name, "w", now=now)
+            elif step == "retry":
+                queue.retry("jobs", name, now=now)
+            elif step == "expire":
+                now += 11
+                queue.maintenance.requeue_expired(now=now)
+        for item in queue.items("jobs", states=HELD_STATES):
+            queue.finish("jobs", item.id, "w", {}, now=now)
+        # The workers that are left reach every item.
+        while (taken := take()) is not None:
+            queue.finish("jobs", taken.id, "w", {}, now=now)
+        assert not queue.items("jobs", states=OPEN_STATES)
+
+
 @pytest.mark.parametrize("seed", range(4))
 def test_the_ready_items_of_a_backlog_are_those_that_workers_can_take(open_coordination, seed) -> None:
     queue = open_coordination().queue
@@ -1576,6 +1630,7 @@ def test_a_backlog_reads_only_the_open_items_of_its_queue() -> None:
         steps = "\n".join(str(row) for row in plan)
         assert "work_item_by_queue_order (queue=? AND state=?)" in steps
         assert "work_item_active_by_serial (queue=? AND serial_key=? AND created_sequence<?)" in steps
+        assert "work_item_held_by_serial (queue=? AND serial_key=?)" in steps
         assert "SCAN" not in steps
 
 

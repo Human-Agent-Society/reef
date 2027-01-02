@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 INT32_MAX = 2**31 - 1
 INT64_MAX = 2**63 - 1
@@ -129,3 +130,13 @@ def check_stop_token_ids(sampling: Mapping[str, Any], vocabulary_size: int) -> N
     outside = [token for token in sampling.get("stop_token_ids") or () if token >= vocabulary_size]
     if outside:
         raise ValueError(f"stop_token_ids {outside[:5]} are outside the vocabulary of {vocabulary_size} tokens")
+
+
+def engine_request_id(client_id: object) -> str:
+    """A new ID for one SGLang request that starts with the client's own ID, ``client_id``.
+
+    SGLang aborts a request whose client disconnects by its ID, and with it every request whose ID starts with that
+    ID. So no ID that a client chose reaches the engine without a unique end. ``ValueError`` unless it is text."""
+    if not is_text(client_id):
+        raise ValueError("rid must be a string of valid Unicode")
+    return f"{client_id}-{uuid4().hex}"

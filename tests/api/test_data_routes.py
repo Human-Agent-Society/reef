@@ -764,8 +764,8 @@ def test_a_hold_whose_collection_another_request_deletes_does_not_fail(
         # The hold is committed, and the collection is released and deleted before it is read again.
         with monkeypatch.context() as patch:
             patch.setattr(collections, "read_all", raise_missing)
-            result = add_to_scenario(dispatcher.data, "acme", "base", {"scenario": "math", "split": "eval"})
-        assert result["holds"] == [] and result["synced"] is True
+            write = add_to_scenario(dispatcher.data, "acme", "base", {"scenario": "math", "split": "eval"})
+        assert write.receipt["holds"] == [] and len(write.sync_ids) == 1
 
     served(dispatcher, check)
 
@@ -800,9 +800,9 @@ def test_a_list_removal_syncs_the_holders_of_the_set_that_another_writer_added_a
             replace(item, metadata={**item.metadata, "trajectory_sets": []}) for item in read_items(store, owner, ids)
         ]
 
-    def recorded_sync(data: DataAccess, owner: str, scenarios: Iterable[str], *, wait: bool = True) -> bool:
+    def recorded_sync(data: DataAccess, owner: str, scenarios: Iterable[str]) -> frozenset[str]:
         synced.append(set(scenarios))
-        return sync(data, owner, synced[-1], wait=wait)
+        return sync(data, owner, synced[-1])
 
     async def check(client: TestClient) -> None:
         base, lists = "/reef/namespaces/acme/data", "/reef/namespaces/acme/data/metadata/lists"
@@ -1491,9 +1491,10 @@ def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_wi
 
     from reef.control.operations import data_transfer
     from reef.control.operations.collections import add_to_scenario, list_collections, read_collection, save_collection
-    from reef.control.operations.data import delete_item, delete_items, sync_touched
+    from reef.control.operations.data import DataWrite, delete_item, delete_items, sync_touched
     from reef.control.operations.data_transfer import ArchiveWriters, run_export
-    from reef.core.work.data import DataExportRequest
+    from reef.control.operations.item_ends import ItemEnds
+    from reef.core.work.data import DATA_SYNC_QUEUE, DataExportRequest
     from reef.storage.data.items import NewItem
     from reef.storage.data.local_tasks import LocalTaskFileStore
     from reef.storage.data.sync import ScenarioUses
@@ -1527,7 +1528,7 @@ def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_wi
         class FakeQueue:
             """A work queue whose items are final as soon as ``request`` makes them. ``states`` has the final state of
             each item by ID, and ``read_items_calls`` the arguments of each ``read_items`` call, in order. The test
-            gives it to ``sync_touched`` and checks that the polls are batched and read no payload."""
+            checks that a write reads no item, and that the wait for its syncs reads them together without payload."""
 
             def __init__(self) -> None:
                 self.read_items_calls: list[tuple[str, list[str], bool]] = []
@@ -1540,7 +1541,7 @@ def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_wi
                 return SimpleNamespace(id=item_id)
 
             def read(self, queue_name, item_id):
-                raise AssertionError("sync_touched must use batched read_items()")
+                raise AssertionError("the wait must use batched read_items()")
 
             def read_items(self, queue_name, item_ids, *, payload=True):
                 self.read_items_calls.append((queue_name, list(item_ids), payload))
@@ -1563,7 +1564,7 @@ def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_wi
         )
 
         save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
-        assert add_to_scenario(data, "acme", "col", {"scenario": "s1", "split": "train"})["task_count"] == 2
+        assert add_to_scenario(data, "acme", "col", {"scenario": "s1", "split": "train"}).receipt["task_count"] == 2
         save_collection(data, "acme", "col", {"benchmarks": ["b1", "b2"], "collections": [], "average": "task"})
         listed = list_collections(data, "acme", counts=True)["collections"]
         assert (listed[0]["benchmark_count"], listed[0]["task_count"]) == (2, 2)
@@ -1573,8 +1574,11 @@ def test_collection_sync_and_batched_export_preserve_archive_order_and_replay_wi
             {"benchmark": "b1", "task_count": 1},
             {"benchmark": "b2", "task_count": 2},
         ]
-        assert queue.read_items_calls and all(payload is False for _, _, payload in queue.read_items_calls)
-        assert sync_touched(data, "acme", ["s1", "s2"]) is True
+        assert not queue.read_items_calls
+        write = DataWrite({}, sync_touched(data, "acme", ["s1", "s2"]))
+        assert asyncio.run(write.answer(ItemEnds(data.queue, DATA_SYNC_QUEUE))) == {"synced": True}
+        ((_, read_ids, payload),) = queue.read_items_calls
+        assert set(read_ids) == write.sync_ids and len(read_ids) == 2 and payload is False
 
         read_many_calls: list[list[str]] = []
         original_read_many = store.read_many

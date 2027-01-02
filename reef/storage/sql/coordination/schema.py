@@ -75,6 +75,7 @@ ADDED_INDEXES = frozenset(
         "work_item_by_scenario",
         "work_item_by_id",
         "work_item_active_by_serial",
+        "work_item_held_by_serial",
         "work_item_by_ended",
         "work_item_by_queue_changed",
         "work_item_by_queue_created",
@@ -90,8 +91,32 @@ BACKLOG_VIEW = "reef_queue_backlog_v1"
 def ready_item(item: Table, moment: ColumnElement[float]) -> ColumnElement[bool]:
     """Whether a row of ``item``, the ``work_item`` table, waits for no more than a worker at ``moment``.
 
-    True exactly when the item is queued, is available at ``moment``, and has no earlier open item of its serial key.
+    True exactly when the item is queued, is available at ``moment``, and its serial key has no earlier open item and
+    no held one. A held item can be later than this one when this one was final and a retry queued it again.
     """
+    held = item.alias("held_of_key")
+    return and_(
+        first_of_key(item, moment),
+        not_(
+            and_(
+                item.c.serial_key.is_not(None),
+                exists(
+                    select(held.c.item_id).where(
+                        held.c.queue == item.c.queue,
+                        held.c.serial_key == item.c.serial_key,
+                        held.c.serial_key.is_not(None),
+                        # A literal, as in ``first_of_key``.
+                        literal_column("held_of_key.state IN ('assigned', 'running')"),
+                    )
+                ),
+            )
+        ),
+    )
+
+
+def first_of_key(item: Table, moment: ColumnElement[float]) -> ColumnElement[bool]:
+    """Whether a row of ``item`` is queued, is available at ``moment``, and has no earlier open item of its serial
+    key."""
     earlier = item.alias("earlier")
     blocked = exists(
         select(earlier.c.item_id).where(
@@ -114,11 +139,12 @@ def backlog_view_query(item: Table) -> SelectBase:
     """The query of ``BACKLOG_VIEW``: one row for each queue of ``item`` that has an open item.
 
     The columns are ``queue`` and the fields of ``WorkBacklog`` for all scenarios and kinds of the queue, at the time
-    of the statement on the database's clock.
+    of the statement on the database's clock. An item whose serial key has a later held item counts as ready here and as
+    waiting in ``WorkBacklog``: the view keeps its first definition.
     """
     moment = sqlalchemy.cast(extract("epoch", func.statement_timestamp()), Float)
     look = (
-        select(item.c.queue, item.c.state, item.c.available_at, ready_item(item, moment).label("ready"))
+        select(item.c.queue, item.c.state, item.c.available_at, first_of_key(item, moment).label("ready"))
         .where(item.c.state.in_(("queued", "assigned", "running")))
         .subquery("look")
     )
@@ -264,6 +290,17 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         work_item.c.created_sequence,
         sqlite_where=active_serial,
         postgresql_where=active_serial,
+    )
+    held_serial = sqlalchemy.and_(
+        work_item.c.state.in_(("assigned", "running")),
+        work_item.c.serial_key.is_not(None),
+    )
+    Index(
+        "work_item_held_by_serial",
+        work_item.c.queue,
+        work_item.c.serial_key,
+        sqlite_where=held_serial,
+        postgresql_where=held_serial,
     )
     if not sqlite:
         # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has

@@ -29,8 +29,9 @@ def test_an_engine_gets_the_values_of_the_request(engine, field, token_ids, samp
     sent = encode_native_request(payload)
     assert json.loads(sent) == payload == orjson.loads(sent)
     relayed = json.loads(PinnedGeneration(engine, orjson.loads(sent), sent).body)
-    del relayed["rid" if engine == "sglang" else "request_id"]
-    assert relayed == {name: value for name, value in payload.items() if name not in {"rid", "request_id"}}
+    request_id = "rid" if engine == "sglang" else "request_id"
+    del relayed[request_id]
+    assert relayed == {name: value for name, value in payload.items() if name != request_id}
 
 
 JSON = st.recursive(
