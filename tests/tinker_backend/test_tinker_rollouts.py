@@ -216,7 +216,7 @@ class ScaffoldSampler(Sampler):
 
 class TwoCallLab(AgentLab):
     """Calls the model twice, the second time with the first call in its history. The second rollout of ``half``
-    rewrites its first message, so that rollout does not assemble."""
+    rewrites its first message, so that rollout trains as two rows."""
 
     def __init__(self, rewards: dict[str, float]) -> None:
         super().__init__(rewards)
@@ -263,28 +263,40 @@ def test_assembled_token_counts_change_only_when_the_target_window_is_crossed(tm
 
     rollouts = run(tasks)
     # Each rollout sampled two calls of two tokens. Both calls of an "add" rollout train although the second prompt
-    # dropped the first prompt's scaffold. "half" has one sample, so its group does not train, and one rollout that
-    # does not assemble.
-    assert [sample.group_id for sample in rollouts.samples] == ["add", "add"]
+    # dropped the first prompt's scaffold. The second rollout of "half" rewrote its history, so each of its calls
+    # trains in a row of its own.
+    assert [sample.group_id for sample in rollouts.samples] == ["add", "add", "half", "half", "half"]
+    assert [sample.training.get("segment") for sample in rollouts.samples] == [
+        None,
+        None,
+        None,
+        {"index": 0, "count": 2},
+        {"index": 1, "count": 2},
+    ]
     assert rollouts.tokens == (
         RolloutTokens("add", 4, 4, assembled=True),
         RolloutTokens("add", 4, 4, assembled=True),
-        RolloutTokens("half", 4, 0, assembled=True),
-        RolloutTokens("half", 4, 0, assembled=False),
+        RolloutTokens("half", 4, 4, assembled=True),
+        RolloutTokens("half", 4, 4, assembled=True),
     )
     metrics = rollouts.metrics()
     assert metrics["rollout_tokens"] == {
         "add": [{"response_tokens": 4, "trained_tokens": 4}] * 2,
-        "half": [{"response_tokens": 4, "trained_tokens": 0}] * 2,
+        "half": [{"response_tokens": 4, "trained_tokens": 4}] * 2,
     }
-    assert (metrics["rollout_response_tokens"], metrics["rollout_trained_tokens"]) == (16, 8)
-    assert (metrics["rollout_samples"], metrics["removed_rollouts"]) == (2, 1)
+    assert (metrics["rollout_response_tokens"], metrics["rollout_trained_tokens"]) == (16, 16)
+    assert (metrics["rollout_samples"], metrics["rollout_rows"], metrics["multi_row_rollouts"]) == (4, 5, 1)
+    assert metrics["removed_rollouts"] == 0
+    # A rollout is left out whole when one of its rows is over the limit, and then its group has one rollout.
+    longest = max(len(row.training["tokens"]) for row in rollouts.samples[3:]) - 1
+    half = run(tasks[1:], longest - 1)
+    assert half.samples == () and not any(item.trained_tokens for item in half.tokens)
 
     # Every token but the first counts towards the model limit.
     bound = len(rollouts.samples[0].training["tokens"]) - 1
     fitting = run(tasks[:1], bound)
     assert fitting.tokens == rollouts.tokens[:2]
-    assert [row.training for row in fitting.samples] == [row.training for row in rollouts.samples]
+    assert [row.training for row in fitting.samples] == [row.training for row in rollouts.samples[:2]]
     for limit in (1, bound - 1):
         clipped = run(tasks[:1], limit)
         assert clipped.samples == ()

@@ -5131,6 +5131,7 @@ class Workers:
             dynamic_sampling_filter_path=None,
             rollout_top_p=1.0,
             use_rollout_routing_replay=False,
+            log_passrate=False,
             use_score_centering=False,
             compute_advantages_and_returns=False,
             use_rollout_logprobs=False,
