@@ -253,15 +253,15 @@ def test_loopback_tool_list_reuses_only_connections_without_an_unread_body(body)
 # Fixes: 878ad321f
 @pytest.mark.property
 @settings(max_examples=20, deadline=None)
-@given(st.integers(1, 65535), st.integers(0, 3), st.integers(1, 60), st.integers(0, 9))
+@given(st.integers(1, 65535), st.integers(0, 5), st.integers(1, 60), st.integers(0, 9))
 @example(42, 2, 10, 5)
-@example(42, 3, 60, 0)
+@example(42, 5, 60, 0)
 def test_reconnection_spends_only_remaining_time_and_never_relaunches_a_dropped_process(pid, drops, duration, elapsed):
     e2b = pytest.importorskip("e2b")
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
 
-    from reef.execution.sandbox.e2b.commands import LAUNCH_RETRIES, wait_process
+    from reef.execution.sandbox.e2b.commands import RECORDED_RETRIES, wait_process
 
     now = 100
     streams = []
@@ -282,28 +282,23 @@ def test_reconnection_spends_only_remaining_time_and_never_relaunches_a_dropped_
 
     sandbox.commands.connect.side_effect = connect
     process = connect(pid, timeout=duration)
-    expected = [duration - attempt * elapsed for attempt in range(1, min(drops, 2) + 1)]
+    expected = [duration - attempt * elapsed for attempt in range(1, drops + 1)]
     with patch(
         "reef.execution.sandbox.e2b.commands.time", SimpleNamespace(monotonic=lambda: now, sleep=lambda _: None)
     ):
 
         def launch():
-            return wait_process(sandbox, process, 100 + duration, LAUNCH_RETRIES)
+            return wait_process(sandbox, process, 100 + duration, RECORDED_RETRIES)
 
         if expected and expected[-1] <= 0:
             with pytest.raises(e2b.TimeoutException):
-                launch()
-        elif drops > 2:
-            with pytest.raises(ConnectError):
                 launch()
         else:
             assert launch() == "done"
     assert [call.kwargs["timeout"] for call in sandbox.commands.connect.call_args_list] == [
         v for v in expected if v > 0
     ]
-    assert [stream.disconnect.call_count for stream in streams] == [
-        int(i < min(2, drops)) for i in range(len(streams))
-    ]
+    assert [stream.disconnect.call_count for stream in streams] == [int(i < drops) for i in range(len(streams))]
     sandbox.commands.run.assert_not_called()
 
 
