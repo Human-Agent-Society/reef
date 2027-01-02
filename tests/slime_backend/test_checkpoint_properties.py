@@ -15,12 +15,12 @@ pytest.importorskip("ray", reason="Slime workers require the optional Ray runtim
 
 from reef.train.slime_backend.reef_adapters.batches import check_step_counts, rank_step_counts
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     MEGATRON_TRACKER,
-    CheckpointStorage,
-    RetentionSettings,
     is_optimizer_state_loaded,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 from tests.support.slime_component import checkpoint_storage
 
 

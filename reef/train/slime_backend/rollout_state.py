@@ -6,6 +6,7 @@ The Harbor rollout session runner that uses them is ``reef.train.slime_backend.r
 from __future__ import annotations
 
 import fcntl
+import io
 import json
 import math
 import random
@@ -556,9 +557,19 @@ def remove_unfinished_rollout_row(directory: Path) -> None:
         return
     with path.open("r+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
-        content = handle.read()
-        if content and not content.endswith(b"\n"):
-            handle.truncate(content.rfind(b"\n") + 1)
+        # A healthy journal needs just its last block. Keep repair memory bounded
+        # even when the surviving manager left a large unfinished trial.
+        size = end = handle.seek(0, io.SEEK_END)
+        while end:
+            start = max(0, end - io.DEFAULT_BUFFER_SIZE)
+            handle.seek(start)
+            newline = handle.read(end - start).rfind(b"\n")
+            if newline >= 0:
+                end = start + newline + 1
+                break
+            end = start
+        if end < size:
+            handle.truncate(end)
 
 
 def append_rollout_row(directory: Path, row: Mapping[str, Any]) -> None:
@@ -584,16 +595,18 @@ def check_rollout_failure_rate(
     *,
     max_failed_fraction: float | None,
     task_names: Sequence[str],
+    failed: int | None = None,
 ) -> None:
     """Raise ``TooManyRolloutsFailedError`` when unscored rollouts exceed ``max_failed_fraction``.
 
-    Returns without raising when ``max_failed_fraction`` is None or ``results`` is empty. Otherwise counts results
-    with ``reward is None`` and raises when ``failed / len(results) > max_failed_fraction``. The error carries the
+    Returns without raising when ``max_failed_fraction`` is None or ``results`` is empty. The driver can supply
+    the running count of unscored results in ``failed``. Otherwise count them here. The error carries the
     metrics of ``untrained_rollout_metrics(task_names, results)``.
     """
     if max_failed_fraction is None or not results:
         return
-    failed = sum(result.reward is None for result in results)
+    if failed is None:
+        failed = sum(result.reward is None for result in results)
     fraction = failed / len(results)
     if fraction <= max_failed_fraction:
         return

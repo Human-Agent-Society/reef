@@ -25,13 +25,13 @@ from reef.storage.data.job_data import LocalJobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
+from reef.train.slime_backend import generated_results
 from reef.train.slime_backend import rollout_group as rollout_group_module
-from reef.train.slime_backend import runner as runner_module
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
-from reef.train.slime_backend.reef_adapters.training_job.storage import RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
@@ -416,9 +416,9 @@ def test_generated_boundary_counts_complete_rows_and_recovers_torn_tails(
 
     with monkeypatch.context() as patch:
         if is_generated:
-            patch.setattr(runner_module, "check_rollout_failure_rate", die)
+            patch.setattr(generated_results, "check_rollout_failure_rate", die)
         else:
-            patch.setattr(runner_module, "read_task_rollout_results_since", die_after_first_read(die))
+            patch.setattr(generated_results, "read_task_rollout_results_since", die_after_first_read(die))
         with pytest.raises(DriverDied):
             stack.component.run(job, directory)
     assert events == ["sync", "generate:0", "release"]

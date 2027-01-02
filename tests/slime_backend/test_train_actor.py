@@ -385,7 +385,7 @@ def test_full_weight_save_delegates_without_reopening_slimes_timer(monkeypatch: 
 def test_native_save_records_progress_before_weights_but_publishes_only_after_success(
     role, rank, stateless, save_optim, samples
 ):
-    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
         HF_COMPLETE_MARKER,
         hf_export_complete,
         pending_scheduler_path,
@@ -924,7 +924,7 @@ def test_auxiliary_weights_never_leak_into_the_first_actor_hook(with_ref, with_t
 def test_full_export_only_publishes_after_a_successful_weight_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offload_train: bool
 ) -> None:
-    from reef.train.slime_backend.reef_adapters.training_job.storage import hf_export_complete
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import hf_export_complete
 
     module = _load_train_actor(monkeypatch)
     events: list[tuple[object, ...]] = []
@@ -972,7 +972,7 @@ def test_full_export_only_publishes_after_a_successful_weight_retry(
 @example(2, 2, 0, True)
 @example(2, 3, 1, True)
 def test_distributed_export_requires_durable_node_writers_before_global_publication(nodes, width, trim, fail):
-    from reef.train.slime_backend.reef_adapters.training_job.storage import hf_export_complete
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import hf_export_complete
 
     world = nodes * width - trim % width
     writers = set(range(width, world, width))

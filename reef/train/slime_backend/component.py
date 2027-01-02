@@ -121,7 +121,8 @@ from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import (
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
 from reef.train.slime_backend.reef_adapters.startup import check_start_checkpoint, prepare_slime_arguments
 from reef.train.slime_backend.reef_adapters.train_groups import role_arguments
-from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 from reef.train.slime_backend.settings import SlimeSettings, settings_to_json
 from reef.train.slime_backend.worker_reuse import can_reuse_workers
 from reef.train.task_rollouts import TooManyRolloutsFailedError

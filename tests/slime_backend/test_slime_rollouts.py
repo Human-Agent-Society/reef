@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import fcntl
+import io
 import json
 import math
 import os
@@ -936,6 +937,23 @@ def test_a_partial_rollout_row_can_be_resumed_or_repaired_at_every_byte_boundary
         writer.write(row(third))
     assert read_task_rollout_results_since(tmp_path, offset) == ((third,), path.stat().st_size)
     assert read_task_rollout_results(tmp_path) == (first, second, third)
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(st.booleans(), st.integers(0, 4 * io.DEFAULT_BUFFER_SIZE))
+@example(True, io.DEFAULT_BUFFER_SIZE - 1)
+@example(True, io.DEFAULT_BUFFER_SIZE)
+@example(False, io.DEFAULT_BUFFER_SIZE + 1)
+@example(False, 0)
+def test_repair_discards_just_the_unfinished_row_across_read_blocks(has_rows, tail_size):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / TASK_ROLLOUTS_FILE
+        prefix = b"{}\n" * io.DEFAULT_BUFFER_SIZE if has_rows else b""
+        path.write_bytes(prefix + b"x" * tail_size)
+        remove_unfinished_rollout_row(root)
+        assert path.read_bytes() == prefix
 
 
 @pytest.mark.integration

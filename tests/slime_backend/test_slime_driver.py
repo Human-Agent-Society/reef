@@ -5266,13 +5266,13 @@ def test_only_the_first_unpublished_save_can_be_discarded_for_a_new_base_job(com
 def check_base_submission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completed: int, pending: str, weights: bytes
 ) -> None:
-    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
         MEGATRON_TRACKER,
-        CheckpointStorage,
-        RetentionSettings,
         latest_megatron_iteration,
         write_hf_export_marker,
     )
+    from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 
     real_prepare_storage = slime_runner.prepare_checkpoint_storage
     component = Component(SETTINGS)
@@ -5381,13 +5381,13 @@ def check_live_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal:
     import copy
 
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
-    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
         MEGATRON_TRACKER,
-        CheckpointStorage,
-        RetentionSettings,
         latest_megatron_iteration,
         pending_scheduler_path,
     )
+    from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+    from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 
     real_prepare_storage = slime_runner.prepare_checkpoint_storage
     source_hf = tmp_path / "source-hf"

@@ -24,7 +24,7 @@ from reef.train.slime_backend.objectives.loss_families import resolve_loss_famil
 from reef.train.slime_backend.preparation import to_slime_rollout_data
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
-from reef.train.slime_backend.runner import SlimeJobRunner
+from reef.train.slime_backend.training_loop import SlimeJobRunner
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import (
     FakeTrainGroup,
@@ -491,7 +491,7 @@ def test_critic_boot_progresses_from_fallback_to_init_to_its_own_checkpoint_with
 def test_critic_scheduler_tracks_optimizer_availability_and_explicit_overrides(tmp_path):
     from reef.storage.durable_files import write_json
     from reef.train.slime_backend.reef_adapters.train_groups import apply_critic_checkpoint_roots
-    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import checkpoint_record_path
 
     save, init = tmp_path / "megatron-critic", tmp_path / "critic-init"
     init.mkdir()
@@ -542,7 +542,7 @@ def test_the_next_job_on_a_live_critic_is_refused_as_in_a_new_driver(
     from reef.storage.durable_files import read_json, write_json
     from reef.train.slime_backend.reef_adapters import train_groups
     from reef.train.slime_backend.reef_adapters.train_groups import prepare_critic_args
-    from reef.train.slime_backend.reef_adapters.training_job.storage import checkpoint_record_path
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import checkpoint_record_path
 
     stack = sao_stacks(tmp_path, critic_save_interval=2)
     stack.actor.check_health = stack.critic.check_health = lambda: None

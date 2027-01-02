@@ -48,6 +48,7 @@ from reef.train.objectives import TrainingSignal, next_steps
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend import runner as slime_runner
+from reef.train.slime_backend import training_loop
 from reef.train.slime_backend.checkpoints import (
     PUBLISHED_START,
     START_STATE,
@@ -71,16 +72,16 @@ from reef.train.slime_backend.reef_adapters.preflight import PYTORCH_ALLOCATOR_E
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
     configure_reef_loss_args as configure_reef_loss_args_real,
 )
-from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
-    CheckpointStorage,
-    _allocated_bytes,
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     checkpoint_record_path,
     write_hf_export_marker,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage, _allocated_bytes
 from reef.train.slime_backend.rollout_group import SERVING_FILE, serving_config_digest, serving_session_args
-from reef.train.slime_backend.runner import SlimeJobRunner, start_slime_runner
+from reef.train.slime_backend.runner import start_slime_runner
 from reef.train.slime_backend.settings import SlimeSettings, settings_from_json, settings_to_json
+from reef.train.slime_backend.training_loop import SlimeJobRunner
 from tests.support.chat_templates import CharTemplate
 from tests.support.grouped_pg import PG_FAMILY, PgAlgorithm
 from tests.support.job_data import job_data_ref
@@ -297,14 +298,14 @@ def test_checkpoint_slices_do_not_copy_the_trained_prefix(tmp_path, stacks, monk
             return result
 
     sizes = StepSizes()
-    prepare = slime_runner.prepare_slime_job
+    prepare = training_loop.prepare_slime_job
 
     def track_sizes(*args, **kwargs):
         prepared = prepare(*args, **kwargs)
         sizes.extend(prepared.payload["external_step_sizes"])
         return replace(prepared, payload={**prepared.payload, "external_step_sizes": sizes})
 
-    monkeypatch.setattr(slime_runner, "prepare_slime_job", track_sizes)
+    monkeypatch.setattr(training_loop, "prepare_slime_job", track_sizes)
     stack = stacks(tmp_path, global_batch_size=2)
     stack.component.submit(
         TrainingJob(
@@ -942,7 +943,7 @@ def test_each_algorithm_client_closes_exactly_once_even_when_rebinding_fails(pre
                 if failure == "close" and len(bound) > previous and self is bound[previous]:
                     raise RuntimeError("failed close")
 
-        monkeypatch.setattr(slime_runner, "resolve_loss_family", lambda name: ClientFamily())
+        monkeypatch.setattr(training_loop, "resolve_loss_family", lambda name: ClientFamily())
         stack = stacks(tmp_path)
         stack.group.check_health = lambda: None
         for index in range(previous):
@@ -975,7 +976,7 @@ def test_a_shared_algorithm_survives_every_rebind_until_final_close(count):
                 closed.append(self)
 
         shared = SharedFamily()
-        monkeypatch.setattr(slime_runner, "resolve_loss_family", lambda name: shared)
+        monkeypatch.setattr(training_loop, "resolve_loss_family", lambda name: shared)
         stack = stacks(tmp_path)
         stack.group.check_health = lambda: None
         for _ in range(count):
@@ -3797,7 +3798,7 @@ def test_recovery_at_each_save_boundary_preserves_row_progress_without_duplicate
 
 def recover_interrupted_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str, rows: int) -> None:
     from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
-    from reef.train.slime_backend.reef_adapters.training_job.storage import (
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
         HF_COMPLETE_MARKER,
         MEGATRON_TRACKER,
         checkpoint_has_optimizer_state,

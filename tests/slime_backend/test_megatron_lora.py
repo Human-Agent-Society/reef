@@ -104,7 +104,7 @@ def test_lora_checkpoint_records_auditable_metadata(tmp_path) -> None:
 
     # The extra file must not break portability: PEFT ignores files it does not know.
     assert peft.PeftConfig.from_pretrained(output).r == 32
-    from reef.train.slime_backend.reef_adapters.training_job.storage import hf_export_complete
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import hf_export_complete
 
     assert hf_export_complete(output, 4)
 
@@ -113,7 +113,10 @@ def test_lora_checkpoint_binds_export_marker_to_save_root_for_relocation(tmp_pat
     pytest.importorskip("safetensors.torch")
     from reef.storage.durable_files import write_json
     from reef.train.slime_backend.checkpoints import ROOT_ID_FILE, ensure_root_id
-    from reef.train.slime_backend.reef_adapters.training_job.storage import HF_COMPLETE_MARKER, hf_export_complete
+    from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
+        HF_COMPLETE_MARKER,
+        hf_export_complete,
+    )
 
     first = tmp_path / "first"
     second = tmp_path / "second"

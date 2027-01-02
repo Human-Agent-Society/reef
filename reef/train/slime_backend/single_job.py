@@ -34,15 +34,15 @@ from reef.train.slime_backend.publication import (
     CheckpointPublisher,
     publish_saved_checkpoint,
 )
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
+from reef.train.slime_backend.reef_adapters.training_job.catalog import same_checkpoint_state
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     MEGATRON_TRACKER,
-    CheckpointStorage,
-    RetentionSettings,
     checkpoint_record_path,
     megatron_iteration_path,
-    same_checkpoint_state,
     saved_progress,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 from reef.train.slime_backend.settings import SlimeSettings
 
 

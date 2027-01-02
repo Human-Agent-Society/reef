@@ -26,11 +26,11 @@ from reef.train.slime_backend.checkpoints import (
     published_start,
     write_published_start,
 )
-from reef.train.slime_backend.reef_adapters.training_job.storage import (
+from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import (
     HF_COMPLETE_MARKER,
     CheckpointStorageError,
-    RetentionSettings,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import FakeTrainGroup, checkpoint_storage, finished
 from tests.support.slime_stack import Stack, batch_for, parameters
