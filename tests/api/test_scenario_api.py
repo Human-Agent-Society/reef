@@ -122,9 +122,7 @@ def test_owner_filters_and_legacy_queues_stay_isolated_across_http_deletion(disp
             assert (await client.get("/reef/scenarios/delivery/artifacts")).status == 404
             again = await client.post("/reef/scenarios", json={"name": "delivery"})
             assert again.status == 409 and "was deleted" in await again.text()
-            await async_wait_until(
-                lambda: [item.state for item in queue.items(DELETES_QUEUE, scenario="delivery")] == ["finished"]
-            )
+            await async_wait_until(lambda: cleanup_finished(dispatcher, "delivery"))
             left = queue.read("samples", "left")
             assert left is not None and left.state == "queued"
 
@@ -185,6 +183,16 @@ def cleanup_items(dispatcher: Dispatcher, scenario: str) -> list[tuple[str, obje
         (item.state, item.result)
         for item in dispatcher.coordination.work_queue.items(DELETES_QUEUE, scenario=scenario)
     ]
+
+
+def cleanup_finished(dispatcher: Dispatcher, scenario: str) -> bool:
+    # A sweep can claim the first request before the registration is archived. Only queued requests coalesce.
+    items = cleanup_items(dispatcher, scenario)
+    return (
+        bool(items)
+        and all(state == "finished" for state, _ in items)
+        and items[-1][1] == {"deleted": True, "archived": ANY}
+    )
 
 
 def test_a_delete_refuses_before_it_changes_anything_and_a_failed_cleanup_is_finished_by_the_next_sweep(
@@ -587,7 +595,7 @@ def test_a_mark_that_lands_after_another_instances_sweep_ended_the_first_item_st
     value.lifecycle.delete_scenario("delivery")
     assert cleanup_items(value, "delivery") == [("finished", {"deleted": False}), ("queued", None)]
     value.lifecycle.sweeper.sweep()
-    assert cleanup_items(value, "delivery")[-1] == ("finished", {"deleted": True, "archived": ANY})
+    assert cleanup_finished(value, "delivery")
     assert not any(path.suffix == ".sqlite3" for path in (tmp_path / "records").iterdir())
     value.close()
 
