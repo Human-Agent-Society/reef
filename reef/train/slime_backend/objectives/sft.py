@@ -21,6 +21,7 @@ class SftAlgorithm(SlimeAlgorithm):
     name = "sft"
     loss_type = "sft_loss"
     advantages = "forbidden"
+    loss_terms = frozenset()
     # The target is fixed and the loss reads no old-policy log probs. Thus each pass trains the same loss.
     supports_multiple_epochs = True
     forbidden_advantages_message = (

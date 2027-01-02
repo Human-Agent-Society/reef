@@ -290,6 +290,24 @@ def test_a_run_brings_back_its_whole_root_or_nothing_when_it_is_over_a_limit(siz
         assert not list(home.glob("reef-pull-*")) and not list(host.parent.glob("reef-copy-*"))
 
 
+def test_root_packs_the_root_of_a_run_and_no_directory_that_the_run_can_replace(tmp_path, monkeypatch):
+    """A link to a directory of root, in place of the workspace, must lead to what the run itself could read."""
+    (tmp_path / "home" / "run" / "workspace").mkdir(parents=True)
+    with closing(RunSession(tmp_path / "home")) as session:
+        packed: list[bool] = []
+        run = session.run
+
+        def noted(command: str, *, as_root: bool = False) -> None:
+            if "tar czf" in command:
+                packed.append(as_root)
+            run(command, as_root=as_root)
+
+        monkeypatch.setattr(session, "run", noted)
+        session.pull(tmp_path / "run")
+        session.pull(tmp_path / "run", "workspace")
+    assert packed == [True, False]
+
+
 @pytest.mark.property
 @given(
     st.sampled_from([ProcessOutcome(0, "done", ""), ProgramTimeoutError("too long"), ProgramLaunchError("no start")]),

@@ -296,6 +296,7 @@ class DistillAlgorithm(SlimeAlgorithm):
     """
 
     loss_type = "custom_loss"
+    loss_terms = frozenset()
     advantages = "forbidden"
     forbidden_advantages_message = (
         "a distillation family distils its teacher's distribution; the Reef payload must omit advantages"

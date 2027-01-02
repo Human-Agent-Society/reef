@@ -13,6 +13,7 @@ from typing import Any
 from reef.artifact.base_root import MODEL_INPUT
 from reef.core.errors import InternalError
 from reef.core.training_jobs import SavedCheckpoint
+from reef.execution.executor.arguments import normalize_native_options
 from reef.protocol.samples import TaskSample
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json
@@ -235,7 +236,8 @@ class SlimeJobs(LocalJobComponent):
         loss family. That family, with the job's ``options`` and ``algorithm_options``, must run with the deployment's
         arguments (``loss_family_args``): for example, a family that needs the critic is refused when the deployment
         starts no critic, a job whose options miss a flag that Slime requires is refused, and an option that
-        ``training.options`` also sets is refused. A dataset job needs the ``slime``
+        ``training.options`` also sets is refused, and so is an option of a loss term that the family does not train
+        (``SlimeAlgorithm.check_job_options``). A dataset job needs the ``slime``
         family, and a task job needs the conditions of ``check_task_jobs``.
         """
         self.check_start_root(job)
@@ -258,6 +260,7 @@ class SlimeJobs(LocalJobComponent):
         elif parameters.harbor is not None:
             raise ValueError("the harbor parameter applies only to a job of tasks")
         args = self.loss_family_args(family, parameters)
+        family.check_job_options(normalize_native_options(parameters.options), args)
         if parameters.dataset is not None and overlaps_training(args):
             raise ValueError(f"a dataset job cannot run with --rollout-function-path {TASK_ASYNC_ROLLOUT_PATH}")
         self.check_start(job, parameters)

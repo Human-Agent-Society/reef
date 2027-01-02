@@ -130,11 +130,13 @@ def test_a_repeated_cancel_after_partial_retention_preserves_saved_progress(
             assert early_after is not None and early_after.ended_at is not None
             early_ended_at = early_after.ended_at
 
+            # Both cancels run much later. The dispatcher can finish the first one before the second one starts.
+            monkeypatch.setattr(queue.database, "current_time", lambda: early_ended_at + 10.0)
+
             # First cancel stores failed/cancelled, then fails while cancelling the remaining rollout items.
             await interrupt_cancel(client, route, queue)
 
-            # Second cancel runs much later, ends the remaining three rollouts, and saves complete progress.
-            monkeypatch.setattr(queue.database, "current_time", lambda: early_ended_at + 10.0)
+            # The second cancel ends the remaining three rollouts, and saves complete progress.
             second = await client.post(f"{route}/cancel", headers=AUTH)
             assert second.status == 200, await second.text()
             with dispatcher.lifecycle.access.locked("s") as current:

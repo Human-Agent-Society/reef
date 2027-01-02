@@ -9,7 +9,7 @@ from threading import Lock
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.artifacts import ArtifactOperations
-from reef.control.data_access import DataAccess
+from reef.control.data_access import DataAccess, SystemTemporaryDirectories, TemporaryDirectories
 from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.dispatcher_records import DispatcherRecords
@@ -241,6 +241,7 @@ def assemble_dispatcher(
     *,
     live: LiveObjects | None = None,
     local_artifact_dir: Path | None = None,
+    temporary: TemporaryDirectories | None = None,
     allow_implicit_creation: bool = True,
     experiment_tracker: ExperimentTracker | None = None,
     scenario_storage: ScenarioStorage,
@@ -257,6 +258,7 @@ def assemble_dispatcher(
     """Build an idle dispatcher. No lease is held and no service worker starts until start().
 
     The caller supplies the scenario and coordination stores. An omitted backend stores artifacts in memory.
+    ``temporary`` is that of ``DataAccess``, or None for the system's temporary directory.
     A standby sets wait_for_control to wait for the active instance. Otherwise a busy lease raises ReefError.
     The dispatcher closes the supplied resources on shutdown.
     """
@@ -382,7 +384,9 @@ def assemble_dispatcher(
         experiment_tracker=experiment_tracker,
         lifecycle=lifecycle,
         scenarios=registry.directory,
-        data=DataAccess(data_store, queue, settings, trained_modalities(live)),
+        data=DataAccess(
+            data_store, queue, settings, trained_modalities(live), temporary or SystemTemporaryDirectories()
+        ),
         evaluation_reads=EvaluationReads(settings, queue, data_store),
         serving=serving,
         records=records,

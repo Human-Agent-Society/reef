@@ -21,8 +21,10 @@ from typing import Any
 
 from reef.protocol.training.job_data import JobData
 from reef.train.objectives import TrainingSignal
-from reef.train.slime_backend.objectives.base import SlimeAlgorithm
+from reef.train.slime_backend.objectives.base import LOSS_TERM_OPTIONS, SlimeAlgorithm
 
+#: The estimators whose advantages are the rewards of the samples, without the KL penalty of ``--kl-coef``.
+REWARD_ONLY_ESTIMATORS = frozenset({"grpo", "gspo", "cispo"})
 #: The data source that serves a dataset job's or a task job's prompts to Slime's rollout manager.
 DATASET_SOURCE_PATH = "reef.train.slime_backend.dataset_source.ReefDatasetSource"
 #: The data source that Slime's parser selects when none is named.
@@ -82,6 +84,13 @@ class SlimeNativeAlgorithm(SlimeAlgorithm):
         if args.data_source_path not in (None, SLIME_DEFAULT_SOURCE_PATH, DATASET_SOURCE_PATH):
             raise ValueError("the slime family serves each job's prompts itself; remove --data-source-path")
         args.data_source_path = DATASET_SOURCE_PATH
+
+    def trained_loss_terms(self, args: Namespace) -> frozenset[str]:
+        """Every term, but ``kl-coef`` only with an estimator that reads it: Slime's ``grpo``, ``gspo`` and ``cispo``
+        take the reward alone. A custom advantage function may read it."""
+        if args.custom_advantage_function_path is None and args.advantage_estimator in REWARD_ONLY_ESTIMATORS:
+            return LOSS_TERM_OPTIONS - {"kl-coef"}
+        return LOSS_TERM_OPTIONS
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
         if not args.compute_advantages_and_returns:

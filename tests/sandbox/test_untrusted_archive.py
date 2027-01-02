@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import io
 import os
@@ -15,6 +16,7 @@ from hypothesis import strategies as st
 
 import reef.execution.sandbox.untrusted_archive as untrusted_archive
 from reef.execution.sandbox.process import ProgramLaunchError
+from reef.execution.sandbox.remote import pack
 from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError, unpack_untrusted
 from tests.support.local_session import LocalSession
 
@@ -287,3 +289,18 @@ def test_link_resolution_prefix_is_monotone_regardless_of_archive_order(length, 
             assert previous <= names == {"f", *(f"l{i}" for i in range(min(length, budget - 2)))}
             assert all((root / name).read_bytes() == b"x" for name in names)
             previous = names
+
+
+@pytest.mark.parametrize("fault", [errno.ENOSPC, errno.EIO, errno.EMFILE])
+def test_a_fault_of_this_host_does_not_refuse_the_archive(tmp_path, monkeypatch, fault):
+    """A refused archive scores the run that made it 0, and a full disk here is not its doing."""
+    (tmp_path / "source").mkdir()
+    (tmp_path / "source" / "log").write_text("whole")
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError(fault, os.strerror(fault))
+
+    monkeypatch.setattr(tarfile.TarFile, "makefile", fail)
+    with pytest.raises(OSError) as raised:
+        unpack_untrusted(io.BytesIO(pack(tmp_path / "source")), tmp_path / "copy", max_bytes=1000, max_files=10)
+    assert raised.value.errno == fault and not (tmp_path / "copy").exists()
