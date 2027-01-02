@@ -50,15 +50,17 @@ from reef.train.slime_backend.objectives.distill.algorithm import (
     settings_from_args,
 )
 from reef.train.slime_backend.objectives.distill.objective import (
-    batch_sample_weights,
     distill_loss,
     full_vocabulary_divergences,
     full_vocabulary_divergences_with_sampled,
-    leave_out_first_response_tokens,
-    loss_metrics,
     restricted_divergence,
     sampled_reverse_kl,
     student_response_rows,
+)
+from reef.train.slime_backend.objectives.distill.reduction import (
+    batch_sample_weights,
+    leave_out_first_response_tokens,
+    loss_metrics,
     sum_of_weighted_sample_means,
     truncated_importance_weights,
 )

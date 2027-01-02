@@ -7,11 +7,10 @@
   ``teacher_tokens`` and ``sample_weight``); and :class:`DistillAlgorithm`,
   the base that each distillation algorithm (``sdft``, ``opd``, ``sdpo``)
   subclasses with its prefix and its defaults.
-- ``objective`` — the worker side: forward and reverse KL and the
-  generalized JSD over the vocabulary shards of tensor parallel, exact or
-  top-K, with their gradients; the steps of the loss as functions; and the
-  loss and the pre-train hook of every setting, which a family's worker
-  module forwards to, or whose steps it writes out for its own method.
+- ``objective`` computes the exact or top-K divergences and their gradients
+  across vocabulary shards. It provides the shared loss and pre-train hook.
+- ``reduction`` applies response masks, importance weights and sample weights
+  to the per-token divergences and computes the metrics for each worker.
 - ``teacher`` — the teacher's weights (the student's current ones, a
   slow-moving copy of them, or a separate checkpoint, switched in and out
   through the actor's backups), the teacher of a worker process, and the
