@@ -34,7 +34,7 @@ from reef.inference.engines import process as shared_process
 from reef.inference.engines.process import wait_ready
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings, stop_process
 from reef.inference.startup import StartupFailedError, StartupStoppedError, serving_work
-from tests.support.polling import wait_until
+from tests.support.polling import WAIT_SECONDS, wait_until
 
 SERVER = """
 import http.server, sys
@@ -854,9 +854,10 @@ def test_readiness_checks_ask_this_host_whatever_proxy_the_environment_names(
         ready = server == 200
         this_process: Any = SimpleNamespace(pid=os.getpid(), is_alive=lambda: True)
         assert runtime.is_ready(this_process) is ready
-        assert wait_for_proxy(port, 0.02) is ready
+        # The first answer that is ready ends the wait, so only a server that is not ready uses the whole limit.
+        assert wait_for_proxy(port, WAIT_SECONDS if ready else 0.02) is ready
         if ready:
-            wait_ready(runtime.base_url, this_process, 1, path="/health")
+            wait_ready(runtime.base_url, this_process, WAIT_SECONDS, path="/health")
         else:
             with pytest.raises(RuntimeError, match="timed out"):
                 wait_ready(runtime.base_url, this_process, 0.02, path="/health")

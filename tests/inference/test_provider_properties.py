@@ -20,6 +20,7 @@ from reef.inference.chat_streaming import sse_frame, stored_stream_events, strea
 from reef.inference.http import HttpInferenceHandler, error_text
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
 from tests.support.chat_backend import BODIES, ChatBackend, chunk
+from tests.support.polling import WAIT_SECONDS
 from tests.support.replica import SCENARIO, replica_client
 
 pytestmark = pytest.mark.property
@@ -204,7 +205,7 @@ def test_two_overlapping_batches_retain_each_routing_key_including_anonymous_fol
     class RoutingBackend(ChatBackend):
         async def inference(self, artifact, path, payload):
             key = REQUEST_SESSION_KEY.get()
-            await asyncio.wait_for(barrier.wait(), 5)
+            await asyncio.wait_for(barrier.wait(), WAIT_SECONDS)
             return {
                 "choices": [
                     {"message": {"role": "assistant", "content": json.dumps([key, REQUEST_SESSION_KEY.get()])}}

@@ -774,7 +774,7 @@ capacity, the process goes on with the sandboxes that it has, or with one, and t
 <../reference/http-api-evaluation.rst>`__ gives the request in full, and
 `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ the base class for another provider.
 
-On Docker Engine 28 or later with Compose 2.35, Reef prepares the npm agent of a harness once for the Docker host, as an
+On Docker Engine 28 or later with Compose 2.35, Reef prepares the npm or git agent of a harness once for the Docker host, as an
 image named ``reef-shared-agent``, and mounts it read-only into each trial's container. The first trial of an agent
 version waits for the build, which pulls a Debian image from Docker Hub and needs about three times the agent's size on
 disk. If the build fails, each trial installs the agent itself. An image that you remove is built again.

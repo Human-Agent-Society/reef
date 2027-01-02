@@ -76,6 +76,7 @@ from tests.routing.routing_fakes import (
     routing_manifest,
     running_router,
 )
+from tests.support.polling import WAIT_SECONDS
 
 SERVICE_HEADERS = {"Authorization": "Bearer service"}
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
@@ -266,7 +267,7 @@ def test_all_admitted_partial_uploads_drain_on_close_or_are_refused_at_stop(acti
                 asyncio.create_task(client.post("/v1/chat/completions", headers=SERVICE_HEADERS, data=upload(split)))
                 for split in splits
             ]
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(WAIT_SECONDS):
                 while len(acceptance.active) != len(splits):
                     await asyncio.sleep(0.01)
             response = await client.post("/reef/lifecycle", headers=CONTROL_HEADERS, json=command(action, 1))
@@ -275,7 +276,7 @@ def test_all_admitted_partial_uploads_drain_on_close_or_are_refused_at_stop(acti
             assert (await client.post("/v1/chat/completions", headers=SERVICE_HEADERS, json={})).status == 503
             assert not calls
             body_finish.set()
-            responses = await asyncio.wait_for(asyncio.gather(*pending), 5)
+            responses = await asyncio.wait_for(asyncio.gather(*pending), WAIT_SECONDS)
             assert [response.status for response in responses] == [200 if action == "close" else 503] * len(splits)
             assert calls == ([{"model": "student"}] * len(splits) if action == "close" else [])
             assert acceptance.status()["active_requests"] == 0
@@ -406,8 +407,8 @@ def test_a_record_failure_truncates_one_stream_and_the_next_receipt_is_durable(
             payload = {"model": "student", "messages": [{"role": "user", "content": "x"}], "stream": True}
             async with completion_connection(server.host, server.port, payload) as reader:
                 # The connection is kept alive, so it ends only because Reef closes it after the failure.
-                raw = await asyncio.wait_for(reader.read(), 5)
-            async with asyncio.timeout(5):
+                raw = await asyncio.wait_for(reader.read(), WAIT_SECONDS)
+            async with asyncio.timeout(WAIT_SECONDS):
                 while acceptance.active or acceptance.writes.tasks:
                     await asyncio.sleep(0.01)
             # One status line: the started SSE response is cut short, never followed by another response.
@@ -580,7 +581,7 @@ def test_cancelled_callers_cannot_drop_or_duplicate_initialization_and_record_wr
             assert acceptance.status()["drain_pending_writes"] == len(writes.tasks) == 2
             assert not await writes.wait(0.01)
             finish.set()
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(WAIT_SECONDS):
                 while len(writes.tasks) > 1:
                     await asyncio.sleep(0.01)
             assert dispatcher.lifecycle.registry.get_loaded("coding") is not None
@@ -721,11 +722,11 @@ def test_disconnect_finalization_and_a_fresh_completion_use_distinct_records(tmp
                 assert opened.status == 200, await opened.text()
                 payload = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}
                 async with completion_connection(host, port, payload) as reader:
-                    await asyncio.wait_for(started.wait(), 5)
+                    await asyncio.wait_for(started.wait(), WAIT_SECONDS)
                 # With cancellation, the provider stays blocked until Reef records the disconnect.
                 if not cancel_on_disconnect:
                     finish.set()
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(WAIT_SECONDS):
                     while True:
                         records = list(dispatcher.lifecycle.registry.get_or_create("coding").records.replay("coding"))
                         if records:
@@ -791,7 +792,7 @@ def test_managed_server_discards_disconnected_selections_then_serves_json_stream
                 )
             )
             try:
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(WAIT_SECONDS):
                     while True:
                         try:
                             _, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -814,11 +815,11 @@ def test_managed_server_discards_disconnected_selections_then_serves_json_stream
                 router.hold = asyncio.Event()
                 payload = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}
                 async with completion_connection("127.0.0.1", port, payload):
-                    await asyncio.wait_for(router.arrived.wait(), 5)
+                    await asyncio.wait_for(router.arrived.wait(), WAIT_SECONDS)
                 # Reef's handler is cancelled, which closes its preview connection; only then does the router answer.
                 await asyncio.wait_for(router.disconnected.wait(), 5)
                 router.hold.set()
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(WAIT_SECONDS):
                     while app[REQUEST_ACCEPTANCE].active:
                         await asyncio.sleep(0.01)
                 assert provider_calls == []
@@ -1131,7 +1132,7 @@ def test_blocking_readiness_expires_then_a_retry_races_with_shutdown(interruptio
             readiness.blocking = False
             readiness.seconds = 0.3
             opening = asyncio.create_task(lifecycle(command("open")))
-            await asyncio.wait_for(readiness.started.wait(), 5)
+            await asyncio.wait_for(readiness.started.wait(), WAIT_SECONDS)
             if interruption == "stop":
                 # Commands are serialized: the stop runs once the open finishes, and then it wins.
                 assert await lifecycle(command("stop", 1)) == 200

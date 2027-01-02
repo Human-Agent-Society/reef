@@ -64,6 +64,7 @@ from reef.control.operations.data_tasks import create_task_directories
 from reef.control.operations.file_export import EXPORT_HEADER, existing_file_export, publish_file_export
 from reef.core.errors import RequestStatusError
 from reef.core.http.public import TRANSFER_KINDS
+from reef.core.parallel_gzip import open_gzip_tar
 from reef.core.work.data import (
     DATA_EXPORT_KIND_CONTRACT,
     DATA_IMPORT_KIND,
@@ -451,9 +452,7 @@ def write_export_archive(
     # The tar header needs the final size. Write large manifests to disk to bound memory use.
     with (
         tempfile.SpooledTemporaryFile(max_size=1024 * 1024, dir=str(archive.parent)) as manifest,
-        tarfile.open(
-            archive, "w:gz", format=tarfile.PAX_FORMAT, pax_headers=headers, compresslevel=ARCHIVE_GZIP_LEVEL
-        ) as tar,
+        open_gzip_tar(archive, level=ARCHIVE_GZIP_LEVEL, pax_headers=headers) as tar,
     ):
         for index, item in enumerate(items):
             checkpoint.check()
@@ -525,7 +524,7 @@ def item_archive(
     # An ID can hold more bytes than a file name can.
     file = directory / "archive"
     if item.kind == "task":
-        with tarfile.open(file, "w:gz", compresslevel=ARCHIVE_GZIP_LEVEL) as tar:
+        with open_gzip_tar(file, level=ARCHIVE_GZIP_LEVEL) as tar:
             tar.add(data.require_store().task_path(item), arcname=name)
         return ItemArchive(file, f"{name}.tar.gz", "application/gzip", item.digest)
     file.write_text(json.dumps(dict(item.content or {}), ensure_ascii=False), encoding="utf-8")

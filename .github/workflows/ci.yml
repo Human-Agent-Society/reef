@@ -535,8 +535,10 @@ jobs:
     needs: [select-tests, test-suites]
     # On a push whose files a pull request run already tested, both suites and this job are skipped. That cannot
     # happen on a pull request, where a skipped suite must fail this check.
+    # A cancelled run skips this job too: a newer run replaced it, and a failure here would look like failed tests.
+    # That skipped check is named "test", so it never counts as the required "test (3.12)".
     if: >-
-      always() && !github.event.pull_request.draft && !github.event.pull_request.merged
+      !cancelled() && !github.event.pull_request.draft && !github.event.pull_request.merged
       && (github.event_name != 'push' || needs.select-tests.outputs.tested-run == '')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5

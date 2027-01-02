@@ -1222,8 +1222,278 @@ def test_only_default_docker_trials_get_an_init_process(
         paths.extend(self._docker_compose_paths)
 
     monkeypatch.setattr(DockerEnvironment, "start", start)
+    monkeypatch.setattr(provider, "_engine_cmd", lambda *args: ["echo", "Up 1 second"])
     asyncio.run(env.start(force_build=not prebuilt))
     assert env._uses_compose == bool(compose)
     assert [yaml.safe_load(path.read_text()) for path in paths if path.name == "docker-init.yaml"] == (
         [] if compose else [{"services": {"main": {"init": True}}}]
     )
+
+
+@pytest.mark.parametrize("status", ["Up Less than a second", "Up 1 second (health: starting)", ""])
+@pytest.mark.parametrize("setup", ["alone", "compose", "network-control"])
+@pytest.mark.parametrize("uploads", [False, True])
+def test_only_a_lone_container_without_a_health_check_starts_without_the_compose_wait(
+    monkeypatch, tmp_path: Path, status: str, setup: str, uploads: bool
+) -> None:
+    """The wait, where there is one, comes before the task's files: the image's start may write to their directory."""
+    from harbor.environments.docker.docker import DockerEnvironment
+    from harbor.environments.factory import EnvironmentFactory
+    from harbor.models.environment_type import EnvironmentType
+    from harbor.models.task.config import EnvironmentConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    if setup == "compose":
+        (tmp_path / "docker-compose.yaml").write_text("services:\n  main: {}\n")
+    config = environment_config("docker", tmp_path)
+    provider = EnvironmentFactory.get_environment_class(EnvironmentType.DOCKER, config["import_path"])
+    env = provider(
+        environment_dir=tmp_path,
+        environment_name="test",
+        session_id="trial",
+        trial_paths=TrialPaths(tmp_path),
+        task_env_config=EnvironmentConfig(),
+    )
+    env._enable_egress_control = setup == "network-control"
+    commands: list[list[str]] = []
+
+    async def run(self, command, *args, **kwargs):
+        commands.append(command)
+
+    async def start(self, force_build):
+        await asyncio.gather(self._run_docker_compose_command(["up", *type(self).runtime().up_args]))
+        if uploads:
+            await self.upload_dir(tmp_path, "/app")
+        await self.ensure_dirs([])
+
+    async def upload_dir(self, source_dir, target_dir):
+        commands.append(["files", target_dir])
+
+    async def no_container(self):
+        return ""
+
+    monkeypatch.setattr(provider, "main_container", no_container)
+
+    monkeypatch.setattr(DockerEnvironment, "upload_dir", upload_dir)
+    monkeypatch.setattr(DockerEnvironment, "_run_docker_compose_command", run)
+    monkeypatch.setattr(DockerEnvironment, "start", start)
+    later = {"Up 1 second (health: starting)": "Up 2 seconds (healthy)"}.get(status, status)
+    statuses = iter([status, later])
+    monkeypatch.setattr(provider, "_engine_cmd", lambda *args: ["printf", "%s", next(statuses)])
+    plain, waiting = ["up", "--detach"], ["up", "--detach", "--wait"]
+    files = [["files", "/app"]] if uploads else []
+    if setup == "alone" and not status:
+        with pytest.raises(RuntimeError, match="ended while it started"):
+            asyncio.run(env.start(force_build=False))
+    else:
+        asyncio.run(env.start(force_build=False))
+    if setup != "alone":
+        assert commands == [waiting, *files]
+    elif not status:
+        assert commands == [plain, waiting]
+    else:
+        assert commands == [plain, *([] if status == "Up Less than a second" else [waiting]), *files]
+    assert provider.runtime().up_args == ["--detach", "--wait"]
+
+
+def test_a_container_that_ends_during_the_start_fails_it(monkeypatch, tmp_path: Path) -> None:
+    from harbor.environments.docker.docker import DockerEnvironment
+    from harbor.models.task.config import EnvironmentConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    from reef.execution.sandbox.docker_trial import DockerTrialEnvironment
+
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    env = DockerTrialEnvironment(
+        environment_dir=tmp_path,
+        environment_name="test",
+        session_id="trial",
+        trial_paths=TrialPaths(tmp_path),
+        task_env_config=EnvironmentConfig(),
+    )
+    statuses = iter(["Up Less than a second", ""])
+
+    async def start(self, force_build):
+        await self.ensure_dirs([])
+
+    async def run(self, command, *args, **kwargs):
+        raise RuntimeError("main exited (3)")
+
+    monkeypatch.setattr(DockerEnvironment, "start", start)
+    monkeypatch.setattr(DockerEnvironment, "_run_docker_compose_command", run)
+    monkeypatch.setattr(DockerTrialEnvironment, "_engine_cmd", lambda *args: ["printf", "%s", next(statuses)])
+    with pytest.raises(RuntimeError, match=r"exited \(3\)"):
+        asyncio.run(env.start(force_build=False))
+
+
+@pytest.mark.parametrize("failing", ["", "cp", "lookup"])
+def test_commands_and_copies_reach_the_container_by_its_id_or_as_harbor_sends_them(
+    monkeypatch, tmp_path: Path, failing: str
+) -> None:
+    """``failing`` is what fails: a copy that the engine refuses, or the lookup of the container."""
+    from harbor.environments.docker.docker import DockerEnvironment
+    from harbor.environments.docker.docker_unix import UnixOps
+    from harbor.models.task.config import EnvironmentConfig
+    from harbor.models.trial.config import ServiceVolumeConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    from reef.execution.sandbox.docker_trial import SWAP_EXIT_CODES, DockerTrialEnvironment
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    mount: ServiceVolumeConfig = {"type": "bind", "source": str(shared), "target": "/shared"}
+    env = DockerTrialEnvironment(
+        environment_dir=tmp_path,
+        environment_name="test",
+        session_id="trial",
+        trial_paths=TrialPaths(tmp_path),
+        task_env_config=EnvironmentConfig(workdir="/work"),
+        persistent_env={"SET": "by the trial"},
+        mounts=[mount],
+    )
+    engine: list[list[str]] = []
+    compose: list[str] = []
+    lookups: list[str] = []
+
+    def engine_command(*arguments: str) -> list[str]:
+        engine.append(list(arguments))
+        if arguments[0] == failing:
+            return ["false"]
+        return ["printf", "%s", {"exec": "out\n", "cp": "Successfully copied"}[arguments[0]]]
+
+    async def containers(self, project, *filters):
+        lookups.append(project)
+        return [] if failing == "lookup" else [("c0ffee", "trial-main-1")]
+
+    async def run(self, command, *args, **kwargs):
+        compose.append(command[0])
+        return SimpleNamespace(return_code=0, stdout="from compose", stderr=None)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(UnixOps, "_project_containers", containers)
+    monkeypatch.setattr(env, "_engine_cmd", engine_command)
+    monkeypatch.setattr(DockerEnvironment, "_run_docker_compose_command", run)
+    lines: list[str] = []
+
+    async def keep(line: str, *rest: object) -> None:
+        lines.append(line)
+
+    async def trial() -> str | None:
+        with env.scoped_output_callback(keep):
+            result = await env.exec("make it", env={"A": "x y=$z"}, user=1000)
+            await env.upload_file(tmp_path / "Dockerfile", "/work/Dockerfile")
+            await env.upload_dir(tmp_path, "/work")
+            await env.upload_dir("assets", "/work")
+            await env.upload_dir(shared, "/work")
+        return result.stdout
+
+    output = asyncio.run(trial())
+    if failing == "lookup":
+        assert output == "from compose" and not engine and compose == ["exec", "cp", "cp", "cp", "cp"]
+        return
+    variables = ["-e", "SET=by the trial", "-e", "A=x y=$z"]
+    assert output == "out\n" and "".join(lines) == "out\n"
+    assert engine == [
+        ["exec", "-w", "/work", *variables, "-u", "1000", "c0ffee", *SWAP_EXIT_CODES, "bash", "-c", "make it"],
+        ["cp", str(tmp_path / "Dockerfile"), "c0ffee:/work/Dockerfile"],
+        ["cp", f"{tmp_path}/.", "c0ffee:/work"],
+        ["cp", f"{tmp_path}/assets/.", "c0ffee:/work"],
+    ]
+    assert lookups == ["trial"]
+    # The directory that the container can change always goes Harbor's way.
+    assert compose == (["cp", "cp", "cp", "cp"] if failing == "cp" else ["cp"])
+
+
+@settings(deadline=None, max_examples=25)
+@given(st.integers(0, 255), st.sampled_from(["exit {}", "echo out; sleep 0.01; echo err >&2; exit {}"]))
+@example(0, "exit {}")
+@example(143, "exit {}")
+@example(0, "kill -TERM $$")
+@example(0, "kill -KILL $$")
+def test_a_command_keeps_its_exit_code_and_a_stopped_client_is_no_success(code: int, script: str) -> None:
+    """The command runs in this host's shell, as the engine would run it in a container."""
+    from harbor.models.task.config import EnvironmentConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    from reef.execution.sandbox.docker_trial import TERMINATED, DockerTrialEnvironment
+
+    command = script.format(code)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "Dockerfile").write_text("FROM scratch\n")
+        env = DockerTrialEnvironment(
+            environment_dir=root,
+            environment_name="test",
+            session_id="trial",
+            trial_paths=TrialPaths(root),
+            task_env_config=EnvironmentConfig(),
+        )
+        env.container_id = "c0ffee"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(env, "_engine_cmd", lambda *arguments: list(arguments[arguments.index("c0ffee") + 1 :]))
+            result = asyncio.run(env.exec(command))
+            direct = subprocess.run(["bash", "-c", command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            expected = direct.returncode if direct.returncode >= 0 else 128 - direct.returncode
+            assert (result.return_code, (result.stdout or "").encode()) == (expected, direct.stdout)
+            # The engine's client ends with 0 when a signal stops it.
+            patch.setattr(env, "_engine_cmd", lambda *arguments: ["true"])
+            assert asyncio.run(env.exec(command)).return_code == TERMINATED
+
+
+@pytest.mark.parametrize("options", ["", "errexit"])
+@pytest.mark.parametrize("command", ["kill 0", "trap 'kill 0' EXIT", "kill $PPID; exit 143"])
+def test_a_command_that_stops_its_process_group_is_no_success(command: str, options: str) -> None:
+    from reef.execution.sandbox.docker_trial import SWAP_EXIT_CODES
+
+    # A session of its own keeps the signal away from the test run.
+    ended = subprocess.run(
+        [*SWAP_EXIT_CODES, "bash", "-c", command],
+        env={**os.environ, "SHELLOPTS": options},
+        start_new_session=True,
+    )
+    assert ended.returncode == 0, "the swapped code of a command that SIGTERM ended"
+
+
+def test_the_swap_of_exit_codes_keeps_the_environment_of_the_command(tmp_path: Path) -> None:
+    from reef.execution.sandbox.docker_trial import SWAP_EXIT_CODES
+
+    (tmp_path / "profile").write_text("echo read once\n")
+    env = {"PATH": os.environ["PATH"], "a.b": "1", "x-y": "2", "BASH_ENV": str(tmp_path / "profile")}
+    command = ["bash", "-c", "env; exit 7"]
+    direct = subprocess.run(command, env=env, capture_output=True, text=True)
+    swapped = subprocess.run([*SWAP_EXIT_CODES, *command], env=env, capture_output=True, text=True)
+    assert {"a.b=1", "x-y=2"} <= set(direct.stdout.split("\n"))
+    assert sorted(swapped.stdout.split("\n")) == sorted(direct.stdout.split("\n"))
+
+
+def test_a_windows_container_gets_its_files_as_harbor_sends_them(monkeypatch, tmp_path: Path) -> None:
+    from harbor.environments.docker.docker_windows import WindowsOps
+    from harbor.models.task.config import EnvironmentConfig, TaskOS
+    from harbor.models.trial.paths import TrialPaths
+
+    from reef.execution.sandbox.docker_trial import DockerTrialEnvironment
+
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    env = DockerTrialEnvironment(
+        environment_dir=tmp_path,
+        environment_name="test",
+        session_id="trial",
+        trial_paths=TrialPaths(tmp_path),
+        task_env_config=EnvironmentConfig(os=TaskOS.WINDOWS),
+    )
+    sent: list[str] = []
+
+    async def upload(self, source, target: str) -> None:
+        sent.append(target)
+
+    monkeypatch.setattr(WindowsOps, "upload_file", upload)
+    monkeypatch.setattr(WindowsOps, "upload_dir", upload)
+
+    async def copies() -> None:
+        await env.upload_file(tmp_path / "Dockerfile", "C:/work/Dockerfile")
+        await env.upload_dir(tmp_path, "C:/work")
+
+    asyncio.run(copies())
+    assert sent == ["C:/work/Dockerfile", "C:/work"]

@@ -43,6 +43,7 @@ from reef.protocol.base import canonical_json, require_text
 from reef.storage.coordination.work_queue import FairGroup, WorkBacklog, WorkQueue, check_kinds
 from reef.storage.sql.coordination.schema import id_prefix, queue_order, ready_item
 from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkRows, item_from_row, queue_operation
+from reef.storage.sql.postgres_engine import FLUSH_AFTER
 
 #: How many items a claim reads before it takes the first one that is still free. Workers that look at the same time
 #: read the same items, so more workers than this can find all of them taken, and look again.
@@ -213,6 +214,8 @@ class SQLWorkClaims(SQLWorkPart):
                 with self.database.connection() as connection:
                     waiting = connection.execute(self.candidates(claim), self.look(claim, moment)).mappings().all()
                     if not waiting:
+                        # The caller asks again, so it does not matter whether a crash can bring an item back.
+                        self.database.forgo_disk(connection)
                         return None
                     free = list(takewhile(lambda row: row["serial_key"] is None, waiting))
                     if not free:
@@ -410,7 +413,7 @@ class SQLWorkClaims(SQLWorkPart):
         }
         timed = claim.now is None
         taken = self.database.statement(("claim candidate", timed), lambda: self.claim_statement(timed))
-        found = connection.execute(taken, bound).mappings().first()
+        found = connection.execute(taken, bound, execution_options=FLUSH_AFTER).mappings().first()
         return None if found is None else item_from_row(found)
 
     def claim_statement(self, timed: bool) -> ReturningUpdate[tuple[object, ...]]:

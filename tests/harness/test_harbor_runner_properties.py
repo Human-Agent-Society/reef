@@ -18,7 +18,14 @@ from hypothesis import strategies as st
 from reef.execution.sandbox.process import ProgramLaunchError
 from reef.execution.sandbox.task_environment import environment_config
 from reef.harness.adapters import get_adapter
-from reef.harness.harbor.agent import CONTAINER_INSTRUCTION, AdapterAgent, TreeAgent, retry_bridge, task_mcp_overlays
+from reef.harness.harbor.agent import (
+    CONTAINER_INSTRUCTION,
+    NO_SESSIONS,
+    AdapterAgent,
+    TreeAgent,
+    retry_bridge,
+    task_mcp_overlays,
+)
 from reef.harness.harbor.rollouts import COMMAND_FILE, agent_command_exit
 from reef.harness.harbor.runner import adapter_agent_kwargs
 from reef.harness.tree.render import render_tree
@@ -56,6 +63,9 @@ def test_trial_command_history_replaces_stale_output_across_cancellation_collect
                 if code is None:
                     raise asyncio.CancelledError
                 return SimpleNamespace(return_code=code, stdout=stdout, stderr=stderr)
+            if command.startswith("rm -f"):
+                found = await env.is_dir()
+                return SimpleNamespace(return_code=0 if found else NO_SESSIONS, stdout="", stderr="")
             return SimpleNamespace(return_code=0, stdout="", stderr="")
 
         uploads = {}

@@ -22,6 +22,7 @@ from itertools import pairwise
 from typing import Any
 
 from reef.core.chat_requests import prompt_text_parts
+from reef.core.control_tokens import ControlTokens
 from reef.core.prompt_encoding import PromptEncoder, PromptTokens, copied_prompt_encoder, shapes_only_text
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
@@ -32,6 +33,7 @@ from reef.core.trajectory.source_calls import (
     SourceCall,
     function_tools,
     recorded_arguments,
+    sampled_tokens,
     source_calls,
 )
 from reef.protocol.base import ReefError
@@ -203,6 +205,11 @@ class TemplateEncoder:
     def encoder(self) -> PromptEncoder | None:
         return copied_prompt_encoder(self.tokenizer)
 
+    @cached_property
+    def control_tokens(self) -> ControlTokens:
+        """The control tokens of ``tokenizer``, which a render keeps out of the messages."""
+        return ControlTokens(self.tokenizer)
+
 
 class TokenizerChatTemplate(ChatTemplate):
     """The chat template of a Hugging Face tokenizer, with fixed template arguments.
@@ -257,16 +264,18 @@ class TokenizerChatTemplate(ChatTemplate):
         # Jinja code raises, and an encode refuses text with a lone surrogate, so every failure becomes the ValueError
         # of a conversation that cannot render.
         try:
-            rendered = self.tokenizer.apply_chat_template(
-                list(messages),
-                tools=list(tools) if tools else None,
-                tokenize=encoder is None,
-                add_generation_prompt=prompt,
-                return_dict=False,
+            arguments = {
                 **self.template_kwargs,
-            )
+                "tools": list(tools) if tools else None,
+                "add_generation_prompt": prompt,
+                "return_dict": False,
+            }
+            control_tokens = self.shared_encoder.control_tokens
             if encoder is None:
-                return tokens.replace(0, [int(token) for token in rendered])
+                ids = control_tokens.full_encode(self.tokenizer.apply_chat_template, messages, arguments)
+                return tokens.replace(0, [int(token) for token in ids])
+            text_messages, text_arguments = control_tokens.as_text(messages, arguments)
+            rendered = self.tokenizer.apply_chat_template(text_messages, tokenize=False, **text_arguments)
             return encoder.encode_next(tokens, rendered)
         except Exception as exc:
             raise ValueError(f"the chat template cannot render the conversation: {exc}") from exc
@@ -374,12 +383,18 @@ def agent_turns(
             position,
             call,
             unnamed if call is None else call.settings,
-            None if call is None else SampledTokens.of_step(step),
+            None if call is None else sampled,
             isinstance(reef_extension(step).get("agent_record_id"), str),
             not is_copied and not is_abnormal,
         )
-        for position, step, call, is_copied, is_abnormal in zip(
-            positions, agent_steps, source_calls(trajectory), copied, abnormal, strict=True
+        for position, step, call, sampled, is_copied, is_abnormal in zip(
+            positions,
+            agent_steps,
+            source_calls(trajectory),
+            sampled_tokens(agent_steps),
+            copied,
+            abnormal,
+            strict=True,
         )
     ]
     trained = [turn.position for turn in turns if turn.is_trained]
@@ -466,23 +481,22 @@ class TrajectorySegments:
     def __init__(self) -> None:
         self.finished: list[RenderedTrajectory] = []
         self.spans: list[tuple[int, int]] = []
-        self.recorded: list[int] | None = None
+        self.recorded: SampledTokens | None = None
         self.rendered = PromptTokens()
 
     def finish(self, rendered: list[int]) -> None:
         """End the open segment; ``rendered`` are its tokens when it is not recorded."""
         if self.spans:
             is_recorded = self.recorded is not None
-            tokens = rendered if self.recorded is None else self.recorded
+            tokens = rendered if self.recorded is None else self.recorded.tokens()
             self.finished.append(rendered_segment(tokens, self.spans, is_recorded=is_recorded))
         self.spans, self.recorded = [], None
 
     def add_recorded(self, sampled: SampledTokens) -> None:
-        earlier = self.recorded
-        if earlier is None or sampled.prompt[: len(earlier)] != earlier:
+        if self.recorded is None or not sampled.extends(self.recorded):
             self.finish(list(self.rendered.ids))
-        self.recorded = [*sampled.prompt, *sampled.completion]
-        self.spans.append((len(sampled.prompt), len(self.recorded)))
+        self.recorded = sampled
+        self.spans.append((sampled.prompt_length, sampled.length))
 
     def add_rendered(self, template: ChatTemplate, conversation: Sequence[Mapping[str, Any]], turn: AgentTurn) -> None:
         """Add ``turn`` rendered with the settings of its call; ``ValueError`` when ``template`` does not render it
@@ -785,11 +799,10 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
     reason = step_finish_reason(reply)
     if reason in ABNORMAL_FINISH_REASONS and reason not in SAMPLED_PREFIX_FINISH_REASONS:
         raise SampleLeftOutError(f"the sampled reply ended abnormally (finish reason: {reason})")
-    sampled = SampledTokens.of_step(reply)
+    sampled = sampled_tokens(steps)[-1]
     if sampled is None:
         raise SampleLeftOutError("the call asked for token IDs, and its record has no valid ones")
-    tokens = [*sampled.prompt, *sampled.completion]
-    return RenderedTrajectory(tokens, [1] * len(sampled.completion), is_recorded=True)
+    return RenderedTrajectory(sampled.tokens(), [1] * (sampled.length - sampled.prompt_length), is_recorded=True)
 
 
 def samples_or_reason(sample: TrajectorySample, template: ChatTemplate) -> RenderedSample | str:

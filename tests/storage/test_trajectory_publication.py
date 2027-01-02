@@ -7,7 +7,7 @@ from contextlib import ExitStack, closing, suppress
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from reef.artifact.sources import ArtifactSources
@@ -110,8 +110,12 @@ def test_takeover_prevents_publication_even_when_the_worker_id_is_reused(publish
     assert other.queue.maintenance.requeue_expired(now=later)
     current = other.queue.take(old.queue, worker, [old.kind], now=later)
     assert current.attempt_count > old.attempt_count
+    reads: list[str] = []
+    event.listen(first.queue.database.engine, "before_cursor_execute", lambda *call: reads.append(call[2]))
     with pytest.raises(WorkLeaseLostError):
         first.publish("acme", old, 0, [trajectory("stale")])
+    # The refusal waited until the takeover that caused it was on disk.
+    assert reads == ["SELECT 1"]
     receipt = other.publish("acme", current, 0, [trajectory("current")])
     other.queue.finish(current.queue, current.id, worker, {}, claim=current, now=later)
     with pytest.raises(WorkLeaseLostError):
@@ -269,7 +273,7 @@ def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers
     original = uses.lock_uses
     checked = []
 
-    def check_order(connection, owner, metadata):
+    def check_order(connection, owner, metadata, held_now=True):
         # A queued EXCLUSIVE lock must not get between the advisory lock and a writer's ROW SHARE.
         # Probe from a second session before the writer even asks for the advisory lock.
         table = connection.dialect.identifier_preparer.format_table(store.database.segment_table)

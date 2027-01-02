@@ -683,7 +683,7 @@ class PythonSessionReader(TrajectoryReader):
 
     def to_atif(self, path: Path) -> tuple[dict[str, Any], ...]:
         """One document for each conversation of the program's calls, in the order of its first call."""
-        from reef.core.trajectory.atif import make_trajectory
+        from reef.core.trajectory.atif import TrajectoryBuilder
         from reef.core.trajectory.index import conversations
         from reef.protocol.records import AgentRecord, RequestType
 
@@ -691,7 +691,13 @@ class PythonSessionReader(TrajectoryReader):
             AgentRecord(f"python-call-{index}", "python", RequestType.INFERENCE, event, float(index))
             for index, event in enumerate(event for event in self(path) if isinstance(event.get("response"), dict))
         ]
-        return tuple(dict(make_trajectory(conversation).trajectory) for conversation in conversations(calls))
+        documents = []
+        for conversation in conversations(calls):
+            builder = TrajectoryBuilder()
+            for call in conversation:
+                builder.add(call)
+            documents.append(dict(builder.sample().trajectory))
+        return tuple(documents)
 
 
 # The readers reef.harness exports as functions.

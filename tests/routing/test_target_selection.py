@@ -17,6 +17,7 @@ from reef.routing.manifest import DEFAULT_RULE, RoutingScenario
 from reef.routing.preview import PreviewSettings, RoutingPreviewClient
 from reef.routing.selection import READINESS_TEXT, TargetSelector
 from tests.routing.routing_fakes import routing_adapter
+from tests.support.polling import WAIT_SECONDS
 
 
 class DefaultTargetSelector(TargetSelector):
@@ -132,7 +133,7 @@ def test_readiness_propagates_the_failure_after_cancelling_the_other_selection(t
                 raise
 
     async def check() -> None:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(WAIT_SECONDS):
             with pytest.raises(RoutingRequestError) as caught:
                 await FailingSelector().check_ready(routing)
             assert caught.value is failure

@@ -22,6 +22,10 @@ MADV_POPULATE_WRITE = 23
 # What one thread fills at a time. On a GPU host 8 threads filled 16 GiB in 1.3 s, 16 threads in 2, and SGLang in 6.4.
 POPULATE_BYTES = 256 * 2**20
 POPULATE_THREADS = 8
+# Over how many GPUs a model is split where each process still reads whole checkpoint files. Loads of Qwen3-8B with
+# SGLang's reader and with Reef's: 5.1 and 1.1 s on one GPU, 3.6 and 2.0 s on two, 1.9 s with both on four, 1.2 and
+# 3.3 s on eight.
+WHOLE_READ_GPUS = 2
 
 
 logger = logging.getLogger(__name__)
@@ -383,6 +387,50 @@ def install_fast_host_memory() -> None:
     HookRegistry.register(f"{common.__name__}.alloc_mmap", allocate, HookType.AROUND)
 
 
+def install_fast_weight_loads() -> None:
+    """Read checkpoints with :func:`reef.inference.engines.sglang.weight_reader.read_weights`, at the start and for
+    every new version.
+
+    Each GPU process reads whole files with it, and SGLang's reader only the pages of the process's own part. So an
+    engine that splits a model over more than ``WHOLE_READ_GPUS`` GPUs keeps SGLang's reader. So does one without a
+    CUDA device, and one with a setting that asks for another way to read the files: without a mapping, with a
+    prefetch, or without keeping them in the page cache.
+    """
+    import torch
+    from sglang.srt.model_loader import loader
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.runtime_context import get_parallel
+
+    # It imports torch, which a process that only configures engines does not have.
+    from reef.inference.engines.sglang.weight_reader import BUFFERS_OF_PROCESS, read_weights
+
+    def read(
+        original: Callable[..., Iterator[tuple[str, torch.Tensor]]],
+        hf_weights_files: list[str],
+        max_workers: int,
+        disable_mmap: bool = False,
+        prefetch: bool = False,
+        prefetch_num_threads: int = 4,
+        drop_cache_after_load: bool = False,
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        parallel = get_parallel()
+        split = parallel.tp_size * parallel.pp_size > WHOLE_READ_GPUS
+        if split or disable_mmap or prefetch or drop_cache_after_load or not torch.cuda.is_available():
+            return original(
+                hf_weights_files,
+                max_workers=max_workers,
+                disable_mmap=disable_mmap,
+                prefetch=prefetch,
+                prefetch_num_threads=prefetch_num_threads,
+                drop_cache_after_load=drop_cache_after_load,
+            )
+        return read_weights(hf_weights_files, BUFFERS_OF_PROCESS)
+
+    HookRegistry.register(
+        f"{loader.__name__}.buffered_multi_thread_safetensors_weights_iterator", read, HookType.AROUND
+    )
+
+
 def install_sglang_plugin() -> None:
     """Install hooks when a Reef-configured SGLang process loads plugins."""
     if os.environ.get(REEF_SGLANG_PLUGIN_ENV) != "1":
@@ -394,3 +442,4 @@ def install_sglang_plugin() -> None:
     if os.environ.get(OPTIONAL_HOST_CACHE_ENV) == "1":
         install_optional_host_cache()
     install_fast_host_memory()
+    install_fast_weight_loads()

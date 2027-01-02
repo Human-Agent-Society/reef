@@ -62,6 +62,7 @@ from reef.storage.sql.data.retention import RecordRetention
 from reef.storage.sql.data.sets import ItemSets
 from reef.storage.sql.data.sqlite import SQLiteDataDatabase
 from reef.storage.sql.data.stored_sets import SQLStoredSets
+from reef.storage.sql.data.task_holds import SQLTaskHolds
 from reef.storage.sql.data.trajectory_writes import SQLTrajectoryWrites
 from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites
@@ -75,8 +76,8 @@ class SQLDataStore(DataStore, RolloutTrajectoryReads):
 
     Values: ``database`` holds the tables and runs the transactions (``SQLDataDatabase``), and the store closes it.
     Each operation of ``DataStore`` is a method of one object of the store, which runs its SQL in those transactions:
-    ``item_reads``, ``item_writes``, ``deleted_items``, ``uses``, ``holds``, ``call_totals``, ``trajectory_writes``,
-    ``record_retention`` and ``segment_compaction``. Its ``job_directories`` record their uses in the table
+    ``item_reads``, ``item_writes``, ``deleted_items``, ``uses``, ``holds``, ``call_totals``, ``task_holds``,
+    ``trajectory_writes``, ``record_retention`` and ``segment_compaction``. Its ``job_directories`` record their uses in the table
     ``data_job_directory`` (``SQLJobDirectoryUses``). They are in ``job_directories`` when given, else in the
     ``directories`` of the segment store, else in a new temporary directory, ``private_job_directory``, that the store
     removes when it closes.
@@ -128,11 +129,12 @@ class SQLDataStore(DataStore, RolloutTrajectoryReads):
         self.item_reads = ItemReads(database)
         self.deleted_items: ItemDeletes = ItemDeletes(database, self.uses, self.holds, self.call_totals)
         self.item_writes = ItemWrites(database, self.uses, self.holds, self.call_totals, self.deleted_items)
-        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(database, self.item_writes)
+        self.stored_sets: SQLStoredSets = SQLStoredSets(database, self.holds)
+        self.task_holds: SQLTaskHolds = SQLTaskHolds(database, self.item_writes)
+        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(database, self.item_writes, self.stored_sets)
         self.record_retention: RecordRetention = RecordRetention(database, self.deleted_items)
         self.segment_compaction = SegmentCompaction(database)
         self.task_collections = SQLTaskCollections(database, self.holds)
-        self.stored_sets: SQLStoredSets = SQLStoredSets(database, self.holds)
 
     def release_private_job_directory(self) -> None:
         """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""

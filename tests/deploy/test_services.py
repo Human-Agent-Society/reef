@@ -41,7 +41,7 @@ from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
-from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, StoreChangesWatcher
+from reef.control.workers.store_changes import ROUNDS_PER_READ, TRAINING_WAKE_QUEUES, StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import DeployConfigError
@@ -49,6 +49,7 @@ from reef.core.http.auth import create_authentication_middleware, evaluation_tok
 from reef.core.http.web import add_public_route
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
+from reef.core.training_jobs import JobStatus
 from reef.core.training_request import TrainingRequest
 from reef.core.work.inference import (
     SERVE_KIND_CONTRACT,
@@ -74,8 +75,10 @@ from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
+from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.coordination.store import Coordination, open_coordination
+from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent
@@ -86,7 +89,8 @@ from reef.train.tinker_backend.launch import TinkerComponentFactory
 from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import runtime
-from tests.support.polling import async_wait_until, became_true
+from tests.support.job_queue import ACCEPT_ALL, StepComponent, queued_step, registered_backends
+from tests.support.polling import async_wait_until, became_true, wait_until
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -1431,3 +1435,69 @@ def test_inference_app_wires_serving_priority_listener_before_starting_worker(
         assert not worker.is_alive()
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interval(tmp_path: Path) -> None:
+    """Both workers would look again only after a minute."""
+    woken = threading.Event()
+
+    class WaitingWatcher(StoreChangesWatcher):
+        """Tells for which announcements it read the queues when it starts to wait."""
+
+        read: Mapping[str, int] | None = None
+
+        def wait_for_round(self) -> None:
+            self.read = self.seen
+            super().wait_for_round()
+
+        def waits(self) -> bool:
+            """Whether it read the queues after every announcement so far, so only another one wakes it."""
+            return self.read == queue.arrivals.counts(TRAINING_WAKE_QUEUES)
+
+    class WokenChanges(Changes):
+        def wake_training(self, scenario: str) -> None:
+            woken.set()
+
+    class LateSteps(StepComponent):
+        """Saves its checkpoints after both workers looked and wait, and ends the job only after ``released``."""
+
+        looked, released = threading.Event(), threading.Event()
+
+        def status(self, job_id: str) -> JobStatus:
+            status = super().status(job_id)
+            self.looked.set()
+            return status
+
+        def run(self, job: TrainingJob, directory: Path) -> Mapping[str, object]:
+            assert self.looked.wait(20)
+            wait_until(watcher.waits)
+            result = super().run(job, directory)
+            assert self.released.wait(40)
+            return result
+
+    with closing(memory_coordination(lease_seconds=300)) as coordination:
+        queue = coordination.work_queue
+        round_loop = RoundLoop(Mock(loaded_scenarios=lambda: ()), queue, None, RefusedActivation())
+        watcher = WaitingWatcher(round_loop.registry, queue, WokenChanges(), round_loop, interval_seconds=60)
+        worker = TrainingJobWorker(
+            LateSteps(tmp_path / "jobs"),
+            queue,
+            SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "task-files")),
+            registered_backends(tmp_path / "artifacts"),
+            checks=ACCEPT_ALL,
+            worker_id="training-1",
+            poll_seconds=60,
+        )
+        watcher.start()
+        worker.start()
+        try:
+            queue.append(queued_step())
+            assert woken.wait(20)
+            (item,) = queue.items(JOBS_QUEUE)
+            assert item.progress
+            assert item.state == "running"
+        finally:
+            LateSteps.released.set()
+            watcher.stop()
+            worker.stop()

@@ -334,6 +334,9 @@ underscore keys:
 Training renders each exchange again, so give training the same chat template arguments as serving:
 ``training.options.apply-chat-template-kwargs`` for Slime, or ``training.options.chat-template-kwargs`` for Tinker.
 
+Only the chat template writes control tokens, such as ``<|im_start|>``, into the prompt. The same characters in a
+message, a tool result or a tool definition are ordinary text there, in serving and in training.
+
 Reasoning in chat answers
 -------------------------
 

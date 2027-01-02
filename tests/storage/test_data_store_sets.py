@@ -999,6 +999,65 @@ def test_items_join_a_set_and_keep_their_other_sets(store, tmp_path):
     assert store.query("acme", ItemFilter(benchmark="third")) == ()
 
 
+def test_held_tasks_join_with_the_hold_and_a_refused_call_changes_nothing(store, tmp_path):
+    store.create("acme", [benchmark_task(tmp_path, name, "lite") for name in ("add", "sub")])
+    store.holds.hold("acme", "other", "benchmark", "full", "eval")
+    joined = store.task_holds.hold_tasks("acme", "coding", "full", "train", ["add"])
+    assert [item.metadata["benchmarks"] for item in joined] == [["lite", "full"]]
+    (held,) = store.holds.of_scenario("acme", "coding")
+    assert store.task_holds.hold_tasks("acme", "coding", "full", "train", ["add"]) == joined
+    assert store.holds.of_scenario("acme", "coding") == (held,)
+    assert uses_of(store, "coding") == [("add", "train", "full")]
+    assert uses_of(store, "other") == [("add", "eval", "full")]
+    for item_ids, error, message in (
+        (["sub", "add"], ValueError, "uses the task 'add' in the split train"),
+        (["sub", "missing"], ItemNotFoundError, "missing"),
+    ):
+        with pytest.raises(error, match=message):
+            store.task_holds.hold_tasks("acme", "coding", "held-out", "eval", item_ids)
+    assert store.holds.of_scenario("acme", "coding") == (held,)
+    assert store.query("acme", ItemFilter(benchmark="held-out")) == ()
+
+
+@given(
+    st.lists(st.tuples(st.sampled_from(["train", "eval"]), st.sets(st.sampled_from("abcd"), min_size=1)), max_size=6)
+)
+@example([("train", {"a", "b"}), ("eval", {"b", "c"}), ("eval", {"c"})])
+def test_a_task_keeps_the_split_of_the_first_call_that_holds_it(calls):
+    with TemporaryDirectory() as folder, closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
+        store.create("acme", [benchmark_task(Path(folder), name) for name in "abcd"])
+        expected: dict[str, frozenset[str]] = {}
+        for number, (split, names) in enumerate(calls):
+            if all(expected.get(name, {split}) == {split} for name in names):
+                store.task_holds.hold_tasks("acme", "coding", f"set-{number}", split, sorted(names))
+                expected |= dict.fromkeys(names, frozenset({split}))
+            else:
+                with pytest.raises(ValueError, match="in the split"):
+                    store.task_holds.hold_tasks("acme", "coding", f"set-{number}", split, sorted(names))
+        assert store.uses.splits("acme", "coding", list("abcd")) == expected
+
+
+def test_calls_of_two_stores_at_one_time_give_each_task_one_split(open_durable_store, tmp_path):
+    with closing(open_durable_store()) as first, closing(open_durable_store()) as second:
+        tasks = [f"t{number}" for number in range(12)]
+        first.create("acme", [benchmark_task(tmp_path, name) for name in tasks])
+
+        def hold(call: tuple[DataStore, str, str]) -> bool:
+            store, split, name = call
+            try:
+                store.task_holds.hold_tasks("acme", "coding", f"{split}-{name}", split, [name])
+            except ValueError:
+                return False
+            return True
+
+        calls = [call for name in tasks for call in ((first, "train", name), (second, "eval", name))]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            held = list(pool.map(hold, calls))
+        assert [held[index] + held[index + 1] for index in range(0, len(held), 2)] == [1] * len(tasks)
+        assert all(len(splits) == 1 for splits in first.uses.splits("acme", "coding", tasks).values())
+        assert len(first.holds.of_scenario("acme", "coding")) == len(tasks)
+
+
 def test_a_list_change_adds_and_removes_values_and_keeps_the_other_metadata(store, tmp_path):
     store.create("acme", [benchmark_task(tmp_path, "add", "lite", "old", note="keep"), trajectory("t0")])
     store.holds.hold("acme", "coding", "benchmark", "full", "train")

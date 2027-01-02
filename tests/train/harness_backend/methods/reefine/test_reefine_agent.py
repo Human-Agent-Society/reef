@@ -48,6 +48,7 @@ from reef.train.harness_backend.methods.reefine.agent_gateway import ReefineGate
 from reef.train.harness_backend.methods.reefine.algorithm import ReefineMethod
 from reef.train.harness_backend.methods.reefine.trial import trial_script
 from reef.train.harness_backend.multimodal import PRESETS, MultimodalProvider, MultimodalSettings
+from reef.train.harness_backend.records import read_job_records
 from reef.train.harness_backend.workspace import Workspace
 from tests.support.harness_jobs import job_services
 from tests.train.harness_backend.methods.reefine.support import TREE, Served, designed, reefine_step, step_workspace
@@ -1017,3 +1018,35 @@ console.log(JSON.stringify(messageTexts(JSON.parse(readFileSync(0, 'utf8')))));
 def test_trace_chunks_preserve_carriage_returns(pair):
     with TemporaryDirectory() as root, closing(Upstream()) as server, pytest.MonkeyPatch.context() as patch:
         assert read_long_trace(Path(root), server, patch, pair * 40000) == 0
+
+
+@pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(
+    parents=st.lists(st.sampled_from(["node_modules", "dist", ".git", "pkg"]), min_size=1, max_size=3),
+    skill=st.booleans(),
+    count=st.integers(1, 4),
+)
+@example(parents=["node_modules"], skill=True, count=1100)
+def test_the_kept_tree_of_an_agent_leaves_out_what_an_install_wrote(
+    parents: list[str], skill: bool, count: int
+) -> None:
+    """An ``npm install`` in the tree filled the job's record with files, and nobody could list the record then."""
+    with TemporaryDirectory() as root:
+        workspace = step_workspace(Path(root), request=ASK)
+        (workspace.harness / "notes.txt").write_text("scratch")
+        if skill:
+            (workspace.harness / "skills" / "say").mkdir(parents=True)
+            (workspace.harness / "skills" / "say" / "SKILL.md").write_text("Say it.")
+        kept = HarnessTree.read(workspace.harness)
+        installed = workspace.harness.joinpath(*parents)
+        installed.mkdir(parents=True)
+        for index in range(count):
+            (installed / f"{index}.json").write_text("{}")
+
+        reefine_agent.keep_left_tree(workspace, TREE, get_adapter("pi").layout)
+
+        assert HarnessTree.read(workspace.output / "agent-harness") == kept
+        workspace.write_tree(TREE)  # as the method does with the answer
+        record = workspace.output.parent
+        assert read_job_records(record.parent, str(record), None)["status"] == "retained"

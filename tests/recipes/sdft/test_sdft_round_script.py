@@ -21,6 +21,7 @@ from tests.support.round_scripts import (
     recipe_with_small_sets,
     registered_trajectories,
     run_round,
+    set_plan,
     set_plan_sizes,
 )
 from tests.support.running_rounds import RunningRounds
@@ -85,8 +86,7 @@ def wait_for_read(reef: ServedReef) -> None:
 
 def set_title(reef: ServedReef, run_id: str, key: str) -> str | None:
     """The title of the set that the ``register_set`` request ``key`` of the run ``run_id`` wrote."""
-    with reef.dispatcher.lifecycle.access.locked("s") as current:
-        plan = scenario_recipe_rounds(current, run_id).set_plan(key)
+    plan = set_plan(reef, run_id, key)
     if plan is None:
         raise LookupError(f"the run registered no set {key!r}")
     return plan.title

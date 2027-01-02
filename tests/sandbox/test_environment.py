@@ -20,6 +20,7 @@ from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.environment import ExecutorEnvironment, run_sync
 from reef.execution.sandbox.process import LocalExecutor, ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
 from tests.support.cancellation import cancel_twice
+from tests.support.polling import WAIT_SECONDS
 
 
 def test_harbor_lifecycle_commands_and_file_transfers(tmp_path: Path) -> None:
@@ -97,7 +98,7 @@ def test_async_cancellation_terminates_the_process_before_returning(tmp_path: Pa
                     return groups
                 await asyncio.sleep(0.01)
 
-        groups = await asyncio.wait_for(_wait_for_process(), timeout=5)
+        groups = await asyncio.wait_for(_wait_for_process(), timeout=WAIT_SECONDS)
         pending.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pending
@@ -252,7 +253,7 @@ def test_program_execution_stop_reaps_a_running_local_program(tmp_path: Path) ->
                 await asyncio.sleep(0.01)
             return environment.process_owner.scope.pids()[0]
 
-        pid = await asyncio.wait_for(_pid(), 5)
+        pid = await asyncio.wait_for(_pid(), WAIT_SECONDS)
         # The same synchronous control API is usable from a different thread.
         await asyncio.to_thread(lifecycle.request_stop)
         lifecycle.request_stop()

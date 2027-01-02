@@ -228,6 +228,8 @@ def test_only_database_adapters_manage_sql_transactions() -> None:
         "coordination/database.py",
         "data/postgres.py",
         "data/sqlite.py",
+        "postgres_connection.py",
+        "postgres_engine.py",
         "scenario/postgres.py",
         "scenario/sqlite.py",
     }
@@ -444,6 +446,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.sets",
             "reef.storage.data.task_collections",
             "reef.storage.data.tasks",
+            "reef.storage.data.task_holds",
             "reef.storage.data.trajectory_writes",
         ),
         "reef.storage.data.task_collections": ("reef.core",),

@@ -726,8 +726,8 @@ def test_a_delete_that_stopped_after_its_first_step_ends_in_the_next_call(open_s
         with store.database.transaction(read_only=True) as connection:
             assert connection.scalar(select(func.count()).select_from(store.database.segment_table)) == 0
             assert connection.scalar(select(func.count()).select_from(store.database.segment_reclaim_table)) == 1
-            with pytest.raises(SegmentNotFoundError):
-                store.database.check_segments(connection, "acme", [place.segment_id])
+        with store.database.transaction() as connection, pytest.raises(SegmentNotFoundError):
+            store.database.check_segments(connection, "acme", [place.segment_id])
         monkeypatch.setattr(segments, "delete", delete)
         assert store.segment_compaction.delete_unused_segments() == 1
         assert segment_files(tmp_path) == []

@@ -52,9 +52,12 @@ from reef.storage.sql.coordination.work_queue_rows import (
     SQLWorkRows,
     finish_changes,
     item_from_row,
+    new_item,
+    new_values,
     queue_operation,
     settle_training_stops,
 )
+from reef.storage.sql.postgres_engine import NO_ANSWER
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import batches
 
@@ -136,7 +139,7 @@ class SQLWorkQueue(SQLWorkReads):
             finally:
                 database.close()
         # The operations of the transaction are stored now: wake the workers that wait for their queues.
-        for queue in bound.announced:
+        for queue in bound.arrivals.announced:
             self.announce(queue)
 
     @contextmanager
@@ -245,6 +248,12 @@ class SQLWorkQueue(SQLWorkReads):
         return changed
 
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
+        if self.database.commits_statements:
+            with self.database.connection() as connection:
+                added = self.rows.append_new_item(connection, work, self.database.moment(now))
+            if added is not None:
+                self.announce(work.queue)
+                return added
         return self.append_many((work,), now=now)[0]
 
     @queue_operation
@@ -276,64 +285,17 @@ class SQLWorkQueue(SQLWorkReads):
                 key = (work.queue, work.id)
                 prior = seen.get(key)
                 if prior is None:
-                    queue_name = require_text(work.queue, "queue")
-                    item_id = require_text(work.id, "id")
-                    scenario = require_text(work.scenario, "scenario")
-                    kind = require_text(work.kind, "kind")
-                    sequence = counters.next(queue_name)
-                    available_at = moment if work.available_at is None else work.available_at
-                    new_rows.append(
-                        {
-                            "queue": queue_name,
-                            "item_id": item_id,
-                            "scenario": scenario,
-                            "kind": kind,
-                            "payload_json": payload,
-                            "state": "queued",
-                            "submission_mode": "append",
-                            "serial_key": work.serial_key,
-                            "available_at": available_at,
-                            "created_at": moment,
-                            "changed_at": moment,
-                            "attempt_count": 0,
-                            "progress_json": "[]",
-                            "metadata_json": "{}",
-                            "created_sequence": sequence,
-                            "changed_sequence": sequence,
-                        }
-                    )
-                    item = WorkItem(
-                        queue=queue_name,
-                        id=item_id,
-                        scenario=scenario,
-                        kind=kind,
-                        payload=dict(work.payload),
-                        state="queued",
-                        serial_key=work.serial_key,
-                        available_at=available_at,
-                        created_at=moment,
-                        started_at=None,
-                        ended_at=None,
-                        attempt_count=0,
-                        stopped_attempt_count=0,
-                        worker_id=None,
-                        lease_expires_at=None,
-                        progress=(),
-                        result=None,
-                        error=None,
-                        metadata={},
-                        created_sequence=sequence,
-                        changed_sequence=sequence,
-                        submission_mode="append",
-                        cancelled=False,
-                    )
+                    values = new_values(work, payload, moment, "append")
+                    sequence = counters.next(work.queue)
+                    new_rows.append({**values, "created_sequence": sequence, "changed_sequence": sequence})
+                    item = new_item(dict(work.payload), values, sequence)
                     prior = (payload, item)
                     seen[key] = prior
                 elif prior[0] != payload:
                     raise WorkConflictError(f"{work.queue}/{work.id} exists with a different payload")
                 results.append(prior[1])
             if new_rows:
-                connection.execute(insert(self.table), new_rows)
+                connection.execute(insert(self.table).inline(), new_rows, execution_options=NO_ANSWER)
         return tuple(results)
 
     @queue_operation
@@ -489,7 +451,9 @@ class SQLWorkQueue(SQLWorkReads):
                 raise ValueError(f"progress number {number} skips {len(item.progress)}")
             return {"progress": (*item.progress, dict(progress))}
 
-        return self.change_held_item(queue, item_id, worker_id, moment, add, attempt=attempt, claim=claim)
+        return self.change_held_item(
+            queue, item_id, worker_id, moment, add, attempt=attempt, claim=claim, announce=True
+        )
 
     @queue_operation
     def finish(

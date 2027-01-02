@@ -1737,7 +1737,7 @@ def test_postgres_finds_listed_items_and_their_uses_by_the_code_point_index(post
         @sqlalchemy.event.listens_for(store.database.engine, "before_cursor_execute")
         def explain(connection, cursor, statement, parameters, context, executemany):
             if statement.startswith("SELECT") and "data_item" in statement:
-                cursor.execute("SET LOCAL enable_seqscan = off")
+                cursor.execute("SET enable_seqscan = off")
                 plans.append(" ".join(row[0] for row in cursor.execute("EXPLAIN " + statement, parameters).fetchall()))
 
         assert [item.item_id for item in store.read_many("acme", ids, content=False)] == ids

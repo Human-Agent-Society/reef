@@ -301,6 +301,34 @@ class ScenarioPages(ABC):
         every stored item, so pages that follow each other repeat and skip no item."""
 
 
+class Arrivals:
+    """Counts the announcements of each queue in this process, and wakes the threads that wait for one.
+
+    Purpose: ``WorkQueue.announce`` counts here. A worker that follows several queues waits for all of them at once.
+    """
+
+    def __init__(self) -> None:
+        self.changed = threading.Condition()
+        self.announced: dict[str, int] = {}
+
+    def announce(self, queue: str) -> None:
+        with self.changed:
+            self.announced[queue] = self.announced.get(queue, 0) + 1
+            self.changed.notify_all()
+
+    def counts(self, queues: Collection[str]) -> dict[str, int]:
+        """How many announcements each of ``queues`` had. Read it before a look, for ``wait_beyond``."""
+        with self.changed:
+            return {queue: self.announced.get(queue, 0) for queue in queues}
+
+    def wait_beyond(self, seen: Mapping[str, int], seconds: float) -> None:
+        """Wait until a queue of ``seen`` had another count of announcements than there, at most ``seconds``."""
+        with self.changed:
+            self.changed.wait_for(
+                lambda: any(self.announced.get(queue, 0) != count for queue, count in seen.items()), timeout=seconds
+            )
+
+
 class WorkQueue(ABC):
     """A set of work queues in one store.
 
@@ -354,25 +382,21 @@ class WorkQueue(ABC):
         if isinstance(default_attempts, bool) or not isinstance(default_attempts, int) or default_attempts < 1:
             raise ValueError("default_attempts is a positive integer")
         self.default_attempts = default_attempts
-        #: Guards ``announced`` and wakes the workers of this process that wait for an item (``wait_for_work``).
-        self.arrivals = threading.Condition()
-        #: For each queue, how many times ``announce`` ran for it.
-        self.announced: dict[str, int] = {}
+        #: The announcements of this process (``announce``).
+        self.arrivals = Arrivals()
 
     def announce(self, queue: str) -> None:
         """Tell the workers of this process that ``queue`` can have an item to take, so that they look now.
 
-        An implementation calls it after it stored a change that can give ``queue`` such an item. It reaches no
-        other process, and a call for a queue without such an item costs each waiting worker one look.
+        An implementation calls it after it stored a change that can give ``queue`` such an item, and after new
+        progress of an item, which control waits for. It reaches no other process, and a call for a queue without such
+        an item costs each waiting worker one look.
         """
-        with self.arrivals:
-            self.announced[queue] = self.announced.get(queue, 0) + 1
-            self.arrivals.notify_all()
+        self.arrivals.announce(queue)
 
     def announcements(self, queue: str) -> int:
         """How many times ``announce`` ran for ``queue``. A worker reads it before a look, for ``wait_for_work``."""
-        with self.arrivals:
-            return self.announced.get(queue, 0)
+        return self.arrivals.counts((queue,))[queue]
 
     def wait_for_work(self, queue: str, seen: int, seconds: float) -> None:
         """Wait until ``announce`` ran for ``queue`` after ``announcements`` gave ``seen``, at most ``seconds``.
@@ -380,8 +404,7 @@ class WorkQueue(ABC):
         A worker waits here between two looks that found no item. The limit finds the items that no call
         announced: one that another process added, and one whose ``available_at`` time came.
         """
-        with self.arrivals:
-            self.arrivals.wait_for(lambda: self.announced.get(queue, 0) != seen, timeout=seconds)
+        self.arrivals.wait_beyond({queue: seen}, seconds)
 
     def attempts_allowed(self, queue: str) -> int:
         """How many times a worker can take one item of ``queue``, without the attempts that a worker gave back."""

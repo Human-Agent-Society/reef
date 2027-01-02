@@ -187,7 +187,8 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
     cands_per_sample: list[list[list[int]]] = rollout_data.pop("teacher_tokens_cand")
     native_tokens: list[torch.Tensor] = rollout_data["tokens"]
     response_lengths: list[int] = [int(v) for v in rollout_data["response_lengths"]]
-    sq_rows: list[torch.Tensor] = rollout_data["topk_indices"]
+    # None on a pipeline stage that is not the last one: it takes part in the pass, but scores no rows.
+    sq_rows: list[torch.Tensor] | None = rollout_data.get("topk_indices")
     if not cands_per_sample or any(not cands for cands in cands_per_sample):
         raise ValueError("every openclawrl sample must carry at least one teacher candidate")
 
@@ -219,7 +220,6 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
     flat_lengths: list[int] = []
     flat_response_lengths: list[int] = []
     flat_loss_masks: list[torch.Tensor] = []
-    flat_sq: list[torch.Tensor] = []
     flat_owners: list[int] = []
     loss_masks = rollout_data["loss_masks"]
     for index, cands in enumerate(sanitized):
@@ -229,7 +229,6 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
             flat_lengths.append(int(tensor.size(0)))
             flat_response_lengths.append(response_lengths[index])
             flat_loss_masks.append(loss_masks[index])
-            flat_sq.append(sq_rows[index])
             flat_owners.append(index)
 
     collected_lp: list[list[torch.Tensor]] = [[] for _ in sanitized]
@@ -246,7 +245,9 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
             "response_lengths": flat_response_lengths,
             "micro_batch_indices": schedule,
         }
-        callback = TeacherRowsAtSelectedIds(schedule, flat_sq)
+        callback = TeacherRowsAtSelectedIds(
+            schedule, [] if sq_rows is None else [sq_rows[owner] for owner in flat_owners]
+        )
         result = forward_only(
             callback,
             args,
@@ -261,7 +262,7 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
     finally:
         actor._switch_model("actor")
 
-    if not any(collected_lp):
+    if sq_rows is None:
         return  # not the last pipeline stage; the loss does not run here
     rollout_data["prm_teacher_topk_log_probs_cand"] = [torch.stack(rows).to(torch.float32) for rows in collected_lp]
     native_ids = [torch.stack(rows).to(torch.long) for rows in collected_native]

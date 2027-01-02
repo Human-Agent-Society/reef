@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, product
 from math import prod
@@ -32,6 +32,7 @@ from reef.storage.sql.data.token_ids import (
     read_marks,
     stored_token_ids,
 )
+from reef.storage.sql.postgres_engine import NO_ANSWER
 from reef.storage.sql.tables import IN_LIST_SIZE, ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
@@ -516,18 +517,14 @@ class TrajectoryNodes:
         if not new_nodes:
             return
         table = self.nodes.table
+        marked: dict[int, RowMapping] = {}
         if read is None:
             candidates = self.candidates(connection, new_nodes)
         else:
             read_sequences = {found.sequence for found_list in read.values() for found in found_list}
-            stored: set[int] = set()
-            for batch in batches(sorted(read_sequences)):
-                stored.update(
-                    int(sequence)
-                    for (sequence,) in connection.execute(
-                        select(table.c.node_sequence).where(self.nodes.condition(), table.c.node_sequence.in_(batch))
-                    )
-                )
+            # A call has few candidates, and its parent is one of them: read what the parent needs at once.
+            marked = self.marked_nodes(connection, read_sequences)
+            stored = set(marked)
             candidates = {
                 key: [found for found in found_list if found.sequence in stored] for key, found_list in read.items()
             }
@@ -602,7 +599,7 @@ class TrajectoryNodes:
                 )
             )
         stored_ids = self.stored_token_ids(connection, token_ids)
-        inherited = self.inherited_entries(connection, values, marks)
+        inherited = self.inherited_entries(connection, values, marks, marked)
         for node, row in zip(new_nodes, values, strict=True):
             start = inherited[node.node_sequence]
             row["inherited_count"] = start
@@ -611,7 +608,7 @@ class TrajectoryNodes:
             texts = NodeTexts(row["entries_json"], row["shape_json"], row["call_json"], None)
             sequence = row["node_sequence"]
             row.update(token_columns(texts, stored_ids[sequence] if sequence in token_ids else None))
-        connection.execute(table.insert(), values)
+        connection.execute(table.insert().inline(), values, execution_options=NO_ANSWER)
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is
         # usually one statement.
         by_count: dict[int, list[int]] = {}
@@ -622,27 +619,38 @@ class TrajectoryNodes:
                 connection.execute(
                     update(table)
                     .where(self.nodes.condition(), table.c.node_sequence.in_(batch))
-                    .values(record_count=table.c.record_count + count)
+                    .values(record_count=table.c.record_count + count),
+                    execution_options=NO_ANSWER,
                 )
 
-    def inherited_entries(
-        self, connection: Connection, rows: Sequence[Mapping[str, Any]], marks: Mapping[int, Sequence[str]]
-    ) -> dict[int, int]:
-        """How many entries each new node of ``rows`` inherits from its parent, by sequence: the longest start that is
-        equal in both. ``marks`` holds the ``marks_of`` each new node.
-
-        Nearly every call finds it in the marks of its parent. Only a request that changed earlier than the entries
-        that its parent stores itself needs the nodes above."""
+    def marked_nodes(self, connection: Connection, sequences: Collection[int]) -> dict[int, RowMapping]:
+        """The stored nodes of ``sequences``, by sequence, with what ``inherited_entries`` needs of a parent."""
         table = self.nodes.table
-        parents = {int(row["parent_sequence"]) for row in rows if row["parent_sequence"] is not None}
         nodes: dict[int, RowMapping] = {}
-        for batch in batches(sorted(parents - marks.keys())):
+        for batch in batches(sorted(sequences)):
             found = connection.execute(
                 select(
                     table.c.node_sequence, table.c.parent_sequence, table.c.inherited_count, table.c.entry_marks
                 ).where(self.nodes.condition(), table.c.node_sequence.in_(batch))
             ).mappings()
             nodes.update((int(row["node_sequence"]), row) for row in found)
+        return nodes
+
+    def inherited_entries(
+        self,
+        connection: Connection,
+        rows: Sequence[Mapping[str, Any]],
+        marks: Mapping[int, Sequence[str]],
+        marked: Mapping[int, RowMapping],
+    ) -> dict[int, int]:
+        """How many entries each new node of ``rows`` inherits from its parent, by sequence: the longest start that is
+        equal in both. ``marks`` holds the ``marks_of`` each new node, and ``marked`` the ``marked_nodes`` that the
+        caller read.
+
+        Nearly every call finds it in the marks of its parent. Only a request that changed earlier than the entries
+        that its parent stores itself needs the nodes above."""
+        parents = {int(row["parent_sequence"]) for row in rows if row["parent_sequence"] is not None}
+        nodes = {**marked, **self.marked_nodes(connection, parents - marks.keys() - marked.keys())}
         inherited: dict[int, int] = {}
         for row in rows:
             sequence, above = int(row["node_sequence"]), row["parent_sequence"]

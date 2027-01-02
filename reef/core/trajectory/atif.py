@@ -26,7 +26,7 @@ from reef.core.trajectory import payloads
 from reef.core.trajectory.atif_calls import folded_steps, payload_provider, plain_message, response_metrics
 from reef.core.trajectory.index import atif_form, linked_form, value_bytes
 from reef.core.trajectory.payloads import ANTHROPIC, OPENAI_CHAT, OPENAI_RESPONSES, atif_agent, message_entry
-from reef.core.trajectory.source_calls import with_source_call
+from reef.core.trajectory.source_calls import share_token_ids, with_source_call
 from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json, finite_float
 from reef.protocol.records import AgentRecord
@@ -395,11 +395,15 @@ def make_trajectory(
 
     It reads ``records`` once, in order, and keeps only the messages of the previous record, so an iterator that
     reads each record when asked holds one record at a time. With ``include_records`` false, ``extra.reef`` has no
-    ``records``. Either way the trajectory holds no provider body, so its size is about that of its steps."""
+    ``records``. Either way the trajectory holds no provider body, so its size is about that of its steps.
+
+    The sample holds each token ID once (``share_token_ids``). ``TrajectoryBuilder.sample`` gives every step its
+    call's whole prompt in ``metrics.prompt_token_ids``, as ATIF defines it, for a reader outside of Reef."""
     builder = TrajectoryBuilder(include_records)
     for record in records:
         builder.add(record)
-    return builder.sample(reward, feedback)
+    sample = builder.sample(reward, feedback)
+    return replace(sample, trajectory={**sample.trajectory, "steps": share_token_ids(sample.trajectory["steps"])})
 
 
 def message_provider(payload: Mapping[str, Any]) -> str:

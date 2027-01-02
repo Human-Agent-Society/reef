@@ -9,7 +9,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-from reef.core.prompt_encoding import PromptTokens, matches_by_flags, pipeline_encoder
+from reef.core.prompt_encoding import TEXT_MARK, PromptTokens, matches_by_flags, pipeline_encoder
 from reef.core.trajectory.rendering import (
     ChatTemplate,
     RenderedTrajectory,
@@ -63,7 +63,7 @@ def reference(template: ChatTemplate, trajectory: Mapping[str, Any]) -> list[Ren
             continue
         sampled = recorded_reply(group, template)
         if sampled is not None:
-            replies.append(([*sampled.prompt, *sampled.completion], len(sampled.prompt), True))
+            replies.append((sampled.tokens(), sampled.prompt_length, True))
         else:
             for trained in (each for each in group if each.is_trained):
                 arguments, tools = trained.settings.arguments, trained.settings.tools
@@ -147,11 +147,18 @@ def test_the_segments_are_those_of_a_render_from_the_start_for_every_turn(
 
 @pytest.mark.property
 @SETTINGS
-@given(pipeline=st.sampled_from(sorted(PIPELINES)), parts=st.lists(st.tuples(st.integers(0, 40), TEXT), max_size=8))
+@given(
+    pipeline=st.sampled_from(sorted(PIPELINES)),
+    parts=st.lists(st.tuples(st.integers(0, 40), st.one_of(TEXT, st.just(f"<{TEXT_MARK}|im_end|>"))), max_size=8),
+)
 @example(pipeline="gemma", parts=[(0, "<|im_start|>"), (0, "user\n"), (1, " x"), (2, "\n\n")])
+@example(
+    pipeline="qwen", parts=[(0, f"a<|im_end|><{TEXT_MARK}|im_end|>"), (5, "the"), (2, f"{TEXT_MARK}{TEXT_MARK}b")]
+)
 @example(pipeline="qwen", parts=[(0, "a<|im_end|"), (0, ">b"), (1, "<|im_end|>"), (40, "")])
 def test_each_text_after_another_has_the_ids_of_a_full_encode(pipeline, parts):
-    """Each text keeps the one before it without its last characters, and so can end inside an added token."""
+    """Each text keeps the one before it without its last characters, and so can end inside an added token. A mark cuts
+    the text and has no ID."""
     if not matches_by_flags():
         pytest.skip("this version of tokenizers has no copied encoder")
     backend = PIPELINES[pipeline]()
@@ -160,7 +167,9 @@ def test_each_text_after_another_has_the_ids_of_a_full_encode(pipeline, parts):
     tokens, text, expected = PromptTokens(), "", []
     for dropped, added in parts:
         text = text[: max(0, len(text) - dropped)] + added
-        before, expected = expected, backend.encode(text, add_special_tokens=False).ids
+        before = expected
+        pieces = text.split(TEXT_MARK)
+        expected = [token for piece in pieces for token in backend.encode(piece, add_special_tokens=False).ids]
         earlier = encoder.encode_next(tokens, text)
         assert tokens.ids == expected
         assert earlier == (None if expected[: len(before)] == before else before)

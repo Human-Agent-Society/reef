@@ -210,7 +210,7 @@ def test_a_sqlite_store_that_fails_to_start_releases_its_private_job_directory(t
 
 def test_a_postgres_store_that_fails_to_start_releases_its_private_job_directory(tmp_path, monkeypatch):
     temp = use_temporary_directory(tmp_path, monkeypatch)
-    monkeypatch.setattr("reef.storage.sql.data.postgres.create_engine", Mock(side_effect=RuntimeError("no engine")))
+    monkeypatch.setattr("reef.storage.sql.data.postgres.postgres_engine", Mock(side_effect=RuntimeError("no engine")))
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, pytest.raises(RuntimeError, match="no engine"):
         PostgresDataStore("postgresql://localhost/reef", files)
     assert list(temp.glob("reef-job-directories-*")) == []

@@ -33,6 +33,7 @@ from reef.inference.http import (
 )
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact
 from tests.support.call_policy_plugin import CallLimit, RecordingPolicy
+from tests.support.polling import WAIT_SECONDS
 
 ARTIFACT = InferenceArtifact("test-content")
 CHAT_PATH = "/v1/chat/completions"
@@ -115,7 +116,7 @@ def test_policy_exits_and_session_lifetimes_follow_each_call_through_cancellatio
                     arrived, release = asyncio.Event(), asyncio.Event()
                     opening = asyncio.create_task(answer_of(handler, streamed=streamed))
                     try:
-                        await asyncio.wait_for(arrived.wait(), 5)
+                        await asyncio.wait_for(arrived.wait(), WAIT_SECONDS)
                         assert policy.active == 1 and not sessions[-1].closed
                         opening.cancel()
                         with pytest.raises(asyncio.CancelledError):
@@ -298,7 +299,7 @@ def test_call_scopes_are_isolated_across_interleaved_completion_failure_and_canc
 
         with outer.while_call_runs():
             tasks = [asyncio.create_task(call(end)) for end in ("return", "error", "cancellation")]
-            await asyncio.wait_for(entered.wait(), timeout=5)
+            await asyncio.wait_for(entered.wait(), timeout=WAIT_SECONDS)
             assert REQUEST_PROVIDER_CONNECTIONS.get() is outer and REQUEST_SENDS_ONCE.get() is False
             tasks[-1].cancel()
             done, failed, cancelled = await asyncio.gather(*tasks, return_exceptions=True)

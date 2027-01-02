@@ -6,7 +6,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from typing import Literal
 
-from sqlalchemy import MetaData, case, cast, create_engine, func, select
+from sqlalchemy import MetaData, case, cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -23,9 +23,9 @@ from reef.storage.sql.data.tables import data_tables
 from reef.storage.sql.data.token_id_migration import TokenIdMigration
 from reef.storage.sql.data.token_id_step import refuse_unmigrated
 from reef.storage.sql.pool_holders import PoolHolders
+from reef.storage.sql.postgres_engine import NO_ANSWER, postgres_engine
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import (
-    POSTGRES_POOL_SIZE,
     advisory_lock_key,
     advisory_lock_namespace_of,
     postgres_url,
@@ -56,13 +56,7 @@ class PostgresDataDatabase(SQLDataDatabase):
         metadata = MetaData(schema=schema)
         super().__init__(data_tables(metadata, sqlite=self.sqlite), task_files, segments)
         try:
-            self.engine: Engine | None = create_engine(
-                postgres_url(database_url),
-                pool_pre_ping=True,
-                hide_parameters=True,
-                pool_size=POSTGRES_POOL_SIZE,
-                max_overflow=0,
-            )
+            self.engine: Engine | None = postgres_engine(postgres_url(database_url))
         except ModuleNotFoundError:
             raise ReefError("the PostgreSQL data store requires the reef-infra[postgres] extra") from None
         key = advisory_lock_key("reef-data-schema", namespace=self.advisory_lock_namespace)
@@ -103,7 +97,7 @@ class PostgresDataDatabase(SQLDataDatabase):
             raise
         with (
             self.holders.holding(),
-            pooled.execution_options(isolation_level=isolation) as connection,
+            pooled.execution_options(isolation_level=isolation, postgresql_readonly=read_only) as connection,
         ):
             committed = False
             try:
@@ -156,7 +150,13 @@ class PostgresDataDatabase(SQLDataDatabase):
                     connection.commit()
 
     def lock_scenarios(
-        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
+        self,
+        connection: Connection,
+        owner: str,
+        scenarios: Iterable[str],
+        *,
+        shared: Iterable[str] = (),
+        held_now: bool = True,
     ) -> None:
         # Identity values are given at insert time, not at commit time. A lock per scenario makes the two orders the
         # same within the scenario, also across deployments that share the schema. A commit makes its rows visible
@@ -164,10 +164,13 @@ class PostgresDataDatabase(SQLDataDatabase):
         # scenarios, so no reader may keep one cursor over several (RFC #1219). The items of a shared write are in
         # no listing of the scenario, so their order does not matter to such a reader.
         alone = set(scenarios)
-        for scenario in sorted(alone | set(shared)):
+        names = sorted(alone | set(shared))
+        for scenario in names:
             key = advisory_lock_key("reef-data-use", owner, scenario, namespace=self.advisory_lock_namespace)
             lock = func.pg_advisory_xact_lock(key) if scenario in alone else func.pg_advisory_xact_lock_shared(key)
-            connection.execute(select(lock))
+            # The answer to the last lock says that the transaction holds all of them.
+            waits = held_now and scenario == names[-1]
+            connection.execute(select(lock), execution_options={} if waits else NO_ANSWER)
 
     def close(self) -> bool:
         if self.engine is None:

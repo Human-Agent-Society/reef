@@ -101,6 +101,7 @@ def load_actor(patch, events):
             monkey_patch_torch_dist=lambda: events.append("patch")
         ),
         "megatron.core": Megatron(),
+        "megatron.core.tensor_parallel": SimpleNamespace(param_is_not_tensor_parallel_duplicate=object()),
         "slime.backends.megatron_utils.actor": SimpleNamespace(MegatronTrainRayActor=object),
         "slime.observability.timer": SimpleNamespace(Timer=object),
         "torch_memory_saver": SimpleNamespace(torch_memory_saver=object()),

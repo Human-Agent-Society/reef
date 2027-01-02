@@ -20,6 +20,7 @@ from reef.storage.data.queries import check_page
 from reef.storage.data.sets import held_sets
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
+from reef.storage.sql.postgres_engine import NO_ANSWER
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 
@@ -153,18 +154,24 @@ class SQLItemUses(ItemUses):
 
     def splits(self, owner: str, scenario: str, item_ids: Sequence[str]) -> dict[str, frozenset[str]]:
         check_owner(owner)
+        with self.database.transaction(read_only=True) as connection:
+            return self.splits_in(connection, owner, scenario, item_ids)
+
+    def splits_in(
+        self, connection: Connection, owner: str, scenario: str, item_ids: Sequence[str]
+    ) -> dict[str, frozenset[str]]:
+        """``splits`` in the caller's transaction on ``connection``."""
         items, uses = self.database.items_table, self.database.uses_table
         found: dict[str, set[str]] = {}
-        with self.database.transaction(read_only=True) as connection:
-            for batch in batched(dict.fromkeys(item_ids), MAX_QUERY_LIMIT):
-                # The sequences of the items find the uses in ``data_item_use_by_item``. The index of the uses on
-                # ``item_id`` has the collation of the database, which is slow for a long list (``item_id_in``).
-                sequences = select(items.c.sequence).where(items.c.owner == owner, self.database.has_id_in(batch))
-                statement = select(uses.c.item_id, uses.c.split).where(
-                    uses.c.owner == owner, uses.c.scenario == scenario, uses.c.item_sequence.in_(sequences)
-                )
-                for row in connection.execute(statement):
-                    found.setdefault(row.item_id, set()).add(row.split)
+        for batch in batched(dict.fromkeys(item_ids), MAX_QUERY_LIMIT):
+            # The sequences of the items find the uses in ``data_item_use_by_item``. The index of the uses on
+            # ``item_id`` has the collation of the database, which is slow for a long list (``item_id_in``).
+            sequences = select(items.c.sequence).where(items.c.owner == owner, self.database.has_id_in(batch))
+            statement = select(uses.c.item_id, uses.c.split).where(
+                uses.c.owner == owner, uses.c.scenario == scenario, uses.c.item_sequence.in_(sequences)
+            )
+            for row in connection.execute(statement):
+                found.setdefault(row.item_id, set()).add(row.split)
         return {item_id: frozenset(splits) for item_id, splits in found.items()}
 
     def set_members(self, owner: str, scenario: str, sets: Sequence[tuple[str, str | None]]) -> SetMembers:
@@ -232,13 +239,16 @@ class SQLItemUses(ItemUses):
         owner: str,
         items: Mapping[str, tuple[int, Mapping[str, Any]]],
         holds: Mapping[tuple[str, str], set[tuple[str, str]]] | None,
+        *,
+        inserted: bool = False,
     ) -> None:
         """Make the uses of each item ID in ``items``, which maps it to the item's sequence and metadata, those that
         its metadata gives: one for each scenario of its ``scenarios``, and one for each hold in ``holds``
         (``holds_of``) of a set of the item (``held_sets``). With None for ``holds``, the write leaves the uses that
         holds give: the caller did not change the sets of the items, and does not hold ``HOLDS_LOCK``. An unchanged
         use keeps its row and sequence, and a new use gets a new row. One statement for each ``IN_LIST_SIZE`` items
-        reads the uses, and at most two statements write them."""
+        reads the uses, and at most two statements write them. ``inserted`` says that this transaction inserted the
+        items. They have no use to read then, because the delete of an item deletes its uses with it."""
         uses = self.database.uses_table
         metadata = {item_id: value for item_id, (_, value) in items.items()}
         wanted: dict[str, set[tuple[str, str, str]]] = {}
@@ -250,7 +260,7 @@ class SQLItemUses(ItemUses):
                     wanted[item_id].update((scenario, name, split) for scenario, split in holds.get((kind, name), ()))
         current: dict[str, set[tuple[str, str, str]]] = {item_id: set() for item_id in metadata}
         own = () if holds is not None else (uses.c.held_set == "",)
-        for item_ids in batches(metadata):
+        for item_ids in () if inserted else batches(metadata):
             for row in connection.execute(
                 select(uses.c.item_id, uses.c.scenario, uses.c.held_set, uses.c.split).where(
                     uses.c.owner == owner, uses.c.item_id.in_(item_ids), *own
@@ -287,13 +297,14 @@ class SQLItemUses(ItemUses):
             for scenario, held_set, split in sorted(kept - current[item_id])
         ]
         if begun:
-            connection.execute(insert(uses), begun)
+            connection.execute(insert(uses).inline(), begun, execution_options=NO_ANSWER)
             self.database.mark_sync(connection, owner, (str(row["scenario"]) for row in begun))
 
     def lock_uses(
-        self, connection: Connection, owner: str, metadata: Iterable[Mapping[str, Any]]
+        self, connection: Connection, owner: str, metadata: Iterable[Mapping[str, Any]], held_now: bool = True
     ) -> dict[tuple[str, str], set[tuple[str, str]]]:
         """Take the locks of a write of items with ``metadata``, and return the holds of their sets (``holds_of``).
+        ``held_now`` is that of ``SQLDataDatabase.lock_scenarios``.
 
         A write of an item of a set takes ``HOLDS_LOCK`` first, so that no hold of the set begins or ends until the
         write commits. It then locks, in one call, the scenarios of the items (``scenarios_of``) and the scenarios
@@ -310,7 +321,9 @@ class SQLItemUses(ItemUses):
             holds = self.item_sets.holds_of(connection, owner, sets)
         holding = {scenario for held in holds.values() for scenario, _ in held}
         shared = shared_scenarios(values) - holding
-        self.database.lock_scenarios(connection, owner, (scenarios_of(values) | holding) - shared, shared=shared)
+        self.database.lock_scenarios(
+            connection, owner, (scenarios_of(values) | holding) - shared, shared=shared, held_now=held_now
+        )
         return holds
 
     def begin_uses_again(self, connection: Connection, owner: str, stored: StoredItem) -> None:

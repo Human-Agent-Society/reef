@@ -312,7 +312,9 @@ def test_lease_and_progress_noise_never_settles_another_rollout_or_changes_settl
                     drained.notify_all()
             return changes
 
+        # A worker that takes or starts the work can only show that the evaluation began.
         monkeypatch.setattr(results, "settle", lambda scenario, evaluation_id: settled.append(evaluation_id))
+        monkeypatch.setattr(results, "begin", lambda scenario, evaluation_id: settled.append(f"begin {evaluation_id}"))
         monkeypatch.setattr(queue, "read_changes", observed_changes)
 
         expected: list[str] = []
@@ -335,10 +337,10 @@ def test_lease_and_progress_noise_never_settles_another_rollout_or_changes_settl
                     ),
                     name,
                 )
-                check(queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]), name)
+                check(queue.take(EVALUATIONS_QUEUE, "w", [EVALUATION_ROLLOUT_KIND]), f"begin {name}")
                 check(queue.extend_lease(EVALUATIONS_QUEUE, item_id, "w"))
                 check(queue.append_progress(EVALUATIONS_QUEUE, item_id, "w", {"step": 1}, number=0))
-                check(queue.start(EVALUATIONS_QUEUE, item_id, "w"), name)
+                check(queue.start(EVALUATIONS_QUEUE, item_id, "w"), f"begin {name}")
                 step = 1
                 for renew in updates:
                     if renew:
