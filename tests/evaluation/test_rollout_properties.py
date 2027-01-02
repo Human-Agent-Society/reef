@@ -31,8 +31,13 @@ from reef.harness.harbor.rollouts import TaskRolloutRunner, missing_reward_error
 from reef.protocol.samples.generator import TaskRollout
 from tests.support.rollout_worker import UnreachableEndpoints, candidate_artifacts, rollout, timed_turn
 
-STATUS = st.sampled_from([200, 402, 429, 500, 503])
+STATUS = st.sampled_from([200, 402, 421, 429, 500, 503])
 CALL = st.tuples(STATUS, st.booleans(), st.integers(1, 100))
+
+
+def is_lost(status: int) -> bool:
+    """Whether ``status`` is a failure of the inference service: 421 says that the engine no longer holds the model."""
+    return status >= 500 or status == 421
 
 
 # Fixes: 961e23d1a, 4d0a2b544, a3356a569, 4b30b4aae
@@ -44,6 +49,7 @@ CALL = st.tuples(STATUS, st.booleans(), st.integers(1, 100))
 @example([(429, True, 1), (402, True, 1)], False, 200)
 @example([(402, True, 1), (429, True, 1), (200, True, 1)], False, 200)
 @example([(500, True, 1), (200, True, 19)], False, 200)
+@example([(200, True, 1), (421, True, 1)], False, 200)
 @example([(200, True, 1), (402, False, 1)], True, 500)
 def test_only_completed_calls_before_close_count_for_the_score(history, failed, late_status):
     """Model lasting refusals, rate-limit recovery, service downtime, and late arrivals independently."""
@@ -77,8 +83,8 @@ def test_only_completed_calls_before_close_count_for_the_score(history, failed, 
         assert f"refused {len(refusals)} of" in failure[0]
     else:
         assert failure is None
-    lost = sum(duration for status, _, duration in history if status >= 500)
-    assert (calls.service_failure() is not None) == (history[-1][0] >= 500 or lost * 20 >= elapsed)
+    lost = sum(duration for status, _, duration in history if is_lost(status))
+    assert (calls.service_failure() is not None) == (is_lost(history[-1][0]) or lost * 20 >= elapsed)
     started = 0
     for call, (status, tools, duration) in zip(endpoints.calls, history, strict=True):
         row = call.to_json()
@@ -101,7 +107,7 @@ def test_only_completed_calls_before_close_count_for_the_score(history, failed, 
             causes[refusals[-1]]
             if refusals
             else "provider_unavailable"
-            if history[-1][0] >= 500 or lost * 20 >= elapsed
+            if is_lost(history[-1][0]) or lost * 20 >= elapsed
             else "harness_error"
             if 200 not in main
             else None
