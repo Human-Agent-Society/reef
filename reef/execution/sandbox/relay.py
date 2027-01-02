@@ -28,7 +28,6 @@ import json
 import math
 import queue
 import re
-import select
 import socket
 import struct
 import threading
@@ -54,8 +53,6 @@ STREAM_CONTENT_TYPE = "application/x-reef-reply-stream"
 MAX_STREAM_FRAME_BYTES = 16 * 1024 * 1024
 #: How often, in seconds, the relay looks whether a process that waits for its answer closed its connection.
 LEFT_CHECK_SECONDS = 0.5
-#: A poller that sends this header learns which requests lost their process (``Relay.take``).
-DEPARTURES_HEADER = "x-relay-departures"
 CONTENT_LENGTH_DIGITS = re.compile(r"^[0-9]+$")
 
 
@@ -228,8 +225,9 @@ def validate_answer_seconds(value: float) -> float:
 def has_left(connection: socket.socket) -> bool:
     """Whether the process at the other end of ``connection`` closed it."""
     try:
-        readable, _, _ = select.select([connection], [], [], 0)
-        return bool(readable) and not connection.recv(1, socket.MSG_PEEK)
+        return not connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+    except BlockingIOError:
+        return False
     except ConnectionError:
         return True
 
@@ -304,8 +302,8 @@ class Relay:
     the open requests that ``/next`` can give out, oldest first. ``given`` maps each open request that ``/next`` gave
     out, and that has no reply piece yet, to the monotonic time it went out and the request. No ID is in both
     ``waiting`` and ``given``. ``departed`` holds the IDs of the requests that Reef took and whose process left, until
-    a poller that asked for them (``tells_departures``) gets them. ``lock`` guards them all, and ``request_ready``
-    signals a new waiting request or departure.
+    ``/departed`` gives them out; it stays empty while nobody asks (``tells_departures``). ``lock`` guards them all,
+    ``request_ready`` signals a new waiting request, and ``process_left`` a new departure.
 
     Purpose: ``local_handler`` adds a request and removes it when its answer ends; ``tunnel_handler`` gives requests
     to Reef (``take``) and takes their reply pieces.
@@ -321,6 +319,7 @@ class Relay:
         self.tells_departures = False
         self.lock = threading.Lock()
         self.request_ready = threading.Condition(self.lock)
+        self.process_left = threading.Condition(self.lock)
 
     def enqueue(self, method: str, path: str, headers: dict[str, str], body: bytes) -> Pending:
         """Queue a request and return the state that receives its answer."""
@@ -340,28 +339,30 @@ class Relay:
 
     def close(self, pending: Pending, *, left: bool) -> None:
         """Forget a request whose answer ended, or whose process ``left`` before that. Reef then ends its call."""
-        with self.request_ready:
+        with self.lock:
             self.waiting.pop(pending.id, None)
             self.given.pop(pending.id, None)
             self.open.pop(pending.id, None)
             pending.left = left
             if left and pending.taken and self.tells_departures:
                 self.departed.append(pending.id)
-                self.request_ready.notify()
+                self.process_left.notify()
 
-    def take(self, departures: bool = False) -> dict[str, str | dict[str, str]] | dict[str, list[str]] | None:
+    def take_departed(self) -> list[str]:
+        """The IDs of the requests whose process left since the last call, or none when none left within
+        ``POLL_SECONDS``."""
+        with self.lock:
+            self.tells_departures = True
+            self.process_left.wait_for(lambda: self.departed, POLL_SECONDS)
+            departed, self.departed = self.departed, []
+            return departed
+
+    def take(self) -> dict[str, str | dict[str, str]] | None:
         """The oldest waiting request, or None when none waits within ``POLL_SECONDS``. A given request without a
-        reply piece for ``REOFFER_SECONDS`` waits again first: the exchange that took it may have lost it.
-
-        With ``departures``, the IDs of the requests whose process left come before that, as ``{"departed": [...]}``.
-        """
+        reply piece for ``REOFFER_SECONDS`` waits again first: the exchange that took it may have lost it."""
         deadline = time.monotonic() + POLL_SECONDS
         with self.request_ready:
-            self.tells_departures = self.tells_departures or departures
             while True:
-                if departures and self.departed:
-                    departed, self.departed = self.departed, []
-                    return {"departed": departed}
                 now = time.monotonic()
                 for request_id, (given_at, request) in list(self.given.items()):
                     if now - given_at >= REOFFER_SECONDS:
@@ -523,14 +524,14 @@ class Relay:
                 if self.path == "/ready":
                     self.answer(200)
                     return
-                if self.path != "/next":
+                if self.path not in ("/next", "/departed"):
                     self.answer(404)
                     return
-                request = relay.take(departures=DEPARTURES_HEADER in self.headers)
-                if request is None:
+                message = relay.take() if self.path == "/next" else relay.take_departed()
+                if not message:
                     self.answer(204)
                     return
-                self.answer(200, json.dumps(request).encode())
+                self.answer(200, json.dumps(message).encode())
 
             def handle_stream_reply(self, reader: ReplyReader) -> None:
                 if not self.allowed():

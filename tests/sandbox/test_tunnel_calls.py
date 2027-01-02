@@ -1,8 +1,11 @@
 """Calls through the sandbox tunnel that are open at the same time, and calls whose process leaves."""
 
+import fcntl
 import http.client
+import resource
 import socket
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 
@@ -100,32 +103,63 @@ def test_the_open_calls_of_a_sandbox_have_a_bound(monkeypatch):
             connection.close()
 
 
-def test_a_poller_learns_of_a_departure_only_when_it_asks():
+def test_a_process_that_leaves_frees_its_place_when_every_place_is_taken(monkeypatch):
+    """The calls of a sandbox that timed out can hold all places. The next ones must not wait for the engine."""
+    monkeypatch.setattr(tunnel_module, "MAX_OPEN_CALLS", 10)
+    monkeypatch.setattr(relay_module, "LEFT_CHECK_SECONDS", 0.02)
+    engine = Engine()
+    with relayed(engine.handler) as (port, _):
+        left = [http.client.HTTPConnection("127.0.0.1", port, timeout=30) for _ in range(10)]
+        for number, connection in enumerate(left):
+            connection.request("GET", f"/whole/{number}")
+        wait_until(lambda: len(engine.running) == 10)
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as waiting:
+            waiting.request("GET", "/whole/next")
+            for connection in left:
+                connection.close()
+            wait_until(lambda: engine.running == {"/whole/next"})
+            engine.release.set()
+            assert waiting.getresponse().read() == b"done"
+
+
+def test_the_relay_keeps_departures_only_for_a_pump_that_asks(monkeypatch):
     """The bridge of a Harbor run polls the same relay and knows only requests."""
+    monkeypatch.setattr(relay_module, "POLL_SECONDS", 0.01)
     relay = Relay("secret")
     for asks in (False, True):
+        if asks:
+            assert relay.take_departed() == []
         pending = relay.enqueue("GET", "/", {}, b"")
-        assert relay.take(departures=asks)["id"] == pending.id
+        assert relay.take()["id"] == pending.id
         relay.close(pending, left=True)
         assert relay.departed == ([pending.id] if asks else [])
-    assert relay.take(departures=True) == {"departed": [pending.id]}
+    assert relay.take_departed() == [pending.id] and relay.take_departed() == []
     never_taken = relay.enqueue("GET", "/", {}, b"")
     relay.close(never_taken, left=True)
     assert not relay.departed and not relay.waiting
 
 
 def test_a_departure_before_its_request_keeps_the_call_from_starting():
-    """Two polls are open, so the relay's messages can overtake each other."""
+    """The pump asks for both at once, so the answers can overtake each other."""
     engine = Engine()
     with relayed(engine.handler) as (_, pump):
         started = []
 
         def deliver() -> None:
-            pump.take_message(None, None, {"departed": ["late"]})
-            started.append(pump.take_message(None, None, {"id": "late"}))
+            pump.end_departed(["late"])
+            started.append(pump.start_call(None, None, {"id": "late"}))
 
         pump.loop.call_soon_threadsafe(deliver)
         wait_until(lambda: started == [None])
+
+        def depart_before_the_first_step() -> None:
+            call = pump.start_call(None, None, {"id": "early"})
+            pump.end_departed(["early"])
+            call.add_done_callback(lambda _: started.append(call.cancelled()))
+
+        pump.loop.call_soon_threadsafe(depart_before_the_first_step)
+        wait_until(lambda: started == [None, True])
+        assert not pump.active
 
 
 def test_a_connection_reset_counts_as_a_departure():
@@ -137,3 +171,18 @@ def test_a_connection_reset_counts_as_a_departure():
         near.recv(64)
         far.close()
         assert has_left(near)
+
+
+def test_a_waiting_process_is_seen_on_a_descriptor_beyond_the_range_of_select():
+    near, far = socket.socketpair()
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard <= 1100:
+        pytest.skip("this host allows no descriptor above 1100")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1101), hard))
+    try:
+        with near, far, socket.socket(fileno=fcntl.fcntl(near, fcntl.F_DUPFD_CLOEXEC, 1100)) as high:
+            assert high.fileno() >= 1100 and not has_left(high)
+            far.close()
+            assert has_left(high)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

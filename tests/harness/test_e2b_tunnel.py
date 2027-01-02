@@ -504,9 +504,9 @@ def test_reset_poll_and_expired_upload_leave_the_relay_empty_and_ready_to_reuse(
     polling = threading.Event()
     take = relay.take
 
-    def noted_take(departures: bool = False):
+    def noted_take():
         polling.set()
-        value = take(departures)
+        value = take()
         finished.set()
         return value
 
@@ -829,9 +829,9 @@ def test_private_relay_retries_refusals_and_redirects_without_leaking_headers_or
     finally:
         target.shutdown()
         target.server_close()
-    assert refused == ["/ready"] and redirected == ["ready", "next", "reply"]
+    assert refused == ["/ready"] and sorted(redirected) == ["departed", "next", "ready", "reply"]
     assert stolen == []
-    assert {path for path, _, _ in seen} == {"ready", "next", "reply"}
+    assert {path for path, _, _ in seen} == {"ready", "next", "departed", "reply"}
     assert all(token == TRAFFIC_TOKEN and secret == "test-secret" for _, token, secret in seen)
     # The Reef port gets the process's request only: neither the provider's token nor the relay's secret.
     assert len(gateway.received) == 3
