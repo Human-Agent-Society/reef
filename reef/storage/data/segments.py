@@ -81,7 +81,9 @@ class DirectoryStore(ABC):
     * ``write_directory(key, source)`` keeps a copy of the files under ``source`` as the directory ``key`` and returns
       its URI. A write of a key that the store holds keeps the first copy.
     * ``open_directory(uri)`` returns a local directory with the files of the directory at ``uri``. A remote store
-      copies them into its local cache.
+      copies them into its local cache. The directory stays readable until ``delete_directory`` of its key or the end
+      of the process that opened it, so a store with a cache must not remove its copy earlier: it cannot tell when a
+      reader finishes.
     * ``delete_directory(key)`` removes the directory. A missing directory is not an error.
 
     Purpose: ``JobDirectories`` keeps the data directories of training jobs in one. Each ``SegmentStore`` has one,

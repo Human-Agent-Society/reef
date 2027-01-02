@@ -537,9 +537,9 @@ def test_a_trajectory_renders_the_same_segments_with_and_without_the_prompt_enco
 @pytest.mark.parametrize("pipeline", sorted(PIPELINES))
 @settings(deadline=None)
 @given(
-    content=st.lists(
-        st.sampled_from([*CHAT_TOKENS, *FRAGMENTS, "\ud800"]) | st.text(max_size=4), max_size=6
-    ).map("".join)
+    content=st.lists(st.sampled_from([*CHAT_TOKENS, *FRAGMENTS, "\ud800"]) | st.text(max_size=4), max_size=6).map(
+        "".join
+    )
 )
 @example(content="a\ud800b")
 def test_any_text_renders_or_is_refused_the_same_with_and_without_the_prompt_encoder(

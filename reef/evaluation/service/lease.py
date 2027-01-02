@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import threading
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from typing import TypeVar
 
+from reef.core.cancellation import cancel_and_wait
 from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     SANDBOX_STOP_RECORD_METADATA,
@@ -116,9 +116,7 @@ async def run_while_held(
         if run.done() and not run.cancelled() and not lease_lost.is_set():
             # The work ended before the stop could cancel it; the queue still fences the result to the lease holder.
             return run.result()
-        run.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await run
+        await cancel_and_wait(run)
         if lease_lost.is_set():
             raise WorkLeaseLostError("the evaluation worker lost its lease")
         raise WorkerStoppedError
