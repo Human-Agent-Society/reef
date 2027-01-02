@@ -394,7 +394,15 @@ def test_routed_calls_share_the_apps_provider_connections_until_it_stops(
                                 },
                             )
                             body = await response.text()
-                            assert response.status == 200 and '"content": "ok"' in body
+                            assert response.status == 200
+                            lines = [
+                                line.removeprefix("data: ")
+                                for line in body.split("\n")
+                                if line not in ("", "data: [DONE]")
+                            ]
+                            choices = [choice for line in lines for choice in json.loads(line)["choices"]]
+                            part = "delta" if stream else "message"
+                            assert "".join(choice[part].get("content") or "" for choice in choices) == "ok"
                             assert body.endswith("data: [DONE]\n\n") == stream
                         session = connections.session
                         assert session is not None and session.connector is not None
