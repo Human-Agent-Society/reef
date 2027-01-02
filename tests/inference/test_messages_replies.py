@@ -183,6 +183,16 @@ def test_the_backend_and_the_record_get_what_litellm_gave_them(options, streams)
     assert bodies[0] == bodies[1] and recorded[0] == recorded[1]
 
 
+@pytest.mark.parametrize("path", [MESSAGES_PATH, RESPONSES_PATH])
+def test_an_empty_list_of_tools_is_left_out(path):
+    """Claude Code sends one in some calls, and the engines refuse it."""
+    backend = ChatBackend()
+    prompt = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20}
+    payload = {"model": "active", "tools": [], **(prompt if path == MESSAGES_PATH else {"input": "hi"})}
+    asyncio.run(model_call(backend, path, payload, model_name="engine-name", serving_config={}).send(ARTIFACT))
+    assert "tools" not in backend.bodies[0]
+
+
 @COMPARED
 @given(reply=REPLIES, streams=st.booleans(), cached=st.booleans())
 def test_a_reply_has_the_content_that_litellm_gave_it(reply, streams, cached):

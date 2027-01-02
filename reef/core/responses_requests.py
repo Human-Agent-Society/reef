@@ -7,7 +7,7 @@
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -362,11 +362,12 @@ class ResponsesPrompt:
         return prompt
 
 
-def responses_reply(output: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def responses_reply(output: object) -> dict[str, Any]:
     """Every item of one reply as one assistant message, with the names and arguments that a resend of it gets. The
-    texts stay separate parts, so that a reader can join them without the line breaks between the parts of a prompt."""
+    texts stay separate parts, so that a reader can join them without the line breaks between the parts of a prompt.
+    ``ValueError`` when ``output`` is not a list of objects."""
     conversation = ResponsesConversation(ResponsesTools(None, ()))
-    for item in output:
+    for item in objects(output, "output"):
         conversation.add(item)
     content: list[dict[str, Any]] = []
     reasoning: list[str] = []
