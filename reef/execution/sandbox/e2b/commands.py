@@ -114,6 +114,19 @@ def recorded_command(record: str, max_output: int) -> str:
     )
 
 
+def with_piped_output(command: str) -> str:
+    """The shell command that runs ``command`` and gives it pipes for its output streams, as a terminal or an SDK does.
+
+    A program that opens ``/dev/stderr`` again would empty a file that stands there. The copies end once no process
+    holds the pipes any more, so each process that ``command`` starts must end with it, as in a PID namespace.
+    """
+    return (
+        "pipes=$(mktemp -d) && mkfifo $pipes/out $pipes/err || exit 125; "
+        "cat <$pipes/out & cat <$pipes/err >&2 & "
+        f"( {command}\n) >$pipes/out 2>$pipes/err; status=$?; wait; rm -rf $pipes; exit $status"
+    )
+
+
 def read_record(records: RecordedCommandIO, path: str, max_bytes: int) -> bytes:
     """The start of a file of a record, also over a drop of the connection for at most ``RECORDED_RETRIES.outage_s``.
 

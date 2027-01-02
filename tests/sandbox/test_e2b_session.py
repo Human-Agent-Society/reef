@@ -356,7 +356,9 @@ def test_a_program_keeps_its_output_and_its_time_over_each_drop_of_its_stream(pi
         with closing(E2BSession(provider)) as session:
             patch.setattr(session, "push", lambda root: None)
             patch.setattr(session, "pull", lambda root: None)
-            script = 'for text; do printf "%s\\n" "$text"; sleep 0.01; done; ' + f"exit {exit_code}"
+            script = 'for text; do printf "%s\\n" "$text"; sleep 0.01; done; '
+            # A stream that the program opens again keeps what it holds.
+            script += f"echo one >&2; echo two >/dev/stderr; echo three >&2; exit {exit_code}"
             outcome = session.launch(
                 ["/bin/sh", "-c", script, "sh", *(text for text, _ in pieces)],
                 root=home,
@@ -364,7 +366,7 @@ def test_a_program_keeps_its_output_and_its_time_over_each_drop_of_its_stream(pi
                 env={},
                 timeout=60,
             )
-        assert outcome == ProcessOutcome(exit_code, "".join(f"{text}\n" for text, _ in pieces), "")
+        assert outcome == ProcessOutcome(exit_code, "".join(f"{text}\n" for text, _ in pieces), "one\ntwo\nthree\n")
         assert len(provider.commands.started) == 1 and provider.commands.started[0].wait(10) == exit_code
         assert provider.commands.options == [{"user": None, "cwd": f"/home/user/reef/{home.name}/.", "timeout": 60}]
 

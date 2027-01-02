@@ -583,7 +583,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> ProcessOutcome:
-        from reef.execution.sandbox.e2b.commands import run_recorded
+        from reef.execution.sandbox.e2b.commands import run_recorded, with_piped_output
 
         command, envs = remote_command(argv, {**env, **self.env}, root)
         command = protected_command(command, envs, root, workspace, writable_paths, readonly_paths)
@@ -596,7 +596,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
             outcome = run_recorded(
                 self.sandbox,
                 self,
-                command,
+                with_piped_output(command),
                 envs,
                 timeout,
                 user=None,

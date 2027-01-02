@@ -213,7 +213,8 @@ def test_session_preserves_script_command_and_deployment_environment(tmp_path, m
             env={"SETTING": "caller", "OTHER": "x"},
             timeout=10,
         )
-        jail = shlex.split(sandbox.files.write.call_args.args[1].decode())
+        script = sandbox.files.write.call_args.args[1].decode()
+        jail = shlex.split(script[script.index("( ") + 2 : script.rindex("\n)")])
         assert jail[-1] == "exec node trial.mjs"
         envs = sandbox.commands.run.call_args_list[0].kwargs["envs"]
         assert envs["SETTING"] == "deployment" and envs["OTHER"] == "x"
