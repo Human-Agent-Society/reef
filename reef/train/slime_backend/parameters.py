@@ -99,6 +99,23 @@ SLIME_JOB_OPTIONS = frozenset(
 
 
 @dataclass(frozen=True)
+class SlimeHarborSettings(HarborSettings):
+    """``HarborSettings`` of a Slime task job.
+
+    ``max_weights_age`` applies to a job whose rollouts overlap training: the most steps that the job may train between
+    the weights that sample a task and the step that trains it, a positive int, or None for no limit.
+    """
+
+    max_weights_age: int | None = field(default=None, kw_only=True)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        age = self.max_weights_age
+        if age is not None and (type(age) is not int or age < 1):
+            raise ValueError(f"max_weights_age must be a positive int or None, got {age!r}")
+
+
+@dataclass(frozen=True)
 class SlimeJobParameters:
     """The parameters of one Slime job.
 
@@ -126,7 +143,7 @@ class SlimeJobParameters:
     scheduling: StepScheduling
     save_interval: int | None
     dataset: DatasetSettings | None
-    harbor: HarborSettings | None
+    harbor: SlimeHarborSettings | None
     load_optimizer_state: bool | None = None
     algorithm_options: Mapping[str, object] = field(default_factory=dict)
     options: Mapping[str, object] = field(default_factory=dict)
@@ -175,7 +192,7 @@ class SlimeJobParameters:
             StepScheduling.from_parameter(parameters.get("scheduling", {})),
             parameters.get("save_interval"),
             DatasetSettings.from_parameters(parameters) if "dataset" in parameters else None,
-            task_rollout_settings(parameters, "harbor", HarborSettings) if "harbor" in parameters else None,
+            task_rollout_settings(parameters, "harbor", SlimeHarborSettings) if "harbor" in parameters else None,
             parameters.get("load_optimizer_state"),
             parameters.get("algorithm_options", {}),
             parameters.get("options", {}),
@@ -221,6 +238,14 @@ HARBOR_SCHEMA: dict[str, Any] = harbor_rollout_schema(
             "exclusiveMinimum": 0,
             "exclusiveMaximum": 1,
             "description": "The largest fraction of the job's rollouts that may fail; null sets no limit.",
+        },
+        "max_weights_age": {
+            "type": ["integer", "null"],
+            "minimum": 1,
+            "description": (
+                "For rollouts that overlap training: the most steps between the weights that sample a task and the "
+                "step that trains it. A step waits for the tasks that would pass it; null sets no limit."
+            ),
         },
     },
 )

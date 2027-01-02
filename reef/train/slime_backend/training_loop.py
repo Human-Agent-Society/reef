@@ -43,7 +43,7 @@ from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
 from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH
 from reef.train.slime_backend.objectives.score_centering import ScoreCentering
-from reef.train.slime_backend.parameters import SlimeJobParameters
+from reef.train.slime_backend.parameters import SlimeHarborSettings, SlimeJobParameters
 from reef.train.slime_backend.preparation import prepare_slime_job, slime_payload_steps, to_slime_rollout_data
 from reef.train.slime_backend.publication import CheckpointPublisher, check_publication_start, publish_saved_checkpoint
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -68,7 +68,7 @@ from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 from reef.train.slime_backend.rollout_state import RolloutCursorState, TaskBatch, TaskJobSource, task_batch_count
 from reef.train.slime_backend.rollouts import overlaps_training
 from reef.train.slime_backend.trajectory_plan import confirmed_updates, recovered_schedule, trajectory_batches
-from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError, task_name
+from reef.train.task_rollouts import TooManyRolloutsFailedError, task_name
 
 logger = logging.getLogger(__name__)
 
@@ -701,7 +701,7 @@ class SlimeJobRunner(SlimeJobs):
         self,
         job: TrainingJob,
         directory: Path,
-        settings: HarborSettings,
+        settings: SlimeHarborSettings,
         save_interval: int | None,
         resume_step: int = 0,
     ) -> Mapping[str, Any]:

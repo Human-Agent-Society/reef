@@ -27,6 +27,7 @@ from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.dataset_source import ReefDatasetSource
 from reef.train.slime_backend.engine_chat import EngineChat
 from reef.train.slime_backend.fully_async_tasks import generate_task_batch, run_group
+from reef.train.slime_backend.parameters import SlimeHarborSettings
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
     RolloutCursorState,
@@ -38,7 +39,6 @@ from reef.train.slime_backend.rollout_state import (
     task_batch_count,
 )
 from reef.train.slime_backend.rollouts import GENERATE_FUNCTION_PATH
-from reef.train.task_rollouts import HarborSettings
 
 
 class TaskRuns:
@@ -85,8 +85,16 @@ class Job:
     """One overlapping task job in a save root, driven as ``SlimeJobRunner`` does."""
 
     def __init__(
-        self, root: Path, names: list[str], *, batch_size: int, factor: int = 1, shuffle: bool = False
+        self,
+        root: Path,
+        names: list[str],
+        *,
+        batch_size: int,
+        factor: int = 1,
+        shuffle: bool = False,
+        age: int | None = None,
     ) -> None:
+        self.harbor = SlimeHarborSettings(max_weights_age=age)
         self.root, self.names, self.batch_size, self.factor = root, names, batch_size, factor
         self.args = SlimeArguments(
             save_hf=str(root / "hf" / "{rollout_id}"),
@@ -128,7 +136,7 @@ class Job:
         """Record the job for a new driver that continues from ``cursor``."""
         self.token = token
         tasks = tuple((name, str(self.root / name)) for name in self.names)
-        source = TaskJobSource("job", token, tasks, HarborSettings(), str(self.root), 30.0, 0, cursor)
+        source = TaskJobSource("job", token, tasks, self.harbor, str(self.root), 30.0, 0, cursor)
         (self.root / DATASET_FILE).write_text(json.dumps(source.to_record()))
 
     def batch(self, rollout_id: int) -> tuple[TaskBatch, list[Any]]:
@@ -210,6 +218,52 @@ def test_every_planned_group_trains_once_whatever_finishes_first_and_wherever_a_
         assert cursor["pending"] == [] and not job.pool.running
         if not driver:
             assert sum(runs.started.values()) == 2 * planned
+        job.pool.close()
+
+
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    count=st.integers(1, 24),
+    batch_size=st.integers(1, 4),
+    factor=st.integers(0, 3),
+    slack=st.integers(0, 3),
+    turns=st.lists(st.integers(0, 40), min_size=24, max_size=24),
+)
+@example(16, 2, 1, 1, [0, 40, 0, 40, 0, 40, *[0] * 18])
+@example(8, 2, 1, 0, [40, *[0] * 23])
+def test_no_group_trains_past_the_age_limit_and_every_group_still_trains_once(
+    count, batch_size, factor, slack, turns
+) -> None:
+    """The least limit, ``1 + factor``, leaves no choice between groups, and each further step leaves more."""
+    limit = 1 + factor + slack
+    with TemporaryDirectory() as directory, task_runs() as runs:
+        names = [f"t{index}" for index in range(count)]
+        runs.turns = dict(zip(names, turns, strict=False))
+        job = Job(Path(directory), names, batch_size=batch_size, factor=factor, age=limit)
+        job.start_driver("driver", RolloutCursorState())
+        trained = []
+        for step in range(1, job.steps + 1):
+            runs.version = step
+            recorded, _ = job.batch(step)
+            trained += [group.prompt_id for group in recorded.groups]
+            assert all(step - min(group.weight_versions) <= limit for group in recorded.groups)
+        assert len(set(trained)) == len(trained) == job.steps * batch_size
+        job.pool.close()
+
+
+@pytest.mark.integration
+def test_a_step_waits_for_a_slow_task_only_when_the_age_limit_needs_it(tmp_path) -> None:
+    with task_runs() as runs:
+        runs.held["t1"] = asyncio.Event()
+        job = Job(tmp_path, [f"t{index}" for index in range(12)], batch_size=2, age=3)
+        job.start_driver("driver", RolloutCursorState())
+        for step in range(1, 4):
+            assert "t1" not in [group.task for group in job.batch(step)[0].groups]
+        loop = get_async_loop().loop
+        loop.call_soon_threadsafe(loop.call_later, 0.2, runs.held["t1"].set)
+        assert "t1" in [group.task for group in job.batch(4)[0].groups]
+        assert runs.held["t1"].is_set()
         job.pool.close()
 
 

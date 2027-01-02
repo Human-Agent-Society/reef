@@ -424,6 +424,10 @@ Set the optimizer and learning-rate flags in ``options`` too.
      - integer
      - ``8``
      - The most tokens at the end of a prompt that the next prompt may drop while the rollout stays in one training row.
+   * - ``max_weights_age``
+     - integer
+     - Unset
+     - For `Overlap rollouts with training`_: the most steps between the weights that sample a task and its step.
 
 **Training rows.** A rollout trains as one row while each prompt of its model calls extends the calls before it. A
 prompt that does not, such as one whose chat template drops earlier thinking or whose history the agent compacted,
@@ -435,8 +439,8 @@ objective whose ``rollout_unit`` is ``"attempt"`` or ``"comparison_set"``. With 
 rows can train in separate steps. Each further row repeats prompt tokens, which costs training time. The job metrics
 ``rollout_rows`` and ``multi_row_rollouts`` count the rows, and the rollouts with more than one.
 
-**On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys and
-these:
+**On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys
+except ``max_weights_age``, and these:
 
 - ``rollouts_per_task``, at least 2, in place of Slime's option ``n-samples-per-prompt``. It is required.
 - ``max_failed_fraction``, between 0 and 1: the job fails before it trains when a larger share of its rollouts failed.
@@ -504,6 +508,11 @@ that end first, while the others go on, set this under ``training.options``:
   versions. ``trained-groups.jsonl`` in the job's directory lists, for each trained task, the steps whose weights
   generated it. The metrics ``rollout/weights_age_mean`` and ``rollout/weights_age_max`` count the steps trained since
   the oldest of them.
+- Slime's ``use-tis`` is on, so the loss of each token is weighted by its probability under the current weights over the
+  one that sampled it, at most ``tis-clip``. Turn it off with ``use-tis: false`` in the job's options. It stays off with
+  ``use-rollout-logprobs``, except for the ``reinforce`` loss.
+- ``harbor.max_weights_age`` in the job's parameters limits the age. A step then waits for a slow task that would pass
+  it. The limit is at least ``1 + fully-async-group-prefetch-factor``. There is none by default.
 - A checkpoint does not wait for running tasks. After a restart, the job runs each task that its last checkpoint did
   not train again from its start. Each task still trains once.
 - Dataset jobs do not support this function, so the job's check refuses them.
