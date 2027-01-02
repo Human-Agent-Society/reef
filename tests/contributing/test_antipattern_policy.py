@@ -84,5 +84,6 @@ rows = [json.loads(line) for line in text.split("\\n")]
 names = [line.strip() for line in output.splitlines()]
 for name in names.splitlines():
     rows.append(json.loads(metadata))
+rows = [json.loads(s=line) for line in text.splitlines()]
 """
-    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [2, 3, 5]
+    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [2, 3, 5, 11]

@@ -75,8 +75,7 @@ def reads_json_from(node: ast.AST, target: ast.expr) -> bool:
         isinstance(name, ast.Name) and name.id in names
         for call in ast.walk(node)
         if isinstance(call, ast.Call) and ast.unparse(call.func) == "json.loads"
-        for argument in call.args
-        for name in ast.walk(argument)
+        for name in ast.walk(call)
     )
 
 
