@@ -304,7 +304,8 @@ def test_explicit_engine_refusals_do_not_invalidate_a_binding(component, server,
     assert pinned_request(group_url(component[0]), server.engine, full_weight_name("toy", "owner:6"))["text"] == "AAA"
 
 
-def test_a_full_sglang_queue_refuses_one_call_and_keeps_the_binding(component, server, tmp_path):
+@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
+def test_a_full_engine_queue_keeps_the_binding_only_when_the_refusal_proves_it(component, server, tmp_path):
     service, backend = pinned_service(component, server)
     load_marker(backend, tmp_path, "A", "owner:6")
     backend.resume()
