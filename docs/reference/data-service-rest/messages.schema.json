@@ -1161,13 +1161,16 @@
               "text"
             ]
           }
+        },
+        "parameters": {
+          "type": "object"
         }
       },
       "required": [
         "refusal"
       ],
       "additionalProperties": false,
-      "description": "A nonnull refusal is a successful check with a negative domain answer; it is not a retryable transport failure. Archive answers null. Only an accepted draft has modalities, what its job can train on.",
+      "description": "A nonnull refusal is a successful check with a negative domain answer; it is not a retryable transport failure. Archive answers null. Only an accepted draft has modalities, what its job can train on. Only an accepted job can have parameters, resolved by the component.",
       "x-source": "reef/core/work/jobs.py"
     },
     "PolicyModel": {

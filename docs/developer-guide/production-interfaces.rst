@@ -822,6 +822,15 @@ process: the subclass names only its factory.
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
 
+When a job's parameters can name something that changes later, such as a preset, the component also subclasses
+``JobParameterResolver``. Its ``resolved_parameters(job)`` returns all parameters with each name replaced by the exact
+value, for example the revision of the preset. Reef calls it in the check that accepts the job, before ``check_job``, and
+queues the job with the result, so a retry or another worker trains the same values. The result must pass
+``parameters_schema``, so the schema admits both forms. The job listing shows it under ``parameters``, and the
+names that the user sent under ``request.parameters``, so put no credential in it. A worker that cannot run a resolved value
+must refuse the job in ``submit``. ``check_draft`` still gets the names. Upgrade control, Data and the training service
+before you rely on it: with an older release of one, and for jobs that are in the queue already, the job keeps its names.
+
 For work that survives a worker restart, subclass ``RecoverableTrainingComponent``. Give every
 worker that can recover the same attempts a stable, non-secret ``run_scope``. Upgrade control,
 Data and all workers sharing a coordination database before enabling the component. The database

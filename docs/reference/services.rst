@@ -438,6 +438,8 @@ Ask the named training component whether it can train a job or read an artifact,
        the message of the ``ValueError`` with which the component refused; null when it accepted. An archive always answers null. Missing reads as null.
    ``modalities`` : list of string
        what the job of an accepted draft can train on (``reef.protocol.training.modalities``), sorted; absent for every other answer.
+   ``parameters`` : object
+       the parameters of an accepted job with every name resolved (``JobParameterResolver``), with which control queues the job; absent for every other answer, and when the component resolves none.
 
 ``evaluations``
 ~~~~~~~~~~~~~~~
