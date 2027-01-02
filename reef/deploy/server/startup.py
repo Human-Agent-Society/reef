@@ -142,13 +142,14 @@ def refuse_stored_recipes(settings: ServiceSettings) -> None:
         raise StoredRecipeError(sorted(names))
 
 
-def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> DataStore:
+def build_data_store(settings: ServiceSettings, task_files: TaskFileStore, *, migrate: bool = False) -> DataStore:
     """The data store that ``storage.data_store`` names, sharing ``task_files`` without owning it, and owning the
     segment store of ``storage.segment_backend``.
 
     Unset follows ``storage.record_backend``. ``postgres`` uses ``storage.data_database_url``, or
     ``storage.record_database_url`` when that is unset, with ``storage.data_database_schema``. ``sqlite`` keeps the
-    items in ``<agent_record_dir>/data``. ``StoredRecipeError`` as ``refuse_stored_recipes`` raises it.
+    items in ``<agent_record_dir>/data``. ``StoredRecipeError`` as ``refuse_stored_recipes`` raises it. ``migrate``
+    converts the calls of an earlier Reef first (``TokenIdMigration``), and without it they are a ``ReefError``.
     """
     refuse_stored_recipes(settings)
     directory = Path(settings.agent_record_dir)
@@ -176,8 +177,11 @@ def build_data_store(settings: ServiceSettings, task_files: TaskFileStore) -> Da
                 job_directories=job_directories,
                 job_directory_ttl_seconds=ttl_seconds,
                 job_data_writers=writers,
+                migrate=migrate,
             )
-        return SQLiteDataStore(directory / "data", task_files, segments, job_directories, ttl_seconds, writers)
+        return SQLiteDataStore(
+            directory / "data", task_files, segments, job_directories, ttl_seconds, writers, migrate=migrate
+        )
     except BaseException:
         # The data store owns the segment store after it exists. Until then, this code closes it.
         if segments is not None:

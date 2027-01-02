@@ -1,8 +1,8 @@
 Reef CLI
 ========
 
-The ``reef`` command starts a Reef server, runs recipe directories on scenarios, and makes client tokens. This
-page gives the usage, the arguments, the output and the errors of each command.
+The ``reef`` command starts a Reef server, runs recipe directories on scenarios, makes client tokens and
+converts the data of an earlier version. This page gives the usage, the arguments, the output and the errors of each command.
 
 .. code:: text
 
@@ -26,6 +26,8 @@ page gives the usage, the arguments, the output and the errors of each command.
      - Stops a recipe run.
    * - `reef token create <#reef-token-create>`__
      - Makes a token for a client of one scenario.
+   * - `reef migrate <#reef-migrate>`__
+     - Converts the recorded calls of an earlier Reef, once.
 
 ``reef --version`` (``-V``) prints the installed version, and ``reef --help`` (``-h``) lists the commands. Both exit with
 status 0. ``reef`` without a command, or with an unknown one, prints the help and exits with status 2. Each command
@@ -589,3 +591,34 @@ Output (shortened):
      - Use a token of ``reef.tokens``.
    * - ``argument --expires-in: '30' is no duration: ...``
      - Add the unit, such as ``30d``.
+
+``reef migrate``
+----------------
+
+Converts the recorded calls that an earlier Reef stored to the format of this one. Stop every Reef service and back up
+first (`Move to one copy of each token ID <../user-guide/production.rst#move-to-one-copy-of-each-token-id>`__).
+
+.. code:: text
+
+   reef migrate [-c CONFIG] [--provider NAME] [--SETTING VALUE ...]
+
+The options are those of `reef serve <#reef-serve>`__, so that the command finds the same data store. It starts no service.
+A run that stopped goes on when you start it again. A store that is converted already stays as it is.
+
+**Result.** The number of calls done on standard error, and a last line on standard output:
+
+.. code:: text
+
+   [reef] token ID migration: 512 calls read and compared
+   [reef] The stored calls are in the format of this Reef. Start the services.
+
+**Errors** (exit status 2):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 60 40
+
+   * - Message
+     - What to do
+   * - ``the migration would change the call of trajectory node ...``
+     - Nothing of that step is stored. Keep the earlier version and its backup, and report the message.
