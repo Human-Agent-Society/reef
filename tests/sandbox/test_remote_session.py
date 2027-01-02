@@ -7,6 +7,7 @@ import random
 import socket
 import subprocess
 import sys
+import tarfile
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -342,6 +343,30 @@ def test_root_packs_the_root_of_a_run_and_no_directory_that_the_run_can_replace(
         session.pull(tmp_path / "run")
         session.pull(tmp_path / "run", "workspace")
     assert packed == [True, False]
+
+
+@pytest.mark.parametrize("options", ["--use-compress-program", "czf"])
+def test_a_tree_is_packed_with_the_tar_of_gnu_and_of_busybox(tmp_path, monkeypatch, options):
+    """BusyBox lists no option for a compression program in its help, and refuses it."""
+    tree = tmp_path / "a tree"
+    tree.mkdir()
+    (tree / "file").write_bytes(b"text")
+    tar = tmp_path / "bin" / "tar"
+    tar.parent.mkdir()
+    tar.write_text(
+        f"""#!/bin/sh
+case "$1" in
+  --help) echo "options: {options}" ;;
+  {options}*) PATH=/usr/bin:/bin exec tar "$@" ;;
+  *) echo "tar: unrecognized option" >&2; exit 1 ;;
+esac
+"""
+    )
+    tar.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tar.parent), prepend=":")
+    subprocess.run(["/bin/sh", "-c", remote.pack_command(str(tmp_path / "tree.tgz"), str(tree))], check=True)
+    with tarfile.open(tmp_path / "tree.tgz", "r:gz") as archive:
+        assert archive.extractfile("./file").read() == b"text"
 
 
 @pytest.mark.property

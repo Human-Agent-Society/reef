@@ -197,8 +197,15 @@ def pack(directory: Path) -> bytes:
 
 
 def pack_command(archive: str, directory: str) -> str:
-    """The shell command that packs the sandbox's ``directory`` into the new ``archive``, paths relative to it."""
-    return f"tar --use-compress-program='gzip -{TREE_GZIP_LEVEL}' -cf {archive} -C {shlex.quote(directory)} ."
+    """The shell command that packs the sandbox's ``directory`` into the new ``archive``, paths relative to it.
+
+    The ``tar`` of BusyBox, as in Alpine images, cannot choose a level, so it packs at its own.
+    """
+    tree = f"{archive} -C {shlex.quote(directory)} ."
+    return (
+        "if tar --help 2>&1 | grep -q use-compress-program; "
+        f"then tar --use-compress-program='gzip -{TREE_GZIP_LEVEL}' -cf {tree}; else tar czf {tree}; fi"
+    )
 
 
 def unpack(data: bytes, directory: Path) -> None:
