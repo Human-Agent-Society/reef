@@ -349,7 +349,7 @@ def test_quarantine_incompatible_progress_then_publish_the_next_job_without_loca
     status = wait_for(lambda: view.status("j1"), "finished")
     assert [checkpoint.step for checkpoint in status.checkpoints] == [1, 2]
 
-    assert status.metrics == {"steps": 2}
+    assert status.metrics == {"trained_steps": 2, "steps": 2}
     assert [cp.metrics for cp in status.checkpoints] == [{"loss": 1.0}, {"loss": 0.5}]
     assert [(row["id"], row["state"]) for row in scenario_jobs(queue, "s")] == [("old", "failed"), ("j1", "finished")]
     # The worker recorded the parts that each checkpoint changed, so control reads them without the component.

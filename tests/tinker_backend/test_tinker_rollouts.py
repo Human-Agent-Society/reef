@@ -590,7 +590,7 @@ def test_restart_uses_the_exact_saved_rollouts_without_rewarming_or_reloading_ta
         resumed.submit(job)
         status = finished(resumed, job.job_id)
         assert status.state == "finished" and len(status.checkpoints) == 1, status.error
-        assert status.metrics == first
+        assert status.metrics == {**first, "trained_steps": 1}
         assert client.trained == [2, 2] and len(calls) == 1 and len(sampler.requests) == 3
 
 
