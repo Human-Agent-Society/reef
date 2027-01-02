@@ -3,6 +3,7 @@ trial, decides it from what the trial left, and tries a failed round again befor
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import tarfile
@@ -51,6 +52,7 @@ from reef.control.recipe.rounds.worker import RoundTrialWorker, pack_carry, unpa
 from reef.control.recipe.sources import DirectorySources, source_digest
 from reef.control.scenario.scenario import RunReports
 from reef.core.http.auth import RoundCredential, round_token_for
+from reef.core.http.web import service_application
 from reef.core.recipe_rounds.round_task import RoundNetwork
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary
 from reef.core.records_types import RecordLoss
@@ -64,12 +66,15 @@ from reef.core.work.recipe_rounds import (
     ScriptOutput,
     round_item_id,
 )
+from reef.data import queue_requests
+from reef.data.routes import register_internal_routes
 from reef.execution.sandbox.round_machine import HostTrials, RoundTrials
 from reef.execution.sandbox.round_trial import RoundTrial
 from reef.protocol.base import ReefError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase, SQLiteScenarioStorage
 from reef.storage.sql.scenario.state_documents import SQLStateStore
 from tests.support.polling import became_true
+from tests.support.queue_transport import DEPLOYMENT, TOKENS, TestServer, remote
 from tests.support.recipe_sources import tar_gz
 from tests.support.records import inference, report
 from tests.support.trajectory_uploads import dispatcher_for
@@ -220,6 +225,40 @@ def test_a_failed_round_runs_again_and_its_run_fails_after_the_last_attempt(tmp_
         # An ended run takes no more steps.
         loop.step_scenario("s")
         assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_run_whose_round_is_too_large_for_a_worker_fails_with_the_reason(tmp_path: Path) -> None:
+    response_bytes = 8192
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    queue = dispatcher.coordination.work_queue
+
+    def read_run():
+        return scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
+
+    async def poll() -> None:
+        app = service_application("public-secret")
+        register_internal_routes(app, queue, deployment=DEPLOYMENT, tokens=TOKENS)
+        async with TestServer(app) as server:
+            client = remote(server, "evaluation")
+            try:
+                while read_run().state == "running":
+                    await asyncio.to_thread(loop.step_scenario, "s")
+                    assert await asyncio.to_thread(client.take, RECIPE_ROUNDS_QUEUE, "w", [RECIPE_ROUND_KIND]) is None
+            finally:
+                client.close()
+
+    try:
+        with dispatcher.lifecycle.registry.lock_for("s"):
+            rounds = rounds_of(dispatcher, run)
+            rounds.write_summary(RoundSummary(0, "kept", feedback={"log": "x" * response_bytes}))
+            rounds.advance(rounds.open(0, 1, None, None), "decided")
+        with patch.object(queue_requests, "MAX_REQUEST_BYTES", response_bytes):
+            asyncio.run(asyncio.wait_for(poll(), 30))
+        assert read_run().state == "failed"
+        assert queue_requests.OVERSIZED_ITEM_ERROR in str(read_run().reason)
     finally:
         dispatcher.close()
 
