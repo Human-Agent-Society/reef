@@ -662,6 +662,34 @@ def test_overlapping_steps_report_the_rewards_and_the_weights_of_their_own_group
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("torn", ["", '{"step": 3, "rol'])
+def test_a_step_that_trains_again_replaces_its_old_record_of_groups(torn) -> None:
+    with overlapping_stack() as (root, stack, group, patch):
+        job = task_job(stack, root, count=8, save_interval=2)
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        train = stack.group.async_train
+
+        def die_at_step_three(rollout_id, *args, **kwargs):
+            if rollout_id == 2:
+                raise RuntimeError("the workers died")
+            return train(rollout_id, *args, **kwargs)
+
+        with patch.context() as failure:
+            failure.setattr(stack.group, "async_train", die_at_step_three)
+            with pytest.raises(RuntimeError, match="the workers died"):
+                stack.component.run(job, directory)
+        with (directory / TRAINED_GROUPS_FILE).open("a") as rows:
+            rows.write(torn)
+        # The groups of step 3 finish in another order this time.
+        group.order = lambda running: running - 1
+        stack.component.run(job, directory)
+        rows = trained_rows(directory)
+        assert [row["step"] for row in rows] == [1, 1, 2, 2, 3, 3, 4, 4]
+        assert sorted(row["task"] for row in rows) == [f"task-{index}" for index in range(8)]
+
+
+@pytest.mark.integration
 def test_a_recovered_overlapping_rollout_publishes_its_cursor_without_training_again() -> None:
     with overlapping_stack() as (root, stack, group, patch):
         group.order = lambda running: min(1, running - 1)

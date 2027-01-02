@@ -37,7 +37,7 @@ from reef.train.slime_backend.checkpoints import (
     write_rollout_start,
 )
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
-from reef.train.slime_backend.generated_results import GeneratedResults
+from reef.train.slime_backend.generated_results import GeneratedResults, drop_untrained_groups
 from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE, SlimeJobs
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -720,6 +720,7 @@ class SlimeJobRunner(SlimeJobs):
         total = task_batch_count(len(tasks), self.args.rollout_batch_size)
         if done > total:
             raise ValueError(f"resume_step {done} exceeds the plan of {total} rollouts")
+        drop_untrained_groups(directory, done)
         source = TaskJobSource(
             job.job_id,
             uuid.uuid4().hex,

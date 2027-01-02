@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 
-from reef.storage.durable_files import append_line, read_json, write_json
+from reef.storage.durable_files import append_line, read_json, write_json, write_text
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend.jobs import ROLLOUT_FILE
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -124,3 +124,16 @@ class GeneratedResults:
                 }
                 append_line(rows.fileno(), json.dumps(row), sync=False)
         return {"rollout/weights_age_mean": mean(ages), "rollout/weights_age_max": max(ages)} if ages else {}
+
+
+def drop_untrained_groups(directory: Path, done: int) -> None:
+    """Remove from ``TRAINED_GROUPS_FILE`` the groups of the steps after ``done``, which a restarted job trains anew.
+
+    Another driver can finish the groups in another order, so the old rows of a step are not those of its new batch.
+    A torn last row belongs to such a step.
+    """
+    path = directory / TRAINED_GROUPS_FILE
+    if not path.exists():
+        return
+    rows = path.read_bytes().decode(errors="replace").split("\n")[:-1]
+    write_text(path, "".join(f"{row}\n" for row in rows if json.loads(row)["step"] <= done))
