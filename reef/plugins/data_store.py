@@ -12,6 +12,11 @@ takes ``expected_generation`` or whose ``DataStore.update`` / ``DataStore.update
 (RFC #3475) checks the argument with ``check_expected_generation`` or ``check_expected_revisions``. Reef passes each
 optional precondition keyword only when a client sends one, so a store without the keyword serves unconditional writes.
 
+``DataStore.trajectory_writes`` is None unless the store implements ``TrajectoryWrites`` (RFC #1519), which changes
+trajectories and their sets in one transaction, and replaces content under a condition (RFC #3386). A caller checks it
+before it changes anything. An implementation checks the arguments with ``check_publication`` and
+``check_replacement_condition``.
+
 A worker that requires its claim to cover the data commit uses ``TrajectoryPublisher`` with the queue and store on
 one PostgreSQL database. Each ``TrajectoryReceipt`` identifies the committed group even after work cancellation.
 
@@ -95,6 +100,13 @@ from reef.storage.data.tasks import (
     TaskStoreError,
 )
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.data.trajectory_writes import (
+    ContentReplacement,
+    TrajectoryPublication,
+    TrajectoryWrites,
+    check_publication,
+    check_replacement_condition,
+)
 from reef.storage.scenario.record_items import (
     RunCallStore,
     evaluation_call_item,
@@ -113,6 +125,7 @@ __all__ = [
     "MAX_TASK_FILE_BYTES",
     "TASK_PARTITION_PREFIX",
     "CollectionNotFoundError",
+    "ContentReplacement",
     "DataStore",
     "DeletedItem",
     "DeletedItems",
@@ -179,13 +192,17 @@ __all__ = [
     "TaskLimitError",
     "TaskStoreError",
     "TrainingJob",
+    "TrajectoryPublication",
     "TrajectoryPublisher",
     "TrajectoryReceipt",
+    "TrajectoryWrites",
     "check_expected_generation",
     "check_expected_instance_id",
     "check_expected_instances",
     "check_expected_revisions",
     "check_owner",
+    "check_publication",
+    "check_replacement_condition",
     "copied_record",
     "created_metadata",
     "directory_key",

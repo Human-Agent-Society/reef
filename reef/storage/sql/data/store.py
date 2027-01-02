@@ -22,8 +22,8 @@ rollouts of an evaluation reads no call. The writes of the calls change it in th
 database kept before the table are added by ``maintain`` (``CallTotals.fill_call_totals``).
 
 ``SQLDataStore`` is the database of these operations (``SQLDataDatabase``), and gives each operation of ``DataStore``
-to the object of its module: ``reads``, ``writes``, ``deletes``, ``uses``, ``sets``, ``call_totals``, ``retention``,
-``compaction`` and ``job_directories``. The SQLite and PostgreSQL subclasses supply the
+to the object of its module: ``reads``, ``writes``, ``trajectory_writes``, ``deletes``, ``uses``, ``sets``,
+``call_totals``, ``retention``, ``compaction`` and ``job_directories``. The SQLite and PostgreSQL subclasses supply the
 connections, the locks and the SQL of their dialect.
 """
 
@@ -78,6 +78,7 @@ from reef.storage.sql.data.tables import (
     item_is_inference,
     use_id_prefix,
 )
+from reef.storage.sql.data.trajectory_writes import SQLTrajectoryWrites
 from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
@@ -114,7 +115,7 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     ``metadata_string`` and, where transactions run at once, ``lock_scenarios``. The store builds the dialect's
     insert of new items (``write_new_items``) and its JSON expressions from ``sqlite``. Each operation of ``DataStore`` is a method of one object of
     the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``deleted_items``,
-    ``uses``, ``holds``, ``call_totals``, ``record_retention`` and ``segment_compaction``. Its
+    ``uses``, ``holds``, ``call_totals``, ``trajectory_writes``, ``record_retention`` and ``segment_compaction``. Its
     ``job_directories`` record their uses in its table ``data_job_directory`` (``SQLJobDirectoryUses``).
 
     Item changes and their scenario uses commit together. A job directory's first use commits before publication.
@@ -156,6 +157,7 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         self.item_reads = ItemReads(self)
         self.deleted_items: ItemDeletes = ItemDeletes(self, self.uses, self.holds, self.call_totals)
         self.item_writes = ItemWrites(self, self.uses, self.holds, self.call_totals, self.deleted_items)
+        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(self, self.item_writes)
         self.record_retention: RecordRetention = RecordRetention(self, self.deleted_items)
         self.segment_compaction = SegmentCompaction(self)
         self.task_collections = SQLTaskCollections(self, self.holds)
