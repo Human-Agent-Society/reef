@@ -859,3 +859,16 @@ def test_a_trace_carries_the_tags_that_the_request_headers_set(
     assert {name: tag for name, tag in attributes.items() if name.startswith("reef.tag")} == {
         f"reef.tag.{name}": tag for name, tag in kept.items()
     }
+
+
+def test_many_tags_do_not_push_the_record_out_of_its_span() -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    observer, exporter = observer_and_exporter()
+    tags = {f"t{i}": "v" for i in range(200)}
+    payload = {"model": "m", "messages": [], "metadata": {"tags": tags}}
+
+    observer.record_accepted(AgentRecord("r", "s", RequestType.INFERENCE, payload, 1.0))
+
+    attributes = finished_spans(observer, exporter)["chat m"].attributes
+    assert attributes["reef.agent_record_id"] == "r" and attributes["reef.scenario"] == "s"
+    assert attributes["gen_ai.request.model"] == "m" and "reef.tag.t199" in attributes

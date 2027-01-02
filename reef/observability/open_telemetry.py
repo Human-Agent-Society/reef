@@ -314,6 +314,8 @@ class OpenTelemetryRecordObserver(RecordObserver):
 
     def process_accepted(self, item: AgentRecord) -> None:
         attributes: dict[str, AttributeValue] = {
+            # A span over the SDK's limit drops its first attributes, so the tags stand before all that Reef adds.
+            **tag_attributes(item.payload),
             "session.id": item.scenario,
             "reef.scenario": item.scenario,
             "reef.agent_record_id": item.agent_record_id,
@@ -321,7 +323,6 @@ class OpenTelemetryRecordObserver(RecordObserver):
         }
         if item.artifact_id is not None:
             attributes["reef.artifact_id"] = item.artifact_id
-        attributes.update(tag_attributes(item.payload))
         parent: SpanContext | None = None
         links: list[Link] = []
         kind = SpanKind.INTERNAL
