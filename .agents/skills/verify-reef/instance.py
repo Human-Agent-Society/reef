@@ -30,6 +30,8 @@ import psutil
 from tests.support.openai_stub import StubOpenAI
 
 READY_SECONDS = 90
+# The instance is on this machine, so a proxy of the environment never gets its requests.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def checkout() -> str:
@@ -72,7 +74,7 @@ def call(instance: dict, method: str, path: str, body: str | None = None, header
     )
     try:
         try:
-            response = urllib.request.urlopen(request, timeout=60)
+            response = DIRECT.open(request, timeout=60)
         except urllib.error.HTTPError as error:
             response = error
         with response:
@@ -121,6 +123,8 @@ def start(arguments: argparse.Namespace) -> int:
     elif directory.exists() and any(directory.iterdir()):
         raise SystemExit(f"{directory} is not empty and holds no instance")
     (directory / "exchanges").mkdir(parents=True, exist_ok=True)
+    # Git then ignores an instance inside the checkout, so its files do not count as edits.
+    (directory / ".gitignore").write_text("*\n")
     env = {key: value for key, value in os.environ.items() if not key.startswith("REEF_")}
     env |= {"PYTHONPATH": str(ROOT), "HOME": str(directory), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
     address = directory / "stub.url"

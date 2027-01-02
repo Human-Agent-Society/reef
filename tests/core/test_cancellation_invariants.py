@@ -13,7 +13,6 @@ from reef.core.cancellation import await_shared, cancel_and_wait, run_to_end
 MOVES = ("tick", "cancel caller", "cancel work", "end work")
 # Two moves without a tick between them happen in the same pass of the event loop, which is where races live.
 SCHEDULES = [schedule for length in range(1, 7) for schedule in product(MOVES, repeat=length)]
-ERROR = OSError("the disk is gone")
 
 
 class Trial:
@@ -57,7 +56,7 @@ class Trial:
                 if not self.stubborn:
                     raise
         if self.fails:
-            raise ERROR
+            raise OSError("the disk is gone")
         return "done"
 
     def tick(self) -> None:
@@ -96,6 +95,10 @@ def test_no_schedule_loses_a_cancel_an_error_or_running_work(helper, fails, stub
             trial = Trial(loop, helper, fails, stubborn)
             for name in schedule:
                 trial.move(name)
+            if helper == "await_shared" and trial.caller_cancelled:
+                trial.tick()
+                trial.tick()
+                assert trial.caller.done(), schedule
             trial.settle()
             assert trial.caller.done() and trial.work.done(), schedule
             error = None if trial.caller.cancelled() else trial.caller.exception()

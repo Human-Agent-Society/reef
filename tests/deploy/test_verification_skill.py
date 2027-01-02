@@ -74,7 +74,10 @@ def test_the_checkout_changes_with_a_new_file_and_with_each_edit_of_it(tmp_path,
     assert len(set(seen)) == 3
 
 
-def test_an_answer_that_is_cut_short_is_a_failed_exchange():
+def test_an_answer_that_is_cut_short_is_a_failed_exchange(monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")  # The request must not go there.
+    monkeypatch.setenv("no_proxy", "")
+
     def answer(server: socket.socket) -> None:
         connection, _ = server.accept()
         with connection:
