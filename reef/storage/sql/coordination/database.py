@@ -143,6 +143,9 @@ class CoordinationDatabase(CoordinationResource):
             yield connection
 
     def create(self, connection: Connection, metadata: MetaData) -> None:
+        # First, before this transaction locks ``work_item``: a write of an earlier Reef holds the old counter while it
+        # waits for that table.
+        self.create_counters(connection, metadata)
         metadata.create_all(connection)
         columns = sqlalchemy.inspect(connection).get_columns("work_item", schema=self.tables.work_item.schema)
         table_name = connection.dialect.identifier_preparer.format_table(self.tables.work_item)
@@ -166,6 +169,10 @@ class CoordinationDatabase(CoordinationResource):
         for index in self.tables.work_item.indexes:
             if index.name in ADDED_INDEXES:
                 index.create(connection, checkfirst=True)
+
+    def create_counters(self, connection: Connection, metadata: MetaData) -> None:
+        """Make the tables of the counters and retire the one of an earlier Reef (``RETIRED_WORK_SEQUENCE``)."""
+        metadata.create_all(connection, tables=[self.tables.sequence, self.tables.queue_sequence])
         sequence = self.tables.sequence
         present = set(connection.execute(select(sequence.c.id)).scalars())
         for row, value in ((RETIRED_WORK_SEQUENCE, -1), (SERVED_SEQUENCE, 0)):

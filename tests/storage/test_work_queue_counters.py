@@ -131,6 +131,32 @@ def test_upgrade_continues_the_numbers_and_refuses_the_writes_of_an_earlier_reef
         assert ids == {RETIRED_WORK_SEQUENCE, SERVED_SEQUENCE}
 
 
+def test_upgrade_does_not_deadlock_with_an_open_write_of_an_earlier_reef(postgres_config):
+    url, schema = postgres_config
+    with closing(PostgresCoordinationDatabase(url, schema=schema)) as database, ThreadPoolExecutor(1) as pool:
+        item = SQLWorkQueue(database).append(work("a", "item"))
+        sequence, items = database.tables.sequence, database.tables.work_item
+        old_counter = sequence.c.id == RETIRED_WORK_SEQUENCE
+        with database.connection(write=True) as connection:
+            connection.execute(sqlalchemy.update(sequence).where(old_counter).values(value=1))
+        with database.connection(write=True) as connection:
+            # An earlier Reef locks its counter, and then changes an item.
+            connection.execute(sqlalchemy.select(sequence.c.value).where(old_counter).with_for_update())
+            opening = pool.submit(PostgresCoordinationDatabase, url, schema=schema)
+            blocked = sqlalchemy.text(
+                "SELECT pid FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+            )
+            deadline = time.monotonic() + 20
+            while connection.execute(blocked).first() is None:
+                assert time.monotonic() < deadline, "the upgrade did not wait for the open write"
+                time.sleep(0.01)
+            connection.execute(sqlalchemy.update(items).values(changed_sequence=2))
+            connection.execute(sqlalchemy.update(sequence).where(old_counter).values(value=2))
+        with closing(opening.result(timeout=20)) as upgraded:
+            assert SQLWorkQueue(upgraded).append(work("a", "next")).changed_sequence == 3
+        assert SQLWorkQueue(database).read("a", item.id).changed_sequence == 2
+
+
 def test_a_transaction_changes_only_the_queues_that_it_opened(open_coordination):
     queue = open_coordination().queue
     for name in QUEUES:
