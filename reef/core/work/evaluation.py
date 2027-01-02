@@ -820,8 +820,9 @@ EVALUATIONS_CONTRACT = QueueContract(
         "provider's request without consuming a retry. Defaults to 0.",
         SANDBOX_STOP_RECORD_METADATA: "provider record used to stop the attempt's sandboxes and confirm "
         "they are gone before the rollout runs again. Null or absent when no stop is pending.",
-        ATTEMPT_DEADLINE: "on a template item, {attempt, at}: the Unix time at which its attempt fails when the "
-        "templates are not ready, and the number of that attempt among those that count, from 1. The evaluation "
+        ATTEMPT_DEADLINE: "on a template item, {attempt, at, waits_for}: the Unix time at which its attempt fails when the "
+        "templates are not ready, the number of that attempt among those that count, from 1, and, once its builder "
+        "said that the templates are pending, the builder's reason. The evaluation "
         "worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.",
     },
 )

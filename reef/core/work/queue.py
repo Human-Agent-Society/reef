@@ -38,7 +38,8 @@ RUN_SCOPE = "reef_worker_run_scope"
 #: JSON object ``{"attempt": the attempt count, "at": finite Unix seconds}``. Only ``take`` writes it.
 ATTEMPT_STARTED_AT = "reef_attempt_started_at"
 #: The metadata key of the deadline that a worker gave the item's counted attempt (``WorkItem.attempt_deadline``): a
-#: JSON object ``{"attempt": the counted attempt, "at": finite Unix seconds}`` (``WorkItem.deadline_entry``).
+#: JSON object ``{"attempt": the counted attempt, "at": finite Unix seconds}``, with ``"waits_for"``, a non-empty
+#: string, once a worker gave the attempt back to wait for other work (``WorkItem.deadline_entry``).
 #: ``WorkQueue.retry`` removes it with ``DEFERRED_ATTEMPTS``.
 ATTEMPT_DEADLINE = "attempt_deadline"
 #: Metadata keys reserved for ``WorkQueue.take``; callers cannot pass them to fail, give_back, relabel or write.
@@ -216,9 +217,20 @@ class WorkItem:
             return finite_float(recorded.get("at"))
         return None
 
-    def deadline_entry(self, at: float) -> dict[str, JsonValue]:
-        """The value of ``metadata[ATTEMPT_DEADLINE]`` that gives the current counted attempt the deadline ``at``."""
-        return {"attempt": self.counted_attempt, "at": at}
+    @property
+    def attempt_waits_for(self) -> str | None:
+        """What the current counted attempt waited for at its last give-back, or None when no worker recorded it."""
+        recorded = self.metadata.get(ATTEMPT_DEADLINE)
+        if self.attempt_deadline is None or not isinstance(recorded, Mapping):
+            return None
+        waits_for = recorded.get("waits_for")
+        return waits_for if isinstance(waits_for, str) and waits_for else None
+
+    def deadline_entry(self, at: float, waits_for: str | None = None) -> dict[str, JsonValue]:
+        """The value of ``metadata[ATTEMPT_DEADLINE]`` that gives the current counted attempt the deadline ``at``, and
+        says what it waits for, unless that is None or empty."""
+        entry: dict[str, JsonValue] = {"attempt": self.counted_attempt, "at": at}
+        return {**entry, "waits_for": waits_for} if waits_for else entry
 
     @property
     def deferred_attempt_count(self) -> int:
