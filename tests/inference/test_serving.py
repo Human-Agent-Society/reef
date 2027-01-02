@@ -831,11 +831,13 @@ def test_engine_groups_give_the_next_artifact_only_to_the_group_that_loads_it(tm
     launcher = ConfigurableLauncher()
     serving = opened(EngineGroupsRuntime(launcher))
     a, b, c = checkpoints(tmp_path)
-    # No group runs yet, so there is nothing to apply the override to.
+    # No group runs yet, so the one that starts for the activation gets the override.
     serving.apply_artifact_serving_config("math", a, {"target": 1})
     assert applied == []
     serving.activate_checkpoint(a, scenario="math")
     serving.serve_artifact(b, scenario="math", serving_config={})
+    assert applied == [(full(1), "a"), (full(2), "b")]
+    applied.clear()
     # ``c`` loads in place of the active checkpoint. ``b`` has a group already, so the group of ``a`` gets no call.
     for artifact in (a, c, b):
         serving.apply_artifact_serving_config("math", artifact, {"target": 1})
@@ -901,6 +903,68 @@ def test_a_checkpoint_that_serves_beside_gets_an_override_with_its_own_artifact(
         elif index == target:
             expected.append((full(index + 1), served[index].artifact_id))
     assert calls == expected
+
+
+@settings(max_examples=12, deadline=None)
+@given(target=st.integers(0, 200), limit=st.integers(0, 200), beside=st.booleans(), adapters=st.booleans())
+@example(target=96, limit=64, beside=False, adapters=False)
+@example(target=96, limit=64, beside=False, adapters=True)
+@example(target=64, limit=64, beside=True, adapters=False)
+def test_a_group_that_starts_for_an_artifact_checks_the_override_before_it_loads(target, limit, beside, adapters):
+    events: list[tuple[str, str]] = []
+
+    class LimitedGroup(ArtifactServingConfigurer):
+        def apply_artifact_serving_config(self, scenario, artifact, override):
+            if override["target"] > limit:
+                raise ValueError(f"target must be at most {limit}")
+            events.append(("config", artifact.artifact_id))
+
+    class FullGroup(LimitedGroup, FullWeightServingRuntime):
+        def activate_checkpoint(self, artifact, *, scenario=None):
+            events.append(("load", artifact.artifact_id))
+            return super().activate_checkpoint(artifact, scenario=scenario)
+
+    class AdapterGroup(LimitedGroup, AdapterServingRuntime):
+        def activate_checkpoint(self, artifact, *, scenario=None):
+            events.append(("load", artifact.artifact_id))
+            return super().activate_checkpoint(artifact, scenario=scenario)
+
+    class LimitedLauncher(GroupLauncher):
+        def start_group(self, name, model):
+            url = f"{GROUPS_URL}/groups/{name}"
+            if adapters:
+                return opened(
+                    AdapterGroup(
+                        RunningEngines(Engines()), self.handler_for(url), model_path=model, adapter_capacity=1
+                    )
+                )
+            return opened(FullGroup(GroupEngines(url), self.handler_for(url), model_path=model))
+
+    override = {"target": target}
+    serving = opened((AdapterGroupsRuntime if adapters else EngineGroupsRuntime)(LimitedLauncher()))
+
+    def start(artifact: Artifact) -> None:
+        # Adapter groups deploy no artifact beside the active one.
+        if beside and not adapters:
+            serving.serve_artifact(artifact, scenario="math", serving_config=override)
+        else:
+            serving.apply_artifact_serving_config("math", artifact, override)
+            serving.activate_checkpoint(artifact, scenario="math")
+
+    with TemporaryDirectory() as directory:
+        save = saved_adapter if adapters else saved_full_weights
+        artifact = published_snapshot(save(Path(directory) / "a"), "a")
+        try:
+            if target > limit:
+                with pytest.raises(ValueError, match="at most"):
+                    start(artifact)
+                assert events == [] and serving.served_artifact("a", "math") is None
+            else:
+                start(artifact)
+                assert events == [("config", "a"), ("load", "a")]
+                assert serving.served_artifact("a", "math") is not None
+        finally:
+            serving.shutdown()
 
 
 def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(tmp_path):
@@ -1770,9 +1834,11 @@ def test_adapter_groups_give_the_next_artifact_to_the_group_of_the_scenarios_mod
     runtime.set_scenario_model("code", "org/coder")
     runtime.apply_artifact_serving_config("code", adapter, {"target": 1})
     assert applied == [("test-model", "math", "adapter")]
+    # The group that starts for the activation gets the override before it loads.
     runtime.activate_checkpoint(adapter, scenario="code")
-    runtime.apply_artifact_serving_config("code", adapter, {"target": 1})
     assert applied[1:] == [("org/coder", "code", "adapter")]
+    runtime.apply_artifact_serving_config("code", adapter, {"target": 1})
+    assert applied[2:] == [("org/coder", "code", "adapter")]
     runtime.shutdown()
 
 
