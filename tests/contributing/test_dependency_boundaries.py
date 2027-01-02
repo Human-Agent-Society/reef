@@ -355,7 +355,9 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.protocol.samples",
             "reef.storage.data.tasks",
         ),
+        "reef.storage.data.job_batches": (),
         "reef.storage.data.job_data": (
+            "reef.storage.data.job_batches.ordered_job_reads",
             "reef.core",
             "reef.protocol.samples",
             "reef.protocol.training.job_data",
@@ -393,6 +395,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.tasks",
         ),
         "reef.storage.data.job_directories": (
+            "reef.storage.data.job_batches.ordered_job_reads",
             "reef.core",
             "reef.core.work.jobs",
             "reef.protocol.training.job_data",
