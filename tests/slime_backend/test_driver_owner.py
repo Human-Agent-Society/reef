@@ -1,15 +1,22 @@
-"""The thread locks of the driver handoff: every path takes them in one order, so no two threads wait for each other."""
+"""``DriverOwner``: its thread locks have one order, and it needs only the ``DriverJobs`` of its component."""
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from types import TracebackType
+from unittest.mock import Mock
 
 import pytest
 
 pytest.importorskip("ray", reason="requires the optional Ray runtime")
 
+from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.storage.data.training_job import TrainingJob
+from reef.train.slime_backend import driver_handoff
+from reef.train.slime_backend.driver_handoff import DriverJobs, DriverOwner, IdleDriver
+from reef.train.slime_backend.facts import SlimeFacts
 from tests.support.polling import wait_until
 from tests.support.slime_driver import continuing_job, ended, new_service, sft_job, stub_slime_parser
 
@@ -71,8 +78,9 @@ def test_every_path_to_a_driver_takes_the_thread_locks_in_one_order(tmp_path, mo
     """``stopping`` takes ``jobs_lock`` under ``idle_driver_lock``, so the reverse order anywhere can deadlock."""
     stub_slime_parser(tmp_path, monkeypatch)
     component, other, order = new_service(), new_service(), LockOrder()
-    for name in ("jobs_lock", "idle_driver_lock", "close_lock"):
-        order.watch(component, name)
+    order.watch(component, "jobs_lock")
+    order.watch(component, "close_lock")
+    order.watch(component.driver_owner, "idle_driver_lock")
     try:
         component.start_jobs()
         assert ended(component, sft_job(component)).state == "finished"
@@ -107,3 +115,53 @@ def test_every_path_to_a_driver_takes_the_thread_locks_in_one_order(tmp_path, mo
         ("close_lock", "jobs_lock"),
         ("close_lock", "idle_driver_lock"),
     }
+
+
+class PlainJobs(DriverJobs):
+    """Jobs without a component: each job has the state ``state`` and no checkpoint, and none stops or continues."""
+
+    def __init__(self, root: Path, state: str) -> None:
+        self.root, self.state, self.facts = root, state, SlimeFacts.from_arguments(())
+
+    def job_directory(self, job_id: str) -> Path:
+        return self.root / job_id
+
+    def saved(self, directory: Path) -> tuple[SavedCheckpoint, ...]:
+        return ()
+
+    def status(self, job_id: str) -> JobStatus:
+        return JobStatus(job_id, self.state, error="cancelled" if self.state == "failed" else None)
+
+    def stopping(self, directory: Path) -> bool:
+        return False
+
+    def continues_job(self, previous: TrainingJob, job: TrainingJob) -> bool:
+        return False
+
+    def dispose_command(self, lease: str, *, keeps_record: bool) -> list[str]:
+        raise AssertionError("no test disposes a session")
+
+
+@pytest.mark.parametrize(
+    ("state", "is_recorded", "keeps_driver"),
+    [("finished", True, True), ("failed", True, False), ("running", False, False)],
+)
+def test_only_a_recorded_success_keeps_the_driver_and_its_lock(
+    tmp_path, monkeypatch, state, is_recorded, keeps_driver
+):
+    monkeypatch.setattr(driver_handoff, "stop_driver", Mock())
+    monkeypatch.setattr(DriverOwner, "watch_idle_driver", Mock())
+    owner, other = (DriverOwner(PlainJobs(tmp_path, state)) for _ in range(2))
+    job = Mock(job_id="job-0", scenario="s")
+    with open(owner.driver_lock_file(), "rb") as lock, open(other.driver_lock_file(), "rb") as other_lock:
+        owner.begin_job(job)
+        owner.activate_job()
+        assert owner.take_driver_lock(lock.fileno()) is not None
+        owner.idle_driver = IdleDriver(Mock(returncode=0), Mock(), job)
+        owner.end_job("job-0", is_recorded=is_recorded)
+        assert (owner.idle_job is job) is keeps_driver
+        lock.close()
+        assert (other.take_driver_lock(other_lock.fileno()) is None) is keeps_driver
+        owner.stop_idle_driver()
+        assert other.take_driver_lock(other_lock.fileno()) is not None
+        other.drop_driver_lock()

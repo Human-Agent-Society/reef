@@ -218,8 +218,8 @@ class ScriptedComponent(SlimeTrainingComponent):
         start = "" if "driver.main()" in self.script else STANDBY
         return [sys.executable, "-c", start + self.script, str(directory)]
 
-    def dispose_command(self, lease: str) -> list[str]:
-        command = super().dispose_command(lease)
+    def dispose_command(self, lease: str, *, keeps_record: bool) -> list[str]:
+        command = super().dispose_command(lease, keeps_record=keeps_record)
         if self.disposal is None:
             return command
         # The arguments of the real command, after its ``-m`` and the module.
