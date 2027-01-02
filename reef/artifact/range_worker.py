@@ -95,7 +95,9 @@ def transfer(part: Mapping[str, Any], connections: Connections, buffer: memoryvi
                         written += file.write(buffer[written:count])
                     offset += count
                 # The empty read after the last byte ends the answer, which frees the connection.
-                answer.read()
+                if answer.read(1):
+                    connections.drop(url.scheme, url.netloc)
+                    return Failure("the server sent more than the range")
                 if offset < end:
                     raise http.client.IncompleteRead(b"", end - offset)
             except ssl.SSLCertVerificationError:

@@ -250,11 +250,12 @@ def download_files(
     """Write each of ``files`` to its target, flushed to the disk, or raise and leave files that the caller removes.
 
     The servers must answer requests for byte ranges, and ``reached_directly`` must hold for each URL. ``check`` runs
-    every ``CHECK_SECONDS`` on the calling thread, and what it raises ends the download. ``ca_file`` holds the
+    first and every ``CHECK_SECONDS`` on the calling thread, and what it raises ends the download. ``ca_file`` holds the
     trusted certificates when they are not the system's. Raise ``RangedDownloadError`` when a server refuses a part or
     the bytes differ from ``RemoteFile.sha256``, and ``OSError`` when a file cannot be made. No worker runs after the
     call.
     """
+    check()
     for file in files:
         with file.target.open("xb") as made:
             made.truncate(file.size)
@@ -265,12 +266,15 @@ def download_files(
     hashed = [position for position, file in enumerate(files) if file.sha256 is not None]
     try:
         for _ in range(count):
-            download.workers.append(Worker(ca_file))
+            try:
+                download.workers.append(Worker(ca_file))
+            except OSError as exc:
+                raise RangedDownloadError("a process of the download did not start") from exc
         # Each worker has a thread from the start, so the files that wait for their parts cannot take them all.
         with ThreadPoolExecutor(count + HASH_THREAD_COUNT, thread_name_prefix="reef-ranged-download") as pool:
-            running = [pool.submit(download.drive, worker) for worker in download.workers]
-            running += [pool.submit(download.verify, position) for position in hashed]
             try:
+                running = [pool.submit(download.drive, worker) for worker in download.workers]
+                running += [pool.submit(download.verify, position) for position in hashed]
                 while wait(running, CHECK_SECONDS).not_done:
                     check()
             except BaseException as exc:

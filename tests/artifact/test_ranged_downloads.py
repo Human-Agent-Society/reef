@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from hypothesis import given, settings
@@ -33,7 +34,7 @@ class RangeServer(ThreadingHTTPServer):
     """Serves ``files`` in ranges. The next answers take one fault each from ``faults``; None is a right answer.
 
     "cut" loses the connection after half of the bytes, "drop" before any, "503" and "403" refuse, "whole" answers
-    with the whole file, "shifted" names another range, and "stall" sends nothing until ``resumed``."""
+    with the whole file, "shifted" names another range, "longer" sends more than it, and "stall" sends nothing until ``resumed``."""
 
     daemon_threads = True
 
@@ -71,6 +72,7 @@ class RangeHandler(BaseHTTPRequestHandler):
             self.server.resumed.wait(30)
         status = {"503": 503, "403": 403, "whole": 200}.get(fault or "", 206)
         body = {"503": b"busy", "403": b"no", "whole": data}.get(fault or "", data[first : last + 1])
+        body += b"more" * (fault == "longer")
         self.send_response(status)
         named = first + (fault == "shifted")
         if status == 206:
@@ -116,7 +118,7 @@ def test_the_parts_cover_each_byte_of_each_file_once(sizes: list[int], connectio
 
 
 LOST = ("cut", "drop", "503")
-REFUSED = {"403": 403, "whole": 200, "shifted": 206}
+REFUSED = {"403": 403, "whole": 200, "shifted": 206, "longer": None}
 
 
 @settings(max_examples=60, deadline=None)
@@ -171,7 +173,7 @@ def test_downloaded_files_equal_the_served_files(
         assert {path.name: path.read_bytes() for path in Path(directory).iterdir()} == server.files
 
 
-@pytest.mark.parametrize("fault", ["403", "whole", "shifted", "digest"])
+@pytest.mark.parametrize("fault", ["403", "whole", "shifted", "longer", "digest"])
 def test_a_wrong_answer_fails_the_download_without_its_url(tmp_path: Path, server: RangeServer, fault: str) -> None:
     server.files, server.faults = {"good": b"g" * 100, "bad": b"b" * 100}, iter(())
     bad = server.remote("bad", tmp_path, "0" * 64 if fault == "digest" else "right")
@@ -181,6 +183,17 @@ def test_a_wrong_answer_fails_the_download_without_its_url(tmp_path: Path, serve
         download_files([bad, server.remote("good", tmp_path)])
     assert failed.value.status == REFUSED.get(fault) and failed.value.file is not None
     assert "secret" not in str(failed.value) and "secret" not in repr(bad)
+
+
+def test_a_download_whose_processes_cannot_start_leaves_the_choice_to_its_caller(
+    tmp_path: Path, server: RangeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.files = {"file": b"f"}
+    monkeypatch.setattr(ranged_downloads.subprocess, "Popen", Mock(side_effect=OSError("too many open files")))
+    with pytest.raises(RangedDownloadError):
+        download_files([server.remote("file", tmp_path)])
+    with pytest.raises(InterruptedError):
+        download_files([server.remote("file", tmp_path)], check=Mock(side_effect=InterruptedError("stopped before")))
 
 
 @pytest.mark.parametrize("end", ["killed", "stopped"])
@@ -252,9 +265,11 @@ def test_a_new_host_gets_the_weights_of_a_remote_in_ranges_or_from_git_lfs(
     git_lfs_server.ranges = ranges
     copy = Path(reader.materialize(version).local_path)
     assert {name: (copy / name).read_bytes() for name in contents} == contents
-    assert (git_lfs_server.range_requests > 0) is (ranges != "ignored")
-    assert len(git_lfs_server.downloaded) >= (0 if ranges == "right" else 2)
-    assert ranges != "right" or git_lfs_server.downloaded == []
+    # Git LFS before 3.7 does not list the addresses, and downloads the objects whole.
+    usage = subprocess.run(["git", "lfs", "fetch", "-h"], capture_output=True, text=True, check=True).stdout
+    listed = "--json" in usage
+    assert (git_lfs_server.range_requests > 0) is (listed and ranges != "ignored")
+    assert bool(git_lfs_server.downloaded) is not (listed and ranges == "right")
     assert not list(tmp_path.rglob("ranges-*"))
 
 
