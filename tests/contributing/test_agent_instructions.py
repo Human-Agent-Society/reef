@@ -16,7 +16,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_ROOT_BYTES = 1200
 #: ``next dev`` writes the file of the docs site again, so it stays.
-INSTRUCTION_FILES = {"AGENTS.md", "CLAUDE.md", "docs/site/AGENTS.md", "docs/site/CLAUDE.md"}
+#: A skill loads only when a task needs it, so its size does not count toward ``MAX_ROOT_BYTES``.
+INSTRUCTION_FILES = {
+    ".agents/skills/verify-reef/SKILL.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "docs/site/AGENTS.md",
+    "docs/site/CLAUDE.md",
+}
 INSTRUCTION_NAME = re.compile(
     r"(^|/)(AGENTS\.md|CLAUDE\.md|GEMINI\.md|SKILL\.md|\.cursorrules|copilot-instructions\.md)$|(^|/)\.cursor/rules/"
 )

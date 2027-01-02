@@ -101,6 +101,8 @@ dev = [
     "z3-solver>=4.13",
     "mypy",
     "pre-commit",
+    # The verification skill and several tests inspect processes; net_connections is new in 6.0.
+    "psutil>=6.0",
     "pytest",
     # CI measures coverage against the [tool.coverage.report] floor below.
     "pytest-cov",

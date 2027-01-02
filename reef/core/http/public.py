@@ -113,6 +113,10 @@ ROUTES = MappingProxyType(
         "evaluations.get_export": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories", access="read"
         ),
+        # A start ID can have any character but NUL, also a line break, which ``.`` does not match.
+        "evaluations.get_start": PublicRoute(
+            "GET", r"/reef/scenarios/{scenario}/evaluation-starts/{start_id:[\s\S]+}", access="read"
+        ),
         "evaluations.get_capabilities": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/evaluation-capabilities", access="read"
         ),

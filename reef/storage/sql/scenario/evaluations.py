@@ -43,6 +43,7 @@ from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.protocol.base import JsonValue, failure_text
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.evaluations import (
+    AcceptedStart,
     EvaluationKey,
     EvaluationPosition,
     EvaluationRecipeCall,
@@ -420,6 +421,16 @@ class SQLEvaluationStore(KeyedEvaluationStore):
         if row["fingerprint"] != fingerprint:
             raise EvaluationStartConflictError("start_id already names a different evaluation request")
         return stored_evaluation(row), row["first_work_json"]
+
+    def find_start(self, start_id: str) -> AcceptedStart | None:
+        table, starts = self.table.table, self.starts.table
+        with self.database._transaction(write=False) as connection:
+            row = connection.execute(
+                select(starts.c.evaluation_id, starts.c.first_work_json.is_not(None).label("pending"))
+                .join(table, table.c.evaluation_id == starts.c.evaluation_id)
+                .where(self.table.condition(), self.starts.condition(), starts.c.start_id == start_id)
+            ).one_or_none()
+        return None if row is None else AcceptedStart(start_id, row.evaluation_id, bool(row.pending))
 
     def start_ids(self, evaluation_ids: Sequence[str]) -> dict[str, str]:
         if not evaluation_ids:

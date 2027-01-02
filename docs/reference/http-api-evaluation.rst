@@ -158,7 +158,8 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
 
    ``start_id`` : string
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
-       IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body.
+       IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body. After a lost
+       response, `Find an evaluation by its start ID`_ gives the evaluation without starting one.
 
    ``labels`` : object : {}
        Your own names and values, such as ``{"title": "Nightly math", "team": "evals"}``. At most 16. A name has 1 to 64
@@ -168,8 +169,7 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        cannot change after the start.
 
 ``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400. An automatic
-evaluation takes no ``labels``.
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
 
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
@@ -209,7 +209,8 @@ or ``nop``, it takes no ``log_probs`` either.
        evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
    ``labels`` : object
-       The labels of the request, ``{}`` without any.
+       The labels of the request, or of the ``artifact_evaluation`` settings that started an automatic evaluation.
+       ``{}`` without any.
 
 **Errors:**
 
@@ -572,6 +573,10 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
    ``evaluation_start_id`` : boolean
        Whether `Start an evaluation`_ takes a ``start_id``.
 
+   ``evaluation_start_lookup`` : boolean
+       Whether `Find an evaluation by its start ID`_ works. An older service leaves it out, and answers that route
+       with 404 for every ID.
+
    ``harbor_packages`` : object
        ``source`` is ``disabled``, ``catalog`` or ``workspace``. The booleans ``standalone``, ``services`` and
        ``task_services`` say whether the deployment takes an agent alone, application services, and a task with
@@ -595,11 +600,70 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
 
    .. code:: json
 
-      {"evaluation_start_id": true, "expected_inputs_digest": true, "automatic_inputs_digest": true,
+      {"evaluation_start_id": true, "evaluation_start_lookup": true, "expected_inputs_digest": true,
+       "automatic_inputs_digest": true,
        "harbor_packages": {"source": "catalog", "standalone": true, "services": true, "task_services": false}}
 
 This read creates no sandbox, and cannot check the version or the capacity of a worker. Each attempt checks its
 approval, files and verifier again.
+
+Find an evaluation by its start ID
+----------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/evaluation-starts/{start_id}``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Finds the evaluation that a ``start_id`` started, also when newer evaluations have pushed it out of the list. Use it
+when the response of `Start an evaluation`_ was lost. It starts, queues and repairs nothing.
+
+**Request:** no body. Percent-encode the ``start_id`` in the path. Many HTTP clients remove a path segment that is only
+``.`` or ``..``, so do not use these two as IDs.
+
+**Response:** 200:
+
+.. container:: config
+
+   ``start_id`` : string
+       The ID of the request.
+
+   ``evaluation_id`` : string
+       The evaluation that it started.
+
+   ``pending`` : boolean
+       True while Reef has not yet settled the delivery of the start to its queue, for example after control stopped
+       during the start. It does not say whether the evaluation runs: a pending one can run already, and one that is
+       not pending can have failed before any work. `Read an evaluation`_ gives the state.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A ``start_id`` that `Start an evaluation`_ refuses, such as one of more than 256 characters.
+   404
+       An unknown scenario, or a ``start_id`` that started nothing so far. This does not prove that a delayed request
+       will never arrive. To be sure of one evaluation, send the start again with the same ``start_id`` and body.
+   501
+       A store without keyed starts (`Read evaluation capabilities`_).
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/scenarios/my-agent/evaluation-starts/nightly%2F2026-01-05 \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"start_id": "nightly/2026-01-05", "evaluation_id": "9f86d081884c4d659a2feaa0c55ad015", "pending": false}
+
+Reef keeps a start ID as long as its scenario. The lookup does not compare the request, so it does not say whether your
+body matches. Sending the start again does: another body gives 409.
 
 List evaluations
 ----------------

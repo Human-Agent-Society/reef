@@ -366,6 +366,13 @@
     "credentials": []
   },
   {
+    "operation": "evaluations.get_start",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/evaluation-starts/{start_id}",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "evaluations.get_capabilities",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/evaluation-capabilities",
