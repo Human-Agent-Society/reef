@@ -250,7 +250,10 @@ class InferenceRuntime(RuntimeEndpoint, ABC):
         Reef calls it for the weight component of a snapshot, at a commit that
         activates the snapshot, at an activation and at a start, before traffic
         routes to the snapshot; a snapshot without one gets no activation
-        (``endpoint_model_name``). ``scenario`` names
+        (``endpoint_model_name``). The artifacts that the scenario serves beside it start first (``serve_artifact``),
+        so the activation must leave each of them as it is, also one that was the active artifact until now. Only a
+        runtime with more than one of ``serving_slots`` can get both calls at once, for a scenario without a route.
+        ``scenario`` names
         the snapshot's scenario exactly when the runtime binds each scenario's
         weights separately (``binds_per_scenario``). A raise reports a
         failed activation without promising rollback: callers cannot assume that
@@ -579,15 +582,14 @@ class ArtifactServingConfigurer(ABC):
 
         ``artifact`` is the weight component that the activation loads (``InferenceRuntime.activate_checkpoint``),
         and ``override`` is as in ``InferenceRuntime.apply_serving_config``. The worker calls it after
-        ``set_scenario_model``, and before the activation and the start of any artifact beside it. When only the
+        ``set_scenario_model``, and before the start of any artifact beside it and the activation. When only the
         override changed, ``artifact`` is the one that serves already and no activation follows, so the runtime
         applies the fields now. For another artifact, check the fields against ``artifact`` and leave the engine
         that serves now as it is until the activation. A second call with the same values changes nothing.
 
-        Raise ``ValueError`` for a value that ``artifact`` does not take. A raise to the worker fails the startup
-        before it activates an artifact or publishes a route. The engine groups also call it on a group whose
-        checkpoint stays beside the active one, after the activation. A raise there fails the startup as any other
-        failed start beside the active artifact does: no route changes, and the activation is not undone.
+        Raise ``ValueError`` for a value that ``artifact`` does not take. A raise fails the startup before it replaces
+        an artifact that a route names, and no route changes. That holds too for a raise on a group of the engine
+        groups whose checkpoint serves beside the active one.
         """
 
 

@@ -5,14 +5,20 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
+from reef.control.workers import serving as serving_module
+from reef.control.workers.serving import ServingWorker
+from reef.core.artifact_selection import ArtifactSelection
 from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.core.serving import ServedArtifact
+from reef.core.work.inference import SERVING_KIND, ServedBesideArtifact, ServeRequest
 from reef.inference.contracts import ArtifactServingConfigurer, InferenceHandler
 from reef.inference.engine_groups import (
     AdapterGroupsRuntime,
@@ -440,6 +446,90 @@ def test_a_new_group_that_refuses_its_override_gives_its_gpus_back(adapters, fai
             assert len(serving.named_groups()) == 1
         finally:
             serving.shutdown()
+
+
+STARTUPS = st.tuples(
+    st.permutations("abc"), st.integers(0, 2), st.sampled_from(["", "config", "load"]), st.integers(0, 1)
+)
+
+
+@settings(max_examples=30, deadline=None)
+@given(slots=st.sampled_from([1, 3]), startups=st.lists(STARTUPS, min_size=2, max_size=6))
+@example(slots=1, startups=[("abc", 0, "", 0), ("bca", 1, "load", 0)])
+@example(slots=3, startups=[("abc", 0, "", 0), ("bca", 1, "config", 0)])
+@example(slots=1, startups=[("abc", 0, "", 0), ("bac", 1, "", 0), ("cab", 2, "load", 1), ("cba", 0, "", 0)])
+def test_every_published_route_still_serves_after_a_startup_that_fails_beside_the_active_artifact(slots, startups):
+    refused: dict[str, str] = {}
+
+    class RefusingGroups(EngineGroupsRuntime):
+        serving_slots = slots
+
+        def serve_artifact(self, artifact, *, scenario, serving_config):
+            if refused.get(artifact.artifact_id) == "config":
+                raise ValueError("refused")
+            served = super().serve_artifact(artifact, scenario=scenario, serving_config=serving_config)
+            if refused.get(artifact.artifact_id) == "load":
+                raise ReefError("the engines did not start")
+            return served
+
+    # Room for what one startup replaces and for what it starts.
+    serving = opened(RefusingGroups(GroupLauncher(capacity=6)))
+    worker = ServingWorker(Mock(runtime=serving), Mock(), Mock(), worker_id="inference")
+    published: dict[str, ServedArtifact] = {}
+    worker.routes.read_scenario.side_effect = lambda scenario: published
+    item = SimpleNamespace(id="item", scenario="math", kind=SERVING_KIND, progress={})
+    with TemporaryDirectory() as directory:
+        saved = {artifact.artifact_id: artifact for artifact in checkpoints(Path(directory))}
+        worker.repository = lambda scenario: Mock(select=lambda selection: saved[selection.components["weights"]])
+        components = Mock(loaded_component="weights", component_artifact=lambda artifact, name: artifact)
+        try:
+            with patch.object(serving_module, "scenario_components", return_value=components):
+                for order, count, failure, failing in startups:
+                    active, beside = order[0], order[1 : 1 + count]
+                    refused.clear()
+                    if failure and failing < count:
+                        refused[beside[failing]] = failure
+                    request = ServeRequest(
+                        active,
+                        ArtifactSelection({"weights": active}),
+                        (),
+                        {
+                            name: ServedBesideArtifact("weights", name, ArtifactSelection({"weights": name}))
+                            for name in beside
+                        },
+                        {},
+                    )
+                    if refused:
+                        with pytest.raises((ValueError, ReefError)):
+                            worker.start_request(item, request, serving, lambda: None)
+                    else:
+                        published = dict(worker.start_request(item, request, serving, lambda: None).routes)
+                        assert {route.artifact_id for route in published.values()} == {active, *beside}
+                    for route in published.values():
+                        assert serving.served_artifact(route.artifact_id, "math") == route
+                    serving.release_unreferenced_artifacts(tuple(published.values()))
+        finally:
+            serving.shutdown()
+
+
+def test_a_failed_startup_leaves_the_next_activation_in_the_group_of_the_active_checkpoint(tmp_path):
+    serving = opened(EngineGroupsRuntime(GroupLauncher()))
+    a, b, c = checkpoints(tmp_path)
+    try:
+        serving.activate_checkpoint(a, scenario="math")
+        beside = serving.serve_artifact(b, scenario="math", serving_config={})
+        serving.set_scenario_model("math", None)
+        kept = serving.serve_artifact(a, scenario="math", serving_config={})
+        with pytest.raises(ReefError, match="has no group"):
+            serving.activate_checkpoint(c, scenario="math")
+        assert serving.served_artifact("a", "math") == kept
+        # The next startup does not keep ``a``, so the full GPUs have room for ``c`` in its group.
+        serving.set_scenario_model("math", None)
+        serving.activate_checkpoint(c, scenario="math")
+        assert serving.served_artifact("c", "math").url == kept.url
+        assert serving.served_artifact("b", "math") == beside
+    finally:
+        serving.shutdown()
 
 
 def test_an_idle_group_stops_only_when_a_group_of_another_model_needs_its_gpus(tmp_path):

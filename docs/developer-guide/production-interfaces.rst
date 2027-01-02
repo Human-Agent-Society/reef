@@ -363,8 +363,10 @@ of the serving itself.
      - The ``InferenceHandler`` that sends the request to the engine
    * - ``InferenceRuntime.activate_checkpoint(artifact, *, scenario=None)``
      - Yes
-     - Before traffic goes to a version: at a commit that activates it, at an activation, and at a start
-     - The runtime load ID that serves the version. A raise reports a failed activation.
+     - Before traffic goes to a version: at a commit that activates it, at an activation, and at a start. The
+       versions that the scenario serves beside it start first.
+     - The runtime load ID that serves the version. A raise reports a failed activation. Leave every version that
+       serves beside this one as it is, also one that was active until now.
    * - ``InferenceRuntime.served_artifact(artifact_id, scenario)``
      - Yes
      - The inference service publishes the route of a version
@@ -384,7 +386,7 @@ of the serving itself.
    * - ``ArtifactServingConfigurer.apply_artifact_serving_config(scenario, artifact, override)``
      - When a valid value depends on the version
      - In place of ``apply_serving_config`` for a version with weights: after ``set_scenario_model``, and before
-       the activation and the start of any version beside it
+       the start of any version beside it and the activation
      - Nothing. ``artifact`` is the version that serves next. Check the fields against it, and leave the engine
        that serves now as it is until the activation. When only the fields changed, ``artifact`` serves already,
        so apply them now. The runtime class names this base class beside ``InferenceRuntime``.
@@ -480,8 +482,7 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
      - Reef refuses the setting of the scenario
    * - ``apply_artifact_serving_config``
      - ``ValueError`` for a value that the version does not take
-     - The startup of the version fails before it activates, and the earlier routes stay. For a version that serves
-       beside the active one, the active one may have changed already, and Reef does not undo that.
+     - The startup of the version fails before anything that a route names changes. The earlier routes stay.
    * - ``inference``
      - ``UpstreamStatusError(message, status=...)``
      - The client gets that HTTP status
