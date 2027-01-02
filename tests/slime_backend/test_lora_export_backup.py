@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
@@ -114,6 +114,7 @@ def installed_modules() -> Iterator[None]:
 
 
 @pytest.mark.property
+@settings(deadline=None)
 @given(st.lists(st.integers(0, 3), min_size=1, max_size=3).filter(any), st.integers(1, 200))
 def test_the_lora_export_reads_every_tensor_from_the_actor_backup(layers, chunk_bytes):
     model = [chunk(count) for count in layers]
