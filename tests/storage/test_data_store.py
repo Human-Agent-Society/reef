@@ -1752,12 +1752,9 @@ def test_postgres_finds_listed_items_and_their_uses_by_the_code_point_index(post
 @example(["d", "c", "b", "a"], {"b"})
 def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_config, names, stored):
     """Two creates that insert the same new IDs in different orders deadlock, and the sequences are the order in which
-    readers page the items."""
+    readers page the items and the uses."""
     url, schema = postgres_config
-    with (
-        closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store,
-        pytest.MonkeyPatch.context() as patch,
-    ):
+    with closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store:
         owner = uuid.uuid4().hex
         if stored:
             store.create(owner, [trajectory(name) for name in sorted(stored)])
@@ -1768,12 +1765,14 @@ def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_co
                 statements.append([value for key, value in parameters.items() if key.startswith("item_id")])
 
         sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_ids)
-        created = store.create(owner, [trajectory(name) for name in names])
+        created = store.create(owner, [trajectory(name, scenarios={"coding": "train"}) for name in names])
         sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_ids)
         assert statements == [sorted(names)]
         assert [item.item_id for item in created] == list(names)
         new = [name for name in names if name not in stored]
         assert [item.item_id for item in store.query(owner, ItemFilter())] == [*sorted(stored), *new]
+        # A scenario reads its new items in the order given too.
+        assert [use.item.item_id for use in store.uses.page(owner, "coding", kinds=("trajectory",))] == new
 
 
 def test_creates_of_the_same_new_ids_in_opposite_orders_do_not_deadlock(postgres_config, tmp_path, monkeypatch):
@@ -1877,6 +1876,17 @@ def test_a_replacement_inserts_in_id_order_and_numbers_in_the_order_given(postgr
             return insert(connection, values)
 
         patch.setattr(store, "write_new_items", record_rows)
-        store.replace_trajectories(owner, [trajectory(name) for name in names], [])
+        # A repeated trajectory keeps its use. One with a set gets a second use from the hold.
+        store.create(owner, [trajectory("b", scenarios={"coding": "train"})])
+        inserted.clear()
+        store.holds.hold(owner, "held", "trajectory_set", "s", "train")
+        new = [trajectory(name, scenarios={"coding": "train"}, trajectory_sets=["s"]) for name in names if name != "b"]
+        repeated = trajectory("b", scenarios={"coding": "train"})
+        place = names.index("b")
+        store.replace_trajectories(owner, [*new[:place], repeated, *new[place:]], [])
         assert inserted == sorted(names)
-        assert [item.item_id for item in store.query(owner, ItemFilter())] == list(names)
+        order = [name for name in names if name != "b"]
+        assert [item.item_id for item in store.query(owner, ItemFilter())] == ["b", *order]
+        for scenario, used in (("coding", ["b", *order]), ("held", order)):
+            page = store.uses.page(owner, scenario, kinds=("trajectory",))
+            assert [use.item.item_id for use in page] == used

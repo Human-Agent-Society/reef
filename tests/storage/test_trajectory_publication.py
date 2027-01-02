@@ -284,7 +284,8 @@ def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers
         store.replace_trajectories("acme", [trajectory("a")], [])
     else:
         first.publish("acme", take(first.queue), 0, [trajectory("a")])
-    assert checked == ["acme"]
+    # A replacement takes the locks for all its batches first, and each batch then asks for them again.
+    assert set(checked) == {"acme"}
     assert other.store.read("acme", "a").content == atif("replaced" if operation == "replace" else "a")
 
 

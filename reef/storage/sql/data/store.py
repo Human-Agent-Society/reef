@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
+from operator import itemgetter
 from pathlib import Path
 from queue import LifoQueue
 from threading import Lock, RLock
@@ -372,7 +373,7 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         written = connection.execute(
             statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
         )
-        return {item_id: int(sequence) for item_id, sequence in written}
+        return {item_id: int(sequence) for item_id, sequence in sorted(written, key=itemgetter(1))}
 
     def is_inference(self) -> ColumnElement[bool]:
         return item_is_inference(self.items_table, sqlite=self.sqlite)
