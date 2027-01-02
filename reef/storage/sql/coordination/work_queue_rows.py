@@ -12,7 +12,21 @@ from dataclasses import replace
 from functools import wraps
 from typing import Any, Concatenate, Literal, cast
 
-from sqlalchemy import CTE, ColumnElement, Select, Table, Update, bindparam, delete, insert, literal, select, update
+from sqlalchemy import (
+    CTE,
+    ColumnElement,
+    Executable,
+    Select,
+    Table,
+    Update,
+    bindparam,
+    delete,
+    insert,
+    literal,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.work.queue import HELD_STATES, NewWork, WorkItem
@@ -24,6 +38,7 @@ from reef.storage.sql.coordination.database import (
     QueueCounters,
     TransactionCoordinationDatabase,
 )
+from reef.storage.sql.postgres_engine import NO_ANSWER
 
 #: The columns of a changed item that a ``WorkItem`` stores as parsed JSON, with the value of an empty column.
 STORED_JSON: Mapping[str, object] = {"progress_json": (), "result_json": None, "metadata_json": {}}
@@ -41,7 +56,7 @@ def item_columns(table: Table, payload: bool) -> Select[tuple[object, ...]]:
     return select(*others, literal("{}").label("payload_json"))
 
 
-def item_from_row(row: RowMapping) -> WorkItem:
+def item_from_row(row: RowMapping | Mapping[str, Any]) -> WorkItem:
     return WorkItem(
         queue=row["queue"],
         id=row["item_id"],
@@ -67,6 +82,34 @@ def item_from_row(row: RowMapping) -> WorkItem:
         submission_mode=row["submission_mode"],
         cancelled=row["cancelled"],
     )
+
+
+def new_values(work: NewWork, payload_json: str, moment: float, submission_mode: str) -> dict[str, object]:
+    """The column values of ``work`` as a queued item created at ``moment``, without its sequences."""
+    return {
+        "queue": require_text(work.queue, "queue"),
+        "item_id": require_text(work.id, "id"),
+        "scenario": require_text(work.scenario, "scenario"),
+        "kind": require_text(work.kind, "kind"),
+        "payload_json": payload_json,
+        "state": "queued",
+        "submission_mode": submission_mode,
+        "serial_key": work.serial_key,
+        "available_at": moment if work.available_at is None else work.available_at,
+        "created_at": moment,
+        "changed_at": moment,
+        "attempt_count": 0,
+        "progress_json": "[]",
+        "metadata_json": "{}",
+    }
+
+
+def new_item(payload: Mapping[str, JsonValue], values: Mapping[str, object], sequence: int) -> WorkItem:
+    """The item that ``values``, which are ``new_values``, store with the change ``sequence``."""
+    absent = dict.fromkeys(("started_at", "ended_at", "worker_id", "lease_expires_at", "result_json", "error"))
+    row = {**absent, **values, "payload_json": "{}", "stopped_attempt_count": 0, "cancelled": False}
+    item = item_from_row({**row, "created_sequence": sequence, "changed_sequence": sequence})
+    return replace(item, payload=payload)
 
 
 def changed_values(sequence: object, moment: float, changes: Mapping[str, object]) -> dict[str, object]:
@@ -348,31 +391,36 @@ class SQLWorkRows(SQLWorkPart):
         *,
         submission_mode: Literal["append", "coalesce"] = "append",
     ) -> WorkItem:
-        """Insert ``work`` as a queued item created at ``moment`` with the change sequence ``sequence``."""
+        """Insert ``work`` as a queued item created at ``moment`` with the change sequence ``sequence``. An item that the
+        queue holds already raises an error, on PostgreSQL at the next statement or the commit."""
+        values = new_values(work, canonical_json(dict(work.payload)), moment, submission_mode)
         connection.execute(
-            insert(self.table).values(
-                queue=require_text(work.queue, "queue"),
-                item_id=require_text(work.id, "id"),
-                scenario=require_text(work.scenario, "scenario"),
-                kind=require_text(work.kind, "kind"),
-                payload_json=canonical_json(dict(work.payload)),
-                state="queued",
-                submission_mode=submission_mode,
-                serial_key=work.serial_key,
-                available_at=moment if work.available_at is None else work.available_at,
-                created_at=moment,
-                changed_at=moment,
-                attempt_count=0,
-                progress_json="[]",
-                metadata_json="{}",
-                created_sequence=sequence,
-                changed_sequence=sequence,
-            )
+            insert(self.table).values(**values, created_sequence=sequence, changed_sequence=sequence),
+            execution_options=NO_ANSWER,
         )
-        added = self.row(connection, work.queue, work.id)
-        if added is None:
-            raise ReefError(f"work item {work.queue}/{work.id} was not added")
-        return added
+        return new_item(json.loads(str(values["payload_json"])), values, sequence)
+
+    def append_new_item(self, connection: Connection, work: NewWork, moment: float) -> WorkItem | None:
+        """``append_item`` in one statement that takes the next number, so the queue waits for nothing else. Return None
+        when it stored nothing: the queue holds the item already, or has no counter yet. A number that it took then
+        belongs to no change."""
+        values = new_values(work, canonical_json(dict(work.payload)), moment, "append")
+        names = tuple(values)
+
+        def build() -> Executable:
+            step = self.next_number()
+            numbered = ("created_sequence", "changed_sequence")
+            row = select(
+                *(bindparam(f"new_{name}", type_=self.table.c[name].type) for name in names),
+                *(step.c.value.label(name) for name in numbered),
+            )
+            added = postgresql_insert(self.table).from_select([*names, *numbered], row, include_defaults=False)
+            return added.on_conflict_do_nothing().returning(self.table.c.created_sequence)
+
+        statement = self.database.statement(("append new item",), build)
+        bound = {"step_queue": work.queue, **{f"new_{name}": value for name, value in values.items()}}
+        sequence = connection.execute(statement, bound).scalar()
+        return None if sequence is None else new_item(dict(work.payload), values, int(sequence))
 
     def finish_item(
         self,
@@ -393,5 +441,7 @@ __all__ = [
     "finish_changes",
     "item_columns",
     "item_from_row",
+    "new_item",
+    "new_values",
     "queue_operation",
 ]

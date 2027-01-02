@@ -91,6 +91,8 @@ CONTAINER_ROOT = "/reef-run"
 CONTAINER_INSTRUCTION = "/tmp/reef-instruction.md"
 #: The directory under the agent's log directory that receives the agent's session files.
 SESSIONS_DIR = "sessions"
+#: The exit code of the command that ends an agent's run when the agent left no session directory.
+NO_SESSIONS = 66
 #: The ATIF document of the run under the agent's log directory, and the pattern of it and its continuations.
 TRAJECTORY_FILE = "trajectory.json"
 TRAJECTORY_FILES = "trajectory*.json"
@@ -711,16 +713,15 @@ class AdapterAgent(BridgedAgent):
     @override
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         directories = [CONTAINER_ROOT, *(f"{CONTAINER_ROOT}/{path}" for path in self.writable_paths)]
-        await self.exec_as_root(environment, command=f"mkdir -p {' '.join(map(shlex.quote, directories))}")
+        prepare = f"mkdir -p {' '.join(map(shlex.quote, directories))}"
         if self.skills_dir and self.task_skills is not None:
             # The task's skills land before the tree, so the tree's file wins on one path.
             skills = shlex.quote(f"{CONTAINER_ROOT}/{self.task_skills}")
-            await self.exec_as_root(
-                environment, command=f"mkdir -p {skills} && cp -R {shlex.quote(self.skills_dir)}/. {skills}/"
-            )
+            prepare += f" && mkdir -p {skills} && cp -R {shlex.quote(self.skills_dir)}/. {skills}/"
+        await self.exec_as_root(environment, command=prepare)
         await environment.upload_dir(self.files_dir, CONTAINER_ROOT)
         # The agent may run as a user other than root, and it writes its sessions under the root.
-        await self.exec_as_root(environment, command=f"chmod -R a+rwX {CONTAINER_ROOT}")
+        open_files = f"chmod -R a+rwX {CONTAINER_ROOT}"
         stdin = "/dev/null"
         argv = self.argv
         if self.task_on_stdin:
@@ -729,8 +730,9 @@ class AdapterAgent(BridgedAgent):
                 staged = Path(staging) / "instruction.md"
                 staged.write_text(instruction, encoding="utf-8")
                 await environment.upload_file(staged, CONTAINER_INSTRUCTION)
-            await self.exec_as_root(environment, command=f"chmod a+r {CONTAINER_INSTRUCTION}")
+            open_files += f" && chmod a+r {CONTAINER_INSTRUCTION}"
             stdin, argv = CONTAINER_INSTRUCTION, tuple(token for token in argv if token != "{task}")
+        await self.exec_as_root(environment, command=open_files)
         arguments = " ".join(
             shlex.quote(token.replace("{root}", CONTAINER_ROOT).replace("{task}", instruction)) for token in argv
         )
@@ -776,26 +778,34 @@ class AdapterAgent(BridgedAgent):
 
     async def collect_run_files(self, environment: BaseEnvironment) -> None:
         """Bring the agent's session files back, and remove from the container what only Reef may leave there."""
+        # Only Reef writes the ATIF files that the verifier reads. Harbor's upload adds files but removes none.
         planted = shlex.quote(str(self.environment_logs_dir)) + "/" + TRAJECTORY_FILES
-        try:
-            if self.task_on_stdin:
-                await self.exec_as_root(environment, command=f"rm -f {CONTAINER_INSTRUCTION}")
-            sessions = f"{CONTAINER_ROOT}/{self.sessions}"
-            if await environment.is_dir(sessions):
-                # The container can write the log directory, so the download goes beside it and takes its place there.
-                with tempfile.TemporaryDirectory(prefix=".reef-sessions-", dir=self.logs_dir.parent) as staging:
-                    downloaded, kept = Path(staging) / SESSIONS_DIR, self.logs_dir / SESSIONS_DIR
-                    await environment.download_dir(sessions, downloaded)
-                    if kept.is_dir() and not kept.is_symlink():
-                        shutil.rmtree(kept)
-                    else:
-                        kept.unlink(missing_ok=True)
-                    if downloaded.is_dir():
-                        downloaded.rename(kept)
-        finally:
-            # Only Reef writes the ATIF files that the verifier reads, also when the sessions did not come back.
-            # Harbor's upload adds files but removes none.
-            await self.exec_as_root(environment, command=f"rm -f {planted}")
+        instruction = f"{CONTAINER_INSTRUCTION} " if self.task_on_stdin else ""
+        sessions = f"{CONTAINER_ROOT}/{self.sessions}"
+        # One command removes the files and looks for the sessions: each command in a container costs 0.1 s or more.
+        found = await environment.exec(
+            command=f"rm -f {instruction}{planted} || exit 1; [ -d {shlex.quote(sessions)} ] || exit {NO_SESSIONS}",
+            user="root",
+        )
+        removed = found.return_code in (0, NO_SESSIONS)
+        # A run whose files did not go fails, and its sessions still come back to show what it did.
+        if found.return_code == 0 or (not removed and await environment.is_dir(sessions)):
+            await self.download_sessions(environment, sessions)
+        if not removed:
+            raise RuntimeError(f"the files of the agent run were not removed: {found.stderr or found.stdout}")
+
+    async def download_sessions(self, environment: BaseEnvironment, sessions: str) -> None:
+        """Replace the session directory of the logs with the container's directory ``sessions``."""
+        # The container can write the log directory, so the download goes beside it and takes its place there.
+        with tempfile.TemporaryDirectory(prefix=".reef-sessions-", dir=self.logs_dir.parent) as staging:
+            downloaded, kept = Path(staging) / SESSIONS_DIR, self.logs_dir / SESSIONS_DIR
+            await environment.download_dir(sessions, downloaded)
+            if kept.is_dir() and not kept.is_symlink():
+                shutil.rmtree(kept)
+            else:
+                kept.unlink(missing_ok=True)
+            if downloaded.is_dir():
+                downloaded.rename(kept)
 
     @override
     async def relay_python(self, environment: BaseEnvironment) -> str:

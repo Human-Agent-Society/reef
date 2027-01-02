@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
 from reef.harness.harbor.agent import (
     CONTAINER_PYTHON,
     MUSL_CHECK,
+    NO_SESSIONS,
     RELAY_PYTHON_CHECK,
 )
 from reef.harness.harbor.node_runtime import (
@@ -50,6 +52,9 @@ class RecordingEnvironment:
             return SimpleNamespace(return_code=0, stdout=self.platform.splitlines()[0] + "\n", stderr="")
         if command.startswith(f'[ -x "{CONTAINER_PYTHON}/bin/python3" ]'):
             return SimpleNamespace(return_code=0 if self.container_python else 1, stdout="", stderr="")
+        if command.endswith(f"|| exit {NO_SESSIONS}"):
+            sessions = shlex.split(command)[-5]
+            return SimpleNamespace(return_code=0 if await self.is_dir(sessions) else NO_SESSIONS, stdout="", stderr="")
         absent = any(command.startswith(f"command -v {name} >/dev/null") for name in self.missing)
         absent = absent or (command == RELAY_PYTHON_CHECK and "python3" in self.missing)
         failed = absent or (command == MUSL_CHECK and not self.musl)

@@ -63,7 +63,7 @@ def test_local_training_controllers_leave_all_model_gpus_available(tmp_path, mon
                 else f"Path({str(output)!r}).write_text(json.dumps(os.environ['RAY_ADDRESS'])); time.sleep(120)"
             )
             command = [sys.executable, "-c", "import json,os,time; from pathlib import Path; " + body]
-            service.update(command=command, ready=f"test -f {output}", ready_timeout=60)
+            service.update(command=command, ready=f"test -s {output}", ready_timeout=60)
         stack = _Stack(config, validate_processes(config, "test.yaml"), tmp_path, 60, tmp_path / "input.yaml")
         stack.start()
         address = stack.config["reef"]["ray_address"]

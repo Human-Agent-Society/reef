@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import json
 from abc import abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 
-from sqlalchemy import Table, delete, select, update
+from sqlalchemy import Row, Table, delete, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.serving_config import ServingConfig
@@ -69,6 +69,11 @@ class SQLScenarioDatabase(Closeable):
         one that an earlier Reef stored, is not read, and the next ``write_settings`` removes it."""
         table = settings.table
         rows = connection.execute(select(table.c.name, table.c.value_json).where(settings.condition()))
+        return SQLScenarioDatabase.settings_of(rows)
+
+    @staticmethod
+    def settings_of(rows: Iterable[Row[str, str]]) -> ScenarioSettings:
+        """The settings in ``rows``, the name and the JSON value of each stored one."""
         values = {name: json.loads(value_json) for name, value_json in rows}
         return ScenarioSettings(
             owner_change_step=values.get("owner_change_step"),

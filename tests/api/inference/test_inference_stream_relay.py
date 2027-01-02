@@ -49,6 +49,7 @@ from reef.storage.coordination.store import Coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
+from tests.support.polling import WAIT_SECONDS
 
 #: One OpenRouter web search item, in the shape the OpenRouter SDK documents:
 #: the action already matches OpenAI's ``web_search_call.action``.
@@ -486,7 +487,7 @@ def test_recording_outage_aborts_each_started_response_and_recovery_returns_one_
                     + payload
                 )
                 await writer.drain()
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(WAIT_SECONDS):
                     try:
                         while data := await reader.read(65536):
                             raw.extend(data)
@@ -500,7 +501,7 @@ def test_recording_outage_aborts_each_started_response_and_recovery_returns_one_
             assert b"response.completed" not in raw and b'"reef"' not in raw
             assert calls == 1
 
-            async with asyncio.timeout(5), _post_codex_stream(client) as answer:
+            async with asyncio.timeout(WAIT_SECONDS), _post_codex_stream(client) as answer:
                 assert answer.status == 200
                 with pytest.raises(aiohttp.ClientError):
                     await answer.read()

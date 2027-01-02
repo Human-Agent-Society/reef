@@ -65,8 +65,10 @@ def test_antipattern_policy_refuses_servers_with_a_short_connection_queue() -> N
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.server import HTTPServer
 from http.server import BaseHTTPRequestHandler
+http.server.ThreadingHTTPServer(address, http.server.BaseHTTPRequestHandler)
+server.HTTPServer(address, Handler)
 """
-    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [2, 3]
+    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [2, 3, 5, 6]
     assert policy.inspect_source(source, policy.CALL_SERVER_MODULE) == []
 
 
