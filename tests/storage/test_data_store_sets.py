@@ -1148,14 +1148,18 @@ HELD = (
 @example(dict.fromkeys(HELD, True))
 def test_a_hold_that_an_older_reef_made_is_listed_and_gets_a_generation_when_it_is_held_again(older):
     with TemporaryDirectory() as folder, closing(SQLiteDataStore(None, LocalTaskFileStore())) as store:
-        check_holds_of_an_older_reef(store, Path(folder), older)
+        listed = hold_list_and_repair(store, Path(folder), older)
+        assert {held: hold.generation is None for held, hold in listed.items()} == older
 
 
 def test_each_database_lists_and_repairs_the_holds_of_an_older_reef(store, tmp_path):
-    check_holds_of_an_older_reef(store, tmp_path, dict.fromkeys(HELD, True))
+    listed = hold_list_and_repair(store, tmp_path, dict.fromkeys(HELD, True))
+    assert listed.keys() == set(HELD) and all(hold.generation is None for hold in listed.values())
 
 
-def check_holds_of_an_older_reef(store, folder, older):
+def hold_list_and_repair(store, folder, older):
+    """Make the holds of ``older``, by an older Reef where the value is True, then hold each again and release it with
+    its generation, and check each step. Return the holds that the scenario's list gave before the second hold."""
     store.create("acme", [benchmark_task(folder, "add", "math"), trajectory("t", trajectory_sets=["tickets"])])
     store.task_collections.write("acme", TaskCollection("nightly", benchmarks=("math",)))
     for held, is_older in older.items():
@@ -1165,7 +1169,6 @@ def check_holds_of_an_older_reef(store, folder, older):
             store.holds.hold("acme", "coding", *held)
 
     listed = {(hold.kind, hold.name, hold.split): hold for hold in store.holds.of_scenario("acme", "coding")}
-    assert {held: hold.generation is None for held, hold in listed.items()} == older
     for held, hold in listed.items():
         direct = [found for found in store.holds.holds_of_set("acme", *held[:2]) if found.via is None]
         assert hold in direct
@@ -1184,3 +1187,4 @@ def check_holds_of_an_older_reef(store, folder, older):
         assert store.holds.hold("acme", "coding", *held) == hold
         assert store.holds.release("acme", "coding", *held, expected_generation=hold.generation)
     assert store.holds.of_scenario("acme", "coding") == ()
+    return listed
