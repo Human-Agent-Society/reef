@@ -420,7 +420,7 @@ Import from ``reef.plugins.training_backend``.
 
 **Other classes and values**
 
-``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``CheckpointFile``, ``CheckpointManifest``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DeclarativeMessage``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobDraft``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingAttempt``, ``TrainingJob``, ``WrittenJobData``.
+``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``CheckpointFile``, ``CheckpointManifest``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DeclarativeMessage``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobDraft``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``PromptCut``, ``PromptTokens``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingAttempt``, ``TrainingJob``, ``WrittenJobData``.
 
 **Constants**
 
