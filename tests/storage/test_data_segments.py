@@ -425,6 +425,31 @@ def test_a_compaction_waits_for_no_row_that_another_transaction_holds(postgres_c
         assert [store.read(owner, item.item_id).content for item in items] == [item.content for item in items]
 
 
+def test_a_compaction_finds_each_row_by_its_key(tmp_path, monkeypatch):
+    """The key of a node begins with its owner, so an update without the owner reads the whole table for each row."""
+    monkeypatch.setattr(compaction, "PACK_BYTES", 1)
+    updates = []
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(tmp_path / "data", files, LocalSegmentStore(tmp_path / "segments"))) as store,
+    ):
+
+        def record_update(connection, cursor, statement, parameters, context, many):
+            if statement.startswith("UPDATE data_"):
+                updates.append((statement, parameters[0] if many else parameters))
+
+        store.create("acme", calls(1, 2))
+        event.listen(store.database.engine, "before_cursor_execute", record_update)
+        assert store.segment_compaction.pack("acme") > 0
+        event.remove(store.database.engine, "before_cursor_execute", record_update)
+        assert any("data_record_node" in statement for statement, _ in updates)
+        with store.database.transaction() as connection:
+            for statement, parameters in updates:
+                rows = connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+                plan = [row[3] for row in rows]
+                assert not [step for step in plan if step.startswith("SCAN")], plan
+
+
 def test_merging_small_segments_counts_only_the_items_still_at_their_old_locations(open_store, tmp_path, monkeypatch):
     with closing(open_store()) as store:
         for item_id in ("first", "second"):

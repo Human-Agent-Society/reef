@@ -31,9 +31,10 @@ def unlocked_row(key: ColumnElement[int], matches: ColumnElement[bool]) -> Colum
 
     A compaction moves rows in the order of their sequences. Other writes lock items in item ID order, so a
     compaction that waited for a row could deadlock with them. It waits for none: the next one moves the row.
+    ``matches`` stands outside the subquery too, because the index of the nodes begins with the owner.
     """
     free = select(key).where(matches).correlate(None).with_for_update(skip_locked=True)
-    return key == free.scalar_subquery()
+    return and_(matches, key == free.scalar_subquery())
 
 
 class SegmentCompaction:
