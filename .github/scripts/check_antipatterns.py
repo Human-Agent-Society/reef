@@ -120,11 +120,15 @@ def is_shield(node: ast.expr) -> bool:
     )
 
 
-def imports_http_server(node: ast.AST) -> bool:
+def names_http_server(node: ast.AST) -> bool:
+    """Whether ``node`` imports a server of ``http.server``, or names one through its module."""
+    servers = ("HTTPServer", "ThreadingHTTPServer")
+    if isinstance(node, ast.ImportFrom):
+        return node.module == "http.server" and any(alias.name in servers for alias in node.names)
     return (
-        isinstance(node, ast.ImportFrom)
-        and node.module == "http.server"
-        and any(alias.name in ("HTTPServer", "ThreadingHTTPServer") for alias in node.names)
+        isinstance(node, ast.Attribute)
+        and node.attr in servers
+        and ast.unparse(node.value).rpartition(".")[2] == "server"
     )
 
 
@@ -205,7 +209,7 @@ def inspect_source(source: str, path: str) -> list[Finding]:
                     f"{CANCELLATION_MODULE}",
                 )
             )
-        elif path != CALL_SERVER_MODULE and imports_http_server(node):
+        elif path != CALL_SERVER_MODULE and names_http_server(node):
             findings.append(
                 Finding(
                     path,
