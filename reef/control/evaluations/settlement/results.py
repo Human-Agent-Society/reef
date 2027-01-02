@@ -55,7 +55,7 @@ from reef.core.work.evaluation import (
     template_item_id,
 )
 from reef.core.work.inference import SERVING_QUEUE
-from reef.core.work.queue import HELD_STATES, NewWork
+from reef.core.work.queue import HELD_STATES, NewWork, WorkItem
 from reef.evaluation.service.policy import SERVE_POLL_S, SERVE_WAIT_S
 from reef.protocol.base import ReefError
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
@@ -239,6 +239,7 @@ class EvaluationResults(SettlementSteps):
             if pending is not None:
                 stored = self.finish_rerun(current, stored, pending)
             if stored.finished_at is not None:
+                self.work.forget_rollouts(evaluation_id, scenario)
                 self.cleanup.repair_progress(scenario, evaluations, stored)
                 return
             if self.waiting_for_server(scenario, evaluations, evaluation_id):
@@ -262,10 +263,15 @@ class EvaluationResults(SettlementSteps):
                     seed = rollout_seed
             else:
                 seed = None
-            items = self.work.rollouts(evaluation_id, scenario, payload=seed is None)
-            templates = (
-                self.work.templates(evaluation_id, scenario, payload=seed is None) if request.sandbox == "e2b" else {}
-            )
+            templates: dict[int, WorkItem] = {}
+            if seed is None:
+                items = self.work.rollouts(evaluation_id, scenario)
+                if request.sandbox == "e2b":
+                    templates = self.work.templates(evaluation_id, scenario)
+            else:
+                items = self.work.running_rollouts(evaluation_id, scenario)
+                if request.sandbox == "e2b":
+                    templates = self.work.running_templates(evaluation_id, scenario)
             plan = plan_settlement(request, current.activation_rule, seed, items, templates)
             if isinstance(plan, EvaluationFailure) and plan.item_error is not None:
                 if plan.reason == "decided_stop":
@@ -309,7 +315,9 @@ class EvaluationResults(SettlementSteps):
                 return
 
             # Commit under the same lock as the snapshot so a retry cannot invalidate these scores.
-            if not self.end(current, evaluation_id, request, plan):
+            activates = self.end(current, evaluation_id, request, plan)
+            self.work.forget_rollouts(evaluation_id, scenario)
+            if not activates:
                 return
             marker = self.activations.finish_marker(scenario, request, evaluation_id)
         if marker is not None:

@@ -75,7 +75,7 @@ def linked_form(value: JsonValue, provider: str, *, system: bool = False, separa
     alone (``split_spelling``) is in no form."""
     shared = split_spelling(value, is_system=system).value
     form = atif_form(shared, provider, system=system, separator=separator)
-    left_out = content_left_out(shared, provider) if isinstance(shared, Mapping) and not system else {}
+    left_out = content_left_out(shared, provider, separator) if isinstance(shared, Mapping) and not system else {}
     return [*form, {"left_out": left_out}] if left_out else form
 
 
