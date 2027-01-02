@@ -866,8 +866,8 @@ jobs whose stop has yet to be requested. To retire a backend scope, first stop s
 work to it. Finish or cancel every outstanding job while a compatible worker is still running.
 Then wait for ``training_stops_pending`` to reach zero before stopping the last compatible worker.
 The worker counts the stops in each of its rounds, and ``GET /healthz`` of the training service reports
-the last count. Accept the zero only when ``training_stops_age_seconds`` is shorter than the time since
-the last job ended. The counters are null before the first count and after one that failed. While a count or a stop hangs, they keep
+the last count. Accept the zero only when ``training_stops_age_seconds`` is shorter than the time from the
+end of the last job to the moment when you sent the request. The counters are null before the first count and after one that failed. While a count or a stop hangs, they keep
 their last values and the age grows.
 
 The arguments and results:
