@@ -306,7 +306,8 @@ underscore keys:
      - object
      - ``{}``
      - Fills sampling fields that a request omits. Scenario serving settings can override ``temperature``,
-       ``top_p`` and ``top_k``.
+       ``top_p`` and ``top_k``. Reef refuses a default or a setting that the engine refuses in a request; vLLM
+       takes no ``top_p`` below 1 and no positive ``top_k``.
    * - ``chat_template_kwargs``
      - object
      - ``{}``

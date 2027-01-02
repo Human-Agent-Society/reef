@@ -614,6 +614,9 @@ def test_session_keys_route_native_calls_without_overwriting_configured_headers(
         generate_path = "/generate"
         error_label = "dummy"
 
+        def sampling_params(self, body, defaults):
+            return {}
+
     class ConfiguredHeaders(UpstreamRequestHeaders):
         def headers(self, artifact, path):
             return {"X-SMG-Routing-Key": "configured"} if custom else {}
