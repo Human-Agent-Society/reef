@@ -128,6 +128,13 @@ def test_trials_that_start_together_share_one_build(daemon: FakeDocker) -> None:
     assert images == {"sha256:1"} and daemon.builds == 1
 
 
+def test_two_packages_whose_archives_have_one_name_get_two_images(daemon: FakeDocker, tmp_path: Path) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(shared_agent, "agent_bundle", lambda *_: tmp_path / "node-x64.tar.gz")
+        images = {SharedAgents().image(NpmAgent.of(name, "1.0.0")) for name in ("@vendor/agent", "vendor-agent")}
+    assert images == {"sha256:1", "sha256:2"}
+
+
 @pytest.mark.parametrize(
     ("version", "compose"),
     [
@@ -167,6 +174,11 @@ def test_only_a_docker_trial_of_an_npm_tree_agent_mounts_the_image(
     assert install is not None
     assert asked == [NpmAgent.of(install.package, install.version, install.packages, install.commands)]
     assert image("pi", "e2b") is None and image("hermes", "docker") is None
+    # An agent that the person configured can leave out what AdapterAgent gives a default.
+    for optional in ({}, {"packages": (), "commands": None}):
+        kwargs = {"install_kind": "npm", "package": "an-agent", "version": "1.0.0", **optional}
+        assert lab.shared_agent_image({"import_path": TREE_AGENT, "kwargs": kwargs}, {"type": "docker"}) == "sha256:1"
+        assert asked.pop() == AGENT
     assert lab.shared_agent_image({"name": "nop"}, {"type": "docker"}) is None
 
 

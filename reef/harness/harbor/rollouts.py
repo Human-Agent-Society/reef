@@ -175,7 +175,7 @@ class ReefEvalLab(TaskLab):
         ):
             return None
         return shared_agents.image(
-            NpmAgent.of(kwargs["package"], kwargs["version"], kwargs["packages"], kwargs["commands"])
+            NpmAgent.of(kwargs["package"], kwargs["version"], kwargs.get("packages", ()), kwargs.get("commands"))
         )
 
     async def build_environment(self, task_path: Path, *, overrides: Mapping[str, object]) -> str:

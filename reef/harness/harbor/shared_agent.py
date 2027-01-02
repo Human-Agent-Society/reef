@@ -111,8 +111,10 @@ class NpmAgent:
     commands: tuple[tuple[str, str], ...] = ()
 
     @classmethod
-    def of(cls, package: str, version: str, packages: Sequence[str], commands: Mapping[str, str]) -> NpmAgent:
-        return cls(package, version, tuple(packages), tuple(sorted(commands.items())))
+    def of(
+        cls, package: str, version: str, packages: Sequence[str] = (), commands: Mapping[str, str] | None = None
+    ) -> NpmAgent:
+        return cls(package, version, tuple(packages), tuple(sorted((commands or {}).items())))
 
 
 class SharedAgents:
@@ -160,7 +162,8 @@ class SharedAgents:
             agent.packages,
             dict(agent.commands),
         )
-        content = "\0".join((DOCKERFILE, node.name, bundle.name))
+        # Two package names can give one archive name, in the caches of two hosts that share a daemon.
+        content = "\0".join((DOCKERFILE, node.name, bundle.name, agent.package))
         tag = f"reef-shared-agent:{hashlib.sha256(content.encode()).hexdigest()[:24]}"
         # An operator can remove the image between two trials, so each trial asks for it.
         if found := docker("image", "ls", "--quiet", "--no-trunc", tag):
