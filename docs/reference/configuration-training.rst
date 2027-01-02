@@ -450,6 +450,7 @@ A task job refuses these settings, because Reef supplies the tasks, the rollouts
 - ``rollout-top-p`` other than 1, and ``over-sampling-batch-size`` other than ``rollout-batch-size``;
 - a fixed ``micro-batch-size``, because the training rows of a step vary: set ``use-dynamic-batch-size`` with
   ``max-tokens-per-gpu``;
+- ``log-passrate``, because Slime counts one reward per rollout and a rollout can train as several rows;
 - ``group-rm``, ``reward-key``, ``data-source-path``, ``custom-generate-function-path``, another
   ``rollout-function-path``, ``partial-rollout``, ``dynamic-sampling-filter-path`` and ``use-rollout-routing-replay``.
 

@@ -789,6 +789,7 @@ class Args(SlimeArguments):
             "dynamic_sampling_filter_path": None,
             "rollout_top_p": 1.0,
             "use_rollout_routing_replay": False,
+            "log_passrate": False,
             "use_score_centering": False,
             "score_centering_top_k": 2,
         }
@@ -822,6 +823,7 @@ def test_only_a_normalized_group_baseline_needs_multiple_samples_per_task() -> N
         ({"dynamic_sampling_filter_path": "my.filter"}, "--dynamic-sampling-filter-path"),
         ({"rollout_top_p": 0.9}, "--rollout-top-p"),
         ({"use_rollout_routing_replay": True}, "--use-rollout-routing-replay"),
+        ({"log_passrate": True}, "--log-passrate"),
         ({"use_dynamic_batch_size": False, "micro_batch_size": 1}, "set --use-dynamic-batch-size"),
     ],
 )

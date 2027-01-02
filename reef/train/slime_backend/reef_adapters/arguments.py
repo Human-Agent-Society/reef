@@ -119,6 +119,7 @@ class SlimeArguments(Namespace):
     partial_rollout: bool
     dynamic_sampling_filter_path: str | None
     use_rollout_routing_replay: bool
+    log_passrate: bool
     use_score_centering: bool
     rollout_temperature: float
     rollout_top_p: float

@@ -132,6 +132,10 @@ def check_task_job_options(args: SlimeArguments) -> None:
             "--use-rollout-routing-replay: the engines' answers carry no routed experts",
         ),
         (
+            args.log_passrate,
+            "--log-passrate: Slime counts one reward per rollout, and a rollout can train as several rows",
+        ),
+        (
             not args.use_dynamic_batch_size,
             "a fixed --micro-batch-size, because the training rows of a step vary: set --use-dynamic-batch-size",
         ),
