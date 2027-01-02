@@ -45,6 +45,7 @@ from reef.harness.runners.native.enforce import BwrapEnforcer
 from reef.harness.runners.native.graph import SEED_GRAPH
 from reef.harness.runners.native.host import NativeHost
 from reef.harness.runners.native.loader import HookModule, LoadError, ToolModule, ToolRunner, load_hooks, load_tools
+from reef.harness.runners.native.text import DEFAULT_SYSTEM_PROMPT, clean_utf8
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import run_task
 from reef.harness.runs.trajectory import reader_for
@@ -1627,6 +1628,12 @@ def test_an_ask_inside_an_agent_ends_its_turn_and_the_parent_reads_the_reason(tm
 # -- the host reads the rendered files --------------------------------------------------------------
 
 
+def test_the_native_prompt_is_the_fallback_for_a_tree_without_rules_or_skills() -> None:
+    host = NativeHost()
+    assert host.system_prompt() == DEFAULT_SYSTEM_PROMPT
+    assert host.system_prompt(prompt="  Read the diff.  ") == "Read the diff."
+
+
 def test_from_root_reads_the_rendered_files(tmp_path: Path) -> None:
     binding = ModelBinding(base_url="http://127.0.0.1:9", model="fake", api_key="dummy")
     write_rendered(tmp_path / "root", HarnessTree({**NATIVE_SEED_FILES, "rules.md": "Be brief."}), NATIVE, binding)
@@ -1873,16 +1880,12 @@ def test_a_search_with_no_answer_is_a_miss_named_in_the_stage_detail(tmp_path: P
 
 
 def test_clean_utf8_preserves_valid_text_and_replaces_lone_surrogates() -> None:
-    from reef.harness.runners.native import clean_utf8
-
     valid = "café 🚀"
     assert clean_utf8(valid) is valid
     assert clean_utf8("a\ud83db\udce9c") == "a\ufffdb\ufffdc"
 
 
 def test_lone_surrogates_in_arguments_and_results_do_not_abort_the_run(tmp_path: Path) -> None:
-    from reef.harness.runners.native import clean_utf8
-
     # Case A: unpaired high surrogate in tool call JSON arguments.
     class HalfEmojiArgs(FakeModel):
         def script(self, body: dict) -> dict:

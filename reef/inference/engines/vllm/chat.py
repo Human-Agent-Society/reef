@@ -10,17 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
 
-from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
-    ANTHROPIC_MESSAGES_PATH,
-    CHAT_COMPLETIONS_PATH,
     CapturedGeneration,
     ChatCall,
     NativeGenerateClient,
@@ -30,22 +27,19 @@ from reef.inference.chat import (
     normalize_finish_reason,
     positive_max_tokens,
     response_json_schema,
-    stream_ids,
 )
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
     StreamedToolCall,
     StreamingToolParser,
-    sse_json_event_batches,
-    stream_error_frame,
 )
-from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
-from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
+from reef.inference.native_stream import IncrementalChatHandler, NativeStreamDecoder
+from reef.inference.types import EngineAnswerError
 
 VLLM_GENERATE_PATH = "/inference/v1/generate"
 #: Maximum token window kept after the last non-whitespace anchor in ``IncrementalTokenDecoder``.
 MAX_DECODE_WINDOW_TOKENS = 64
-# The most tokens of one chunk that ``relay_stream`` decodes on the event loop, so that a large chunk does not hold it.
+# The most tokens of one chunk that ``VLLMStreamDecoder`` decodes on the event loop, so that a large chunk does not hold it.
 MAX_INLINE_DECODE_TOKENS = 16
 
 
@@ -533,7 +527,94 @@ class StreamTokens:
     eligible: bool
 
 
-class VLLMInferenceHandler(TokenNativeChatHandler):
+class VLLMStreamDecoder(NativeStreamDecoder):
+    """Decode one vLLM token stream. Its stop buffer and delayed tool token belong to this request alone."""
+
+    stream_errors = (ValueError, aiohttp.ClientError, TimeoutError)
+
+    def __init__(self, handler: TokenNativeChatHandler, call: ChatCall) -> None:
+        super().__init__(handler, call)
+        self.capture = VLLMStreamCapture()
+        handler.load_tokenizers()
+        self.decoder = IncrementalTokenDecoder(
+            handler.decoding_tokenizer, handler.decoding_lock, skip_special_tokens=call.tool_parser is None
+        )
+        self.stops = StopBuffer(stop_strings(call.sampling_params))
+        self.minimum = minimum_tokens(call)
+        if call.tool_parser is not None:
+            self.tool_parser = DeferredStreamingToolParser()
+        # A stop buffer may hold part of a reasoning tag. Reconcile the entire suffix after the final split.
+        self.flush_reasoning = not self.stops.stops and call.tool_parser is None
+
+    def accept(self, event: Mapping[str, Any], accepted: list[StreamTokens]) -> None:
+        sampled, logprobs = self.capture.accept(event)
+        end = len(self.capture.output_ids)
+        start = end - len(sampled)
+        if self.call.tool_parser is not None:
+            # A separate finish event can still identify the last ID as EOS or a stop token.
+            # Hold one token for final reconciliation, including while streaming reasoning.
+            start, end = max(0, start - 1), max(0, end - 1)
+        if start < self.minimum < end:
+            accepted.append(StreamTokens(self.capture.output_ids[start : self.minimum], [], [], False))
+            start = self.minimum
+        accepted.append(StreamTokens(self.capture.output_ids[start:end], sampled, logprobs, end > self.minimum))
+
+    def decode_steps(
+        self, accepted: list[StreamTokens], decoded: list[tuple[str, list[dict[str, Any]] | None]]
+    ) -> None:
+        """Decode on a worker, retaining the prefix if the tokenizer fails on a later step."""
+        for step in accepted:
+            delta = self.decoder.push(step.visible)
+            logprobs = (
+                self.handler._openai_logprobs(step.sampled, step.logprobs)
+                if self.wants_logprobs and step.sampled
+                else None
+            )
+            decoded.append((delta, logprobs))
+
+    async def decode_batch(
+        self,
+        events: list[dict[str, Any]],
+        reasoning: ReasoningStreamSplitter,
+        relay: ChatStreamRelay,
+        frames: list[bytes],
+    ) -> None:
+        accepted: list[StreamTokens] = []
+        decoded: list[tuple[str, list[dict[str, Any]] | None]] = []
+        # A bad event stops the batch. Still decode accepted tokens and emit what decoded before any failure.
+        try:
+            for event in events:
+                self.accept(event, accepted)
+        finally:
+            try:
+                # Decode a small batch inline only when the tokenizer is free. Hand the rest to one worker.
+                token_count = sum(len(step.sampled) for step in accepted)
+                if not token_count or (not self.wants_logprobs and token_count <= MAX_INLINE_DECODE_TOKENS):
+                    for step in accepted:
+                        delta = self.decoder.push_now(step.visible) if step.visible else ""
+                        if delta is None:
+                            break
+                        decoded.append((delta, None))
+                if len(decoded) < len(accepted):
+                    await asyncio.to_thread(self.decode_steps, accepted[len(decoded) :], decoded)
+            finally:
+                for step, (delta, logprobs) in zip(accepted, decoded, strict=False):
+                    for kind, value in reasoning.feed(self.stops.feed(delta, eligible=step.eligible)):
+                        frames.extend(relay.piece(kind, value))
+                    if logprobs is not None:
+                        frames.extend(relay.writer.logprobs(logprobs))
+
+    async def response(self) -> tuple[str, dict[str, Any]]:
+        def assemble_response() -> tuple[str, dict[str, Any]]:
+            captured = self.handler.client.parse(self.capture.response())
+            return captured.finish_reason, self.handler._response_from_capture(
+                self.call, captured, self.call.tool_parser
+            )
+
+        return await asyncio.to_thread(assemble_response)
+
+
+class VLLMInferenceHandler(IncrementalChatHandler):
     """Serve OpenAI or Anthropic chat over vLLM, streaming its incremental output.
 
     Values: same configuration as ``TokenNativeChatHandler`` with ``VLLMGenerateClient`` as the default client.
@@ -543,32 +624,8 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
     an SSE error frame, raises ``ValueError``, and records no response.
     """
 
-    def __init__(
-        self,
-        upstream_url: str,
-        *,
-        model_path: str,
-        timeout_s: float = 300.0,
-        tokenizer: Any = None,
-        tool_call_parser: str | None = None,
-        sampling_defaults: Mapping[str, Any] | None = None,
-        force_reasoning: bool | None = None,
-        chat_template_kwargs: Mapping[str, Any] | None = None,
-        client: NativeGenerateClient | None = None,
-        request_headers: UpstreamRequestHeaders | None = None,
-    ) -> None:
-        super().__init__(
-            upstream_url,
-            client=VLLMGenerateClient() if client is None else client,
-            model_path=model_path,
-            timeout_s=timeout_s,
-            tokenizer=tokenizer,
-            tool_call_parser=tool_call_parser,
-            sampling_defaults=sampling_defaults,
-            force_reasoning=force_reasoning,
-            chat_template_kwargs=chat_template_kwargs,
-            request_headers=request_headers,
-        )
+    default_client = VLLMGenerateClient
+    stream_decoder = VLLMStreamDecoder
 
     def reply_tokens(self, call: ChatCall, captured: CapturedGeneration) -> list[int]:
         """Drop terminal EOS for parser input. Inclusion applies only to explicit, non-EOS stop tokens."""
@@ -605,167 +662,6 @@ class VLLMInferenceHandler(TokenNativeChatHandler):
                     end -= len(stop)
                 text = text[:end]
         return text, meta
-
-    async def inference_stream(
-        self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
-    ) -> InferenceStream:
-        self._validate_stream_path(path)
-        call = await asyncio.to_thread(self._chat_call, path, payload)
-        native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
-        chat_id, message_id, created = stream_ids()
-        # The OpenAI writer encodes the model's name when it is made, which can fail: make it before a stream is open.
-        # The Anthropic writer encodes the name in its first frame, so that failure comes after the stream is open.
-        writer = self._stream_writer(call, chat_id, message_id, created)
-        upstream = await HttpInferenceHandler.inference_stream(
-            self, artifact, self.client.generate_path, native_payload
-        )
-        parser = DeferredStreamingToolParser() if call.tool_parser is not None else None
-        relay = ChatStreamRelay(writer, parser)
-
-        async def chunks() -> AsyncIterator[bytes]:
-            # ``stream`` is bound below, before the first chunk is pulled; the
-            # relay records the completed response on it.
-            async for frame in self.relay_stream(stream, upstream, relay, call, chat_id, message_id, created):
-                yield frame
-
-        stream = InferenceStream(
-            status=200,
-            headers={"Content-Type": "text/event-stream; charset=utf-8"},
-            chunks=chunks(),
-            close=upstream.close,
-            record_response_pending=True,
-        )
-        return stream
-
-    async def relay_stream(
-        self,
-        stream: InferenceStream,
-        upstream: InferenceStream,
-        relay: ChatStreamRelay,
-        call: ChatCall,
-        chat_id: str,
-        message_id: str,
-        created: int,
-    ) -> AsyncIterator[bytes]:
-        """Forward vLLM's incremental token events as client frames, then record the exact sample."""
-        capture = VLLMStreamCapture()
-        self.load_tokenizers()
-        decoder = IncrementalTokenDecoder(
-            self.decoding_tokenizer, self.decoding_lock, skip_special_tokens=call.tool_parser is None
-        )
-        stops = StopBuffer(stop_strings(call.sampling_params))
-        wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
-        path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
-
-        minimum = minimum_tokens(call)
-
-        def accept(event: Mapping[str, Any]) -> None:
-            sampled, logprobs = capture.accept(event)
-            end = len(capture.output_ids)
-            start = end - len(sampled)
-            if call.tool_parser is not None:
-                # A separate finish event can still identify the last ID as EOS or a stop token.
-                # Hold one token for final reconciliation, including while streaming reasoning.
-                start, end = max(0, start - 1), max(0, end - 1)
-            if start < minimum < end:
-                accepted.append(StreamTokens(capture.output_ids[start:minimum], [], [], False))
-                start = minimum
-            accepted.append(StreamTokens(capture.output_ids[start:end], sampled, logprobs, end > minimum))
-
-        def decode_step(step: StreamTokens) -> tuple[str, list[dict[str, Any]] | None]:
-            delta = decoder.push(step.visible)
-            decoded_logprobs = (
-                self._openai_logprobs(step.sampled, step.logprobs) if wants_logprobs and step.sampled else None
-            )
-            return delta, decoded_logprobs
-
-        def decode_steps(accepted: list[StreamTokens], decoded: list[tuple[str, list[dict[str, Any]] | None]]) -> None:
-            """Add to ``decoded`` what ``decode_step`` gives for each of ``accepted``, in order. When one raises,
-            ``decoded`` holds those before it."""
-            decoded.extend(map(decode_step, accepted))
-
-        def decode_steps_now(
-            accepted: list[StreamTokens], decoded: list[tuple[str, list[dict[str, Any]] | None]]
-        ) -> None:
-            """As ``decode_steps`` without log probabilities, up to the first event that ``push_now`` refuses."""
-            for step in accepted:
-                delta = decoder.push_now(step.visible) if step.visible else ""
-                if delta is None:
-                    return
-                decoded.append((delta, None))
-
-        def assemble_response() -> tuple[str | None, dict[str, Any]]:
-            captured = self.client.parse(capture.response())
-            return captured.finish_reason, self._response_from_capture(call, captured, call.tool_parser)
-
-        try:
-            pre_opened = await asyncio.to_thread(self.reasoning_is_pre_opened, call.prompt_ids)
-            reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
-            for frame in relay.writer.start():
-                yield frame
-            # The events that arrived in one chunk are decoded together, and their frames leave in one chunk. A few
-            # tokens cost less to decode than to hand to a thread and back, so they are decoded here while no other
-            # thread holds the tokenizer. The event loop never waits for it: one call of a thread decodes what is
-            # left, a chunk of more than ``MAX_INLINE_DECODE_TOKENS`` tokens, and the log probabilities.
-            async for native_events in sse_json_event_batches(upstream.chunks):
-                accepted: list[StreamTokens] = []
-                decoded: list[tuple[str, list[dict[str, Any]] | None]] = []
-                frames: list[bytes] = []
-                try:
-                    # An event that fails ends the chunk. The events before it are still decoded, and their frames
-                    # still leave: the engine does not send them again.
-                    try:
-                        for event in native_events:
-                            accept(event)
-                    finally:
-                        try:
-                            token_count = sum(len(step.sampled) for step in accepted)
-                            if not token_count or (not wants_logprobs and token_count <= MAX_INLINE_DECODE_TOKENS):
-                                decode_steps_now(accepted, decoded)
-                            if len(decoded) < len(accepted):
-                                await asyncio.to_thread(decode_steps, accepted[len(decoded) :], decoded)
-                        finally:
-                            for step, (delta, decoded_logprobs) in zip(accepted, decoded, strict=False):
-                                for kind, value in reasoning.feed(stops.feed(delta, eligible=step.eligible)):
-                                    frames.extend(relay.piece(kind, value))
-                                if decoded_logprobs is not None:
-                                    frames.extend(relay.writer.logprobs(decoded_logprobs))
-                except Exception:
-                    if frames:
-                        yield b"".join(frames)
-                    raise
-                if frames:
-                    yield b"".join(frames)
-            # A stop buffer may hold part of a reasoning tag. Reconcile the entire suffix after the final split.
-            if not stops.stops and call.tool_parser is None:
-                for kind, value in reasoning.finish():
-                    for frame in relay.piece(kind, value):
-                        yield frame
-
-            engine_finish_reason, response = await asyncio.to_thread(assemble_response)
-            provider_response, frames = self._finish_frames(
-                call,
-                relay,
-                response,
-                chat_id,
-                message_id,
-                created,
-                engine_finish_reason=engine_finish_reason,
-            )
-            stream.record_response = provider_response
-            for frame in frames:
-                yield frame
-        except UpstreamStatusError as exc:
-            # Emit an explicit SSE error event after start(), then raise ValueError so the inference replica records
-            # the failure message instead of letting UpstreamStatusError escape after HTTP 200 headers went out.
-            yield stream_error_frame(path, str(exc))
-            raise ValueError(str(exc)) from exc
-        except (ValueError, aiohttp.ClientError, TimeoutError) as exc:
-            message = "the engine's stream timed out" if isinstance(exc, TimeoutError) and not str(exc) else str(exc)
-            yield stream_error_frame(path, message)
-            raise
-        finally:
-            await upstream.close()
 
 
 __all__ = [

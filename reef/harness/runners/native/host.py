@@ -14,7 +14,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from reef.harness.runners.native import DEFAULT_SYSTEM_PROMPT
 from reef.harness.runners.native.graph import DEFAULT_CONTEXT_WINDOW, SEED_GRAPH, Graph, GraphError, Host
 from reef.harness.runners.native.loader import (
     HookModule,
@@ -27,6 +26,7 @@ from reef.harness.runners.native.loader import (
     load_loop,
     load_tools,
 )
+from reef.harness.runners.native.text import DEFAULT_SYSTEM_PROMPT
 from reef.harness.tree.checks import NATIVE_EVENTS
 
 

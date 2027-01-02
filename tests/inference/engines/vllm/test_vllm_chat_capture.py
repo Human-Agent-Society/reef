@@ -20,6 +20,7 @@ from reef_client.provider_protocol import SSEFrameDecoder, fold_stream, stream_e
 
 from reef.core.errors import UpstreamStatusError, inference_aborted
 from reef.harness.capture import call_answered
+from reef.inference import native_stream
 from reef.inference.api.streaming import stream_record
 from reef.inference.chat_streaming import sse_failure
 from reef.inference.engines.vllm import chat as vllm_chat
@@ -445,7 +446,7 @@ def test_one_event_per_token_in_both_incremental_protocols_without_requested_log
 def test_all_chunk_sizes_and_inline_thresholds_preserve_the_single_event_wire_format(monkeypatch, path):
     events = stream_events_for(generate_response(token_ids=[20, 21, 22, 23, 24, 25]))
     encoded = [f"data: {json.dumps(event)}\n\n".encode() for event in events] + [b"data: [DONE]\n\n"]
-    monkeypatch.setattr(vllm_chat, "stream_ids", lambda: ("chat-1", "msg-1", 1))
+    monkeypatch.setattr(native_stream, "stream_ids", lambda: ("chat-1", "msg-1", 1))
     decodes: list[int] = []
     to_thread = asyncio.to_thread
 
@@ -496,7 +497,7 @@ def test_failure_at_every_event_preserves_exactly_the_preceding_frames_across_ch
 ) -> None:
     events = stream_events_for(generate_response(token_ids=[20, 21, 22, 23]))
     encoded = [f"data: {json.dumps(event)}\n\n".encode() for event in events]
-    monkeypatch.setattr(vllm_chat, "stream_ids", lambda: ("chat-1", "msg-1", 1))
+    monkeypatch.setattr(native_stream, "stream_ids", lambda: ("chat-1", "msg-1", 1))
     step = getattr(*failing)
     steps = 0
 

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from reef.core.errors import InternalError
+from reef.harness.runners.native.text import clean_utf8
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.checks import validate_native_graph
 
@@ -308,8 +309,6 @@ class Run:
         return self.host.context_window
 
     def say(self, content: str, source: Mapping[str, Any]) -> None:
-        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
-
         content = clean_utf8(content)
         self.session.write("user/message", {"step": self.step, "source": dict(source), "content": content})
         self.messages.append({"role": "user", "content": content})
@@ -364,8 +363,6 @@ class Run:
         message, usage = loop._request(self.session, self.binding, self.hooks["request_error"], body, step)
         if message is None:
             raise _Stop(1)
-        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
-
         for key in ("content", "reasoning", "reasoning_content", "thinking"):
             if isinstance(message.get(key), str):
                 message[key] = clean_utf8(message[key])
@@ -543,8 +540,6 @@ class Run:
             # The span stays as it was: a summary that did not arrive drops nothing the model saw.
             self.session.write("context/compacted", {**record, "fired": False, "error": failure})
             return "done", {"fired": False, "tokens": before, "error": str((failure or {}).get("code", ""))}
-        from reef.harness.runners.native import clean_utf8  # late: __init__.py imports graph via loader
-
         summary = clean_utf8(str(message.get("content") or "")).strip()
         note = {"role": "user", "content": f"Summary of the earlier steps:\n{summary}"}
         self.messages = [*head, note, *tail]
