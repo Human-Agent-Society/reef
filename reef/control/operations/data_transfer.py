@@ -24,13 +24,9 @@ a scenario.
 
 from __future__ import annotations
 
-import errno
 import gzip
 import hashlib
 import json
-import os
-import stat
-import sys
 import tarfile
 import tempfile
 import uuid
@@ -39,9 +35,10 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from io import BytesIO
 from itertools import batched
 from pathlib import Path
-from typing import IO, Any
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from reef.artifact.artifact import ArtifactSourceError
@@ -62,8 +59,8 @@ from reef.control.operations.data import (
     using_scenarios,
 )
 from reef.control.operations.data_tasks import create_task_directories
+from reef.control.operations.file_export import EXPORT_HEADER, existing_file_export, publish_file_export
 from reef.core.http.public import TRANSFER_KINDS
-from reef.core.plain_files import open_plain
 from reef.core.work.data import (
     DATA_EXPORT_KIND_CONTRACT,
     DATA_IMPORT_KIND,
@@ -83,7 +80,7 @@ from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.queries import ItemFilter
-from reef.storage.durable_files import fsync_dir
+from reef.storage.data.store import DataStore
 from reef.storage.sql.trajectory_publication import TrajectoryPublisher
 
 #: The files of trajectories that an import reads at the root of its URI: JSON Lines, and gzip JSON Lines.
@@ -96,23 +93,6 @@ MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 #: can exceed worker memory. Unfiltered exports list up to ``MAX_QUERY_LIMIT`` items without content first to avoid
 #: rescanning an owner's rows every 16 items, then load their content in batches of ``EXPORT_READ_ITEMS``.
 EXPORT_READ_ITEMS = 16
-#: Global PAX header storing the export work item ID so retries recognize their own completed archive.
-EXPORT_HEADER = "REEF.export"
-#: ``os.link`` error codes indicating a filesystem cannot publish a hard link, so ``FileWriter`` falls back to
-#: exclusive create + copy + fsync (without swallowing permission or space errors such as ``EACCES`` or ``ENOSPC``).
-HARD_LINK_UNSUPPORTED = frozenset(
-    {
-        errno.EOPNOTSUPP,
-        errno.ENOTSUP,
-        errno.EPERM,
-        errno.EXDEV,
-        errno.EMLINK,
-        errno.ENOSYS,
-        errno.EINVAL,
-    }
-)
-#: ``fcntl.flock`` error codes indicating advisory file locks are unavailable on this filesystem.
-FLOCK_UNSUPPORTED = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL, errno.ENOLCK})
 
 
 def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
@@ -328,26 +308,6 @@ def trajectory_file_lines(path: Path) -> Iterator[str]:
         raise ValueError(f"{path.name} is not UTF-8 text or not complete gzip: {exc}") from exc
 
 
-def file_export_target(uri: str) -> Path:
-    """Return the filesystem path named by a ``file://`` export URI."""
-    return Path(unquote(uri.removeprefix("file://"), errors="surrogateescape"))
-
-
-def existing_file_export(uri: str, export_id: str) -> ExportResult | None:
-    """Return the retained ``ExportResult`` when ``uri`` already holds a complete archive for ``export_id``."""
-    target = file_export_target(uri)
-    if not target.is_absolute() or not target.parent.is_dir():
-        return None
-    existing = export_archive_info(target)
-    if existing is None or existing[0] != export_id:
-        return None
-    sync_regular_file(target)
-    fsync_dir(target.parent)
-    if not same_path(export_staging_path(target.parent, export_id), target):
-        cleanup_deterministic_staging(target.parent, export_id)
-    return ExportResult(existing[1], existing[2])
-
-
 def run_export(
     data: DataAccess, writers: ArchiveWriters, request: DataExportRequest, *, export_id: str | None = None
 ) -> ExportResult:
@@ -363,85 +323,94 @@ def run_export(
         existing = existing_file_export(request.uri, export_id)
         if existing is not None:
             return existing
-    owner = request.owner
-
-    def selected_items() -> Iterator[StoredItem]:
-        if request.ids is not None:
-            for batch in batched(request.ids, EXPORT_READ_ITEMS):
-                found = {item.item_id: item for item in store.read_many(owner, list(batch))}
-                for item_id in batch:
-                    item = found.get(item_id)
-                    if item is None:
-                        raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-                    yield item
-                # The next read must not hold this batch beside its own.
-                found.clear()
-            return
-        if request.set is None:
-            exported = ItemFilter(kind=request.kind, scenario=request.scenario)
-        elif request.set.kind == "benchmark":
-            exported = ItemFilter(benchmark=request.set.name)
-        else:
-            exported = ItemFilter(trajectory_set=request.set.name)
-        if exported == ItemFilter():
-            # Unfiltered SQLite queries lack an (owner, sequence) index, so list IDs without content in
-            # MAX_QUERY_LIMIT pages and load full items in EXPORT_READ_ITEMS batches to keep memory flat without
-            # rescanning the owner's rows every 16 items.
-            after = 0
-            while True:
-                listed: tuple[StoredItem, ...] | None = store.query(
-                    owner, exported, after=after, limit=MAX_QUERY_LIMIT, content=False
-                )
-                if not listed:
-                    break
-                after = listed[-1].sequence
-                item_ids = [item.item_id for item in listed]
-                listed = None
-                for batch in batched(item_ids, EXPORT_READ_ITEMS):
-                    found = {item.item_id: item for item in store.read_many(owner, list(batch))}
-                    for item_id in batch:
-                        item = found.get(item_id)
-                        if item is not None:
-                            yield item
-                    # The next read must not hold this batch beside its own.
-                    found.clear()
-                item_ids.clear()
-            return
-        after = 0
-        while True:
-            page: tuple[StoredItem, ...] | None = store.query(owner, exported, after=after, limit=EXPORT_READ_ITEMS)
-            if not page:
-                break
-            after = page[-1].sequence
-            yield from page
-            # The next read must not hold this page beside its own.
-            page = None
-
     with tempfile.TemporaryDirectory(prefix="reef-data-export-") as work:
         archive = Path(work) / "export.tar.gz"
-        lines: list[str] = []
-        with (
-            tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT, pax_headers={EXPORT_HEADER: export_id})
-            if export_id
-            else tarfile.open(archive, "w:gz")
-        ) as tar:
-            for index, item in enumerate(selected_items()):
-                if item.kind == "task":
-                    path = f"items/{index}"
-                    tar.add(store.task_path(item), arcname=path)
-                else:
-                    path = f"items/{index}.json"
-                    add_bytes(tar, path, json.dumps(dict(item.content or {}), ensure_ascii=False).encode())
-                lines.append(
-                    json.dumps(
-                        {"id": item.item_id, "kind": item.kind, "metadata": dict(item.metadata), "path": path},
-                        ensure_ascii=False,
-                    )
-                )
-            add_bytes(tar, "manifest.jsonl", ("\n".join(lines) + "\n" if lines else "").encode())
+        count = write_export_archive(archive, selected_items(store, request), store.task_path, export_id)
         size = archive.stat().st_size
         retained = writers.write_export(request.uri, archive)
-    return retained if retained is not None else ExportResult(len(lines), size)
+    return retained if retained is not None else ExportResult(count, size)
+
+
+def ordered_items(store: DataStore, owner: str, ids: Sequence[str], *, required: bool) -> Iterator[StoredItem]:
+    """Load items in the given order. Only a listing can lose items between selection and loading."""
+    for batch in batched(ids, EXPORT_READ_ITEMS):
+        found = {item.item_id: item for item in store.read_many(owner, list(batch))}
+        for item_id in batch:
+            item = found.get(item_id)
+            if item is not None:
+                yield item
+            elif required:
+                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+        # The next read must not hold this batch beside its own.
+        found.clear()
+
+
+def selected_items(store: DataStore, request: DataExportRequest) -> Iterator[StoredItem]:
+    """Read the selection in request order or store sequence order, dropping each batch before the next."""
+    owner = request.owner
+    if request.ids is not None:
+        yield from ordered_items(store, owner, request.ids, required=True)
+        return
+    if request.set is None:
+        exported = ItemFilter(kind=request.kind, scenario=request.scenario)
+    elif request.set.kind == "benchmark":
+        exported = ItemFilter(benchmark=request.set.name)
+    else:
+        exported = ItemFilter(trajectory_set=request.set.name)
+    if exported == ItemFilter():
+        # Unfiltered SQLite queries lack an (owner, sequence) index, so list IDs without content in
+        # MAX_QUERY_LIMIT pages and load full items in EXPORT_READ_ITEMS batches to keep memory flat without
+        # rescanning the owner's rows every 16 items.
+        after = 0
+        while True:
+            listed: tuple[StoredItem, ...] | None = store.query(
+                owner, exported, after=after, limit=MAX_QUERY_LIMIT, content=False
+            )
+            if not listed:
+                break
+            after = listed[-1].sequence
+            item_ids = [item.item_id for item in listed]
+            listed = None
+            yield from ordered_items(store, owner, item_ids, required=False)
+            item_ids.clear()
+        return
+    after = 0
+    while True:
+        page: tuple[StoredItem, ...] | None = store.query(owner, exported, after=after, limit=EXPORT_READ_ITEMS)
+        if not page:
+            break
+        after = page[-1].sequence
+        yield from page
+        # The next read must not hold this page beside its own.
+        page = None
+
+
+def write_export_archive(
+    archive: Path, items: Iterator[StoredItem], task_path: Callable[[StoredItem], Path], export_id: str | None
+) -> int:
+    """Stream the selected items into a tar.gz and append the manifest as its final member."""
+    count = 0
+    headers = {EXPORT_HEADER: export_id} if export_id else None
+    # The tar header needs the final size. Write large manifests to disk to bound memory use.
+    with (
+        tempfile.SpooledTemporaryFile(max_size=1024 * 1024, dir=str(archive.parent)) as manifest,
+        tarfile.open(archive, "w:gz", format=tarfile.PAX_FORMAT, pax_headers=headers) as tar,
+    ):
+        for index, item in enumerate(items):
+            if item.kind == "task":
+                path = f"items/{index}"
+                tar.add(task_path(item), arcname=path)
+            else:
+                path = f"items/{index}.json"
+                add_bytes(tar, path, json.dumps(dict(item.content or {}), ensure_ascii=False).encode())
+            entry = {"id": item.item_id, "kind": item.kind, "metadata": dict(item.metadata), "path": path}
+            manifest.write((json.dumps(entry, ensure_ascii=False) + "\n").encode())
+            count += 1
+        info = tarfile.TarInfo("manifest.jsonl")
+        info.size = manifest.tell()
+        manifest.seek(0)
+        tar.addfile(info, manifest)
+    return count
 
 
 def item_archive(
@@ -472,10 +441,7 @@ def item_archive(
 def add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     info = tarfile.TarInfo(name)
     info.size = len(data)
-    with tempfile.SpooledTemporaryFile() as buffer:
-        buffer.write(data)
-        buffer.seek(0)
-        tar.addfile(info, buffer)
+    tar.addfile(info, BytesIO(data))
 
 
 class ArchiveWriter(ABC):
@@ -491,392 +457,6 @@ class ArchiveWriter(ABC):
     @abstractmethod
     def write(self, uri: str, archive: Path) -> None:
         """Write the file ``archive`` at ``uri``; ``ValueError`` for a URI that it cannot write."""
-
-
-def open_regular_file(path: Path) -> IO[bytes] | None:
-    """Open ``path`` for reading only if it is a regular file (never following a final symlink)."""
-    if os.name == "nt":
-        if not stat.S_ISREG(path.lstat().st_mode):
-            return None
-        return path.open("rb")
-    descriptor = open_plain(path)
-    if descriptor is None:
-        return None
-    try:
-        return os.fdopen(descriptor, "rb")
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-
-def count_non_empty_lines(stream: IO[bytes]) -> int:
-    """Count non-empty LF/CRLF-delimited lines in ``stream`` using bounded memory."""
-    count = 0
-    in_content = False
-    while chunk := stream.read(1024 * 1024):
-        parts = chunk.split(b"\n")
-        for part in parts[:-1]:
-            if in_content or part.rstrip(b"\r"):
-                count += 1
-            in_content = False
-        if parts[-1].rstrip(b"\r"):
-            in_content = True
-    if in_content:
-        count += 1
-    return count
-
-
-def export_archive_info_from_stream(handle: IO[bytes]) -> tuple[str, int, int] | None:
-    """Return ``(export_id, item_count, byte_size)`` for an open complete tar.gz regular-file stream, or None."""
-    try:
-        byte_size = os.fstat(handle.fileno()).st_size
-        with gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
-            export_id = tar.pax_headers.get(EXPORT_HEADER)
-            if not export_id:
-                return None
-            item_count: int | None = None
-            # Stream through every member and drain the gzip trailer so truncated files never match.
-            for member in tar:
-                if member.name == "manifest.jsonl":
-                    if not member.isfile() or item_count is not None:
-                        return None
-                    extracted = tar.extractfile(member)
-                    if extracted is None:
-                        return None
-                    with extracted:
-                        item_count = count_non_empty_lines(extracted)
-                elif member.isfile():
-                    extracted = tar.extractfile(member)
-                    if extracted is not None:
-                        with extracted:
-                            while extracted.read(1024 * 1024):
-                                pass
-            while raw.read(1024 * 1024):
-                pass
-    except (OSError, EOFError, zlib.error, tarfile.TarError):
-        return None
-    if item_count is None:
-        return None
-    return export_id, item_count, byte_size
-
-
-def export_archive_info_from_fd(fd: int) -> tuple[str, int, int] | None:
-    """Return ``(export_id, item_count, byte_size)`` by rewinding and reading ``fd`` without closing it."""
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            return export_archive_info_from_stream(handle)
-    except OSError:
-        return None
-
-
-def export_archive_info(path: Path) -> tuple[str, int, int] | None:
-    """Return ``(export_id, item_count, byte_size)`` for the complete tar.gz regular file at ``path``, or None.
-
-    Requires a regular file (not a symlink), a non-empty ``REEF.export`` global PAX header, a single regular
-    ``manifest.jsonl`` member, and a complete tar/gzip stream through the trailer.
-    """
-    try:
-        handle = open_regular_file(path)
-    except OSError:
-        return None
-    if handle is None:
-        return None
-    with handle:
-        return export_archive_info_from_stream(handle)
-
-
-def export_archive_header_id_from_stream(handle: IO[bytes]) -> str | None:
-    """Return the non-empty ``REEF.export`` global PAX header from an open stream without draining its body."""
-    try:
-        with gzip.GzipFile(fileobj=handle, mode="rb") as raw, tarfile.open(fileobj=raw, mode="r:") as tar:
-            export_id = tar.pax_headers.get(EXPORT_HEADER)
-            return export_id or None
-    except (OSError, EOFError, zlib.error, tarfile.TarError):
-        return None
-
-
-def export_archive_header_id_from_fd(fd: int) -> str | None:
-    """Return the non-empty ``REEF.export`` global PAX header by rewinding and reading ``fd`` without closing it."""
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        with os.fdopen(fd, "rb", closefd=False) as handle:
-            return export_archive_header_id_from_stream(handle)
-    except OSError:
-        return None
-
-
-def export_archive_header_id(path: Path) -> str | None:
-    """Return the non-empty ``REEF.export`` global PAX header of ``path`` without draining its body, or None."""
-    try:
-        handle = open_regular_file(path)
-    except OSError:
-        return None
-    if handle is None:
-        return None
-    with handle:
-        return export_archive_header_id_from_stream(handle)
-
-
-def export_staging_path(directory: Path, export_id: str) -> Path:
-    """Return the deterministic 49-byte ASCII staging path for ``export_id`` inside ``directory``."""
-    digest = hashlib.sha256(export_id.encode("utf-8")).hexdigest()[:32]
-    return directory / f".reef-export-{digest}.tmp"
-
-
-def same_path(candidate: Path, protected: Path) -> bool:
-    """Whether ``candidate`` and ``protected`` resolve to the same path (including via symlinks)."""
-    if os.path.normpath(candidate) == os.path.normpath(protected):
-        return True
-    try:
-        return candidate.resolve(strict=False) == protected.resolve(strict=False)
-    except (OSError, RuntimeError):
-        return False
-
-
-def same_or_aliased_path(candidate: Path, protected: Path) -> bool:
-    """Whether ``candidate`` and ``protected`` name or alias the same file (via path, symlink, or hard link)."""
-    if same_path(candidate, protected):
-        return True
-    try:
-        return os.path.samefile(candidate, protected)
-    except OSError:
-        return False
-
-
-def check_dir_syncable(path: Path) -> None:
-    """Verify ``path`` can be opened with ``fsync_dir``'s flags before staging or publishing an archive."""
-    if os.name == "nt":
-        return
-    descriptor = os.open(path, os.O_DIRECTORY)
-    os.close(descriptor)
-
-
-def unlink_if_same_file(path: Path, fd_stat: os.stat_result) -> None:
-    """Unlink ``path`` only if it still names the same regular inode as ``fd_stat``."""
-    try:
-        path_stat = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if stat.S_ISREG(path_stat.st_mode) and (path_stat.st_dev, path_stat.st_ino) == (fd_stat.st_dev, fd_stat.st_ino):
-        path.unlink(missing_ok=True)
-
-
-def create_staging_file(directory: Path) -> tuple[Path, int]:
-    """Create a uniquely named staging file in ``directory`` respecting process umask and directory default ACLs."""
-    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL
-    if sys.platform == "win32":
-        flags |= os.O_BINARY
-    else:
-        flags |= os.O_CLOEXEC
-    for _ in range(16):
-        candidate = directory / f".reef-export-{uuid.uuid4().hex}.tmp"
-        try:
-            return candidate, os.open(candidate, flags, 0o666)
-        except FileExistsError:
-            continue
-    raise FileExistsError(f"could not create a unique staging file in {directory}")
-
-
-def open_staging_file(directory: Path, export_id: str | None) -> tuple[Path, int, bool]:
-    """Open a staging file in ``directory``, reclaiming an abandoned deterministic file for ``export_id`` if owned.
-
-    Returns ``(path, fd, locked_deterministic)``. On POSIX, when ``export_id`` is non-empty, creates the deterministic
-    staging path exclusively or opens an existing regular file at that path, locks it with a non-blocking exclusive
-    ``fcntl.flock``, and establishes ownership via its ``REEF.export`` PAX header before truncating or unlinking
-    (never truncating an inode with ``st_nlink != 1``). Existing files whose ownership by ``export_id`` is not
-    established are left untouched. Falls back to a unique UUID staging file when ``export_id`` is absent, on
-    Windows, when ownership cannot be established, or when locking is contended or unsupported.
-    """
-    if not export_id or sys.platform == "win32":
-        path, fd = create_staging_file(directory)
-        return path, fd, False
-    import fcntl
-
-    staging = export_staging_path(directory, export_id)
-    create_flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    open_flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    for _ in range(16):
-        created = False
-        try:
-            fd = os.open(staging, create_flags, 0o666)
-            created = True
-        except FileExistsError:
-            try:
-                fd = os.open(staging, open_flags)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.ENXIO, errno.EACCES, errno.EPERM):
-                    path, fallback_fd = create_staging_file(directory)
-                    return path, fallback_fd, False
-                raise
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR, errno.ENXIO):
-                path, fallback_fd = create_staging_file(directory)
-                return path, fallback_fd, False
-            raise
-        keep_open = False
-        remove_created = created
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                remove_created = False
-                path, fallback_fd = create_staging_file(directory)
-                return path, fallback_fd, False
-            except OSError as exc:
-                if exc.errno in FLOCK_UNSUPPORTED:
-                    path, fallback_fd = create_staging_file(directory)
-                    return path, fallback_fd, False
-                raise
-            fd_stat = os.fstat(fd)
-            if not stat.S_ISREG(fd_stat.st_mode):
-                path, fallback_fd = create_staging_file(directory)
-                return path, fallback_fd, False
-            try:
-                path_stat = os.lstat(staging)
-            except FileNotFoundError:
-                remove_created = False
-                continue
-            if not stat.S_ISREG(path_stat.st_mode) or (path_stat.st_dev, path_stat.st_ino) != (
-                fd_stat.st_dev,
-                fd_stat.st_ino,
-            ):
-                remove_created = False
-                continue
-            if created:
-                if fd_stat.st_nlink != 1:
-                    remove_created = False
-                    path, fallback_fd = create_staging_file(directory)
-                    return path, fallback_fd, False
-                os.lseek(fd, 0, os.SEEK_SET)
-                keep_open = True
-                remove_created = False
-                return staging, fd, True
-            if export_archive_header_id_from_fd(fd) != export_id:
-                path, fallback_fd = create_staging_file(directory)
-                return path, fallback_fd, False
-            if fd_stat.st_nlink != 1:
-                # Owned stale staging path is still hard-linked (for example to a published target); never truncate it.
-                unlink_if_same_file(staging, fd_stat)
-                continue
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, os.SEEK_SET)
-            keep_open = True
-            return staging, fd, True
-        finally:
-            if not keep_open:
-                try:
-                    if remove_created:
-                        unlink_if_same_file(staging, os.fstat(fd))
-                finally:
-                    os.close(fd)
-    path, fallback_fd = create_staging_file(directory)
-    return path, fallback_fd, False
-
-
-def cleanup_deterministic_staging(directory: Path, export_id: str) -> None:
-    """Remove an abandoned unlocked deterministic staging file only if its ``REEF.export`` matches ``export_id``."""
-    if sys.platform == "win32":
-        return
-    import fcntl
-
-    staging = export_staging_path(directory, export_id)
-    try:
-        fd = os.open(staging, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError as exc:
-        if exc.errno in (
-            errno.ENOENT,
-            errno.ELOOP,
-            errno.ENOTDIR,
-            errno.EISDIR,
-            errno.ENXIO,
-            errno.EOPNOTSUPP,
-            errno.EACCES,
-            errno.EPERM,
-        ):
-            return
-        raise
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
-        except OSError as exc:
-            if exc.errno in FLOCK_UNSUPPORTED:
-                return
-            raise
-        fd_stat = os.fstat(fd)
-        if not stat.S_ISREG(fd_stat.st_mode):
-            return
-        if export_archive_header_id_from_fd(fd) != export_id:
-            return
-        unlink_if_same_file(staging, fd_stat)
-    finally:
-        os.close(fd)
-
-
-def copy_and_sync(source: IO[bytes], destination: IO[bytes]) -> None:
-    while chunk := source.read(1024 * 1024):
-        destination.write(chunk)
-    destination.flush()
-    os.fsync(destination.fileno())
-
-
-def retained_export(staging_fd: int, target: Path) -> ExportResult | None:
-    expected = export_archive_info_from_fd(staging_fd)
-    if expected is None:
-        return None
-    existing = export_archive_info(target)
-    if existing is None or existing[0] != expected[0]:
-        return None
-    return ExportResult(existing[1], existing[2])
-
-
-def sync_regular_file(path: Path) -> None:
-    """Fsync the regular file at ``path`` without following a final symlink or truncating it."""
-    if sys.platform == "win32":
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise OSError(f"retained export target is not a regular file: {path}")
-        descriptor = os.open(path, os.O_RDWR | os.O_BINARY)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise OSError(f"retained export target is not a regular file: {path}")
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        return
-    descriptor = open_plain(path)
-    if descriptor is None:
-        raise OSError(f"retained export target is not a regular file: {path}")
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def publish_exclusive_copy(staging_fd: int, target: Path) -> ExportResult | None:
-    """Publish ``staging_fd`` to ``target`` via exclusive create + copy + fsync when hard links are unsupported."""
-    try:
-        written = target.open("xb")
-    except FileExistsError:
-        retained = retained_export(staging_fd, target)
-        if retained is not None:
-            sync_regular_file(target)
-            fsync_dir(target.parent)
-            return retained
-        raise
-    try:
-        with written:
-            os.lseek(staging_fd, 0, os.SEEK_SET)
-            with os.fdopen(staging_fd, "rb", closefd=False) as source:
-                copy_and_sync(source, written)
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
-    fsync_dir(target.parent)
-    return None
 
 
 class FileWriter(ArchiveWriter):
@@ -918,54 +498,7 @@ class FileWriter(ArchiveWriter):
 
     def write_export(self, uri: str, archive: Path) -> ExportResult | None:
         """Write ``archive`` to ``uri``; return the retained archive's metadata on an idempotent retry, else None."""
-        target = file_export_target(uri)
-        if not target.is_absolute() or not target.parent.is_dir():
-            raise ValueError(f"{uri} does not name a file in an existing absolute directory")
-        check_dir_syncable(target.parent)
-        export_id = export_archive_header_id(archive)
-        allow_deterministic = False
-        if export_id:
-            staging_candidate = export_staging_path(target.parent, export_id)
-            allow_deterministic = not same_or_aliased_path(staging_candidate, archive) and not same_path(
-                staging_candidate, target
-            )
-        temporary: Path | None = None
-        staging_fd: int | None = None
-        locked_deterministic = False
-        try:
-            with archive.open("rb") as source:
-                temporary, staging_fd, locked_deterministic = open_staging_file(
-                    target.parent, export_id if allow_deterministic else None
-                )
-                with os.fdopen(staging_fd, "wb", closefd=False) as written:
-                    copy_and_sync(source, written)
-            result: ExportResult | None = None
-            try:
-                os.link(temporary, target)
-            except FileExistsError:
-                retained = retained_export(staging_fd, target)
-                if retained is not None:
-                    sync_regular_file(target)
-                    fsync_dir(target.parent)
-                    result = retained
-                else:
-                    raise
-            except OSError as exc:
-                if exc.errno not in HARD_LINK_UNSUPPORTED:
-                    raise
-                result = publish_exclusive_copy(staging_fd, target)
-            else:
-                fsync_dir(target.parent)
-            if export_id and allow_deterministic and not locked_deterministic:
-                cleanup_deterministic_staging(target.parent, export_id)
-            return result
-        finally:
-            if staging_fd is not None:
-                try:
-                    if temporary is not None:
-                        unlink_if_same_file(temporary, os.fstat(staging_fd))
-                finally:
-                    os.close(staging_fd)
+        return publish_file_export(uri, archive)
 
 
 class S3Writer(ArchiveWriter):

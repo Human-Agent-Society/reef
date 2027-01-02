@@ -367,3 +367,23 @@ def test_export_reads_one_payload_per_rollout_and_scores_only_its_final_attempt(
         deleted = replace(exported[2], id=f"{exported[2].id}-gone")
         assert reads.rollout_trajectories("s", "e1", deleted, every_attempt=False) == []
         assert list(reads.iter_rollout_trajectories("s", "e1", deleted, every_attempt=True)) == []
+
+
+@pytest.mark.parametrize("count", [0, 40])
+def test_streamed_manifest_preserves_exact_lines_in_memory_and_on_disk(tmp_path: Path, count: int) -> None:
+    archive = tmp_path / "export.tar.gz"
+    metadata = {"kind": "trajectory", "label": "測" * 10_000}
+    items = (StoredItem(n + 1, "acme", f"t{n}", metadata, "d" * 64, {"session_id": f"t{n}"}) for n in range(count))
+
+    def no_tasks(item):
+        pytest.fail(f"unexpected task {item.item_id}")
+
+    assert data_transfer.write_export_archive(archive, items, no_tasks, "data_export:large") == count
+    with tarfile.open(archive) as tar:
+        assert tar.pax_headers["REEF.export"] == "data_export:large"
+        assert tar.getnames() == [*(f"items/{n}.json" for n in range(count)), "manifest.jsonl"]
+        with tar.extractfile("manifest.jsonl") as manifest:
+            for n in range(count):
+                entry = {"id": f"t{n}", "kind": "trajectory", "metadata": metadata, "path": f"items/{n}.json"}
+                assert manifest.readline() == (json.dumps(entry, ensure_ascii=False) + "\n").encode()
+            assert manifest.read() == b""

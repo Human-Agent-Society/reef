@@ -28,7 +28,7 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend, RepositoryBackendContext, StoredFiles, StoredTree
 from reef.artifact.composite import link_or_copy
-from reef.artifact.git_client import GitClient
+from reef.artifact.git_client import COMMIT_SHA, GitClient, RefUpdate
 from reef.artifact.git_lfs_cache import forget_checkout, pin_checkout, trim_checkouts
 from reef.artifact.git_lfs_contents import (
     CONTENT_DIRECTORY,
@@ -42,8 +42,8 @@ from reef.artifact.git_lfs_contents import (
     read_manifest,
     token_config,
 )
+from reef.artifact.git_lfs_local import file_state, fsync_local_refs, fsync_tree
 from reef.artifact.git_lfs_workspace import (
-    COMMIT_SHA,
     HUB_REFS,
     LFS_ATTRIBUTES,
     REEF_REFS,
@@ -51,11 +51,7 @@ from reef.artifact.git_lfs_workspace import (
     GitWorkspace,
     LocalLFSObjects,
     RefLayout,
-    RefUpdate,
     encoded_scenario,
-    file_state,
-    fsync_local_refs,
-    fsync_tree,
     git_fsync_config,
     local_directory,
     read_remote_refs,

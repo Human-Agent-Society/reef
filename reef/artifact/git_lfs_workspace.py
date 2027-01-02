@@ -4,14 +4,13 @@
 pointers, their upload, fetch and push, and the checkout into the cache. ``RefUpdate`` is one change of a remote ref
 in a push. ``RefLayout`` names the refs of the backend in the repository. ``LocalLFSObjects`` holds the LFS objects of
 a local repository, with the lock and the write log that make their removal safe. ``local_directory`` finds the
-directory of a local repository.
+directory of a local repository. Local flushes and recovery after a failed push live in git_lfs_local.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
-import logging
 import os
 import re
 import shutil
@@ -30,12 +29,12 @@ from pathlib import Path
 from threading import Lock, RLock
 from urllib.parse import urlsplit
 
+from reef.artifact import git_lfs_local
 from reef.artifact.artifact import ArtifactMaterializationError, ArtifactPublicationError, ArtifactSourceError
 from reef.artifact.composite import link_or_copy
-from reef.artifact.git_client import GitClient
+from reef.artifact.git_client import GitClient, RefUpdate
+from reef.artifact.git_lfs_local import LocalFsyncJournal, checkout_lock, exclusive_file_lock, fsync_tree
 from reef.storage import durable_files
-
-logger = logging.getLogger(__name__)
 
 #: How many object IDs or refs one Git command names, so that they stay far below the limit of a command line.
 COMMAND_BATCH_SIZE = 1000
@@ -46,8 +45,6 @@ LFS_ATTRIBUTES = "".join(f"{pattern} filter=lfs diff=lfs merge=lfs -text\n" for 
 #: its own ``.gitattributes`` (for example ``* text=auto`` or a custom filter). Placed before ``LFS_ATTRIBUTES`` in
 #: the clone's ``info/attributes``; ``file_changes`` classifies ``filter=lfs`` without it so tree rules still apply.
 RAW_ATTRIBUTES = "* -text -eol -ident -working-tree-encoding -filter\n"
-#: Two-character hexadecimal directory names used for loose Git objects under ``objects/``.
-OBJECT_SHARD = re.compile(r"[0-9a-f]{2}")
 #: The text of an LFS pointer, as the LFS clean filter writes it for a file that is not empty.
 LFS_POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {size}\n"
 LFS_POINTER_PATTERN = re.compile(
@@ -61,8 +58,6 @@ KEPT_UPLOADS = 2
 HASH_THREAD_COUNT = 8
 #: Chunk size used when copying and hashing non-sole-name LFS files in one pass (1 MiB).
 LFS_COPY_CHUNK_BYTES = 1 << 20
-#: The full ID of a Git commit, in a repository with SHA-1 or SHA-256 object names.
-COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 #: Maximum immutable commit manifests cached in memory per workspace.
 MAX_MANIFEST_CACHE = 2048
 #: The committer of each commit, as ``git fast-import`` reads it.
@@ -70,9 +65,6 @@ COMMITTER = "Reef Repository Backend <reef-artifacts@localhost>"
 #: The prefix of the clone's own refs, one for each commit that the clone fetched or made. They keep the commits in the
 #: clone, and tell the remote which history a fetch need not send. No remote has them.
 CLONE_COMMIT_REFS = "refs/reef-commits/"
-#: A part of a ref name that ``git check-ref-format`` refuses: a control character, a space, one of ``~^:?*[\``,
-#: ``..``, ``@{``, an empty component, a component that starts with a dot or ends with ``.lock``, or a dot at the end.
-INVALID_REF_PART = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(?:/|$)|[/.]$")
 #: The lock file of a local repository's LFS objects (``LocalLFSObjects``).
 OBJECTS_LOCK_FILE = "reef-objects.lock"
 #: The directory beside the LFS objects of one host that holds each object until all its bytes are written.
@@ -83,10 +75,6 @@ OBJECTS_WRITES_FILE = "reef-objects.writes"
 LINKS_LOCK_FILE = "reef-links.lock"
 #: The lock file of a local repository that serializes upgrades to its local Git config.
 CONFIG_LOCK_FILE = "reef-config.lock"
-#: The durable record of local pushes whose post-push fsync has not yet succeeded.
-PENDING_FSYNC_FILE = ".reef-pending-fsync.json"
-#: The lock file of a local repository that serializes updates and replays of ``PENDING_FSYNC_FILE``.
-PENDING_FSYNC_LOCK_FILE = "reef-pending-fsync.lock"
 #: Characters that ``git ls-remote`` and ``git for-each-ref`` interpret as glob syntax.
 REF_GLOB_CHARS = frozenset("*?[\\")
 #: Local Git config entries written by ``git lfs install --local --skip-smudge``.
@@ -108,45 +96,6 @@ LINK_LOCKS: dict[Path, Lock] = {}
 #: The LFS object IDs of the last ``KEPT_UPLOADS`` uploads to a remote repository from each work directory, oldest first.
 WORKSPACE_UPLOADS: dict[Path, deque[frozenset[str]]] = {}
 WORKSPACE_LOCKS_LOCK = Lock()
-
-
-@dataclass
-class RefCountedLock:
-    """A mutex paired with the count of callers holding or waiting for it.
-
-    Values: ``lock`` serializes concurrent work for one cache destination; ``waiters`` is a positive integer while
-    the entry is stored in ``CHECKOUT_LOCKS``.
-    Purpose: ``checkout_lock`` uses it to provide singleflight materialization without leaking dictionary entries.
-    """
-
-    lock: Lock
-    waiters: int = 0
-
-
-CHECKOUT_LOCKS: dict[Path, RefCountedLock] = {}
-CHECKOUT_LOCKS_LOCK = Lock()
-
-
-@contextmanager
-def checkout_lock(destination: Path) -> Iterator[None]:
-    """Serialize concurrent cache checkouts targeting the same resolved ``destination``."""
-    key = destination.resolve()
-    with CHECKOUT_LOCKS_LOCK:
-        entry = CHECKOUT_LOCKS.get(key)
-        if entry is None:
-            entry = RefCountedLock(Lock())
-            CHECKOUT_LOCKS[key] = entry
-        entry.waiters += 1
-    try:
-        with entry.lock:
-            yield
-    finally:
-        with CHECKOUT_LOCKS_LOCK:
-            entry.waiters -= 1
-            if entry.waiters == 0 and CHECKOUT_LOCKS.get(key) is entry:
-                CHECKOUT_LOCKS.pop(key, None)
-
-
 #: The clone of a scenario in its work directory.
 CLONE_DIRECTORY = "repository"
 #: The prefix of a directory beside the clone that holds what a clone or a removal has not finished.
@@ -268,24 +217,6 @@ class LocalLFSObjects:
         return tuple(sorted(stored.name for stored in unreferenced))
 
 
-@contextmanager
-def exclusive_file_lock(lock_file: Path) -> Iterator[None]:
-    """Hold an exclusive ``fcntl.flock`` on ``lock_file`` until the block ends (no-op on Windows)."""
-    if os.name == "nt":
-        yield
-        return
-    # Reef imports on platforms without fcntl; a local repository needs it.
-    import fcntl
-
-    # On NFS, an exclusive flock needs a descriptor open for writing.
-    descriptor = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o666)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(descriptor)
-
-
 @dataclass(frozen=True)
 class ObjectLinking:
     """The lock that a checkout holds while it changes the mode of an LFS object and links it (``link_lfs_object``).
@@ -378,40 +309,6 @@ def git_fsync_config() -> tuple[tuple[str, str], ...]:
     if match and (int(match[1]), int(match[2])) >= (2, 36):
         return (("core.fsync", "all"), ("core.fsyncMethod", "fsync"))
     return (("core.fsyncObjectFiles", "true"),)
-
-
-def fsync_file(path: Path) -> None:
-    """Flush the file ``path`` to stable storage so its data and metadata survive a crash."""
-    if os.name == "nt":
-        return
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def fsync_tree(root: Path, *, skip_files: Collection[Path] = ()) -> None:
-    """Flush every regular file and directory under ``root``, bottom-up, before renaming it into place."""
-    if os.name == "nt":
-        return
-    skipped = set(skip_files)
-    for directory, _, files in os.walk(root, topdown=False):
-        directory_path = Path(directory)
-        for name in files:
-            file_path = directory_path / name
-            if file_path not in skipped and not file_path.is_symlink():
-                fsync_file(file_path)
-        durable_files.fsync_dir(directory_path)
-
-
-def file_state(path: Path) -> tuple[int, int, int, int] | None:
-    """Snapshot inode, timestamps, and byte size for ``path``, or None when it does not exist."""
-    try:
-        status = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    return (status.st_ino, status.st_mtime_ns, status.st_ctime_ns, status.st_size)
 
 
 def read_local_git_config(git: GitClient, git_dir: Sequence[str], key: str) -> str:
@@ -565,41 +462,8 @@ def configure_local_repository_fsync(repository: Path, git: GitClient) -> None:
                 git.run((*git_dir, "config", "--local", key, value))
                 changed = True
         if changed:
-            fsync_file(resolved / "config")
+            git_lfs_local.fsync_file(resolved / "config")
             durable_files.fsync_dir(resolved)
-
-
-def fsync_local_refs(
-    repository: Path,
-    ref_names: Sequence[str],
-    *,
-    fsync_packed_refs: bool = True,
-) -> None:
-    """Flush surviving ref files, changed ``packed-refs``, and ancestor directories up to ``repository``."""
-    if os.name == "nt":
-        return
-    directories: set[Path] = set()
-    root = repository.resolve()
-    for name in ref_names:
-        ref_path = root / name
-        if not ref_path.is_symlink() and ref_path.is_file():
-            with suppress(FileNotFoundError):
-                fsync_file(ref_path)
-        current = ref_path.parent
-        while current != root.parent:
-            directories.add(current)
-            if current == root:
-                break
-            current = current.parent
-    if fsync_packed_refs:
-        packed_refs = root / "packed-refs"
-        if not packed_refs.is_symlink() and packed_refs.is_file():
-            with suppress(FileNotFoundError):
-                fsync_file(packed_refs)
-            directories.add(root)
-    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
-        if os.path.isdir(directory):
-            durable_files.fsync_dir(directory)
 
 
 def hash_object_batches(
@@ -634,48 +498,6 @@ def hash_object_batches(
         yield batch
 
 
-def object_directory_states(repository: Path) -> dict[str, tuple[int, int, int]]:
-    """Snapshot inode and timestamp metadata for loose-object fanout directories under ``repository/objects``."""
-    objects = repository / "objects"
-    if not os.path.isdir(objects):
-        return {}
-    states: dict[str, tuple[int, int, int]] = {}
-    with os.scandir(objects) as entries:
-        for entry in entries:
-            if OBJECT_SHARD.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
-                status = entry.stat(follow_symlinks=False)
-                states[entry.name] = (status.st_ino, status.st_mtime_ns, status.st_ctime_ns)
-    return states
-
-
-def fsync_local_push(
-    repository: Path,
-    updates: Sequence[RefUpdate],
-    before_objects: Mapping[str, tuple[int, int, int]],
-    *,
-    before_packed_refs: tuple[int, int, int, int] | None = None,
-) -> None:
-    """Flush ref files, ref directories, pack directory, and touched loose-object fanout directories."""
-    if os.name == "nt":
-        return
-    packed_refs_changed = before_packed_refs is None or file_state(repository / "packed-refs") != before_packed_refs
-    fsync_local_refs(repository, [update.name for update in updates], fsync_packed_refs=packed_refs_changed)
-    objects = repository / "objects"
-    if not os.path.isdir(objects):
-        return
-    after_objects = object_directory_states(repository)
-    touched = {update.commit[:2] for update in updates if update.commit is not None}
-    touched.update(name for name, state in after_objects.items() if before_objects.get(name) != state)
-    for shard in sorted(touched):
-        shard_dir = objects / shard
-        if os.path.isdir(shard_dir):
-            durable_files.fsync_dir(shard_dir)
-    pack_dir = objects / "pack"
-    if os.path.isdir(pack_dir):
-        durable_files.fsync_dir(pack_dir)
-    durable_files.fsync_dir(objects)
-
-
 def initialize_local_repository(repository: Path, git: GitClient) -> None:
     durable_files.mkdir_durable(repository.parent.resolve())
     temporary = Path(tempfile.mkdtemp(prefix=f".{repository.name}-", dir=repository.parent))
@@ -692,170 +514,6 @@ def initialize_local_repository(repository: Path, git: GitClient) -> None:
             durable_files.fsync_dir(repository.parent)
     finally:
         shutil.rmtree(temporary, ignore_errors=True)
-
-
-@dataclass(frozen=True)
-class RefUpdate:
-    """One change of a remote ref.
-
-    Values: ``name`` is a full ref name that ``git check-ref-format`` accepts. ``commit`` is the full ID of the commit
-    that the ref gets, or None to delete the ref. ``expected`` is a condition on the ref when the change is made: a
-    full commit ID for a ref at that commit, "" for a ref that does not exist, or None for no condition. The
-    constructor checks these and raises ``ValueError``.
-    Purpose: ``GitWorkspace.push`` makes the updates of one operation in one push.
-    """
-
-    name: str
-    commit: str | None
-    expected: str | None = None
-
-    def __post_init__(self) -> None:
-        if not self.name.startswith("refs/") or INVALID_REF_PART.search(self.name):
-            raise ValueError(f"a ref update needs a full ref name, not {self.name!r}")
-        if self.commit is not None and not COMMIT_SHA.fullmatch(self.commit):
-            raise ValueError(f"a ref update needs a full commit ID, not {self.commit!r}")
-        if self.expected and not COMMIT_SHA.fullmatch(self.expected):
-            raise ValueError(f"a ref update expects a full commit ID, not {self.expected!r}")
-
-    @property
-    def refspec(self) -> str:
-        """The refspec of the update for ``git push``. Without a condition, any commit is replaced."""
-        if self.commit is None:
-            return f":{self.name}"
-        return f"{'+' if self.expected is None else ''}{self.commit}:{self.name}"
-
-
-@dataclass(frozen=True)
-class PendingLocalFsync:
-    """Local bare-repository writes whose post-push durability flush has not succeeded yet.
-
-    Values: ``updates`` holds deduplicated ``RefUpdate`` entries (with ``expected=None``) naming the refs and
-    commits that still need flushing. ``object_shards`` holds two-character ``objects/`` fanout directory names
-    to flush, or None when the touched shard set could not be scanned and every shard must be flushed.
-    ``packed_refs`` is true when ``packed-refs`` may have changed and must be flushed before clearing.
-    Purpose: ``GitWorkspace.push`` records this state when ``fsync_local_push`` raises ``OSError``, and
-    ``GitWorkspace.ensure_durable`` replays it across retries and process restarts.
-    """
-
-    updates: tuple[RefUpdate, ...]
-    object_shards: frozenset[str] | None
-    packed_refs: bool
-
-    def to_dict(self) -> dict[str, object]:
-        """Serialize this pending flush record as a JSON-compatible dictionary."""
-        return {
-            "updates": [{"name": update.name, "commit": update.commit} for update in self.updates],
-            "object_shards": None if self.object_shards is None else sorted(self.object_shards),
-            "packed_refs": self.packed_refs,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, object]) -> PendingLocalFsync:
-        """Parse and validate a persisted pending flush record, raising ``ValueError`` if malformed."""
-        raw_updates = data.get("updates")
-        if not isinstance(raw_updates, list):
-            raise ValueError("pending fsync updates must be a list")
-        updates: list[RefUpdate] = []
-        for entry in raw_updates:
-            if not isinstance(entry, Mapping):
-                raise ValueError("pending fsync update entry must be an object")
-            name = entry.get("name")
-            commit = entry.get("commit")
-            if not isinstance(name, str) or (commit is not None and not isinstance(commit, str)):
-                raise ValueError("pending fsync update entry requires string name and optional string commit")
-            updates.append(RefUpdate(name, commit))
-        if "object_shards" not in data:
-            raise ValueError("pending fsync object_shards is required")
-        raw_shards = data["object_shards"]
-        if raw_shards is None:
-            shards: frozenset[str] | None = None
-        elif isinstance(raw_shards, list) and all(
-            isinstance(item, str) and OBJECT_SHARD.fullmatch(item) for item in raw_shards
-        ):
-            shards = frozenset(raw_shards)
-        else:
-            raise ValueError("pending fsync object_shards must be null or a list of two-character hex names")
-        packed_refs = data.get("packed_refs")
-        if not isinstance(packed_refs, bool):
-            raise ValueError("pending fsync packed_refs must be a boolean")
-        return cls(updates=tuple(updates), object_shards=shards, packed_refs=packed_refs)
-
-
-def merge_pending_fsync(first: PendingLocalFsync, second: PendingLocalFsync | None) -> PendingLocalFsync:
-    """Combine two pending local-flush records without dropping any ref, commit, shard, or ``packed-refs`` flag."""
-    if second is None:
-        return first
-    keys = sorted(
-        {(update.name, update.commit) for update in (*first.updates, *second.updates)},
-        key=lambda item: (item[0], item[1] or ""),
-    )
-    object_shards = (
-        None
-        if first.object_shards is None or second.object_shards is None
-        else first.object_shards | second.object_shards
-    )
-    return PendingLocalFsync(
-        updates=tuple(RefUpdate(name, commit) for name, commit in keys),
-        object_shards=object_shards,
-        packed_refs=first.packed_refs or second.packed_refs,
-    )
-
-
-def read_pending_fsync(path: Path) -> PendingLocalFsync | None:
-    """Load the pending local flush record at ``path``, or None when absent; raise ``OSError`` if malformed."""
-    try:
-        raw = durable_files.read_json(path)
-    except ValueError as exc:
-        raise OSError(f"invalid pending fsync record {path}: {exc}") from exc
-    if raw is None:
-        return None
-    try:
-        return PendingLocalFsync.from_dict(raw)
-    except ValueError as exc:
-        raise OSError(f"invalid pending fsync record {path}: {exc}") from exc
-
-
-def capture_pending_fsync(
-    repository: Path,
-    updates: Sequence[RefUpdate],
-    before_objects: Mapping[str, tuple[int, int, int]],
-    *,
-    before_packed_refs: tuple[int, int, int, int] | None,
-) -> PendingLocalFsync:
-    """Build the durability record for ``updates`` whose post-push ``fsync_local_push`` failed."""
-    keys = sorted(
-        {(update.name, update.commit) for update in updates},
-        key=lambda item: (item[0], item[1] or ""),
-    )
-    deduped = tuple(RefUpdate(name, commit) for name, commit in keys)
-    shards: frozenset[str] | None
-    try:
-        after_objects = object_directory_states(repository)
-    except OSError:
-        shards = None
-    else:
-        touched = {update.commit[:2] for update in deduped if update.commit is not None}
-        touched.update(name for name, state in after_objects.items() if before_objects.get(name) != state)
-        shards = frozenset(touched)
-    if before_packed_refs is None:
-        packed_refs = True
-    else:
-        try:
-            packed_refs = file_state(repository / "packed-refs") != before_packed_refs
-        except OSError:
-            packed_refs = True
-    return PendingLocalFsync(updates=deduped, object_shards=shards, packed_refs=packed_refs)
-
-
-def replay_local_fsync(repository: Path, pending: PendingLocalFsync) -> None:
-    """Flush the refs, object fanout directories, pack directory, and ``packed-refs`` recorded in ``pending``."""
-    if pending.object_shards is None:
-        before_objects: dict[str, tuple[int, int, int]] = {}
-    else:
-        current_objects = object_directory_states(repository)
-        before_objects = {name: state for name, state in current_objects.items() if name not in pending.object_shards}
-    before_packed_refs = None if pending.packed_refs else file_state(repository / "packed-refs")
-    fsync_local_push(repository, pending.updates, before_objects, before_packed_refs=before_packed_refs)
 
 
 class GitWorkspace:
@@ -928,13 +586,12 @@ class GitWorkspace:
         self.lfs_clean_configured = False
         #: Whether the remote refused an atomic push, so ``push`` sends the updates one by one.
         self.refuses_atomic_push = False
-        #: Guards the clone-memory and pending-fsync fields below.
+        #: Guards the clone identity, known commits and manifest cache.
         self.memory_lock = Lock()
         self.clone_identity: tuple[int, int] | None = None
         self.known_commits: set[str] = set()
         self.manifest_cache: OrderedDict[str, Mapping[str, object]] = OrderedDict()
-        self.pending_fsync: PendingLocalFsync | None = None
-        self.pending_fsync_version = 0
+        self.journal = LocalFsyncJournal(self.local_repository) if self.local_repository is not None else None
 
     def follow_clone(self) -> None:
         """Forget the commits and manifests of another clone than the one that ``clone_dir`` names now. The caller
@@ -1300,10 +957,10 @@ class GitWorkspace:
                         stored.parent.mkdir(parents=True, exist_ok=True)
                     written.chmod(0o555 if status.st_mode & stat.S_IXUSR else 0o444)
                     if self.local_repository is not None:
-                        fsync_file(written)
+                        git_lfs_local.fsync_file(written)
                     os.replace(written, stored)
                 if self.local_repository is not None:
-                    fsync_file(stored)
+                    git_lfs_local.fsync_file(stored)
                     durable_files.fsync_dir(stored.parent)
             finally:
                 written.unlink(missing_ok=True)
@@ -1373,74 +1030,10 @@ class GitWorkspace:
                 with suppress(OSError):
                     stored.unlink()
 
-    def record_pending_fsync(
-        self,
-        updates: Sequence[RefUpdate],
-        before_objects: Mapping[str, tuple[int, int, int]],
-        *,
-        before_packed_refs: tuple[int, int, int, int] | None,
-    ) -> None:
-        """Record a failed post-push local durability flush in memory and durably merge it on disk."""
-        if self.local_repository is None:
-            return
-        pending = capture_pending_fsync(
-            self.local_repository,
-            updates,
-            before_objects,
-            before_packed_refs=before_packed_refs,
-        )
-        with self.memory_lock:
-            self.pending_fsync = (
-                pending if self.pending_fsync is None else merge_pending_fsync(self.pending_fsync, pending)
-            )
-            self.pending_fsync_version += 1
-            to_persist = self.pending_fsync
-        marker = self.local_repository / PENDING_FSYNC_FILE
-        try:
-            resolved = self.local_repository.resolve()
-            marker = resolved / PENDING_FSYNC_FILE
-            lock_file = resolved / PENDING_FSYNC_LOCK_FILE
-            with checkout_lock(lock_file), exclusive_file_lock(lock_file):
-                existing = read_pending_fsync(marker)
-                merged = merge_pending_fsync(to_persist, existing)
-                durable_files.write_json(marker, merged.to_dict())
-        except OSError as exc:
-            # Keep the in-memory pending record and let the caller propagate the original push flush OSError.
-            logger.warning("failed to persist pending local fsync record %s: %s", marker, exc)
-
     def ensure_durable(self) -> None:
-        """Replay any pending local repository durability flush and clear it only once it succeeds.
-
-        A no-op for remote repositories. Raises ``OSError`` if the pending flush fails again or if the persisted
-        pending record cannot be read or cleared.
-        """
-        if self.local_repository is None:
-            return
-        resolved = self.local_repository.resolve()
-        marker = resolved / PENDING_FSYNC_FILE
-        with self.memory_lock:
-            has_memory = self.pending_fsync is not None
-        if not has_memory and not marker.exists():
-            return
-        lock_file = resolved / PENDING_FSYNC_LOCK_FILE
-        with checkout_lock(lock_file), exclusive_file_lock(lock_file):
-            with self.memory_lock:
-                memory_pending = self.pending_fsync
-                version = self.pending_fsync_version
-            disk_pending = read_pending_fsync(marker)
-            if memory_pending is not None:
-                combined = merge_pending_fsync(memory_pending, disk_pending)
-            elif disk_pending is not None:
-                combined = disk_pending
-            else:
-                return
-            replay_local_fsync(self.local_repository, combined)
-            if disk_pending is not None:
-                marker.unlink(missing_ok=True)
-                durable_files.fsync_dir(resolved)
-            with self.memory_lock:
-                if self.pending_fsync_version == version:
-                    self.pending_fsync = None
+        """Replay unfinished flushes for local repositories, including those left by a previous process."""
+        if self.journal is not None:
+            self.journal.ensure_durable()
 
     def push(self, *updates: RefUpdate, atomic: bool = True) -> None:
         """Set and delete the remote refs of ``updates``. The remote holds the LFS objects of the commits
@@ -1461,46 +1054,39 @@ class GitWorkspace:
         options += [
             f"--force-with-lease={update.name}:{update.expected}" for update in updates if update.expected is not None
         ]
-        before_objects = object_directory_states(self.local_repository) if self.local_repository is not None else {}
-        before_packed_refs = (
-            file_state(self.local_repository / "packed-refs") if self.local_repository is not None else None
+        before_objects = (
+            git_lfs_local.object_directory_states(self.local_repository) if self.local_repository is not None else {}
         )
+        before_packed_refs = (
+            git_lfs_local.file_state(self.local_repository / "packed-refs")
+            if self.local_repository is not None
+            else None
+        )
+        failure: ArtifactPublicationError | None = None
         try:
             self.client.git("push", *options, "origin", *(update.refspec for update in updates))
         except ArtifactPublicationError as exc:
             cause = exc.__cause__
             # Git names the option in every language when the remote does not support it.
             if (
-                "--atomic" not in options
-                or not isinstance(cause, subprocess.CalledProcessError)
-                or "--atomic" not in cause.stderr
+                "--atomic" in options
+                and isinstance(cause, subprocess.CalledProcessError)
+                and "--atomic" in cause.stderr
             ):
-                if self.local_repository is not None:
-                    try:
-                        fsync_local_push(
-                            self.local_repository,
-                            updates,
-                            before_objects,
-                            before_packed_refs=before_packed_refs,
-                        )
-                    except OSError as flush_error:
-                        self.record_pending_fsync(updates, before_objects, before_packed_refs=before_packed_refs)
-                        raise OSError(f"failed to flush local repository after failed push: {flush_error}") from exc
+                self.refuses_atomic_push = True
+                self.push(*updates)
+                return
+            # The receiver may have changed refs before the failure reached this process.
+            failure = exc
+        if self.journal is not None:
+            try:
+                self.journal.flush(updates, before_objects, before_packed_refs=before_packed_refs)
+            except OSError as flush_error:
+                if failure is not None:
+                    raise OSError(f"failed to flush local repository after failed push: {flush_error}") from failure
                 raise
-            self.refuses_atomic_push = True
-            self.push(*updates)
-        else:
-            if self.local_repository is not None:
-                try:
-                    fsync_local_push(
-                        self.local_repository,
-                        updates,
-                        before_objects,
-                        before_packed_refs=before_packed_refs,
-                    )
-                except OSError:
-                    self.record_pending_fsync(updates, before_objects, before_packed_refs=before_packed_refs)
-                    raise
+        if failure is not None:
+            raise failure
 
     def ls_remote(self, *names: str) -> dict[str, str]:
         """The object ID of each remote ref that one of the full names or patterns ``names`` names, by ref name; a

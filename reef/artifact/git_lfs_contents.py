@@ -19,13 +19,12 @@ from reef.artifact.artifact import (
     ArtifactSourceError,
 )
 from reef.artifact.contents import StoredContents
-from reef.artifact.git_client import GitClient
+from reef.artifact.git_client import GitClient, RefUpdate
 from reef.artifact.git_lfs_workspace import (
     COMMAND_BATCH_SIZE,
     LFS_ATTRIBUTES,
     GitWorkspace,
     LocalLFSObjects,
-    RefUpdate,
     text_change,
 )
 from reef.core.snapshot import SnapshotRef
