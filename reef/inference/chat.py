@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import jinja2
+import orjson
 
 from reef.core.chat_requests import prompt_text_parts
 from reef.core.errors import UpstreamStatusError
@@ -128,6 +129,20 @@ def engine_request_id(meta: Mapping[str, Any]) -> str | None:
     ``id`` or vLLM's ``request_id``, as a string; None when ``meta`` names neither."""
     value = meta.get("id") or meta.get("request_id")
     return None if value is None else str(value)
+
+
+def encode_native_request(payload: Mapping[str, Any]) -> bytes:
+    """``payload`` as JSON. Its own lists, which hold a prompt's token IDs, take a fifth of the time of ``json``.
+
+    The rest keeps ``json``'s encoding, which also has a form for NaN and for an int above 64 bits, so that an
+    engine sees and refuses such a sampling value."""
+    fields = (
+        json.dumps(name).encode()
+        + b": "
+        + (orjson.dumps(value) if type(value) is list else json.dumps(value).encode())
+        for name, value in payload.items()
+    )
+    return b"{" + b", ".join(fields) + b"}"
 
 
 class NativeGenerateClient(ABC):
@@ -274,6 +289,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # that reproduces a reference run pins its effective temperature
         # here (e.g. OpenClaw-RL: 0.6/0.95/20).
         self._sampling_defaults = dict(sampling_defaults or {})
+        # A default that the engine cannot take would refuse each request that omits the field.
+        client.sampling_params({}, self._sampling_defaults)
         # None = read the end of each rendered prompt.
         self.force_reasoning = force_reasoning
         # Chat template arguments for a request that omits them, for example
@@ -295,7 +312,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         the override's value of each, else the handler's ``sampling_defaults`` value.
 
         ``temperature`` is a number of at least 0, ``top_p`` a number in (0, 1], and ``top_k`` -1 (no limit) or a
-        positive integer. ``ValueError`` for another field or value."""
+        positive integer. ``ValueError`` for another field or value, and for a value that the engine refuses in a
+        request (``NativeGenerateClient.sampling_params``)."""
         unknown = sorted(set(override) - set(SERVING_SAMPLING_FIELDS))
         if unknown:
             raise ValueError(
@@ -309,11 +327,14 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 raise ValueError("serving field top_p must be a number in (0, 1]")
             if name == "top_k" and not (isinstance(number, int) and (number == -1 or number > 0)):
                 raise ValueError("serving field top_k must be -1 or a positive integer")
-        return {
+        effective = {
             name: override.get(name, self._sampling_defaults.get(name))
             for name in SERVING_SAMPLING_FIELDS
             if name in override or name in self._sampling_defaults
         }
+        # A request without sampling fields of its own sends these values.
+        self._client.sampling_params(effective, self._sampling_defaults)
+        return effective
 
     def request_payload(
         self, payload: Mapping[str, Any], *, serving_config: Mapping[str, JsonValue]
@@ -329,6 +350,9 @@ class TokenNativeChatHandler(HttpInferenceHandler):
     def post_arguments(self, artifact: InferenceArtifact | None, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Forward ``REQUEST_SESSION_KEY`` to token-native engines for session-aware routing."""
         arguments = super().post_arguments(artifact, path, payload)
+        arguments.pop("json")
+        arguments["data"] = encode_native_request(payload)
+        arguments["headers"] = {"Content-Type": "application/json", **arguments["headers"]}
         session_key = REQUEST_SESSION_KEY.get()
         if session_key:
             headers = dict(arguments["headers"])

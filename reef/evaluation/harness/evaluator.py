@@ -310,11 +310,13 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             return files_digest(Path(task))
         return hashlib.sha256(task.encode("utf-8")).hexdigest()
 
-    def run(self, requests: Sequence[tuple[HarnessTree, str, int]], *, step: int) -> list[RunRecord]:
+    def run(
+        self, requests: Sequence[tuple[HarnessTree, str, int]], *, step: int, use_cache: bool = True
+    ) -> list[RunRecord]:
         """One run record per ``(tree, task, repeat)`` request, in request order.
 
         Every tree must be a candidate of the history. A request that the
-        cache holds takes the cached record. The other requests run as one
+        cache holds takes the cached record, unless ``use_cache`` is False. The other requests run as one
         wave of ``run_batch``, in request order, and their records join the
         history. When a run of the wave raises, the records of the runs that
         finished join the history first, and then the first error is raised:
@@ -329,7 +331,7 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         for index, (checksum, key, (_, _, repeat)) in enumerate(zip(checksums, keys, requests, strict=True)):
             if checksum not in self.history.candidates:
                 raise ValueError(f"tree {checksum} is not a candidate of the history")
-            cached = self.history.cached(checksum, key, repeat, context)
+            cached = self.history.cached(checksum, key, repeat, context) if use_cache else None
             if cached is not None:
                 records[index] = cached
         missing = [index for index in range(len(requests)) if index not in records]
@@ -361,6 +363,34 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         if batch.error is not None:
             raise batch.error
         return [records[index] for index in range(len(requests))]
+
+    def run_pairs(
+        self, requests: Sequence[tuple[HarnessTree, str, int]], *, current: int, step: int
+    ) -> list[RunRecord]:
+        """The run records of ``requests``, in which the two sides of each pair are neighbors.
+
+        Values: ``current`` is the position, 0 or 1, of the current tree in each pair.
+
+        A slow model can stop a run. Its 0 is no match for a score that an earlier job cached, when the model was
+        faster, so a pair that the candidate would win that way runs again, both sides beside each other. A pair that it
+        would lose stays as it is: running both again could hide a candidate that hangs on its own.
+        """
+        known = len(self.history.runs)
+        records = self.run(requests, step=step)
+        new = {record.run_id for record in self.history.runs[known:]}
+        again: list[int] = []
+        for first in range(0, len(records), 2):
+            old, candidate = records[first + current], records[first + 1 - current]
+            old_value, value = old.score.value, candidate.score.value
+            if old_value is None or value is None or value <= old_value:
+                continue
+            fresh = [record for record in (old, candidate) if record.run_id in new]
+            if len(fresh) == 1 and not fresh[0].is_reusable:
+                again += first, first + 1
+        rerun = self.run([requests[index] for index in again], step=step, use_cache=False)
+        for index, record in zip(again, rerun, strict=True):
+            records[index] = record
+        return records
 
     def check_runs(self, tasks: Sequence[str], *, repeats: int) -> None:
         """Raise what :meth:`runs` would raise for these ``tasks`` and ``repeats`` before its first run: ``ValueError``
@@ -403,8 +433,11 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
             for side in sides
         ]
         known = len(self.history.runs)
-        records = self.run(requests, step=candidate.step)
-        ran = len(self.history.runs) - known
+        if len(sides) == 2:
+            records = self.run_pairs(requests, current=sides.index("current"), step=candidate.step)
+        else:
+            records = self.run(requests, step=candidate.step)
+        new = {record.run_id for record in self.history.runs[known:]}
         runs = {side: records[offset :: len(sides)] for offset, side in enumerate(sides)}
         scores = {side: [record.score for record in runs[side]] for side in sides}
         tasks = candidate.evaluation_tasks
@@ -423,8 +456,8 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
                 for record in runs[side]
             ),
             "task_repeats": self.task_repeats,
-            "runs_run": ran,
-            "runs_cached": len(records) - ran,
+            "runs_run": len(new),
+            "runs_cached": sum(record.run_id not in new for record in records),
         }
         for side in sides:
             metrics[f"{side}_residue"] = sum(record.residue for record in runs[side])

@@ -851,7 +851,7 @@ def test_repeated_caller_ids_cannot_abort_another_pinned_generation(engine, call
     payload = {field: caller_id, "text": prompt}
     ids = set()
     for _ in range(2):
-        generation = PinnedGeneration(engine, payload)
+        generation = PinnedGeneration(engine, payload, json.dumps(payload).encode())
         body = json.loads(generation.body)
         request_id = body[field]
         ids.add(request_id)
@@ -867,7 +867,7 @@ def test_repeated_caller_ids_cannot_abort_another_pinned_generation(engine, call
 @settings(deadline=None)
 @given(engine=st.sampled_from(["sglang", "vllm"]), ignored=st.sampled_from([1, 3]))
 def test_early_abort_acknowledgements_do_not_end_disconnect_cleanup(engine, ignored):
-    generation = PinnedGeneration(engine, {"text": "hello"})
+    generation = PinnedGeneration(engine, {"text": "hello"}, b'{"text": "hello"}')
     calls = []
     stopped = threading.Event()
 
@@ -914,7 +914,7 @@ def test_early_abort_acknowledgements_do_not_end_disconnect_cleanup(engine, igno
 @given(st.integers(1, 5), st.booleans())
 def test_router_abort_reaches_each_worker_with_the_same_generated_id(count, late):
     async def run():
-        generation = PinnedGeneration("sglang", {})
+        generation = PinnedGeneration("sglang", {}, b"{}")
         targets = [f"http://worker-{index}" for index in range(count)]
         calls = []
         reached = asyncio.Event()

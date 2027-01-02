@@ -165,8 +165,8 @@ class ProgramExecutor(ABC):
     ``run_task`` prepares ``root`` (with ``workspace`` inside it) and the
     ``env`` overlay; an executor decides how the process sees them. It must
     kill the whole process tree on timeout and raise :class:`ProgramTimeoutError`
-    or :class:`ProgramLaunchError` so ``run_task`` maps them to the public
-    ``TaskRunError`` uniformly.
+    or :class:`ProgramLaunchError`, which ``run_task`` maps to ``TaskTimeoutError``
+    and ``TaskRunError``. A timeout scores 0, so only the program's own time counts.
 
     Callers do not need to know which executor they hold. :meth:`for_program`
     binds the executor to the program it runs and resolves that program's

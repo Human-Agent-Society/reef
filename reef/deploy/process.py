@@ -24,6 +24,7 @@ import yaml
 from reef.core.config import interpolate_config
 from reef.execution import owner_guard
 from reef.execution.listener import LISTENER_FD_ENV
+from reef.execution.standby import STANDBY_FILE_ENV, seconds_since_standby
 
 DEFAULT_GRACE_TIMEOUT_SECONDS = 30
 _PROCESS_REAP_TIMEOUT = 5
@@ -98,6 +99,10 @@ class ProcessWorker:
     def _log_file(self, name: str) -> Path:
         return self.run_dir / f"{name}.log"
 
+    def standby_file(self, name: str) -> Path:
+        # Two deployments can share a run directory during an upgrade, so each supervisor has its own file.
+        return self.run_dir / f"{name}.{os.getpid()}.standby"
+
     def _is_alive(self, name: str) -> bool:
         proc = self._procs.get(name)
         return proc is not None and proc.poll() is None
@@ -126,6 +131,9 @@ class ProcessWorker:
             return
         command = _command_argv(self.config, process["command"])
         env = self._process_env(process)
+        # A report that an earlier run left does not speak for this process.
+        self.standby_file(name).unlink(missing_ok=True)
+        env[STANDBY_FILE_ENV] = str(self.standby_file(name))
         log_status(f"starting {name}: {shlex.join(command)}")
         # The handle outlives this scope (closed in stop()); a context manager
         # would close it under the running process.
@@ -280,6 +288,7 @@ class ProcessWorker:
                 except subprocess.TimeoutExpired:
                     log_status(f"{name}: leader pid {proc.pid} could not be reaped after SIGKILL")
             self._pid_file(name).unlink(missing_ok=True)
+            self.standby_file(name).unlink(missing_ok=True)
         for descriptor in self.routing_owner_descriptors:
             os.close(descriptor)
         self.routing_owner_descriptors.clear()
@@ -345,6 +354,10 @@ class ProcessWorker:
                     probe.kill()
                 probe.wait()
                 return False
+
+    def seconds_since_standby(self, name: str) -> float | None:
+        """The seconds since the standby wait of the process ended: 0 while it waits, None when it never waited."""
+        return seconds_since_standby(self.standby_file(name))
 
     def status(self) -> dict[str, Any]:
         return {name: proc.poll() for name, proc in self._procs.items()}

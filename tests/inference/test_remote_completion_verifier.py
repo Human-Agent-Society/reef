@@ -12,6 +12,7 @@ from hypothesis import strategies as st
 from reef.inference.remote.pins import (
     StreamCompletionVerifier,
     generation_stopped,
+    is_single_generation,
     is_vllm_usage_chunk,
     sglang_ended_generation,
 )
@@ -189,7 +190,7 @@ def test_only_sglangs_own_503_for_one_generation_proves_that_it_ended(status, an
         and own
         and "error" not in answer
     )
-    assert sglang_ended_generation(status, body, {**prompt, **samples}) is expected
+    assert sglang_ended_generation(status, body, single=is_single_generation({**prompt, **samples})) is expected
 
 
 @pytest.mark.parametrize("engine", ["sglang", "vllm"])

@@ -24,7 +24,13 @@ from pathlib import Path
 from threading import Lock
 
 from reef.core.closing import CloseErrors
-from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer, VerifierFailedError
+from reef.evaluation.harness.scoring import (
+    TIMEOUT_STAGE,
+    FailureObservation,
+    ScoredRun,
+    TaskScorer,
+    VerifierFailedError,
+)
 from reef.execution.executor.base import Executor, ExecutorLaunch, WorkerSpec
 from reef.execution.executor.config import (
     ExecutorSelection,
@@ -42,7 +48,7 @@ from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, Proces
 from reef.execution.sandbox.process import RUN_OWNER_LEASE, ProgramExecutor
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.runs.model_binding import ModelBindings
-from reef.harness.runs.run import TaskResult, TaskRunError, keep_trajectory, run_task
+from reef.harness.runs.run import TaskResult, TaskRunError, TaskTimeoutError, keep_trajectory, run_task
 from reef.harness.runs.trajectory import (
     TrajectoryError,
     failed_trial_error,
@@ -179,6 +185,8 @@ class TaskEvaluationWorker:
     ) -> ScoredRun:
         """Score one run; a failed score marks a run that the environment could not run.
 
+        A run that started and passed its time limit scores 0: it gave no answer in the time that the task allows.
+
         The failure observation keeps the stage and the cause that the
         exception would otherwise discard. A native turn that ended on an
         error scores 0; any other nonzero exit still scores and is observed
@@ -210,9 +218,11 @@ class TaskEvaluationWorker:
             except TaskRunError as error:
                 if scope is not None and scope.closed:
                     raise RuntimeError("evaluation worker was cancelled") from error
-                scored = ScoredRun(
-                    RolloutScore.failed(), FailureObservation(task=task, stage="launch", cause=str(error))
-                )
+                if isinstance(error, TaskTimeoutError):
+                    score, stage = RolloutScore.scored(0.0), TIMEOUT_STAGE
+                else:
+                    score, stage = RolloutScore.failed(), "launch"
+                scored = ScoredRun(score, FailureObservation(task=task, stage=stage, cause=str(error)))
                 if record_dir is not None and staged_dir is not None:
                     keep_trajectory(staged_dir, record_dir)
                 write_run_record(record_dir, task, None, scored)

@@ -8,9 +8,11 @@ again before it builds the model.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction, host_gpu_count
+from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
@@ -163,6 +165,26 @@ def configure_rollout_runtime(args: SlimeArguments) -> None:
     """Declare Reef's per-sample columns through Slime's payload hook."""
     configured = tuple(args.custom_rollout_data_keys or ())
     args.custom_rollout_data_keys = tuple(dict.fromkeys((*configured, *REEF_ROLLOUT_DATA_KEYS)))
+
+
+def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> None:
+    """Divide a node's memory among the rollout engines that keep KV there, when the deployment gives no size.
+
+    Each group of ``sglang_config`` can turn that cache on for itself, and the share does nothing for engines without it.
+
+    A size comes from ``arguments``, or from Slime's ``--custom-config-path`` file, which only the parsed value shows.
+    """
+    flags = (f"--sglang-{name.replace('_', '-')}" for name in HOST_CACHE_SIZES)
+    if (
+        args.rollout_num_gpus
+        and all(option_values(arguments, flag) is None for flag in flags)
+        and all(getattr(args, f"sglang_{name}") == unset for name, unset in HOST_CACHE_SIZES.items())
+    ):
+        # The groups of ``sglang_config`` can have engines of any size, and one fraction holds for all of them.
+        smallest = args.rollout_num_gpus_per_engine if args.sglang_config is None else 1
+        args.sglang_hicache_host_memory_fraction = host_cache_fraction(
+            smallest, host_gpu_count(args.num_gpus_per_node)
+        )
 
 
 def validate_advantage_computation(args: SlimeArguments, spec: SlimeAlgorithm | None) -> None:
