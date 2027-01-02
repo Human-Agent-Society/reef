@@ -7,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event, Semaphore, Thread
+from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -300,8 +301,6 @@ def test_preload_retries_only_after_an_active_measurement_releases_capacity(tmp_
 @given(st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=6))
 @example(["a", "b", "a", "c"])
 def test_load_pressure_evicts_only_the_oldest_and_registration_limits_persist(order):
-    from unittest.mock import patch
-
     with TemporaryDirectory() as root:
         tmp_path = Path(root)
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -394,6 +393,66 @@ def test_admission_limits_apply_at_capacity_and_evict_the_oldest_first() -> None
             admission = policy.admit_load("new", loaded=loaded)
             assert admission.unload_count == max(0, count + 1 - limit)
             assert admission.candidates == (tuple(map(str, range(count))) if count >= limit else ())
+
+
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(
+    limit=st.integers(1, 4),
+    registered=st.integers(0, 2),
+    creations=st.lists(st.booleans(), min_size=2, max_size=6),
+)
+@example(limit=1, registered=0, creations=[True, True])
+@example(limit=2, registered=1, creations=[False, True, True])
+def test_creations_at_the_same_time_keep_the_scenario_limit(
+    limit: int, registered: int, creations: list[bool]
+) -> None:
+    """``creations`` says of each concurrent creation whether it succeeds once admission let it go on."""
+    with TemporaryDirectory() as root:
+        dispatcher = make_dispatcher(Path(root), admission=ScenarioLimits(max_scenarios=limit))
+        registry = dispatcher.lifecycle.registry
+        before = min(registered, limit)
+        answered = Semaphore(0)
+        proceed = Event()
+        real_load = registry.factory.load_or_create
+
+        def load(name, *args, **kwargs):
+            answered.release()
+            assert proceed.wait(10)
+            if name.startswith("bad"):
+                raise OSError("the creation failed")
+            return real_load(name, *args, **kwargs)
+
+        def create(name: str) -> str:
+            try:
+                dispatcher.lifecycle.create_scenario(name)
+            except ScenarioLimitReachedError:
+                answered.release()
+                return "refused"
+            except OSError:
+                return "failed"
+            return "created"
+
+        try:
+            for index in range(before):
+                dispatcher.lifecycle.create_scenario(f"old-{index}")
+            names = [f"{'good' if good else 'bad'}-{index}" for index, good in enumerate(creations)]
+            with patch.object(registry.factory, "load_or_create", load), ThreadPoolExecutor(len(names)) as pool:
+                answers = [pool.submit(create, name) for name in names]
+                # Every creation has its answer of admission before the first one registers its scenario.
+                for _ in names:
+                    assert answered.acquire(timeout=10)
+                proceed.set()
+                results = [answer.result(10) for answer in answers]
+            assert len(names) - results.count("refused") == min(len(names), limit - before)
+            kept = len(dispatcher.scenarios.names())
+            assert kept == before + results.count("created") <= limit
+            # A creation that failed gave its place back.
+            assert [create(f"new-{index}") for index in range(limit - kept)] == ["created"] * (limit - kept)
+            assert create("over") == "refused"
+        finally:
+            proceed.set()
+            dispatcher.close()
 
 
 @pytest.mark.integration
