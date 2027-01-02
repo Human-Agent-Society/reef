@@ -91,7 +91,7 @@ def test_a_settle_from_the_changed_rollouts_decides_what_a_whole_read_decides(sa
     work = EvaluationWork(queue)
     request = evaluation_request(3, 2, sandbox, max_failed_fraction=limit, stop_when_decided=decided)
     queue.append(rollout_work(rollout(0, 0, sandbox)))
-    queue.append(rollout_work(rollout(0, 0, sandbox, "e:0")))
+    queue.append(rollout_work(rollout(0, 0, sandbox, "ef")))
     now = queue.current_time()
     for name, pick, settles in steps:
         now += 1
