@@ -15,5 +15,8 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null python -m pytest tests/c
 A failing check names the fix, such as the `--write` command of a generated page. Fix the code; do not add a
 suppression or raise a baseline. Report the checks that you did not run.
 
+To prove a change through the HTTP API of a running Reef, follow
+[verify-reef](.agents/skills/verify-reef/SKILL.md).
+
 For an issue or a pull request, follow [CONTRIBUTING.md](CONTRIBUTING.md), which says when an RFC comes first, and
 disclose the AI assistance.
