@@ -698,7 +698,10 @@ def test_length_rewriting_proxy_delivers_one_post_per_reply_and_evicts_only_old_
 
 
 @pytest.mark.integration
-def test_bridge_subprocess_replays_a_piece_and_finishes_the_reply_without_repeating_bytes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("is_inline", [False, True])
+def test_bridge_subprocess_replays_a_piece_and_finishes_the_reply_without_repeating_bytes(
+    tmp_path: Path, is_inline: bool
+) -> None:
     relay = Relay("test-secret")
     local_server, tunnel_server = serve(relay.local_handler()), serve(relay.tunnel_handler())
     secret, piece = tmp_path / "secret", tmp_path / "piece.json"
@@ -726,11 +729,20 @@ def test_bridge_subprocess_replays_a_piece_and_finishes_the_reply_without_repeat
                 json.dumps({"status": 201, "headers": {}, "data": data, "end": number == 1, "sequence": number})
             )
             relay.enqueue("GET", "/next-call", {}, b"")
-            assert json.loads(exchange(request["id"], str(piece)))["path"] == "/next-call"
-            assert not piece.exists()
+            reply = piece.read_text() if is_inline else str(piece)
+            assert json.loads(exchange(request["id"], reply))["path"] == "/next-call"
+            assert piece.exists() == is_inline
         caller.join(60)
         assert answers == [(201, b"from the bridge")]
         wait_until(lambda: request["id"] not in relay.open)
+        # The relay no longer knows the request and answers 410, as for a try that already arrived.
+        relay.enqueue("GET", "/next-call", {}, b"\xff" * 3_000_000)
+        last = json.loads(exchange(request["id"], piece.read_text() if is_inline else str(piece)))
+        assert base64.b64decode(last["body"]) == b"\xff" * 3_000_000
+        secret.write_text("another-secret")
+        with pytest.raises(subprocess.CalledProcessError) as refused:
+            exchange()
+        assert "the relay answered 403" in refused.value.stderr
     finally:
         for server in (local_server, tunnel_server):
             server.shutdown()
