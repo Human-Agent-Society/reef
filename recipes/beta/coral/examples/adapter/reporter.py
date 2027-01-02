@@ -24,7 +24,8 @@ class AttemptReport:
     """The reef-facing projection of one finalized CORAL attempt.
 
     ``calls`` are the attempt's own model calls. An agent keeps one conversation over its attempts, so the
-    conversations that ``references`` end can also hold the calls of earlier attempts.
+    conversations that ``references`` end can also hold the calls of earlier attempts. A report without ``calls``
+    trains all of them.
     """
 
     scenario: str
@@ -36,7 +37,7 @@ class AttemptReport:
     run_id: str | None = None
     feedback: str | Mapping[str, Any] | None = None
     references: tuple[str, ...] = ()
-    calls: tuple[str, ...] = ()
+    calls: tuple[str, ...] | None = None
     extra_metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def payload(self) -> dict[str, Any]:
@@ -47,7 +48,7 @@ class AttemptReport:
                 "status": self.status,
                 "parent_hash": self.parent_hash,
                 "run_id": self.run_id,
-                "calls": list(self.calls),
+                **({} if self.calls is None else {"calls": list(self.calls)}),
             },
             **dict(self.extra_metadata),
         }

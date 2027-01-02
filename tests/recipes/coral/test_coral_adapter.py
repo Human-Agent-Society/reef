@@ -255,6 +255,8 @@ def test_a_report_carries_the_attempts_parent_and_the_references_that_it_has():
     }
     # Without a receipt the report names no reference.
     assert "references" not in AttemptReport(**kwargs).payload()
+    # Without a list of its own calls, every call of its conversations trains; an empty list would train none.
+    assert "calls" not in AttemptReport(**kwargs).payload()["metadata"]["coral"]
 
 
 def test_torn_journal_line_is_skipped_not_fatal(tmp_path):
