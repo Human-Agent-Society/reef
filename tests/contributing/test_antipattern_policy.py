@@ -60,6 +60,16 @@ await run_to_end(work())
     assert [finding.line for finding in policy.inspect_source(source, policy.CANCELLATION_MODULE)] == [4, 6]
 
 
+def test_antipattern_policy_refuses_servers_with_a_short_connection_queue() -> None:
+    source = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import HTTPServer
+from http.server import BaseHTTPRequestHandler
+"""
+    assert [finding.line for finding in policy.inspect_source(source, "reef/example.py")] == [2, 3]
+    assert policy.inspect_source(source, policy.CALL_SERVER_MODULE) == []
+
+
 def test_ruff_version_matches_pre_commit_and_pyproject() -> None:
     import re
     import tomllib

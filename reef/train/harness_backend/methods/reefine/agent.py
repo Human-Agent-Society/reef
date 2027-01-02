@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
+from reef.core.plain_files import copy_plain_tree, keep_plain_files, read_plain_bytes_below, read_plain_text
 from reef.core.prompts import untrusted_text
 from reef.core.training_request import TrainingRequest
 from reef.execution.processes import CURRENT_PROCESS_SCOPE
@@ -50,7 +51,7 @@ from reef.harness.adapters.parts import TreeLayout, template_pattern
 from reef.harness.gateway import AgentTool
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import headless_command, launch_agent, read_session
-from reef.harness.runs.trajectory import final_assistant_text
+from reef.harness.runs.trajectory import final_assistant_text, session_copy
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.train.harness_backend.agent.run import agent_env
@@ -413,8 +414,12 @@ class AgentRun:
                 if path.is_symlink() or not path.is_file():
                     shape = "a symbolic link" if path.is_symlink() else "not a regular file"
                     raise ValueError(f"harness/{relative} is {shape}")
+                # The agent can be at work during a check or a trial, so the entry can have changed since.
+                content = read_plain_bytes_below(root, relative)
+                if content is None:
+                    raise ValueError(f"harness/{relative} is not a regular file")
                 try:
-                    text = path.read_bytes().decode("utf-8")
+                    text = content.decode("utf-8")
                 except UnicodeDecodeError as error:
                     raise ValueError(f"harness/{relative} is not UTF-8 text: {error}") from error
                 if text != head_text:
@@ -426,7 +431,7 @@ class AgentRun:
             elif location is None:
                 # The head tree is valid, so it holds no path that no part takes: every such path is the agent's.
                 left_out[relative] = "is not a path of the harness tree"
-            elif path is None or head_text is None or path.read_bytes() != head_text.encode("utf-8"):
+            elif path is None or head_text is None or read_plain_bytes_below(root, relative) != head_text.encode():
                 left_out[relative] = "is a file a request may not change"
         return self.head.apply(TreePatch(kept)), unread_lines(left_out, (*found, *self.head.files), layout)
 
@@ -507,8 +512,10 @@ class AgentRun:
                 script=script,
             )
             if script is not None:
-                report_path = root / "sessions" / "trial-result.json"
-                if not report_path.is_file():
+                # The candidate's code can leave a link there, which Reef would follow on this host.
+                with session_copy(root / "sessions") as sessions:
+                    report_text = read_plain_text(sessions / "trial-result.json")
+                if report_text is None:
                     return self.record_check(
                         "trial",
                         {
@@ -519,7 +526,7 @@ class AgentRun:
                             "stderr_tail": outcome.stderr[-MAX_STDERR_CHARS:],
                         },
                     )
-                report = json.loads(report_path.read_text(encoding="utf-8"))
+                report = json.loads(report_text)
                 result = {"ran": True, "mode": "scripted", **report, "exit_code": outcome.exit_code}
                 self.services.calls.note(
                     "trial",
@@ -705,6 +712,8 @@ def answer_with_agent(
             # The executor copies the agent's files back even after a timeout; the run's own records follow them.
             record["seconds"] = round(time.monotonic() - started, 1)
             record["trials"] = run.trials
+            # The agent can leave a link there, which Reef would follow on this host.
+            keep_plain_files(workspace.output)
             run.write_checks()
             keep_session(home / run.descriptor.trajectory_path, workspace.output / SESSION_FILE)
     scope = CURRENT_PROCESS_SCOPE.get()
@@ -719,7 +728,7 @@ def answer_with_agent(
         )
         answer = read_answer(run, request, record)
     if scope is None or not scope.closed:
-        keep_left_tree(workspace, head.apply(answer.patch))
+        keep_left_tree(workspace, head.apply(answer.patch), run.descriptor.layout)
     return answer
 
 
@@ -773,24 +782,32 @@ def failed(notes: Mapping[str, Any], reason: str) -> Answer:
 
 def keep_session(sessions: Path, target: Path) -> None:
     """Copy the agent's session logs under ``sessions`` into ``target``, one after another."""
-    if not sessions.is_dir():
-        return
-    logs = sorted(sessions.rglob("*.jsonl"))
-    if not logs:
-        return
-    with open(target, "x", encoding="utf-8") as kept:
-        kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
+    with session_copy(sessions) as copied:
+        logs = sorted(copied.rglob("*.jsonl"))
+        if not logs:
+            return
+        target.unlink(missing_ok=True)
+        with open(target, "x", encoding="utf-8") as kept:
+            kept.writelines(log.read_text(encoding="utf-8", errors="replace") for log in logs)
 
 
-def keep_left_tree(workspace: Workspace, candidate: HarnessTree) -> None:
-    """Copy the tree the agent left to ``output/agent-harness/`` when the job's candidate is another one."""
+def keep_left_tree(workspace: Workspace, candidate: HarnessTree, layout: TreeLayout) -> None:
+    """Copy the tree the agent left to ``output/agent-harness/`` when the job's candidate is another one. A directory
+    that can hold no file of the tree, such as the ``node_modules/`` of an install, stays out: the answer's notes name
+    it, and its thousands of files would hide the job's own records."""
     try:
         left = workspace.tree()
     except ValueError:
-        # A symbolic link or a binary file the agent left is no candidate: the copy keeps it as it was.
+        # A symbolic link or a binary file the agent left is no candidate. The copy leaves out the links, which the
+        # answer's notes name.
         left = None
     if left != candidate:
-        shutil.copytree(workspace.harness, workspace.output / LEFT_TREE_DIR, symlinks=True)
+        matchers = layout_directory_matchers(layout)
+        copy_plain_tree(
+            workspace.harness,
+            workspace.output / LEFT_TREE_DIR,
+            enters=lambda parts: directory_can_hold_part(parts, matchers),
+        )
 
 
 __all__ = [

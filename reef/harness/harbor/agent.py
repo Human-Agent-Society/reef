@@ -67,6 +67,7 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import COMMAND_FILE
+from reef.harness.harbor.shared_agent import LINK_SHARED_AGENT
 from reef.harness.harbor.uv_runtime import (
     glibc_version,
     python_pip_platform,
@@ -132,6 +133,9 @@ RELAY_DIR = "/tmp/reef-relay"
 RELAY_TUNNEL_PORT = 47811
 #: The exchanges that the bridge keeps waiting at once: the model calls that it can answer at the same time.
 BRIDGE_POLLERS = 4
+#: The longest answer, as ASCII JSON in shell quotes, that the bridge gives to the next exchange as an argument. A
+#: longer one is uploaded as a file first. Linux refuses an argument over 128 KiB, and the command is one argument.
+INLINE_ANSWER_BYTES = 96 * 1024
 #: How long the bridge waits before it tries a failed exchange or upload again.
 BRIDGE_RETRY_SECONDS = 1.0
 #: Maximum wait for an exchange or upload, and for retries after its first failure.
@@ -352,11 +356,15 @@ class BridgedAgent(BaseInstalledAgent):
             if request["id"] in taken:
                 continue
             taken.add(request["id"])
-            piece = await self.answer(local, request)
+            piece = json.dumps(await self.answer(local, request))
+            inline = shlex.quote(piece)
+            if len(inline) <= INLINE_ANSWER_BYTES:
+                reply = f"{request['id']} {inline}"
+                continue
             path = f"{RELAY_DIR}/replies/{request['id']}.json"
             with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
                 staged = Path(staging) / "piece.json"
-                staged.write_text(json.dumps(piece), encoding="utf-8")
+                staged.write_text(piece, encoding="utf-8")
                 upload = functools.partial(environment.upload_file, staged, path)
                 await retry_bridge(upload, "bridge answer upload", concurrent_polls)
             reply = f"{request['id']} {path}"
@@ -425,7 +433,8 @@ class AdapterAgent(BridgedAgent):
     it: the agent then bridges the container's ``127.0.0.1:<bridge_port>`` to
     it while the command runs (:meth:`bridged`). ``packages`` and
     ``commands`` are the npm install's more packages and commands, which an
-    npm agent's bundle holds (``agent_bundle``).
+    npm agent's bundle holds (``agent_bundle``). ``shared_agent`` is true when the container has the agent's prepared
+    files at ``SHARED_AGENT_MOUNT`` (``reef.harness.harbor.shared_agent``).
     Purpose: it is the base of ``TreeAgent``, which the agent spec of a Harbor
     trial names (``tree_agent``); Harbor builds it with these keyword arguments.
     """
@@ -458,9 +467,11 @@ class AdapterAgent(BridgedAgent):
         commands: Mapping[str, str] | None = None,
         extras: Sequence[str] = (),
         overrides: Sequence[str] = (),
+        shared_agent: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, version=version, **kwargs)
+        self.shared_agent = shared_agent
         self.reader = reader_for(trajectory_format)
         if install_kind not in CONTAINER_INSTALL_KINDS:
             raise ValueError(f"install kind {install_kind!r} cannot install in a task's container")
@@ -605,7 +616,13 @@ class AdapterAgent(BridgedAgent):
         runs the package's install scripts offline with ``npm rebuild``. A glibc image also gets the Node that Reef
         uploads. The Node builds for musl need libraries that a bare musl image lacks, so a musl image uses the Node
         of its packages.
+
+        With ``shared_agent``, all of this happened once on the Docker host, and the container only links to the result.
         """
+        if self.shared_agent:
+            linked = await environment.exec(command=LINK_SHARED_AGENT, user="root")
+            if linked.return_code == 0:
+                return
         if await self.has_prebaked_runtime(environment):
             return
         root = shlex.quote(CONTAINER_AGENT_ROOT)

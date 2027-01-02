@@ -128,11 +128,11 @@ class SQLDataStore(DataStore, RolloutTrajectoryReads):
         self.item_reads = ItemReads(database)
         self.deleted_items: ItemDeletes = ItemDeletes(database, self.uses, self.holds, self.call_totals)
         self.item_writes = ItemWrites(database, self.uses, self.holds, self.call_totals, self.deleted_items)
-        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(database, self.item_writes)
+        self.stored_sets: SQLStoredSets = SQLStoredSets(database, self.holds)
+        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(database, self.item_writes, self.stored_sets)
         self.record_retention: RecordRetention = RecordRetention(database, self.deleted_items)
         self.segment_compaction = SegmentCompaction(database)
         self.task_collections = SQLTaskCollections(database, self.holds)
-        self.stored_sets: SQLStoredSets = SQLStoredSets(database, self.holds)
 
     def release_private_job_directory(self) -> None:
         """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""

@@ -8,10 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.trajectory.atif import trajectory_reward
 from tests.support.records import inference, report
-from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
+from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round, set_plan
 from tests.support.stale_samples import StaleSampleTests
 
 TTTD = Path(__file__).resolve().parents[3] / "recipes" / "tttd"
@@ -59,9 +58,7 @@ def test_a_round_trains_the_first_complete_step_without_its_constant_groups(reef
     accept_step(reef, 1, grid=grid)
     run_id = run_round(tmp_path, reef, "tttd", grid)
 
-    with reef.dispatcher.lifecycle.access.locked("s") as current:
-        rounds = scenario_recipe_rounds(current, run_id)
-        plan = rounds.set_plan("round-0-step")
+    plan = set_plan(reef, run_id, "round-0-step")
     # Group 1's rollouts all score 0.5: the round registers the two others alone, each as one comparison set, and
     # numbers these sets.
     assert plan is not None and (plan.records, plan.trajectory_count) == (6, 6)

@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Collection, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from reef.control.evaluations.progress import RolloutCounts, count_rollouts, evaluation_progress
+from reef.control.evaluations.progress import (
+    RolloutCounts,
+    RolloutPart,
+    count_rollouts,
+    evaluation_progress,
+    rollout_part,
+)
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
@@ -24,8 +30,9 @@ from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import StoredEvaluation
 
-#: The most evaluations whose rollouts ``EvaluationWork.running_rollouts`` keeps, in the order of their last read.
-RUNNING_ROLLOUTS_KEPT = 16
+#: The most snapshots that ``EvaluationWork.running_snapshot`` keeps, in the order of their last read: one for the
+#: rollouts of an evaluation, and one for its templates on e2b.
+RUNNING_ROLLOUTS_KEPT = 32
 
 
 @dataclass
@@ -34,6 +41,8 @@ class RunningRollouts:
 
     items: dict[str, WorkItem]
     counts: RolloutCounts | None = None
+    #: How many items are in each ``RolloutPart``. The next snapshot counts only the items that changed.
+    parts: Counter[RolloutPart] = field(default_factory=Counter)
 
 
 class EvaluationWork:
@@ -41,7 +50,7 @@ class EvaluationWork:
 
     def __init__(self, queue: WorkQueue) -> None:
         self.queue = queue
-        self.running_rollouts_kept: OrderedDict[tuple[str, str], tuple[int, RunningRollouts]] = OrderedDict()
+        self.running_rollouts_kept: OrderedDict[tuple[str, str, str], tuple[int, RunningRollouts]] = OrderedDict()
         self.running_rollouts_lock = threading.Lock()
 
     def rollouts(
@@ -81,6 +90,11 @@ class EvaluationWork:
         """Return the current rollout items in task and repeat order."""
         return tuple(self.running_snapshot(evaluation_id, scenario).items.values())
 
+    def running_templates(self, evaluation_id: str, scenario: str) -> dict[int, WorkItem]:
+        """``templates(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended."""
+        items = self.running_snapshot(evaluation_id, scenario, TASK_TEMPLATE_KIND).items
+        return {item_position(item_id)[1]: item for item_id, item in items.items()}
+
     def running_progress(self, scenario: str, stored: StoredEvaluation, now: float) -> dict[str, JsonValue] | None:
         """Reuse aggregation only for the exact snapshot returned by the change feed.
 
@@ -97,37 +111,50 @@ class EvaluationWork:
         # Callers may edit nested score levels and benchmark dictionaries.
         return deepcopy(counts.view(stored, now))
 
-    def running_snapshot(self, evaluation_id: str, scenario: str) -> RunningRollouts:
-        """``rollouts(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended, whose status a
-        client reads again and again while few of its rollouts change.
+    def running_snapshot(
+        self, evaluation_id: str, scenario: str, kind: str = EVALUATION_ROLLOUT_KIND
+    ) -> RunningRollouts:
+        """``rollouts(evaluation_id, scenario, payload=False)``, or the templates with ``TASK_TEMPLATE_KIND``, for an
+        evaluation that has not ended. A client reads its status, and a settle its rollouts, again and again while few
+        of them change.
 
-        The reader keeps the items of the last read of each of ``RUNNING_ROLLOUTS_KEPT`` evaluations
+        The reader keeps the items of the last ``RUNNING_ROLLOUTS_KEPT`` reads of different sets
         (``running_rollouts_kept``: the ``after_sequence`` of its next read, and the items by ID in task and
         repeat order). A read asks the queue only for the items that changed since (``WorkQueue.prefix_changes``).
         When the queue then counts another number of items than the reader holds, an item was removed, and the
         reader reads them all again (``PrefixChanges``). ``forget_rollouts`` drops what it keeps of an evaluation."""
-        key = (scenario, evaluation_id)
+        key = (scenario, evaluation_id, kind)
         with self.running_rollouts_lock:
             sequence, snapshot = self.running_rollouts_kept.get(key, (0, RunningRollouts({})))
         kept = snapshot.items
-        prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+        if kind == EVALUATION_ROLLOUT_KIND:
+            prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
+        else:
+            prefix = template_item_id(evaluation_id, 0).rsplit(":", 1)[0] + ":"
         changes = self.queue.prefix_changes(
-            EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+            EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=kind, id_prefix=prefix
         )
         if changes.items:
-            # A new dict: another thread may read ``kept`` now.
+            # New objects: another thread may read the kept ones now.
             items = {**kept, **{item.id: item for item in changes.items}}
+            parts = snapshot.parts.copy()
+            for item in changes.items:
+                if item.id in kept:
+                    parts[rollout_part(kept[item.id])] -= 1
+                parts[rollout_part(item)] += 1
             if len(items) != len(kept):
                 items = dict(sorted(items.items(), key=lambda entry: item_position(entry[0])[1:]))
         else:
-            items = kept
+            items, parts = kept, snapshot.parts
         sequence = changes.sequence
         if len(items) != changes.count:
             # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
             # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
-            items = {item.id: item for item in self.rollouts(evaluation_id, scenario, payload=False)}
+            found = self.queue.items(EVALUATIONS_QUEUE, scenario=scenario, kind=kind, id_prefix=prefix, payload=False)
+            items = {item.id: item for item in sorted(found, key=lambda item: item_position(item.id)[1:])}
+            parts = Counter(map(rollout_part, found))
         if items is not kept:
-            snapshot = RunningRollouts(items)
+            snapshot = RunningRollouts(items, parts=parts)
         with self.running_rollouts_lock:
             # A read that began later can have stored newer items already.
             if key not in self.running_rollouts_kept or self.running_rollouts_kept[key][0] <= sequence:
@@ -137,10 +164,17 @@ class EvaluationWork:
                     self.running_rollouts_kept.popitem(last=False)
         return snapshot
 
-    def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
-        """Drop the rollouts that ``running_rollouts`` keeps of an evaluation, such as one that ended."""
+    def kept_snapshot(self, evaluation_id: str, scenario: str) -> RunningRollouts | None:
+        """The running snapshot of an evaluation whose rollouts an earlier call read, else None."""
         with self.running_rollouts_lock:
-            self.running_rollouts_kept.pop((scenario, evaluation_id), None)
+            kept = (scenario, evaluation_id, EVALUATION_ROLLOUT_KIND) in self.running_rollouts_kept
+        return self.running_snapshot(evaluation_id, scenario) if kept else None
+
+    def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
+        """Drop what ``running_snapshot`` keeps of an evaluation, such as one that ended."""
+        with self.running_rollouts_lock:
+            for kind in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
+                self.running_rollouts_kept.pop((scenario, evaluation_id, kind), None)
 
     def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
         """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has

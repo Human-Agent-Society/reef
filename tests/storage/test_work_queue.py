@@ -1829,3 +1829,26 @@ def test_only_the_current_import_claim_can_install_a_snapshot_once(open_coordina
         queue.finish(DATA_QUEUE, name, "last", {})
 
     history()
+
+
+def test_a_dropped_payload_leaves_the_rest_of_a_final_item_and_no_open_item_loses_its_own(open_coordination):
+    queue = open_coordination().queue
+    sent = queue.append(job("a"), now=0)
+    queue.append(job("b", serial_key=None), now=0)
+    assert not queue.maintenance.drop_payload("jobs", "a") and not queue.maintenance.drop_payload("jobs", "missing")
+    queue.take("jobs", "w", ["training_job:tinker"], now=1)
+    assert not queue.maintenance.drop_payload("jobs", "a")
+    assert queue.read("jobs", "a").payload == sent.payload != {}
+
+    finished = queue.finish("jobs", "a", "w", {"score": 1}, now=2)
+    assert queue.maintenance.drop_payload("jobs", "a")
+    dropped = queue.read("jobs", "a")
+    assert (
+        dataclasses.replace(dropped, payload=finished.payload, changed_sequence=finished.changed_sequence) == finished
+    )
+    assert dropped.payload == {}
+    # A reader that follows the changes sees it, and a repeat changes nothing.
+    assert queue.read_changes("jobs", finished.changed_sequence) == (dropped,)
+    assert not queue.maintenance.drop_payload("jobs", "a")
+    assert queue.read("jobs", "a") == dropped
+    assert queue.read("jobs", "b").payload != {}

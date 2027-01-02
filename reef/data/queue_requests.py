@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from functools import partial
 from typing import cast
 
@@ -27,6 +27,7 @@ from reef.data.serving import serving_operation
 from reef.data.tasks import (
     TaskNotFoundError,
     check_fields,
+    drop_task_payload,
     evaluation_results,
     producer_operation,
     read_tasks,
@@ -207,13 +208,13 @@ def mutation_receipt(
     body: dict[str, JsonValue],
     recovery_limit: int,
     next_ids: Collection[str] | None,
-) -> dict[str, JsonValue]:
-    """Apply one changing ``action`` in the transaction of ``bound`` and give its token-free receipt.
+) -> tuple[dict[str, JsonValue], bytes]:
+    """Apply one changing ``action`` in the transaction of ``bound``. Give its token-free receipt and the response.
 
     Input: the transaction-bound queue, the caller's ``role`` and ``secret``, the queue ``name``, the ``item_id`` of
     the path, the ``action``, the authorized request body, the most expired items to requeue, and the only IDs
-    that a claim can take, or None for any. Output: ``{"status": <HTTP status>, "body": <reply>}``.
-    The reply has no lease tokens, but the function checks its size with the leases that the caller attaches later.
+    that a claim can take, or None for any. Output: the receipt ``{"status": <HTTP status>, "body": <reply>}``, whose
+    reply has no lease tokens, and the encoded reply with the leases, which the caller sends after the commit.
 
     Failures: ``EmptyPollError`` for a claim without assignments or a recovery without expired items.
     ``QueueResponseTooLargeError`` when the reply exceeds the response limit, so that the transaction rolls back. A
@@ -221,7 +222,8 @@ def mutation_receipt(
     the reply holds no assignment. Each operation also raises its own errors, such as ``PermissionError`` or ``WorkConflictError``.
     """
     if action == "requeue-expired":
-        return {"status": 200, "body": requeue_expired_reply(bound, role, body, recovery_limit)}
+        recovered = requeue_expired_reply(bound, role, body, recovery_limit)
+        return {"status": 200, "body": recovered}, encode_response(recovered)
     status = 200
     if action == "submit":
         status, reply = submit_task(bound, name, role, body)
@@ -229,6 +231,8 @@ def mutation_receipt(
         reply = serving_operation(bound, action, body, secret)
     elif action == "retention":
         reply = retain_tasks(bound, body)
+    elif action == "drop-payload":
+        reply = drop_task_payload(bound, body)
     elif action == "forget-job-records":
         check_fields(body, "scenario")
         bound.job_records.forget(read_text(body, "scenario"))
@@ -256,7 +260,7 @@ def mutation_receipt(
         reply = producer_operation(bound, name, item_id, action, role, body)
     # Budget the actual wire body, including private lease fields, while rollback is still possible.
     try:
-        encode_response(with_leases(reply, action, secret, bound, replayed=False))
+        response = encode_response(with_leases(reply, action, secret, bound, replayed=False))
     except QueueResponseTooLargeError:
         assignments = cast(list[dict[str, JsonValue]], reply["assignments"]) if action == "claims" else []
         if len(assignments) != 1:
@@ -265,7 +269,17 @@ def mutation_receipt(
         logger.error("The %s item %s is too large for a worker to receive, and ends as failed", name, oversized)
         bound.fail(name, oversized, read_text(body, "worker_id"), OVERSIZED_ITEM_ERROR, retryable=False)
         reply = {**reply, "assignments": []}
-    return {"status": status, "body": reply}
+        response = encode_response(reply)
+    return {"status": status, "body": reply}, response
+
+
+def receipt_of(
+    apply: Callable[[SQLWorkQueue], tuple[dict[str, JsonValue], bytes]], responses: list[bytes], bound: SQLWorkQueue
+) -> dict[str, JsonValue]:
+    """The receipt that ``apply`` gives, with its response added to ``responses``: no receipt stores the leases."""
+    receipt, response = apply(bound)
+    responses.append(response)
+    return receipt
 
 
 def queue_request(
@@ -285,7 +299,7 @@ def queue_request(
     Input: the SQL queue, the caller's ``role``, ``principal`` and ``secret``, the queue ``name``, the ``item_id`` of
     the path, the ``action``, the Idempotency-Key ``key``, and the request body and query. A read
     runs at once. A change runs once for each ``key`` in ``request_transaction``, which keeps its receipt, so a
-    repeat with the same key gives the same reply. Each lease of the reply is attached after the commit.
+    repeat with the same key gives the same reply, with the leases as they are then.
 
     Failures: ``TaskNotFoundError`` and ``PermissionError`` from ``authorize``; ``EmptyPollError`` when a claim or a
     recovery changes nothing; ``QueueResponseTooLargeError`` when the reply stays too large after the retries with
@@ -345,7 +359,7 @@ def queue_request(
             check_fields(body)
             if not queue.maintenance.has_expired() and not has_active_receipt(queue, request_id):
                 raise EmptyPollError
-        operation = partial(
+        apply = partial(
             mutation_receipt,
             role=role,
             secret=secret,
@@ -356,6 +370,8 @@ def queue_request(
             recovery_limit=recovery_limit,
             next_ids=next_ids,
         )
+        responses: list[bytes] = []
+        operation = partial(receipt_of, apply, responses)
         try:
             receipt, replayed = request_transaction(
                 queue, principal, "POST", path, key, fingerprint, operation, queues=queues
@@ -371,6 +387,8 @@ def queue_request(
                 recovery_limit = 1
             else:
                 raise
+    status = cast(int, receipt["status"])
+    if not replayed:
+        return status, responses[-1]
     reply = cast(dict[str, JsonValue], receipt["body"])
-    result = with_leases(reply, action, secret, queue, replayed=replayed)
-    return cast(int, receipt["status"]), encode_response(result)
+    return status, encode_response(with_leases(reply, action, secret, queue, replayed=True))

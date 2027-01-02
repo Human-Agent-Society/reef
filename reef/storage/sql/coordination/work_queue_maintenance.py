@@ -1,4 +1,5 @@
-"""The sweeps over the items of one ``SQLWorkQueue``: expired leases and old final items (``SQLWorkMaintenance``)."""
+"""The upkeep of the items of one ``SQLWorkQueue``: expired leases, old final items and payloads that no one reads
+again (``SQLWorkMaintenance``)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select, up
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
 from reef.core.work.training import JOBS_QUEUE
+from reef.protocol.base import canonical_json
 from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance, WorkQueue
 from reef.storage.sql.coordination.work_queue_rows import (
     SQLWorkPart,
@@ -23,7 +25,7 @@ from reef.storage.sql.tables import batches
 
 
 class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
-    """The sweeps over the items of one ``SQLWorkQueue``.
+    """The upkeep of the items of one ``SQLWorkQueue``.
 
     Values: ``work_queue`` is the queue that holds this part, and gives the allowed attempts; ``database`` and ``table`` are its database and its item
     table. A sweep holds the counter of each queue that it changes, as the changes of ``work_queue`` do.
@@ -192,6 +194,32 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                     connection.execute(delete(log).where(log.c.queue == queue_name, log.c.item_id.in_(deleted_ids)))
                     deleted += len(deleted_ids)
         return deleted
+
+    @queue_operation
+    def drop_payload(self, queue: str, item_id: str) -> bool:
+        droppable = (
+            self.table.c.queue == queue,
+            self.table.c.item_id == item_id,
+            self.table.c.state.in_(sorted(FINAL_STATES)),
+            self.table.c.payload_json != canonical_json({}),
+        )
+        # As in ``take``: no write lock when there is nothing to drop.
+        with self.database.read() as connection:
+            if connection.execute(select(self.table.c.item_id).where(*droppable)).first() is None:
+                return False
+        with self.database.write_queues([queue]) as (connection, counters):
+            # Check the conditions again: a producer can have queued the item again since the read. A new number, so
+            # that a change that read the item before does not write or return the earlier payload.
+            dropped = connection.execute(
+                update(self.table)
+                .where(*droppable)
+                .values(
+                    payload_json=canonical_json({}),
+                    changed_sequence=counters.next(queue),
+                    changed_at=self.database.moment(None),
+                )
+            )
+            return dropped.rowcount == 1
 
 
 __all__ = ["SQLWorkMaintenance"]

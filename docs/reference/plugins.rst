@@ -166,7 +166,7 @@ Import from ``reef.plugins.data_store``.
 
 **Functions**
 
-``check_expected_digest``, ``check_expected_generation``, ``check_expected_instance_id``, ``check_expected_instances``, ``check_expected_revisions``, ``check_owner``, ``check_publication``, ``check_replacement_condition``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
+``check_expected_digest``, ``check_expected_generation``, ``check_expected_instance_id``, ``check_expected_instances``, ``check_expected_revisions``, ``check_owner``, ``check_publication``, ``check_replacement_condition``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``joining_items``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
 
 **Other classes and values**
 

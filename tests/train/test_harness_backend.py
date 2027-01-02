@@ -25,7 +25,7 @@ from reef.evaluation.harness.history import RunRecord
 from reef.evaluation.harness.policy import FloorPolicy
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.tree.checks import RECORD_TEXT_CAP
+from reef.harness.tree.checks import RECORD_TEXT_CAP, clip_record_value
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples import TaskSample
@@ -499,6 +499,24 @@ def test_text_that_utf8_cannot_hold_does_not_lose_the_job(text: str) -> None:
     assert not encodes or result.metrics["method_notes"]["tried"] == text
     kept = result.metrics["training_request"]["requires"]
     assert [item["check"] for item in kept] == ([text] if encodes else [])
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(
+    notes=st.dictionaries(
+        st.lists(st.sampled_from(["a", "_", "\ud83d", "\ud83e", r"\ud83d", "海"]), max_size=3).map("".join),
+        st.text(st.sampled_from("b\ud83d"), max_size=3),
+    )
+)
+@example(notes=dict.fromkeys("\ud83d\ud83e", "tried"))
+@example(notes={"\ud83d": "half", r"\ud83d": "text", r"\ud83d_": "longer"})
+def test_a_record_keeps_each_note_whose_name_utf8_cannot_hold(notes: dict[str, str]) -> None:
+    kept = clip_record_value(notes)
+    json.dumps(kept, ensure_ascii=False).encode("utf-8")
+    assert list(kept.values()) == [text.replace("\ud83d", "?") for text in notes.values()]
+    plain = [name for name in notes if name.encode("utf-8", "ignore").decode("utf-8") == name]
+    assert [kept[name] for name in plain] == [notes[name].replace("\ud83d", "?") for name in plain]
 
 
 def test_the_requires_a_method_adds_join_the_persons_in_the_commit(tmp_path: Path) -> None:

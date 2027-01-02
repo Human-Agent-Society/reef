@@ -2,8 +2,7 @@
 
 The stream of a command can end while the command still runs. :func:`wait_process` then opens a new stream to the same
 process, as another start could repeat the command's side effects. A stream gives only the output from its start on, so
-:func:`run_recorded`, whose command runs for hours, keeps the command's output and exit status in files of the sandbox: a
-drop loses neither.
+:func:`run_recorded` keeps the command's output and exit status in files of the sandbox: a drop loses neither.
 
 This module needs the E2B SDK; :mod:`reef.execution.sandbox.e2b.executor` loads it when a command starts.
 """
@@ -13,13 +12,10 @@ from __future__ import annotations
 import logging
 import math
 import secrets
-import shlex
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from connectrpc.code import Code
-from connectrpc.errors import ConnectError
 from e2b import (
     CommandExitException,
     CommandHandle,
@@ -32,7 +28,6 @@ from e2b import (
 
 from reef.execution.sandbox.e2b.command_io import RecordedCommandIO
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
-from reef.execution.sandbox.remote import MAX_OUTPUT_BYTES
 
 logger = logging.getLogger(__package__)
 
@@ -44,29 +39,21 @@ STEADY_STREAM_S = 10.0
 class StreamRetries:
     """When Reef opens a new stream to a command whose stream failed.
 
-    Values: ``drops`` holds the error classes of a failed stream, and ``codes`` the codes that count when the error is a
-    ``ConnectError``. ``ends`` holds the subclasses of ``drops`` that no new stream can help, such as the exit of the
-    command. Reef opens at most ``count`` (0 or more) new streams, for at most ``outage_s`` seconds; a stream that
-    lasts ``STEADY_STREAM_S`` starts both again. ``pause_s`` is the wait before each new stream but the first.
-    Purpose: ``E2BSession.launch`` and :func:`run_recorded` give theirs to :func:`wait_process`.
+    Values: ``drops`` holds the error classes of a failed stream. ``ends`` holds the subclasses of ``drops`` that no new
+    stream can help, such as the exit of the command. Reef opens new streams for at most ``outage_s`` seconds; a stream
+    that lasts ``STEADY_STREAM_S`` starts them again. ``pause_s`` is the wait before each new stream but the first.
+    Purpose: :func:`run_recorded` gives :data:`RECORDED_RETRIES` to :func:`wait_process`.
     """
 
     drops: tuple[type[Exception], ...]
-    codes: frozenset[Code]
     ends: tuple[type[Exception], ...] = ()
-    count: float = math.inf
     outage_s: float = math.inf
     pause_s: float = 0.0
 
 
-#: A process in the jail: ``E2BSession.launch``.
-LAUNCH_RETRIES = StreamRetries(
-    drops=(ConnectError,), codes=frozenset({Code.INTERNAL, Code.UNKNOWN, Code.UNAVAILABLE}), count=2
-)
-#: A command that runs for hours: only its end, the loss of the sandbox or a long outage ends the wait.
+#: Only the end of the command, the loss of the sandbox or a long outage ends the wait.
 RECORDED_RETRIES = StreamRetries(
     drops=(Exception,),
-    codes=frozenset(Code),
     ends=(CommandExitException, NotFoundException, SandboxNotRunningException),
     outage_s=120.0,
     pause_s=2.0,
@@ -97,11 +84,7 @@ def wait_process(sandbox: Sandbox, process: CommandHandle, deadline: float, retr
         now = time.monotonic()
         if failing_since is None or (connected_at is not None and now - connected_at >= STEADY_STREAM_S):
             failing_since, reconnects = now, 0
-        if (
-            (isinstance(failure, ConnectError) and failure.code not in retries.codes)
-            or reconnects >= retries.count
-            or now - failing_since > retries.outage_s
-        ):
+        if now - failing_since > retries.outage_s:
             raise failure
         if reconnects > 0:
             time.sleep(retries.pause_s)
@@ -116,35 +99,89 @@ def wait_process(sandbox: Sandbox, process: CommandHandle, deadline: float, retr
         reconnects += 1
 
 
-def recorded_command(command: str, record: str) -> str:
-    """The shell command that runs ``command`` in a session of its own and records it in files that start with
-    ``record``.
+def recorded_command(record: str, max_output: int) -> str:
+    """The shell command that runs the script ``.sh`` in a session of its own and records it. The names of its files
+    start with ``record``.
 
     ``.pid`` holds the session's process group while the command runs. At its end, ``.out`` and ``.err`` hold the last
-    ``MAX_OUTPUT_BYTES`` of its output streams, and then ``.status`` its exit status, which is also the shell's.
+    ``max_output`` bytes of its output streams, or a full disk leaves the file out, and then ``.status`` its exit status, which is also the shell's.
     """
-    session = shlex.quote(f"echo $$ >{record}.pid; exec /bin/sh -c {shlex.quote(command)}")
     return (
-        f"setsid /bin/sh -c {session} >{record}.log.out 2>{record}.log.err </dev/null; status=$?; "
-        f"for stream in out err; do tail -c {MAX_OUTPUT_BYTES} {record}.log.$stream >{record}.$stream; done; "
-        f"rm -f {record}.log.out {record}.log.err {record}.pid; echo $status >{record}.status; exit $status"
+        f"setsid /bin/sh -c 'echo $$ >{record}.pid; exec /bin/sh {record}.sh' >{record}.log.out 2>{record}.log.err </dev/null; status=$?; "
+        f"for stream in out err; do tail -c {max_output} {record}.log.$stream >{record}.$stream"
+        f" || rm -f {record}.$stream; done; "
+        f"rm -f {record}.sh {record}.log.out {record}.log.err {record}.pid; echo $status >{record}.status; exit $status"
     )
 
 
+def with_piped_output(command: str) -> str:
+    """The shell command that runs ``command`` and gives it pipes for its output streams, as a terminal or an SDK does.
+
+    A program that opens ``/dev/stderr`` again would empty a file that stands there. The copies end once no process
+    holds the pipes any more, so each process that ``command`` starts must end with it, as in a PID namespace.
+    """
+    return (
+        "pipes=$(mktemp -d) && mkfifo $pipes/out $pipes/err || exit 125; "
+        "cat <$pipes/out & cat <$pipes/err >&2 & "
+        f"( {command}\n) >$pipes/out 2>$pipes/err; status=$?; wait; rm -rf $pipes; exit $status"
+    )
+
+
+def read_record(records: RecordedCommandIO, path: str, max_bytes: int) -> bytes:
+    """The start of a file of a record, also over a drop of the connection for at most ``RECORDED_RETRIES.outage_s``.
+
+    Raise the last error after that, and the error of a file or a sandbox that is not there at once.
+    """
+    retries = RECORDED_RETRIES
+    failing_since: float | None = None
+    while True:
+        try:
+            return records.read_start(path, max_bytes)
+        except retries.ends:
+            raise
+        except retries.drops as exc:
+            now = time.monotonic()
+            failing_since = now if failing_since is None else failing_since
+            if now - failing_since > retries.outage_s:
+                raise
+            logger.warning("could not read %s in the E2B sandbox; trying again: %s", path, exc)
+        time.sleep(retries.pause_s)
+
+
 def run_recorded(
-    sandbox: Sandbox, records: RecordedCommandIO, command: str, env: Mapping[str, str], timeout: float
+    sandbox: Sandbox,
+    records: RecordedCommandIO,
+    command: str,
+    env: Mapping[str, str],
+    timeout: float,
+    *,
+    user: str | None = "root",
+    cwd: str | None = None,
+    directory: str = "/root",
+    max_output: int,
 ) -> ProcessOutcome:
-    """Run ``command`` as root to its end in the sandbox, also for hours (``E2BSession.execute``).
+    """Run ``command`` to its end in the sandbox, also for hours (``E2BSession.execute`` and ``launch``).
+
+    ``user`` runs it, or the sandbox's own user for None, and can write the absolute ``directory`` of the record. The
+    outcome holds the last ``max_output`` bytes of each output stream.
 
     The stream and the record give the exit status; the output comes from the record. A status that comes only after
     ``timeout`` seconds does not count: nothing says that the command ended in time.
     """
-    record = f"/root/reef-command-{secrets.token_hex(8)}"
-    deadline = time.monotonic() + timeout
+    record = f"{directory}/reef-command-{secrets.token_hex(8)}"
     process: CommandHandle | None = None
+    deadline = math.inf
     try:
+        # Linux takes at most 128 KiB in one argument, and each shell that reads a command makes its quotes longer.
+        records.write_file(f"{record}.sh", command.encode("utf-8", "surrogateescape"), as_root=user == "root")
+        deadline = time.monotonic() + timeout
         process = sandbox.commands.run(
-            recorded_command(command, record), envs=dict(env), user="root", timeout=timeout, background=True
+            recorded_command(record, max_output),
+            envs=dict(env),
+            user=user,
+            cwd=cwd,
+            timeout=timeout,
+            background=True,
         )
         try:
             exit_code = int(wait_process(sandbox, process, deadline, RECORDED_RETRIES).exit_code)
@@ -152,21 +189,27 @@ def run_recorded(
             exit_code = int(exc.exit_code)
         except NotFoundException:
             # The command ended while no stream was open. It wrote its status last.
-            exit_code = int(records.read_start(f"{record}.status", 16))
+            exit_code = int(read_record(records, f"{record}.status", 16))
         if time.monotonic() >= deadline:
             raise TimeoutException("the exit status came after the deadline")
     except Exception as exc:
         late = time.monotonic() >= deadline
         records.kill_command(None if process is None else process.pid, record)
-        if late:
+        # A start that took the whole time says nothing about the command.
+        if late and process is not None:
             raise ProgramTimeoutError(f"the command ran past its {timeout:g} s limit in the E2B sandbox") from exc
         failure = "could not run the command" if process is None else "lost the command"
         raise ProgramLaunchError(f"the E2B sandbox {failure}: {exc}") from exc
+    except BaseException:
+        records.kill_command(None if process is None else process.pid, record)
+        raise
     try:
         stdout, stderr = (
-            records.read_start(f"{record}.{stream}", MAX_OUTPUT_BYTES).decode("utf-8", "replace")
+            read_record(records, f"{record}.{stream}", max_output).decode("utf-8", "replace")
             for stream in ("out", "err")
         )
     except Exception as exc:
         raise ProgramLaunchError(f"could not read the command's output in the E2B sandbox: {exc}") from exc
+    finally:
+        records.remove_record(record)
     return ProcessOutcome(exit_code, stdout, stderr)

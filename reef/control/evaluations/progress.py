@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import cast
+from typing import Literal, cast
 
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -21,10 +21,12 @@ from reef.core.evaluation.scores import (
 from reef.core.work.evaluation import (
     ATTEMPTS_METADATA,
     CAPACITY_WAIT_ERROR,
+    DECIDED_STOP_BYPASS_METADATA,
     EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
+    RETRY_STOP_METADATA,
     RETRY_WAIT_METADATA,
     STOP_REASON_METADATA,
     TASK_TEMPLATE_KIND,
@@ -38,7 +40,7 @@ from reef.core.work.evaluation import (
     rollout_attempts,
     template_item_id,
 )
-from reef.core.work.queue import NewWork, WorkItem, WorkOutcome
+from reef.core.work.queue import HELD_STATES, NewWork, WorkItem, WorkOutcome
 from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.evaluation.scores import mean_benchmark_score, mean_score
 from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR
@@ -71,6 +73,10 @@ ITEM_ERROR_STOP_REASONS: dict[str, EvaluationStopReason] = {
     DECIDED_ERROR: "decided_stop",
     ROLLOUTS_LOST_ERROR: "rollouts_lost",
 }
+#: The parts that ``rollout_part`` counts the rollouts of an evaluation in.
+RolloutPart = Literal["queued", "held", "scored", "unscored", "marked"]
+#: The metadata that makes a settle read the rollouts one by one (``rollout_part``).
+SETTLEMENT_MARKS = (RETRY_WAIT_METADATA, RETRY_STOP_METADATA, DECIDED_STOP_BYPASS_METADATA)
 #: The last seconds whose ended rollouts give the rate of an evaluation's time left.
 ETA_WINDOW_SECONDS = 1200.0
 
@@ -220,6 +226,19 @@ def settled_state(item: WorkItem) -> tuple[str, int, bool]:
     """The parts of the rollout item ``item`` that ``settle`` reads: its state, its attempt count and whether it waits
     for a retry (``rollout_waits``). A result or an error comes with a new state."""
     return item.state, item.attempt_count, rollout_waits(item)
+
+
+def rollout_part(item: WorkItem) -> RolloutPart:
+    """What ``item`` counts as while a settle only has to count. Any item whose record or error a settle must read,
+    such as one that a stop ended, is ``marked``."""
+    if item.kind != EVALUATION_ROLLOUT_KIND or any(item.metadata.get(mark) for mark in SETTLEMENT_MARKS):
+        return "marked"
+    if not item.final:
+        return "held" if item.state in HELD_STATES else "queued"
+    if item.state == "finished":
+        return "unscored" if rollout_failed(item) else "scored"
+    outcome = rollout_outcome(item)
+    return "unscored" if outcome.state == "unscored" and outcome.action != "stop_run" else "marked"
 
 
 def rollout_ended(item: WorkItem | WorkOutcome) -> bool:
@@ -489,6 +508,7 @@ __all__ = [
     "rollout_failure_cause",
     "rollout_outcome",
     "rollout_parked",
+    "rollout_part",
     "rollout_result",
     "rollout_timed_out",
     "rollout_waits",

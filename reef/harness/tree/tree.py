@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
+from reef.core.plain_files import read_plain_bytes_below
+
 #: The most bytes of one path segment: the longest file name of the common file systems.
 MAX_SEGMENT_BYTES = 255
 #: The most bytes of one path. It is far below the longest path of Linux, 4096 bytes, which also counts the directory
@@ -134,8 +136,12 @@ class HarnessTree:
                 raise ValueError(f"{root} holds a symbolic link at {relative!r}")
             if not path.is_file():
                 continue
+            # An agent can still be at work in the directory, so the entry can have changed since.
+            content = read_plain_bytes_below(root, relative)
+            if content is None:
+                raise ValueError(f"{root} no longer holds a regular file at {relative!r}")
             try:
-                files[relative] = path.read_bytes().decode("utf-8")
+                files[relative] = content.decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise ValueError(f"{root} holds a file that is not UTF-8 text at {relative!r}: {exc}") from exc
         return cls(files)

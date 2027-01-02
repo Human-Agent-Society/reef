@@ -283,6 +283,14 @@ class RoundLoop(IntervalWorker):
         found = self.queue.read_items(RECIPE_ROUNDS_QUEUE, [item_id], payload=False)
         return found[0] if found else None
 
+    def drop_payload(self, run: RecipeRun, record: RoundRecord) -> None:
+        """Drop what the trial of ``record`` received: the history of the run and the carried files. The trial ended and
+        no attempt reads them again, but its item stays for the retention of the queue, so the history of each round
+        would stay once for each later round. Its result stays: a control instance that lost its lease can still read
+        it."""
+        item_id = round_item_id(run.run_id, record.round, record.attempt)
+        self.queue.maintenance.drop_payload(RECIPE_ROUNDS_QUEUE, item_id)
+
     def resumes(self, current: Scenario, rounds: ScenarioRounds, resume: RoundResume) -> bool:
         """Whether the condition ``resume`` of the next round of ``rounds``' run holds now."""
         if resume.at is not None:
@@ -316,6 +324,8 @@ class RoundLoop(IntervalWorker):
         rounds = scenario_recipe_rounds(current, run.run_id)
         record = rounds.current()
         if record is None or record.stage == "decided":
+            if record is not None:
+                self.drop_payload(run, record)
             (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
             return
         reason = failure_text(run.reason or "", default=f"the run {run.state}")
@@ -332,6 +342,7 @@ class RoundLoop(IntervalWorker):
         else:
             rounds.write_summary(RoundSummary(record.round, "failed", record.candidates, reason=reason))
             rounds.advance(record, "decided", error=reason)
+        self.drop_payload(run, record)
         (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
 
     def live_summary(
@@ -389,6 +400,10 @@ class RoundLoop(IntervalWorker):
     ) -> None:
         """Open ``attempt`` of round ``round_number`` from what the scenario serves now, and queue its trial. ``error``
         says why the attempt before it failed."""
+        previous = rounds.current()
+        if previous is not None:
+            # Before the next record: a stop of control in between repeats this step, and nothing finds the item later.
+            self.drop_payload(run, previous)
         status = current.artifact_status().get(manifest.target, {})
         record = rounds.open(round_number, attempt, status.get("training_start"), status.get("active"), error=error)
         self.queue_trial(current, run, manifest, rounds, record)

@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -26,8 +27,8 @@ from reef.control.evaluations.progress import (
 from reef.control.evaluations.reruns.reruns import PENDING_RERUNS, AutomaticOwnership, RerunPlan
 from reef.control.evaluations.settlement import polling
 from reef.control.evaluations.settlement.cleanup import SERVER_FAILURE, EvaluationCleanup
-from reef.control.evaluations.settlement.polling import SettlementSchedule
-from reef.control.evaluations.settlement.reader import ResultReader, SettlementSteps
+from reef.control.evaluations.settlement.polling import SettlementSchedule, SettlementSteps
+from reef.control.evaluations.settlement.reader import ResultReader
 from reef.control.evaluations.settlement.recovery import reconcile_scenario
 from reef.control.evaluations.settlement.scheduling import queue_waiting_rollouts
 from reef.control.evaluations.settlement.settlement import (
@@ -35,8 +36,9 @@ from reef.control.evaluations.settlement.settlement import (
     PendingRollouts,
     plan_prefix,
     plan_settlement,
+    plan_snapshot,
 )
-from reef.control.evaluations.work import EvaluationWork
+from reef.control.evaluations.work import EvaluationWork, RunningRollouts
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario
@@ -55,7 +57,7 @@ from reef.core.work.evaluation import (
     template_item_id,
 )
 from reef.core.work.inference import SERVING_QUEUE
-from reef.core.work.queue import HELD_STATES, NewWork
+from reef.core.work.queue import HELD_STATES, NewWork, WorkItem
 from reef.evaluation.service.policy import SERVE_POLL_S, SERVE_WAIT_S
 from reef.protocol.base import ReefError
 from reef.storage.scenario.automatic import AUTOMATIC_START_PREFIX
@@ -134,14 +136,29 @@ class EvaluationResults(SettlementSteps):
         a failure; return whether the settle ended without one. The queue keeps the rollout items of a deleted
         scenario until their retention ends, and the evaluation went with the scenario, so an unknown scenario is no
         failure."""
+        return self.attempt(self.settle, scenario, evaluation_id)
+
+    def begin_changed(self, scenario: str, evaluation_id: str) -> bool:
+        """Settle the evaluation when it has not begun (``begin``), with the failures of ``settle_changed``."""
+        return self.attempt(self.begin, scenario, evaluation_id)
+
+    def attempt(self, step: Callable[[str, str], None], scenario: str, evaluation_id: str) -> bool:
         try:
-            self.settle(scenario, evaluation_id)
+            step(scenario, evaluation_id)
         except ScenarioNotFoundError:
             logger.debug("evaluation %s: its scenario %s no longer exists", evaluation_id, scenario)
         except Exception:
             logger.exception("could not end evaluation %s of %s", evaluation_id, scenario)
             return False
         return True
+
+    def begin(self, scenario: str, evaluation_id: str) -> None:
+        """Settle the evaluation if it is still queued. An open rollout that a worker took, started or gave back
+        changes nothing else that a settle decides: the ended rollouts are the same, and so are the free places."""
+        with self.access.locked(scenario) as current:
+            stored = current.store.evaluations.read(evaluation_id)
+        if stored is not None and stored.state == "queued":
+            self.settle(scenario, evaluation_id)
 
     def waiting_for_server(self, scenario: str, store: EvaluationStore, evaluation_id: str) -> bool:
         """Check one serving lease before either admission path. No worker waits for the server."""
@@ -166,10 +183,13 @@ class EvaluationResults(SettlementSteps):
         self.cleanup.keep_progress(scenario, store, failed)
         return True
 
-    def settle_rollout_prefix(self, scenario: str, stored: StoredEvaluation) -> bool | None:
+    def settle_rollout_prefix(
+        self, scenario: str, stored: StoredEvaluation, snapshot: RunningRollouts | None = None
+    ) -> bool | None:
         """Admit rollouts from a contiguous queue prefix and return whether a worker holds a rollout.
 
-        Return None if settlement needs complete rows.
+        The counts come from ``snapshot``, or from the queue without one. Return None if settlement needs complete
+        rows.
         """
         request = stored.request
         per_task = request.rollouts_per_task
@@ -177,14 +197,17 @@ class EvaluationResults(SettlementSteps):
             return None
         evaluation_id = stored.evaluation_id
         first_id = rollout_item_id(evaluation_id, 0, 0)
-        counts = self.queue.prefix_state_counts(
-            EVALUATIONS_QUEUE,
-            scenario=scenario,
-            kind=EVALUATION_ROLLOUT_KIND,
-            id_prefix=first_id.rsplit(":", 2)[0] + ":",
-            marker=RETRY_WAIT_METADATA,
-        )
-        prefix = plan_prefix(stored, counts)
+        if snapshot is not None:
+            prefix = plan_snapshot(stored, snapshot)
+        else:
+            counts = self.queue.prefix_state_counts(
+                EVALUATIONS_QUEUE,
+                scenario=scenario,
+                kind=EVALUATION_ROLLOUT_KIND,
+                id_prefix=first_id.rsplit(":", 2)[0] + ":",
+                marker=RETRY_WAIT_METADATA,
+            )
+            prefix = plan_prefix(stored, counts)
         if prefix is None:
             return None
         started, positions = prefix
@@ -239,11 +262,13 @@ class EvaluationResults(SettlementSteps):
             if pending is not None:
                 stored = self.finish_rerun(current, stored, pending)
             if stored.finished_at is not None:
+                self.work.forget_rollouts(evaluation_id, scenario)
                 self.cleanup.repair_progress(scenario, evaluations, stored)
                 return
             if self.waiting_for_server(scenario, evaluations, evaluation_id):
                 return
-            started = self.settle_rollout_prefix(scenario, stored)
+            snapshot = self.work.kept_snapshot(evaluation_id, scenario)
+            started = self.settle_rollout_prefix(scenario, stored, snapshot)
             if started is not None:
                 if stored.state == "queued" and started:
                     evaluations.begin(evaluation_id)
@@ -262,10 +287,16 @@ class EvaluationResults(SettlementSteps):
                     seed = rollout_seed
             else:
                 seed = None
-            items = self.work.rollouts(evaluation_id, scenario, payload=seed is None)
-            templates = (
-                self.work.templates(evaluation_id, scenario, payload=seed is None) if request.sandbox == "e2b" else {}
-            )
+            templates: dict[int, WorkItem] = {}
+            if seed is None:
+                items = self.work.rollouts(evaluation_id, scenario)
+                if request.sandbox == "e2b":
+                    templates = self.work.templates(evaluation_id, scenario)
+            else:
+                snapshot = snapshot or self.work.running_snapshot(evaluation_id, scenario)
+                items = tuple(snapshot.items.values())
+                if request.sandbox == "e2b":
+                    templates = self.work.running_templates(evaluation_id, scenario)
             plan = plan_settlement(request, current.activation_rule, seed, items, templates)
             if isinstance(plan, EvaluationFailure) and plan.item_error is not None:
                 if plan.reason == "decided_stop":
@@ -309,7 +340,9 @@ class EvaluationResults(SettlementSteps):
                 return
 
             # Commit under the same lock as the snapshot so a retry cannot invalidate these scores.
-            if not self.end(current, evaluation_id, request, plan):
+            activates = self.end(current, evaluation_id, request, plan)
+            self.work.forget_rollouts(evaluation_id, scenario)
+            if not activates:
                 return
             marker = self.activations.finish_marker(scenario, request, evaluation_id)
         if marker is not None:

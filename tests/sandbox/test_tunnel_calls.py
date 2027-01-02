@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 
 from reef.execution.sandbox import relay as relay_module
 from reef.execution.sandbox import tunnel as tunnel_module
-from reef.execution.sandbox.relay import Relay, has_left
+from reef.execution.sandbox.relay import CallServer, Relay, has_left
 from tests.support.polling import wait_until
 from tests.support.relay_tunnel import relayed
 
@@ -85,6 +85,21 @@ def test_each_call_reaches_the_engine_and_ends_there_when_its_process_leaves(cal
             engine.release.set()
             for connection in connections.values():
                 connection.close()
+
+
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.integers(1, 100))
+@example(100)
+def test_every_connection_waits_for_a_server_that_is_busy(count):
+    """The kernel drops or resets a connection that finds the queue of the server full, and its reply is lost."""
+    with CallServer(("127.0.0.1", 0), Engine().handler) as server:
+        # The server accepts nothing yet.
+        connections = [socket.create_connection(server.server_address, timeout=5) for _ in range(count)]
+        accepted = [server.get_request()[0] for _ in connections]
+        assert len({connection.getpeername() for connection in accepted}) == count
+        for connection in connections + accepted:
+            connection.close()
 
 
 def test_the_open_calls_of_a_sandbox_have_a_bound(monkeypatch):

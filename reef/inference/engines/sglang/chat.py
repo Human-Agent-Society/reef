@@ -39,7 +39,7 @@ from reef.inference.engines.sglang.sampling import (
     engine_request_id,
 )
 from reef.inference.native_stream import IncrementalChatHandler, NativeStreamDecoder
-from reef.inference.types import EngineAnswerError
+from reef.inference.types import EngineAnswerError, HandlerFaultError
 
 SGLANG_GENERATE_PATH = "/generate"
 #: ``meta_info`` entries that hold per-token tensors; a client never receives them.
@@ -189,7 +189,11 @@ class SGLangGenerateClient(NativeGenerateClient):
         from sglang.srt.entrypoints.openai.protocol import Tool
         from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
-        return FunctionCallParser([Tool.model_validate(tool) for tool in tools], parser_name)
+        checked = [Tool.model_validate(tool) for tool in tools]
+        try:
+            return FunctionCallParser(checked, parser_name)
+        except ValueError as exc:
+            raise HandlerFaultError(f"SGLang has no tool-call parser {parser_name!r}: {exc}") from exc
 
 
 def normalize_native_response(response: dict[str, Any]) -> dict[str, Any]:
@@ -543,8 +547,8 @@ class SGLangInferenceHandler(IncrementalChatHandler):
     default_client = SGLangGenerateClient
     stream_decoder = SGLangStreamDecoder
 
-    def call_sampling_params(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        sampling = super().call_sampling_params(request)
+    def checked_sampling_params(self, request: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
+        sampling = super().checked_sampling_params(request, defaults)
         if sampling.get("stop_token_ids"):
             self.load_tokenizers()
             check_stop_token_ids(sampling, len(self._tokenizer))
