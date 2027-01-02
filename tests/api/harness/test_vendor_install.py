@@ -12,6 +12,9 @@ import os
 import stat
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -29,6 +32,7 @@ from reef.harness.runs.vendor_install import (
     AdapterProgram,
     VendorInstallError,
     install_prefix,
+    pin_label,
     resolve_binary,
     version_probe_env,
 )
@@ -193,6 +197,41 @@ def test_each_interrupted_git_install_clears_its_stale_pin_and_only_a_complete_r
         assert resolve_binary(descriptor, prefix=prefix) == str(binary)
         assert len(steps) == 3
         assert interrupted == steps[: len(interrupted)]
+
+
+@settings(max_examples=10, deadline=None)
+@given(adapter=st.sampled_from(["pi", "hermes", "python"]), callers=st.integers(2, 4))
+@example(adapter="pi", callers=2)
+@example(adapter="hermes", callers=2)
+def test_callers_that_resolve_one_agent_at_once_install_it_once(adapter: str, callers: int) -> None:
+    with tempfile.TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as monkeypatch:
+        descriptor = get_adapter(adapter)
+        assert descriptor.install is not None
+        prefix = Path(folder) / "prefix"
+        binary = prefix / descriptor.install.binary_path
+        installing = threading.Lock()
+        installs = []
+
+        def install(install_spec, root):
+            assert installing.acquire(blocking=False), "two installs write one prefix"
+            try:
+                installs.append(root)
+                time.sleep(0.02)
+                _write_executable(binary, f"#!/bin/sh\necho 'agent {install_spec.version} (build)'\n")
+                (root / PIN_FILE).write_text(pin_label(install_spec), encoding="utf-8")
+            finally:
+                installing.release()
+
+        monkeypatch.setattr("reef.harness.runs.vendor_install.install_pinned", install)
+        started = threading.Barrier(callers)
+
+        def resolve(_: int) -> str:
+            started.wait(10)
+            return resolve_binary(descriptor, prefix=prefix)
+
+        with ThreadPoolExecutor(callers) as pool:
+            assert list(pool.map(resolve, range(callers))) == [str(binary)] * callers
+        assert installs == [prefix]
 
 
 def test_the_uv_kind_installs_the_pinned_uv_from_pypi_into_a_venv_of_its_own(tmp_path, monkeypatch) -> None:
