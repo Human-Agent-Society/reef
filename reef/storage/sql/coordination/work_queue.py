@@ -136,7 +136,7 @@ class SQLWorkQueue(SQLWorkReads):
             finally:
                 database.close()
         # The operations of the transaction are stored now: wake the workers that wait for their queues.
-        for queue in bound.announced:
+        for queue in bound.arrivals.announced:
             self.announce(queue)
 
     @contextmanager
@@ -489,7 +489,9 @@ class SQLWorkQueue(SQLWorkReads):
                 raise ValueError(f"progress number {number} skips {len(item.progress)}")
             return {"progress": (*item.progress, dict(progress))}
 
-        return self.change_held_item(queue, item_id, worker_id, moment, add, attempt=attempt, claim=claim)
+        return self.change_held_item(
+            queue, item_id, worker_id, moment, add, attempt=attempt, claim=claim, announce=True
+        )
 
     @queue_operation
     def finish(

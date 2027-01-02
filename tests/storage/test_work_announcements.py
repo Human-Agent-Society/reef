@@ -47,32 +47,34 @@ def test_conflicting_append_is_silent_then_committed_serial_transitions_only_wak
     queue.request("jobs", "scenario", "kind", "requests", {})
     assert queue.announcements("jobs") == 3
 
-    # A take, a start, a lease extension, progress and metadata give no worker an item.
+    # A take, a start, a lease extension and metadata give no worker an item.
     taken = queue.take("jobs", "w1", ["kind"])
     assert taken is not None and taken.id == "a"
     queue.start("jobs", "a", "w1")
     queue.extend_lease("jobs", "a", "w1")
-    queue.append_progress("jobs", "a", "w1", {"step": 1}, number=0)
     queue.write_metadata("jobs", "a", "note", "kept")
     assert queue.announcements("jobs") == 3
+    # New progress is announced: control commits the checkpoint of a job.
+    queue.append_progress("jobs", "a", "w1", {"step": 1}, number=0)
+    assert queue.announcements("jobs") == 4
 
     # The end of an item lets the next item of its serial key run.
     queue.finish("jobs", "a", "w1", {})
-    assert queue.announcements("jobs") == 4
+    assert queue.announcements("jobs") == 5
     taken = queue.take("jobs", "w1", ["kind"])
     assert taken is not None and taken.id == "b"
     queue.give_back("jobs", "b", "w1")
-    assert queue.announcements("jobs") == 5
+    assert queue.announcements("jobs") == 6
     assert queue.take("jobs", "w1", ["kind"]) is not None
     queue.fail("jobs", "b", "w1", "failed", retryable=False)
-    assert queue.announcements("jobs") == 6
-    queue.retry("jobs", "b")
     assert queue.announcements("jobs") == 7
-    queue.cancel("jobs", "b", "cancelled")
+    queue.retry("jobs", "b")
     assert queue.announcements("jobs") == 8
+    queue.cancel("jobs", "b", "cancelled")
+    assert queue.announcements("jobs") == 9
     assert queue.cancel_items("other", ["c"], "cancelled") == 1
     assert queue.announcements("other") == 2
-    assert queue.announcements("jobs") == 8
+    assert queue.announcements("jobs") == 9
     assert queue.read("jobs", "a").state == "finished"
     assert queue.read("jobs", "b").cancelled and queue.read("other", "c").cancelled
 
