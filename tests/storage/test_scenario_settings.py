@@ -211,8 +211,8 @@ def test_each_sqlite_database_syncs_every_commit_to_the_disk(tmp_path):
         for transaction in (
             scenario._transaction(write=True),
             coordination.connection(write=True),
-            data.transaction(),
-            data.transaction(read_only=True),
+            data.database.transaction(),
+            data.database.transaction(read_only=True),
         ):
             with transaction as connection:
                 assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"

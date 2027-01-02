@@ -36,6 +36,7 @@ from reef.storage.data.queries import ItemFilter
 from reef.storage.scenario.record_items import (
     record_item,
 )
+from reef.storage.sql.data.postgres import PostgresDataDatabase
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
 from tests.support.conversations import calls, conversation
@@ -196,8 +197,8 @@ def test_a_call_that_names_an_id_of_two_stored_calls_links_to_the_first_of_them(
         store.create("acme", [record_item(long_conversation("same", 1))])
     store.create("acme", [record_item(long_conversation("named", again))])
     store.create("acme", [record_item(long_conversation("last", 4, parent="named"))])
-    nodes = store.nodes_table
-    with store.transaction() as connection:
+    nodes = store.database.nodes_table
+    with store.database.transaction() as connection:
         parent = connection.scalar(select(nodes.c.parent_sequence).where(nodes.c.agent_record_id == "coding/last"))
     assert parent == old.sequence
 
@@ -214,11 +215,11 @@ def test_the_lookup_of_a_parent_does_not_grow_with_the_conversation(store):
         store.create("acme", [record_item(long_conversation(f"before-{message_count}", message_count))])
         item = record_item(long_conversation(f"after-{message_count}", message_count + 2))
         statements.clear()
-        sqlalchemy.event.listen(store.engine, "after_cursor_execute", keep)
+        sqlalchemy.event.listen(store.database.engine, "after_cursor_execute", keep)
         try:
             store.create("acme", [item])
         finally:
-            sqlalchemy.event.remove(store.engine, "after_cursor_execute", keep)
+            sqlalchemy.event.remove(store.database.engine, "after_cursor_execute", keep)
         ran.append(list(statements))
     assert ran[0] == ran[1]
 
@@ -395,11 +396,11 @@ def test_the_lookup_of_resent_replies_grows_with_the_number_of_calls(tmp_path):
             for record_id in ("first", "second"):
                 store.create("acme", [record_item(call(record_id, scenario, None)) for scenario in scenarios])
             statements.clear()
-            sqlalchemy.event.listen(store.engine, "before_cursor_execute", keep)
+            sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", keep)
             try:
                 store.create("acme", [record_item(call("next", scenario, "first")) for scenario in scenarios])
             finally:
-                sqlalchemy.event.remove(store.engine, "before_cursor_execute", keep)
+                sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", keep)
             lookups[scenario_count] = sum("reply_sha256 IN" in statement for statement in statements)
             links = store.record_links("acme", [f"{scenario}/next" for scenario in scenarios])
             assert [links[f"{scenario}/next"].parent for scenario in scenarios] == [
@@ -414,7 +415,7 @@ def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgr
     with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
         store.create("acme", calls(1))
         steps: list[str] = []
-        candidates, lock_scenarios = TrajectoryNodes.candidates, PostgresDataStore.lock_scenarios
+        candidates, lock_scenarios = TrajectoryNodes.candidates, PostgresDataDatabase.lock_scenarios
 
         def read(self, connection, new_nodes):
             steps.append("read parents")
@@ -425,7 +426,7 @@ def test_a_create_reads_the_parents_of_its_calls_before_it_takes_the_lock(postgr
             return lock_scenarios(self, connection, owner, scenarios, **modes)
 
         monkeypatch.setattr(TrajectoryNodes, "candidates", read)
-        monkeypatch.setattr(PostgresDataStore, "lock_scenarios", lock)
+        monkeypatch.setattr(PostgresDataDatabase, "lock_scenarios", lock)
         store.create("acme", calls(2))
         monkeypatch.undo()
         # Every write of the scenario waits for the lock, so the parents of a long conversation are read before it.
@@ -484,8 +485,8 @@ def test_a_later_node_of_a_request_does_not_hide_an_older_one_from_a_write(store
     store.create(
         "acme", [record_item(conversation(name, 1, scenario="coding")) for name in ("older", "newest", "later")]
     )
-    nodes, items = store.nodes_table, store.items_table
-    with store.transaction() as connection:
+    nodes, items = store.database.nodes_table, store.database.items_table
+    with store.database.transaction() as connection:
         later = connection.execute(
             select(nodes.c.node_sequence)
             .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
@@ -503,8 +504,8 @@ def test_a_later_node_of_a_request_does_not_hide_an_older_one_from_a_write(store
     monkeypatch.undo()
     # The same node as if the write had taken the sequence of ``later``, and read its candidates in the lock.
     new_node = replace(prepared[0], node_sequence=later)
-    with store.transaction(read_only=True) as connection:
-        found = store.trajectory_nodes("acme").candidates(connection, [new_node])
+    with store.database.transaction(read_only=True) as connection:
+        found = store.database.trajectory_nodes("acme").candidates(connection, [new_node])
     record_ids = {candidate.record_id for found_list in found.values() for candidate in found_list}
     assert "coding/newest" in record_ids and "coding/later" not in record_ids
 
@@ -589,9 +590,9 @@ def test_an_owner_keeps_a_node_while_a_record_item_needs_its_messages(open_durab
 def test_ordered_request_lookup_upgrades_existing_nodes_and_preserves_parent_links(open_durable_store):
     with closing(open_durable_store()) as store:
         store.create("acme", calls(1, 2))
-        schema = store.nodes_table.schema
+        schema = store.database.nodes_table.schema
         prefix = "" if schema is None else f"{schema}."
-        with store.transaction() as connection:
+        with store.database.transaction() as connection:
             connection.exec_driver_sql(f"DROP INDEX {prefix}data_record_node_by_request_sequence")
             connection.exec_driver_sql(f"DROP INDEX {prefix}data_record_node_by_reply_sequence")
             connection.exec_driver_sql(
@@ -601,7 +602,7 @@ def test_ordered_request_lookup_upgrades_existing_nodes_and_preserves_parent_lin
 
     for _ in range(2):
         with closing(open_durable_store()) as store:
-            with store.transaction(read_only=True) as connection:
+            with store.database.transaction(read_only=True) as connection:
                 indexes = {
                     index["name"]: index["column_names"]
                     for index in sqlalchemy.inspect(connection).get_indexes("data_record_node", schema=schema)
@@ -617,7 +618,7 @@ def test_ordered_request_lookup_upgrades_existing_nodes_and_preserves_parent_lin
 def test_the_first_request_and_one_resent_reply_take_bounded_sqlite_work_as_retries_grow():
     """Count SQLite VM steps, avoiding wall clock noise and covering a non-newest reply lookup."""
     with closing(LocalTaskFileStore(None)) as files, closing(SQLiteDataStore(None, files)) as store:
-        with store.transaction(read_only=True) as connection:
+        with store.database.transaction(read_only=True) as connection:
             sqlite = connection.connection.driver_connection
 
         def retry(index):
@@ -703,7 +704,7 @@ def test_creates_written_together_do_not_read_the_other_calls_on_fresh_sqlite(tm
         )
 
     with closing(SQLiteDataStore(None, LocalTaskFileStore(tmp_path))) as store:
-        with store.transaction(read_only=True) as connection:
+        with store.database.transaction(read_only=True) as connection:
             sqlite = connection.connection.driver_connection
         writes = store.item_writes
         group = ("acme", frozenset({"coding"}))

@@ -19,7 +19,8 @@ from reef.storage.data.items import ItemConflictError, NewItem
 from reef.storage.data.store import DataStore
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
-from reef.storage.sql.data.store import PostgresDataStore
+from reef.storage.sql.data.postgres import PostgresDataDatabase
+from reef.storage.sql.data.store import SQLDataStore
 
 
 @dataclass(frozen=True)
@@ -64,18 +65,20 @@ class TrajectoryPublisher:
     def supported(store: DataStore, queue: WorkQueue) -> bool:
         """Only offer a shared transaction for the same PostgreSQL connection settings."""
         return (
-            isinstance(store, PostgresDataStore)
+            isinstance(store, SQLDataStore)
+            and isinstance(store.database, PostgresDataDatabase)
             and isinstance(queue, SQLWorkQueue)
             and isinstance(queue.database, PostgresCoordinationDatabase)
-            and store.engine is not None
+            and store.database.engine is not None
             and queue.database.engine is not None
-            and store.engine.url == queue.database.engine.url
+            and store.database.engine.url == queue.database.engine.url
         )
 
     def __init__(self, store: DataStore, queue: WorkQueue) -> None:
         if not self.supported(store, queue):
             raise ValueError("trajectory publication requires local stores on the same PostgreSQL database")
-        self.store = cast(PostgresDataStore, store)
+        self.store = cast(SQLDataStore, store)
+        self.database = cast(PostgresDataDatabase, self.store.database)
         self.queue = cast(SQLWorkQueue, queue)
         self.table = self.queue.database.tables.trajectory_publication
 
@@ -100,13 +103,13 @@ class TrajectoryPublisher:
                 columns.item_id == work.id,
                 columns.created_sequence == work.created_sequence,
                 columns.owner == owner,
-                columns.data_schema == self.store.schema,
+                columns.data_schema == self.database.schema,
                 columns.group_number > after,
             )
             .order_by(columns.group_number)
             .limit(limit)
         )
-        with self.store.transaction(single_read=True) as connection:
+        with self.database.transaction(single_read=True) as connection:
             return tuple(saved_receipt(row) for row in connection.execute(query).mappings())
 
     def publish(
@@ -148,7 +151,7 @@ class TrajectoryPublisher:
             "created_sequence": claim.created_sequence,
             "group_number": group_number,
         }
-        with self.store.transaction() as connection:
+        with self.database.transaction() as connection:
             # Staged files have fresh IDs. Pin them against reclaim on this connection before the
             # work row so a slow backing store cannot block lease renewal or cancellation.
             held_segments = frozenset(row["segment_id"] for row in pending.values.values() if row["segment_id"])
@@ -160,7 +163,7 @@ class TrajectoryPublisher:
                 and connection.scalar(receipt.with_only_columns(self.table.c.group_number)) is not None
             )
             if not replay:
-                self.store.check_segments(connection, owner, held_segments)
+                self.database.check_segments(connection, owner, held_segments)
             # The work row precedes shared data writes. Never take WORK_SEQUENCE here.
             current = self.queue.row(connection, claim.queue, claim.id, lock=True)
             if current is None or current.created_sequence != claim.created_sequence:
@@ -170,7 +173,7 @@ class TrajectoryPublisher:
             previous = connection.execute(receipt).mappings().first()
             if previous is not None:
                 if (
-                    previous["data_schema"] != self.store.schema
+                    previous["data_schema"] != self.database.schema
                     or previous["owner"] != owner
                     or previous["input_digest"] != fingerprint
                 ):
@@ -188,7 +191,7 @@ class TrajectoryPublisher:
                 insert(self.table).values(
                     **key,
                     owner=owner,
-                    data_schema=self.store.schema,
+                    data_schema=self.database.schema,
                     worker_id=worker,
                     attempt=current.attempt_count,
                     input_digest=fingerprint,

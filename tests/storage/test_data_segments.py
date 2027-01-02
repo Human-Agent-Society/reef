@@ -17,6 +17,7 @@ from sqlalchemy import event, func, select
 
 from reef.config.settings import ServiceSettings
 from reef.deploy.server.startup import build_dispatcher
+from reef.protocol.base import ReefError
 from reef.storage.data import segments as segments_module
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -30,7 +31,6 @@ from reef.storage.data.segments import (
     segment_lines,
 )
 from reef.storage.sql.data import compaction, writes
-from reef.storage.sql.data import store as sql_data
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from tests.support.conversations import calls
 
@@ -67,8 +67,8 @@ def create_segments(monkeypatch):
 
 def waiting_rows(store) -> tuple[int, int]:
     """The trajectory items and the record nodes whose content the database of ``store`` still holds."""
-    items, nodes = store.items_table, store.nodes_table
-    with store.transaction() as connection:
+    items, nodes = store.database.items_table, store.database.nodes_table
+    with store.database.transaction() as connection:
         return (
             connection.scalar(
                 select(func.count()).where(items.c.kind == "trajectory", items.c.content_json.is_not(None))
@@ -217,7 +217,7 @@ def test_maintain_reads_the_waiting_content_of_postgres_a_few_rows_at_a_time(pos
         with closing(PostgresDataStore(url, task_files, schema=schema, segments=segments)) as store:
             content_cursors = []
 
-            @event.listens_for(store.engine, "before_cursor_execute")
+            @event.listens_for(store.database.engine, "before_cursor_execute")
             def keep_cursor(connection, cursor, statement, parameters, context, executemany):
                 if statement.startswith("SELECT") and " AS key" in statement:
                     field = "calls" if "call_json" in statement else "items"
@@ -279,8 +279,8 @@ def test_maintain_deletes_only_segments_that_no_row_uses(open_store, monkeypatch
         store.maintain()
         assert len(segment_files(tmp_path)) == 1
         assert [item.item_id for item in store.query("acme", ItemFilter())] == ["t3"]
-        with store.transaction() as connection:
-            assert connection.scalar(select(func.count()).select_from(store.segment_table)) == 1
+        with store.database.transaction() as connection:
+            assert connection.scalar(select(func.count()).select_from(store.database.segment_table)) == 1
 
 
 def test_a_store_without_segments_refuses_to_guess_moved_content(open_store):
@@ -288,7 +288,7 @@ def test_a_store_without_segments_refuses_to_guess_moved_content(open_store):
         store.create("acme", [trajectory("t1", "one")])
     with closing(open_store(segments=False)) as store:
         assert store.query("acme", ItemFilter(), content=False)[0].item_id == "t1"
-        with pytest.raises(sql_data.ReefError, match="segment"):
+        with pytest.raises(ReefError, match="segment"):
             store.read("acme", "t1")
 
 
@@ -375,14 +375,14 @@ def test_pack_preserves_a_concurrent_trajectory_replacement(open_store, monkeypa
         monkeypatch.setattr(compaction, "PACK_BYTES", 1024)
         with closing(open_store()) as store:
             store.create(owner, [original])
-            write = store.write_segment
+            write = store.database.write_segment
 
             def replace_before_publish(partition, lines):
                 places = write(partition, lines)
                 store.replace_trajectory(owner, "t", replacement.content)
                 return places
 
-            monkeypatch.setattr(store, "write_segment", replace_before_publish)
+            monkeypatch.setattr(store.database, "write_segment", replace_before_publish)
             assert store.segment_compaction.pack(owner) == 0
             assert store.read(owner, "t").content == replacement.content
 
@@ -397,14 +397,14 @@ def test_merging_small_segments_counts_only_the_items_still_at_their_old_locatio
         monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", sum(sizes))
         monkeypatch.setattr(compaction, "CREATE_SEGMENT_BYTES", sum(sizes))
         monkeypatch.setattr(compaction, "PACK_BYTES", sum(sizes) - len(sizes))
-        write = store.write_segment
+        write = store.database.write_segment
 
         def delete_before_publish(partition, lines):
             places = write(partition, lines)
             assert store.delete("acme", "first")
             return places
 
-        monkeypatch.setattr(store, "write_segment", delete_before_publish)
+        monkeypatch.setattr(store.database, "write_segment", delete_before_publish)
         assert store.segment_compaction.merge_small_segments("acme") == 1
         assert store.read("acme", "second").content == trajectory("second", "original").content
 
@@ -450,7 +450,7 @@ def test_failed_segment_sync_leaves_no_staged_file(payload) -> None:
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_create_refuses_a_staged_segment_that_cleanup_reclaimed(open_store, monkeypatch, interrupted):
     with closing(open_store()) as store:
-        write = store.write_segment
+        write = store.database.write_segment
 
         def reclaim_before_publish(partition, lines):
             places = write(partition, lines)
@@ -469,7 +469,7 @@ def test_create_refuses_a_staged_segment_that_cleanup_reclaimed(open_store, monk
             return places
 
         monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
-        monkeypatch.setattr(store, "write_segment", reclaim_before_publish)
+        monkeypatch.setattr(store.database, "write_segment", reclaim_before_publish)
         with pytest.raises(SegmentNotFoundError):
             store.create("acme", [trajectory("t", "A")])
         assert store.read("acme", "t") is None
@@ -501,18 +501,18 @@ class FirstByteCacheStore(LocalSegmentStore):
 def test_publication_refuses_a_reclaimed_segment_that_a_cache_still_serves(open_store, tmp_path):
     segments = FirstByteCacheStore(tmp_path / "segments")
     with closing(open_store(segment_store=segments)) as store:
-        (kept,) = store.write_segment(SegmentPartition(segments, "acme"), ["{}"])
-        (reclaimed,) = store.write_segment(SegmentPartition(segments, "acme"), ["{}"])
+        (kept,) = store.database.write_segment(SegmentPartition(segments, "acme"), ["{}"])
+        (reclaimed,) = store.database.write_segment(SegmentPartition(segments, "acme"), ["{}"])
         first_byte = [SegmentLine(reclaimed.segment_id, 0, 1)]
         # A reader fills the cache. Cleanup then removes the file and loses its transaction, so the row stays.
         assert segments.read("acme", first_byte) == (b"{",)
         segments.delete("acme", reclaimed.segment_id)
         assert segments.read("acme", first_byte) == (b"{",)
 
-        with store.transaction() as connection:
-            store.check_segments(connection, "acme", [kept.segment_id])
+        with store.database.transaction() as connection:
+            store.database.check_segments(connection, "acme", [kept.segment_id])
             with pytest.raises(SegmentNotFoundError):
-                store.check_segments(connection, "acme", [kept.segment_id, reclaimed.segment_id])
+                store.database.check_segments(connection, "acme", [kept.segment_id, reclaimed.segment_id])
 
 
 class FixedReplyStore(LocalSegmentStore):
@@ -635,10 +635,10 @@ def test_segment_write_and_delete_release_sqlite_lock(tmp_path, monkeypatch):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     segments = LocalSegmentStore(tmp_path / "segments")
     store = SQLiteDataStore(tmp_path / "data", task_files, segments)
-    checked = LockCheckingStore(tmp_path / "segments", store.lock)
-    store.segments = checked
+    checked = LockCheckingStore(tmp_path / "segments", store.database.lock)
+    store.database.segments = checked
     try:
-        (_place,) = store.write_segment(SegmentPartition(checked, "acme"), ['{"k":1}'])
+        (_place,) = store.database.write_segment(SegmentPartition(checked, "acme"), ['{"k":1}'])
         assert checked.write_lock_held == [False]
         monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
         assert store.segment_compaction.delete_unused_segments() == 1
@@ -651,8 +651,8 @@ def test_segment_write_and_delete_release_sqlite_lock(tmp_path, monkeypatch):
 def test_a_delete_that_stopped_after_its_first_step_ends_in_the_next_call(open_store, monkeypatch, tmp_path):
     monkeypatch.setattr(compaction, "UNUSED_SEGMENT_SECONDS", -1)
     with closing(open_store()) as store:
-        segments = store.segments
-        (place,) = store.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
+        segments = store.database.segments
+        (place,) = store.database.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
         delete = segments.delete
 
         def stop(partition, segment_id):
@@ -662,23 +662,23 @@ def test_a_delete_that_stopped_after_its_first_step_ends_in_the_next_call(open_s
         with pytest.raises(OSError, match="stopped"):
             store.segment_compaction.delete_unused_segments()
         assert len(segment_files(tmp_path)) == 1
-        with store.transaction(read_only=True) as connection:
-            assert connection.scalar(select(func.count()).select_from(store.segment_table)) == 0
-            assert connection.scalar(select(func.count()).select_from(store.segment_reclaim_table)) == 1
+        with store.database.transaction(read_only=True) as connection:
+            assert connection.scalar(select(func.count()).select_from(store.database.segment_table)) == 0
+            assert connection.scalar(select(func.count()).select_from(store.database.segment_reclaim_table)) == 1
             with pytest.raises(SegmentNotFoundError):
-                store.check_segments(connection, "acme", [place.segment_id])
+                store.database.check_segments(connection, "acme", [place.segment_id])
         monkeypatch.setattr(segments, "delete", delete)
         assert store.segment_compaction.delete_unused_segments() == 1
         assert segment_files(tmp_path) == []
-        with store.transaction(read_only=True) as connection:
-            assert connection.scalar(select(func.count()).select_from(store.segment_reclaim_table)) == 0
+        with store.database.transaction(read_only=True) as connection:
+            assert connection.scalar(select(func.count()).select_from(store.database.segment_reclaim_table)) == 0
 
 
 def test_a_write_that_a_delete_overtakes_deletes_its_bytes(open_store, monkeypatch, tmp_path):
     """A write that stalls past ``UNUSED_SEGMENT_SECONDS`` can find its row deleted when it ends. It deletes the bytes
     that no row names any more, and fails."""
     with closing(open_store()) as store:
-        segments = store.segments
+        segments = store.database.segments
         write = segments.write
 
         def stalled_write(partition, segment_id, data):
@@ -688,11 +688,11 @@ def test_a_write_that_a_delete_overtakes_deletes_its_bytes(open_store, monkeypat
 
         monkeypatch.setattr(segments, "write", stalled_write)
         with pytest.raises(SegmentNotFoundError, match="reclaimed during its write"):
-            store.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
+            store.database.write_segment(SegmentPartition(segments, "acme"), ['{"k":1}'])
         assert segment_files(tmp_path) == []
-        with store.transaction(read_only=True) as connection:
-            assert connection.scalar(select(func.count()).select_from(store.segment_table)) == 0
-            assert connection.scalar(select(func.count()).select_from(store.segment_reclaim_table)) == 0
+        with store.database.transaction(read_only=True) as connection:
+            assert connection.scalar(select(func.count()).select_from(store.database.segment_table)) == 0
+            assert connection.scalar(select(func.count()).select_from(store.database.segment_reclaim_table)) == 0
 
 
 def test_local_segment_store_read_opens_each_segment_file_once(tmp_path, monkeypatch):
@@ -724,11 +724,11 @@ def test_a_sqlite_segment_read_keeps_another_stores_reclaim_out_until_it_ends(tm
         other = sqlite3.connect(tmp_path / "data" / "data-store.sqlite3", timeout=0, isolation_level=None)
         try:
             with (
-                reader.transaction(segment_access="read"),
+                reader.database.transaction(segment_access="read"),
                 pytest.raises(sqlite3.OperationalError, match="locked"),
             ):
                 other.execute("BEGIN IMMEDIATE")
-            with reader.transaction(read_only=True, segment_access="read"):
+            with reader.database.transaction(read_only=True, segment_access="read"):
                 # A read of one snapshot leaves the writers of other stores free.
                 other.execute("BEGIN IMMEDIATE")
                 other.execute("ROLLBACK")
@@ -812,7 +812,7 @@ def test_record_archive_retries_failed_publication_without_loss(open_store, monk
             raise OSError("unavailable")
 
         with monkeypatch.context() as patch:
-            patch.setattr(store.segments, "check_readable", fail)
+            patch.setattr(store.database.segments, "check_readable", fail)
             with pytest.raises(OSError, match="unavailable"):
                 store.record_retention.prune(0)
         assert store.query("acme", ItemFilter()) == original
@@ -837,15 +837,15 @@ def test_record_archive_does_not_publish_over_a_concurrent_delete(open_store, mo
         store.record_retention.use_segment_archive()
         first, second = calls(1, 2)
         store.create("acme", [first, second])
-        write = store.segments.write
+        write = store.database.segments.write
 
         def delete_during_upload(partition, segment_id, data):
-            monkeypatch.setattr(store.segments, "write", write)
+            monkeypatch.setattr(store.database.segments, "write", write)
             assert store.delete("acme", second.item_id)
             assert store.deleted_items.purge("acme", second.item_id)
             write(partition, segment_id, data)
 
-        monkeypatch.setattr(store.segments, "write", delete_during_upload)
+        monkeypatch.setattr(store.database.segments, "write", delete_during_upload)
         assert store.record_retention.prune(0) == 0
         assert store.read("acme", second.item_id) is None
         assert store.read("acme", first.item_id).content == first.content

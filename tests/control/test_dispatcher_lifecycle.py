@@ -184,10 +184,10 @@ def test_only_owned_databases_close_across_dispatcher_lifetimes(tmp_path: Path) 
                     if start:
                         dispatcher.start()
                 dispatcher.close()
-                assert (data.connection is not None) == external
+                assert (data.database.connection is not None) == external
                 assert isinstance(storage.data, SQLiteDataStore)
-                assert (storage.data.connection is not None) == external
-                assert borrowed.connection is not None
+                assert (storage.data.database.connection is not None) == external
+                assert borrowed.database.connection is not None
     finally:
         borrowed.close()
         task_files.close()

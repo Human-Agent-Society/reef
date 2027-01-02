@@ -295,7 +295,7 @@ def test_restore_returns_locked_reread_metadata_revision(store, monkeypatch):
     def deleted_rows_with_concurrent_revision_bump(connection, owner, item_ids, *, lock=False):
         lock_calls.append(lock)
         if lock:
-            deleted = store.deleted_table
+            deleted = store.database.deleted_table
             connection.execute(
                 sqlalchemy.update(deleted)
                 .where(deleted.c.owner == owner, deleted.c.item_id == "t1")
@@ -336,7 +336,7 @@ def test_purge_locks_deleted_rows_after_scenarios_and_counts_locked_rows(store, 
         nonlocal simulating_vanish
         events.append(("deleted_rows", lock, sorted(item_ids)))
         if lock and vanish_ids:
-            deleted = store.deleted_table
+            deleted = store.database.deleted_table
             simulating_vanish = True
             try:
                 connection.execute(
@@ -361,7 +361,7 @@ def test_purge_locks_deleted_rows_after_scenarios_and_counts_locked_rows(store, 
     monkeypatch.setattr(store.deleted_items.database, "lock_scenarios", record_lock_scenarios)
     monkeypatch.setattr(store.deleted_items, "deleted_rows", record_deleted_rows)
     monkeypatch.setattr(TrajectoryNodes, "release", record_release)
-    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_delete)
+    sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", record_delete)
     try:
         # purge_before locks scenarios, then locks deleted rows, deletes only locked rows, and returns locked count.
         vanish_ids.add(second.item_id)
@@ -391,7 +391,7 @@ def test_purge_locks_deleted_rows_after_scenarios_and_counts_locked_rows(store, 
         ]
         assert released_sequences == []
     finally:
-        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_delete)
+        sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", record_delete)
 
 
 def test_purge_before_keeps_row_restored_and_redeleted_before_locked_reread(store, monkeypatch):
@@ -399,8 +399,8 @@ def test_purge_before_keeps_row_restored_and_redeleted_before_locked_reread(stor
     store.create("acme", [first])
     assert store.delete("acme", first.item_id)
     cutoff = time.time() - 10.0
-    deleted = store.deleted_table
-    with store.transaction() as connection:
+    deleted = store.database.deleted_table
+    with store.database.transaction() as connection:
         connection.execute(
             sqlalchemy.update(deleted)
             .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
@@ -438,7 +438,7 @@ def test_purge_before_keeps_row_restored_and_redeleted_before_locked_reread(stor
     assert released_sequences == []
 
     # Same sequence re-deleted with a newer timestamp still below the cutoff: deleted_at mismatch skips it.
-    with store.transaction() as connection:
+    with store.database.transaction() as connection:
         connection.execute(
             sqlalchemy.update(deleted)
             .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
@@ -459,8 +459,8 @@ def test_purge_skips_replacement_row_from_another_scenario_without_releasing_nod
     store.create("acme", [first, other])
     assert store.delete("acme", first.item_id)
     assert store.delete("acme", other.item_id)
-    deleted = store.deleted_table
-    with store.transaction() as connection:
+    deleted = store.database.deleted_table
+    with store.database.transaction() as connection:
         first_row = store.deleted_items.deleted_rows(connection, "acme", [first.item_id])[first.item_id]
         other_row = store.deleted_items.deleted_rows(connection, "acme", [other.item_id])[other.item_id]
         connection.execute(
@@ -531,13 +531,13 @@ def test_replace_task_returns_metadata_and_revision_from_locked_reread(store, tm
         "acme", [NewItem("fix-bug", first, {"kind": "task", "note": "v1", "scenarios": {"coding": "train"}})]
     )
     patched_metadata = {**created.metadata, "note": "v2"}
-    original_rows = store.rows
+    original_rows = store.database.rows
     lock_calls: list[bool] = []
 
     def rows_with_concurrent_note_patch(connection, owner, item_ids, *, lock=False, content=True):
         lock_calls.append(lock)
         if lock:
-            items = store.items_table
+            items = store.database.items_table
             connection.execute(
                 sqlalchemy.update(items)
                 .where(items.c.owner == owner, items.c.item_id == "fix-bug")
@@ -545,7 +545,7 @@ def test_replace_task_returns_metadata_and_revision_from_locked_reread(store, tm
             )
         return original_rows(connection, owner, item_ids, lock=lock, content=content)
 
-    monkeypatch.setattr(store, "rows", rows_with_concurrent_note_patch)
+    monkeypatch.setattr(store.database, "rows", rows_with_concurrent_note_patch)
     replaced = store.replace_task("acme", "fix-bug", second)
     monkeypatch.undo()
     assert lock_calls == [False, True]
@@ -560,21 +560,21 @@ def test_delete_generation_tracks_committed_deletes_and_ignores_rollbacks_and_ev
     first = inference_record("first", "f" * 200)
     second = inference_record("second", "s" * 200)
     store.create("acme", [first, second])
-    initial = store.delete_generation
+    initial = store.database.delete_generation
 
-    with pytest.raises(RuntimeError, match="abort"), store.transaction() as connection:
-        rows = store.rows(connection, "acme", [first.item_id], content=False)
+    with pytest.raises(RuntimeError, match="abort"), store.database.transaction() as connection:
+        rows = store.database.rows(connection, "acme", [first.item_id], content=False)
         assert store.deleted_items.delete_rows(connection, "acme", rows, permanent=True)
         raise RuntimeError("abort")
-    assert store.delete_generation == initial
+    assert store.database.delete_generation == initial
     assert store.read("acme", first.item_id) is not None
 
     assert store.record_retention.prune(0) == 2
-    assert store.delete_generation == initial
+    assert store.database.delete_generation == initial
 
     store.create("acme", [first])
     assert store.delete("acme", first.item_id) is True
-    assert store.delete_generation == initial + 1
+    assert store.database.delete_generation == initial + 1
 
 
 def test_finish_delete_mark_skips_info_on_invalidated_connection(tmp_path):
@@ -582,7 +582,7 @@ def test_finish_delete_mark_skips_info_on_invalidated_connection(tmp_path):
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
         first = inference_record("first", "f" * 200)
         store.create("acme", [first])
-        initial = store.delete_generation
+        initial = store.database.delete_generation
 
         class InvalidatedConnection:
             invalidated = True
@@ -591,9 +591,9 @@ def test_finish_delete_mark_skips_info_on_invalidated_connection(tmp_path):
             def info(self):
                 raise AssertionError("connection.info must not be accessed on an invalidated connection")
 
-        store.finish_delete_mark(InvalidatedConnection(), committed=False)
-        store.finish_delete_mark(InvalidatedConnection(), committed=True)
-        assert store.delete_generation == initial
+        store.database.finish_delete_mark(InvalidatedConnection(), committed=False)
+        store.database.finish_delete_mark(InvalidatedConnection(), committed=True)
+        assert store.database.delete_generation == initial
 
         connect_attempts = 0
 
@@ -602,19 +602,19 @@ def test_finish_delete_mark_skips_info_on_invalidated_connection(tmp_path):
             connect_attempts += 1
             raise RuntimeError("unexpected reconnect")
 
-        sqlalchemy.event.listen(store.engine, "do_connect", fail_connect)
+        sqlalchemy.event.listen(store.database.engine, "do_connect", fail_connect)
         try:
-            with pytest.raises(RuntimeError, match="disconnect"), store.transaction() as connection:
-                rows = store.rows(connection, "acme", [first.item_id], content=False)
+            with pytest.raises(RuntimeError, match="disconnect"), store.database.transaction() as connection:
+                rows = store.database.rows(connection, "acme", [first.item_id], content=False)
                 assert store.deleted_items.delete_rows(connection, "acme", rows, permanent=True)
                 connection.invalidate()
                 raise RuntimeError("disconnect")
         finally:
-            sqlalchemy.event.remove(store.engine, "do_connect", fail_connect)
+            sqlalchemy.event.remove(store.database.engine, "do_connect", fail_connect)
 
         assert connect_attempts == 0
-        assert store.connection.invalidated is True
-        assert store.delete_generation == initial
+        assert store.database.connection.invalidated is True
+        assert store.database.delete_generation == initial
 
 
 def test_purge_rows_matches_sequence_and_cutoff_and_releases_once(store):
@@ -622,7 +622,7 @@ def test_purge_rows_matches_sequence_and_cutoff_and_releases_once(store):
     store.create("acme", [first, second, third])
     assert node_counts(store) == (3, 5)
     store.delete("acme", first.item_id)
-    with store.transaction() as connection:
+    with store.database.transaction() as connection:
         row = store.deleted_items.deleted_rows(connection, "acme", [first.item_id])[first.item_id]
         # Duplicate entries in one call and a replayed call release call-1's node only once.
         assert store.deleted_items.purge_rows(connection, "acme", [row, row]) == 1
@@ -634,13 +634,13 @@ def test_purge_rows_matches_sequence_and_cutoff_and_releases_once(store):
     # A stale sequence does not delete a newer deleted item with the same ID.
     store.create("acme", [first])
     store.delete("acme", first.item_id)
-    with store.transaction() as connection:
+    with store.database.transaction() as connection:
         assert store.deleted_items.purge_rows(connection, "acme", [row]) == 0
         newer = store.deleted_items.deleted_rows(connection, "acme", [first.item_id])[first.item_id]
         # A row deleted at or after the cutoff is left in place when ``before`` is given.
         assert store.deleted_items.purge_rows(connection, "acme", [newer], before=float(newer["deleted_at"])) == 0
     assert len(store.deleted_items.read("acme", [first.item_id])) == 1
-    with store.transaction() as connection:
+    with store.database.transaction() as connection:
         assert (
             store.deleted_items.purge_rows(connection, "acme", [newer], before=float(newer["deleted_at"]) + 1.0) == 1
         )
@@ -653,7 +653,7 @@ def test_purge_rows_batches_more_than_half_in_list_size(store):
     items = [trajectory(f"b-{index}") for index in range(count)]
     store.create("acme", items)
     store.delete_many("acme", [item.item_id for item in items])
-    with store.transaction() as connection:
+    with store.database.transaction() as connection:
         rows = list(store.deleted_items.deleted_rows(connection, "acme", [item.item_id for item in items]).values())
         assert store.deleted_items.purge_rows(connection, "acme", rows) == count
     assert store.deleted_items.page("acme") == ()
@@ -688,7 +688,7 @@ def test_overlapping_purge_restore_and_delete_keep_live_nodes_readable(open_dura
 
 def check_serialized_purge_and_restore(store, other, monkeypatch, first, second, third):
     # SQLite excludes a second writer already at the first read of the deleted item. Exercise both commit orders.
-    lock = store.lock_scenarios
+    lock = store.database.lock_scenarios
 
     def check_write_lock(*args, **kwargs):
         assert_sqlite_writer_excluded(other)
@@ -699,7 +699,7 @@ def check_serialized_purge_and_restore(store, other, monkeypatch, first, second,
         assert store.delete("acme", first.item_id)
         with monkeypatch.context() as patch:
             probe = Mock(side_effect=check_write_lock)
-            patch.setattr(store, "lock_scenarios", probe)
+            patch.setattr(store.database, "lock_scenarios", probe)
             if restore_first:
                 store.deleted_items.restore("acme", [first.item_id])
             else:
@@ -731,14 +731,14 @@ def check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second
 
     # Restore wins before purge acquires the scenario lock: purge returns False and leaves every call readable.
     reset()
-    original_lock = store.lock_scenarios
+    original_lock = store.database.lock_scenarios
 
     def restore_then_lock(connection, owner, scenarios, **modes):
         monkeypatch.undo()
         store.deleted_items.restore("acme", [first.item_id])
         return original_lock(connection, owner, scenarios, **modes)
 
-    monkeypatch.setattr(store, "lock_scenarios", restore_then_lock)
+    monkeypatch.setattr(store.database, "lock_scenarios", restore_then_lock)
     assert store.deleted_items.purge("acme", first.item_id) is False
     assert node_counts(store) == (3, 5)
     assert [store.read("acme", item.item_id).content for item in (first, second, third)] == [
@@ -783,14 +783,14 @@ def check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second
     # Restore + re-delete with newer timestamp before purge_before acquires lock: purge_before leaves it intact.
     reset()
     cutoff = time.time() - 10.0
-    with store.transaction() as connection:
-        deleted = store.deleted_table
+    with store.database.transaction() as connection:
+        deleted = store.database.deleted_table
         connection.execute(
             sqlalchemy.update(deleted)
             .where(deleted.c.owner == "acme", deleted.c.item_id == first.item_id)
             .values(deleted_at=cutoff - 60.0)
         )
-    original_lock = store.lock_scenarios
+    original_lock = store.database.lock_scenarios
 
     def redelete_then_lock(connection, owner, scenarios, **modes):
         monkeypatch.undo()
@@ -798,7 +798,7 @@ def check_overlapping_purge_restore_and_delete(store, monkeypatch, first, second
         store.delete("acme", first.item_id)
         return original_lock(connection, owner, scenarios, **modes)
 
-    monkeypatch.setattr(store, "lock_scenarios", redelete_then_lock)
+    monkeypatch.setattr(store.database, "lock_scenarios", redelete_then_lock)
     assert store.deleted_items.purge_before(cutoff) == 0
     assert len(store.deleted_items.read("acme", [first.item_id])) == 1
     assert node_counts(store) == (3, 5)
@@ -816,12 +816,14 @@ def test_overlapping_purges_and_restore_on_postgres(postgres_config, tmp_path):
         closing(PostgresDataStore(url, task_files, schema=schema)) as first_store,
         closing(PostgresDataStore(url, task_files, schema=schema)) as second_store,
     ):
-        key = advisory_lock_key("reef-data-use", "acme", "coding", namespace=first_store.advisory_lock_namespace)
+        key = advisory_lock_key(
+            "reef-data-use", "acme", "coding", namespace=first_store.database.advisory_lock_namespace
+        )
         high, low = (key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF
 
         def wait_until_blocked(expected: int) -> None:
             deadline = time.monotonic() + 30
-            with first_store.engine.connect() as observer:
+            with first_store.database.engine.connect() as observer:
                 while True:
                     count = observer.scalar(
                         text(
@@ -843,15 +845,15 @@ def test_overlapping_purges_and_restore_on_postgres(postgres_config, tmp_path):
                 first_store.deleted_items.purge("acme", item.item_id)
             first_store.create("acme", items)
             first_store.delete("acme", target)
-            with first_store.transaction() as connection:
-                deleted = first_store.deleted_table
+            with first_store.database.transaction() as connection:
+                deleted = first_store.database.deleted_table
                 connection.execute(
                     sqlalchemy.update(deleted)
                     .where(deleted.c.owner == "acme", deleted.c.item_id == target)
                     .values(deleted_at=time.time() - 31 * 86400)
                 )
-            with ThreadPoolExecutor(2) as pool, first_store.transaction() as holder:
-                first_store.lock_scenarios(holder, "acme", ["coding"])
+            with ThreadPoolExecutor(2) as pool, first_store.database.transaction() as holder:
+                first_store.database.lock_scenarios(holder, "acme", ["coding"])
                 futures = []
                 for count, (replica, action) in enumerate(zip((first_store, second_store), actions, strict=True), 1):
                     futures.append(pool.submit(action, replica, target))

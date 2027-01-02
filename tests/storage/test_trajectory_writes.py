@@ -123,7 +123,7 @@ def test_a_publication_takes_every_scenario_lock_in_one_call(store, monkeypatch)
     store.create("acme", [trajectory("earlier", trajectory_sets=["s"])])
     for scenario, name in (("coding", "s"), ("math", "other")):
         store.holds.hold("acme", scenario, "trajectory_set", name, "train")
-    lock_scenarios = store.lock_scenarios
+    lock_scenarios = store.database.lock_scenarios
     locked = []
 
     def record(connection, owner, scenarios, *, shared=()):
@@ -132,7 +132,7 @@ def test_a_publication_takes_every_scenario_lock_in_one_call(store, monkeypatch)
         locked.append(names)
         lock_scenarios(connection, owner, names)
 
-    monkeypatch.setattr(store, "lock_scenarios", record)
+    monkeypatch.setattr(store.database, "lock_scenarios", record)
     new = trajectory("new", scenarios={"u": "train"})
     store.trajectory_writes.publish("acme", ["s"], [new, trajectory("again")], ["added"], ["gone", "kept", "earlier"])
     calls = [names - {HOLDS_LOCK} for names in locked if names != {HOLDS_LOCK}]
@@ -262,7 +262,7 @@ def test_a_store_without_the_interface_says_so():
 
 def test_a_reader_sees_the_set_before_or_after_a_publication(open_store, monkeypatch):
     with closing(open_store()) as writer, closing(open_store()) as reader:
-        if isinstance(writer, SQLiteDataStore) and writer.in_memory:
+        if isinstance(writer, SQLiteDataStore) and writer.database.in_memory:
             pytest.skip("the in-memory store runs one operation at a time")
         writer.create("acme", [trajectory("a", trajectory_sets=["s"])])
         delete_rows = writer.deleted_items.delete_rows
@@ -435,7 +435,7 @@ def test_a_replacement_numbers_each_use_under_the_lock_of_its_scenario(before, m
         store.create("acme", [trajectory("t", "long", scenarios=dict.fromkeys(before, "train"))])
         digest, lock_scenarios, begin_uses_again = (
             writes.replaced_trajectory_digest,
-            store.lock_scenarios,
+            store.database.lock_scenarios,
             store.uses.begin_uses_again,
         )
         locked, used = set(), set()
@@ -455,7 +455,7 @@ def test_a_replacement_numbers_each_use_under_the_lock_of_its_scenario(before, m
             begin_uses_again(connection, owner, stored)
 
         patch.setattr(writes, "replaced_trajectory_digest", mark_after_read)
-        patch.setattr(store, "lock_scenarios", record_locks)
+        patch.setattr(store.database, "lock_scenarios", record_locks)
         patch.setattr(store.uses, "begin_uses_again", record_uses)
         store.replace_trajectory("acme", "t", trajectory("t", "short").content)
         assert used == before | marked
@@ -532,7 +532,7 @@ def test_a_publication_locks_every_stored_item_in_one_call(items, late, retired)
     ):
         store.create("acme", [trajectory(name, trajectory_sets=["s"]) for name in sorted(retired)])
         store.create("acme", [trajectory(name) for name in sorted(late)])
-        rows, transaction = store.rows, store.transaction
+        rows, transaction = store.database.rows, store.database.transaction
         looked = False
         locks: list[set[str]] = []
 
@@ -550,8 +550,8 @@ def test_a_publication_locks_every_stored_item_in_one_call(items, late, retired)
                 return {item_id: row for item_id, row in found.items() if item_id not in late}
             return found
 
-        patch.setattr(store, "transaction", begin)
-        patch.setattr(store, "rows", rows_before_late)
+        patch.setattr(store.database, "transaction", begin)
+        patch.setattr(store.database, "rows", rows_before_late)
         published = [trajectory(name) for name in sorted(items)]
         store.trajectory_writes.publish("acme", ["s"], published, [], sorted(retired))
         assert all(later <= locks[0] for later in locks[1:])
@@ -608,7 +608,7 @@ def test_a_retired_item_that_is_deleted_meanwhile_changes_nothing(retired, delet
         pytest.MonkeyPatch.context() as patch,
     ):
         store.create("acme", [trajectory(name, trajectory_sets=["s", "other"]) for name in sorted(retired)])
-        rows, delete_rows = store.rows, store.trajectory_writes.item_writes.item_deletes.delete_rows
+        rows, delete_rows = store.database.rows, store.trajectory_writes.item_writes.item_deletes.delete_rows
 
         def rows_after_delete(connection, owner, item_ids, *, lock=False, content=True):
             if lock:
@@ -617,7 +617,7 @@ def test_a_retired_item_that_is_deleted_meanwhile_changes_nothing(retired, delet
                     delete_rows(connection, owner, gone)
             return rows(connection, owner, item_ids, lock=lock, content=content)
 
-        patch.setattr(store, "rows", rows_after_delete)
+        patch.setattr(store.database, "rows", rows_after_delete)
         store.trajectory_writes.publish("acme", ["s"], [trajectory("new")], [], sorted(retired))
         assert members(store) == {"new"}
         assert members(store, "other") == retired - deleted

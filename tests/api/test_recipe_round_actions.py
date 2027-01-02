@@ -720,7 +720,7 @@ def test_the_reads_of_a_set_registration_do_not_grow_with_the_depth_of_its_traje
         for record_id, ended in (("short", "c2"), ("long", "c6")):
             dispatcher.records.accept_record(report(record_id, ended, scenario="s", score=1.0))
         monkeypatch.setattr(recipe_sets, "set_calls", counted_read_calls)
-        engine = dispatcher.data.store.engine
+        engine = dispatcher.data.store.database.engine
         sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
         try:
             replies = []

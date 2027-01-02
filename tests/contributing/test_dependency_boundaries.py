@@ -224,7 +224,13 @@ def test_importing_record_contracts_does_not_load_database_adapters() -> None:
 def test_only_database_adapters_manage_sql_transactions() -> None:
     """Shared operations use the connection and transaction supplied by their database."""
     root = REPO_ROOT / "reef/storage/sql"
-    adapters = {"coordination/database.py", "data/store.py", "scenario/postgres.py", "scenario/sqlite.py"}
+    adapters = {
+        "coordination/database.py",
+        "data/postgres.py",
+        "data/sqlite.py",
+        "scenario/postgres.py",
+        "scenario/sqlite.py",
+    }
     for path in root.rglob("*.py"):
         if path.relative_to(root).as_posix() in adapters:
             continue

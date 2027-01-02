@@ -53,7 +53,7 @@ def trajectory(item_id: str, text: str = "hi", **metadata) -> NewItem:
 
 
 def assert_sqlite_writer_excluded(store):
-    with closing(sqlite3.connect(store.engine.url.database, timeout=0)) as competing:
+    with closing(sqlite3.connect(store.database.engine.url.database, timeout=0)) as competing:
         with pytest.raises(sqlite3.OperationalError) as locked:
             competing.execute("BEGIN IMMEDIATE")
         assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
@@ -82,8 +82,8 @@ def long_conversation(
 
 def node_counts(store) -> tuple[int, int]:
     """The number of trajectory nodes that the SQL data store ``store`` keeps, and the sum of their counts."""
-    nodes = store.nodes_table
-    with store.transaction() as connection:
+    nodes = store.database.nodes_table
+    with store.database.transaction() as connection:
         count, uses = connection.execute(select(func.count(), func.sum(nodes.c.record_count))).one()
     return count, uses or 0
 

@@ -203,9 +203,9 @@ def test_pruning_resets_sizes_across_pages_with_shared_parent(store):
     parent, children = shared_parent_and_children(PRUNE_PAGE_SIZE + 1, "p" * 2000)
     store.create("acme", [parent, *children])
     assert node_counts(store) == (1 + len(children), 1 + 2 * len(children))
-    with store.transaction(read_only=True) as connection:
-        nodes = store.nodes_table
-        items = store.items_table
+    with store.database.transaction(read_only=True) as connection:
+        nodes = store.database.nodes_table
+        items = store.database.items_table
         parent_node_bytes = int(
             connection.execute(select(nodes.c.body_bytes).where(nodes.c.parent_sequence.is_(None))).scalar_one()
         )
@@ -307,9 +307,9 @@ def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store
     # when later pages load their descendants.
     store.create("acme", [parent, child_1, child_2, grandchild_1, grandchild_2, child_3, child_4, live])
     assert node_counts(store) == (8, 14)
-    with store.transaction(read_only=True) as connection:
-        items = store.items_table
-        nodes = store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items = store.database.items_table
+        nodes = store.database.nodes_table
         item_sequences = {
             row["item_id"]: int(row["sequence"])
             for row in connection.execute(select(items.c.item_id, items.c.sequence)).mappings()
@@ -338,35 +338,35 @@ def test_pruning_with_lifecycle_scans_deleted_items_once_across_live_pages(store
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
     held_before = held_record_bytes(store)
-    with store.transaction(read_only=True) as connection:
+    with store.database.transaction(read_only=True) as connection:
         live_row_bytes = int(
             connection.execute(
-                select(func.length(store.items_table.c.content_json)).where(
-                    store.items_table.c.item_id == live.item_id
+                select(func.length(store.database.items_table.c.content_json)).where(
+                    store.database.items_table.c.item_id == live.item_id
                 )
             ).scalar_one()
         )
         live_node_bytes = int(
             connection.execute(
-                select(store.nodes_table.c.body_bytes).where(
-                    store.nodes_table.c.node_sequence == item_sequences[live.item_id]
+                select(store.database.nodes_table.c.body_bytes).where(
+                    store.database.nodes_table.c.node_sequence == item_sequences[live.item_id]
                 )
             ).scalar_one()
         )
     live_bytes = live_row_bytes + live_node_bytes
 
-    deleted_table_name = store.deleted_table.name.lower()
+    deleted_table_name = store.database.deleted_table.name.lower()
     deleted_selects: list[str] = []
 
     def record_select(_conn, _cursor, statement, _parameters, _context, _executemany):
         if statement.lstrip().upper().startswith("SELECT") and deleted_table_name in statement.lower():
             deleted_selects.append(statement)
 
-    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
+    sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", record_select)
     try:
         evicted = store.record_retention.prune(live_bytes + child_4_row_bytes + child_4_node_bytes)
     finally:
-        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
+        sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", record_select)
 
     assert evicted == 6
     assert len(deleted_selects) <= 2
@@ -404,8 +404,8 @@ def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monk
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
-    with store.transaction(read_only=True) as connection:
-        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, deleted, nodes = store.database.items_table, store.database.deleted_table, store.database.nodes_table
         parent_node_bytes = int(
             connection.execute(
                 select(nodes.c.body_bytes)
@@ -436,7 +436,7 @@ def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monk
         return result
 
     monkeypatch.setattr(store.record_retention, "evict_records", evict_then_delete_sibling)
-    deleted_table_name = store.deleted_table.name.lower()
+    deleted_table_name = store.database.deleted_table.name.lower()
     deleted_selects: list[str] = []
 
     def record_select(_conn, _cursor, statement, _parameters, _context, _executemany):
@@ -447,13 +447,13 @@ def test_pruning_with_lifecycle_handles_concurrent_delete_of_sibling(store, monk
         ):
             deleted_selects.append(statement)
 
-    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_select)
+    sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", record_select)
     try:
         # Deleting the second child either orphans the parent immediately or leaves one
         # sibling to evict. In both cases a stale count would cost the unrelated record.
         evicted = store.record_retention.prune(sizes_by_id[unrelated.item_id] + sibling_bytes)
     finally:
-        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_select)
+        sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", record_select)
 
     assert deleted_sibling is True
     assert evicted == children - 1
@@ -478,8 +478,8 @@ def test_pruning_with_lifecycle_skips_held_bytes_while_shared_parent_unchanged(s
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
-    with store.transaction(read_only=True) as connection:
-        items, nodes = store.items_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, nodes = store.database.items_table, store.database.nodes_table
         sizes_by_id = live_record_sizes(connection, items, nodes)
 
     original_held_bytes = store.record_retention.held_bytes
@@ -506,14 +506,14 @@ def test_pruning_with_lifecycle_skips_held_bytes_while_shared_parent_unchanged(s
         if upper.startswith("SELECT") and "SUM(" in upper:
             sum_queries.append(statement)
 
-    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_sum)
+    sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", record_sum)
     try:
         evicted = store.record_retention.prune(sizes_by_id[unrelated.item_id])
     finally:
-        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_sum)
+        sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", record_sum)
 
     assert evicted == 5
-    if store.data_version() is None and not store.in_memory:
+    if store.database.data_version() is None and not store.database.in_memory:
         # Backends without an external-commit counter (PostgreSQL) recheck ``held_bytes`` while ``touched_shared``
         # is non-empty, once per intervening page plus the initial read and the promoting page.
         assert calls_at_eviction == [1, 2, 3, 4, 5]
@@ -543,8 +543,8 @@ def test_pruning_with_lifecycle_drops_credit_of_concurrently_purged_inactive_nod
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id, inactive_only.item_id])
 
-    with store.transaction(read_only=True) as connection:
-        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, deleted, nodes = store.database.items_table, store.database.deleted_table, store.database.nodes_table
         parent_node_bytes = int(
             connection.execute(
                 select(nodes.c.body_bytes)
@@ -594,7 +594,7 @@ def test_pruning_with_lifecycle_drops_credit_of_concurrently_purged_inactive_nod
 
     assert purged_inactive is True
     assert evicted == 4
-    if store.data_version() is None and not store.in_memory:
+    if store.database.data_version() is None and not store.database.in_memory:
         # On PostgreSQL, the page for ``third`` also rechecks ``held_bytes()`` because ``parent`` is in
         # ``touched_shared`` and the backend exposes no external-commit counter.
         assert calls_at_eviction == [1, 2, 3, 4]
@@ -651,8 +651,8 @@ def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monk
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent_one.item_id, parent_two.item_id])
 
-    with store.transaction(read_only=True) as connection:
-        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, deleted, nodes = store.database.items_table, store.database.deleted_table, store.database.nodes_table
         parent_one_node_bytes = int(
             connection.execute(
                 select(nodes.c.body_bytes)
@@ -703,7 +703,7 @@ def test_pruning_with_lifecycle_drops_credit_of_purged_promoted_node(store, monk
 
     assert purged_parent_one is True
     assert evicted == 5
-    if store.data_version() is None and not store.in_memory:
+    if store.database.data_version() is None and not store.database.in_memory:
         # On PostgreSQL, the page for ``one_b`` also rechecks ``held_bytes()`` because ``parent_one`` is in
         # ``touched_shared`` and the backend exposes no external-commit counter.
         assert calls_at_eviction == [1, 2, 3, 4, 5]
@@ -728,8 +728,8 @@ def check_delete_stops_lifecycle_prune(store, monkeypatch, *, other=None):
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
-    with store.transaction(read_only=True) as connection:
-        items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, deleted, nodes = store.database.items_table, store.database.deleted_table, store.database.nodes_table
         parent_node_bytes = int(
             connection.execute(
                 select(nodes.c.body_bytes)
@@ -808,9 +808,9 @@ def test_pruning_with_lifecycle_stops_after_external_delete_without_data_version
         closing(SQLiteDataStore(data_dir, task_files)) as store,
         closing(SQLiteDataStore(data_dir, task_files)) as other,
     ):
-        assert store.in_memory is False
-        monkeypatch.setattr(store, "data_version", lambda: None)
-        assert store.data_version() is None
+        assert store.database.in_memory is False
+        monkeypatch.setattr(store.database, "data_version", lambda: None)
+        assert store.database.data_version() is None
         check_delete_stops_lifecycle_prune(store, monkeypatch, other=other)
 
 
@@ -822,8 +822,8 @@ def test_pruning_with_lifecycle_stops_after_external_postgres_delete(postgres_co
         closing(PostgresDataStore(url, task_files, schema=schema)) as store,
         closing(PostgresDataStore(url, task_files, schema=schema)) as other,
     ):
-        assert store.in_memory is False
-        assert store.data_version() is None
+        assert store.database.in_memory is False
+        assert store.database.data_version() is None
         check_delete_stops_lifecycle_prune(store, monkeypatch, other=other)
 
 
@@ -839,8 +839,12 @@ def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tm
         install_external_retention(store)
         store.deleted_items.lifecycle.archive("acme", [parent.item_id])
 
-        with store.transaction(read_only=True) as connection:
-            items, deleted, nodes = store.items_table, store.deleted_table, store.nodes_table
+        with store.database.transaction(read_only=True) as connection:
+            items, deleted, nodes = (
+                store.database.items_table,
+                store.database.deleted_table,
+                store.database.nodes_table,
+            )
             parent_node_bytes = int(
                 connection.execute(
                     select(nodes.c.body_bytes)
@@ -859,10 +863,10 @@ def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tm
             held_bytes_calls += 1
             return original_held_bytes(*args, **kwargs)
 
-        original_data_version = store.data_version
+        original_data_version = store.database.data_version
         data_version_calls = 0
         deleted_during_wait = False
-        generation_before = store.delete_generation
+        generation_before = store.database.delete_generation
         version_before: int | None = None
         version_after: int | None = None
 
@@ -882,14 +886,14 @@ def test_pruning_with_lifecycle_observes_delete_committed_during_data_version(tm
             return original_data_version()
 
         monkeypatch.setattr(store.record_retention, "held_bytes", spy_held_bytes)
-        monkeypatch.setattr(store, "data_version", delete_inside_data_version)
+        monkeypatch.setattr(store.database, "data_version", delete_inside_data_version)
 
         evicted = store.record_retention.prune(max_bytes)
 
         assert data_version_calls == 2
         assert deleted_during_wait is True
         assert version_after == version_before
-        assert store.delete_generation == generation_before + 1
+        assert store.database.delete_generation == generation_before + 1
         assert evicted == 1
         assert held_bytes_calls == 2
         assert store.record_retention.held_bytes() == max_bytes
@@ -913,8 +917,8 @@ def test_pruning_with_lifecycle_stops_after_concurrent_delete_without_shared_par
     store.create("acme", [first, second, unrelated])
     install_external_retention(store)
 
-    with store.transaction(read_only=True) as connection:
-        items, nodes = store.items_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, nodes = store.database.items_table, store.database.nodes_table
         sizes_by_id = live_record_sizes(connection, items, nodes)
 
     max_bytes = sizes_by_id[second.item_id]
@@ -973,8 +977,8 @@ def test_pruning_charges_a_shared_parent_only_when_its_last_child_leaves(first, 
         store.create("acme", [parent, *children])
         retention = store.record_retention
         before = retention.held_bytes()
-        nodes, items = store.nodes_table, store.items_table
-        with store.transaction(read_only=True) as connection:
+        nodes, items = store.database.nodes_table, store.database.items_table
+        with store.database.transaction(read_only=True) as connection:
             # The parent row can go immediately. Its node must survive while any child still needs it.
             sizes = connection.execute(
                 select(retention.item_bytes(), nodes.c.body_bytes)
@@ -1006,8 +1010,8 @@ def test_pruning_with_lifecycle_clears_cascaded_parent_count_after_concurrent_pu
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [child_inactive.item_id])
 
-    with store.transaction(read_only=True) as connection:
-        items, nodes = store.items_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, nodes = store.database.items_table, store.database.nodes_table
         sizes_by_id = live_record_sizes(connection, items, nodes)
 
     original_evict = store.record_retention.evict_records
@@ -1048,8 +1052,8 @@ def test_pruning_with_lifecycle_drops_credit_after_concurrent_restore(store, mon
     install_external_retention(store)
     store.deleted_items.lifecycle.archive("acme", [restored.item_id])
 
-    with store.transaction(read_only=True) as connection:
-        items, nodes = store.items_table, store.nodes_table
+    with store.database.transaction(read_only=True) as connection:
+        items, nodes = store.database.items_table, store.database.nodes_table
         sizes_by_id = live_record_sizes(connection, items, nodes)
 
     original_evict = store.record_retention.evict_records
@@ -1091,8 +1095,8 @@ def test_pruning_with_lifecycle_reconciles_external_sqlite_restore(tmp_path, mon
         install_external_retention(store)
         store.deleted_items.lifecycle.archive("acme", [restored.item_id])
 
-        with store.transaction(read_only=True) as connection:
-            items, nodes = store.items_table, store.nodes_table
+        with store.database.transaction(read_only=True) as connection:
+            items, nodes = store.database.items_table, store.database.nodes_table
             sizes_by_id = live_record_sizes(connection, items, nodes)
 
         original_evict = store.record_retention.evict_records
