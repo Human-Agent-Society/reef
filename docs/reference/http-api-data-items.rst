@@ -1589,6 +1589,11 @@ Ends the hold of a benchmark in one split.
    ``split`` : string : required
        ``train`` or ``eval``.
 
+Read the hold before you send ``If-Match``. A service that does not support the header here ignores it and releases the
+hold anyway. Such a service returns holds without ``generation``, so send the header only when the hold has a
+``generation``. During a rolling upgrade, rely on the header only after you upgrade every process that serves the data
+routes: an upgraded process can answer the read, and an older one the ``DELETE``.
+
 **Response:** 200:
 
 .. container:: config
@@ -1741,6 +1746,10 @@ parameter:
    ``split`` : string : train
        Only ``train``.
 
+An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first, and
+during a rolling upgrade wait until every process that serves the data routes is upgraded, as in
+`End a benchmark hold`_.
+
 **Response:** 200:
 
 .. container:: config
@@ -1891,6 +1900,10 @@ parameter:
 
    ``split`` : string : required
        ``train`` or ``eval``.
+
+An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first, and
+during a rolling upgrade wait until every process that serves the data routes is upgraded, as in
+`End a benchmark hold`_.
 
 **Response:** 200:
 
