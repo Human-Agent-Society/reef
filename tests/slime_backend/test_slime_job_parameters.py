@@ -13,9 +13,8 @@ from hypothesis import strategies as st
 
 from reef.train.learning_rate import LearningRateSchedule
 from reef.train.slime_backend.dataset import DatasetSettings
-from reef.train.slime_backend.parameters import SlimeJobParameters, slime_parameters_schema
+from reef.train.slime_backend.parameters import SlimeHarborSettings, SlimeJobParameters, slime_parameters_schema
 from reef.train.step_scheduling import StepScheduling
-from reef.train.task_rollouts import HarborSettings
 
 SCHEDULE = {"name": "warmup", "peak_learning_rate": 1e-5, "warmup_steps": 2}
 HARBOR = {
@@ -39,7 +38,7 @@ def test_job_kinds_accept_their_own_typed_parameters(interval, epochs, shuffle, 
     schedule = LearningRateSchedule("warmup", 1e-5, warmup_steps=2)
     plan = StepScheduling(shuffle=shuffle)
     assert SlimeJobParameters.from_parameters(task) == SlimeJobParameters(
-        "sft", schedule, plan, interval, None, HarborSettings(**harbor)
+        "sft", schedule, plan, interval, None, SlimeHarborSettings(**harbor)
     )
     assert SlimeJobParameters.from_parameters(dataset) == SlimeJobParameters(
         "slime_dataset", schedule, plan, interval, DatasetSettings(Path("/d.jsonl"), epochs), None
@@ -53,7 +52,7 @@ def test_job_kinds_accept_their_own_typed_parameters(interval, epochs, shuffle, 
 def test_a_job_queued_before_the_sandbox_rename_names_its_sandbox_environment() -> None:
     old = {("environment" if key == "sandbox" else key): value for key, value in HARBOR.items()}
     parameters = SlimeJobParameters.from_parameters({"objective": "sft", "harbor": old})
-    assert parameters.harbor == HarborSettings(**HARBOR)
+    assert parameters.harbor == SlimeHarborSettings(**HARBOR)
     with pytest.raises(ValueError, match="takes no"):
         SlimeJobParameters.from_parameters({"objective": "sft", "harbor": {**HARBOR, "environment": "e2b"}})
     harbor_schema = slime_parameters_schema("task")["properties"]["harbor"]["properties"]
@@ -78,7 +77,7 @@ def test_task_failure_budget_matches_the_open_unit_interval(fraction):
     if not isinstance(fraction, float) or math.isfinite(fraction):
         assert jsonschema.Draft202012Validator(slime_parameters_schema("task")).is_valid(job) is valid
     if valid:
-        assert SlimeJobParameters.from_parameters(job).harbor == HarborSettings(**budget)
+        assert SlimeJobParameters.from_parameters(job).harbor == SlimeHarborSettings(**budget)
     else:
         with pytest.raises(ValueError, match="max_failed_fraction must be a number between 0 and 1"):
             SlimeJobParameters.from_parameters(job)

@@ -32,6 +32,7 @@ from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.megatron.hf_arguments import explicit_flag_names
 from reef.train.slime_backend.reef_adapters.startup import loss_family_arguments, prepare_slime_arguments
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
+from reef.train.slime_backend.rollouts import overlaps_training
 from reef.train.slime_backend.settings import TEACHER_OPTIONS, SlimeSettings
 
 OptionValue = bool | int | float | str | list["OptionValue"] | dict[str, "OptionValue"] | None
@@ -230,9 +231,23 @@ def job_slime_arguments(
     if job_options.get("override-opt-param-scheduler") is False:
         args.reef_override_opt_param_scheduler_disabled = True
     family_args, family_config = loss_family_arguments(args, family, family_arguments)
+    if job_options.get("use-tis") is not False and needs_importance_sampling(family_args):
+        family_args.use_tis = True
     # Harbor and prompt datasets share the same Slime data source. Only Harbor discounts across active actions.
     family_args.reef_harbor_task = parameters.harbor is not None
     return family_args, family_config, retention
+
+
+def needs_importance_sampling(args: SlimeArguments) -> bool:
+    """Whether the loss of ``args`` would train tokens of older weights as if the current weights had sampled them.
+
+    Rollouts that overlap training give such tokens (``overlaps_training``). Slime's clipped losses compare the weights
+    with those that sampled the tokens under ``--use-rollout-logprobs``, which excludes ``--use-tis``; its
+    ``reinforce`` loss, the one of score centering, compares nothing.
+    """
+    if not overlaps_training(args):
+        return False
+    return not args.use_rollout_logprobs or args.pg_loss_type == "reinforce" or args.use_score_centering
 
 
 def with_reference_model(arguments: Sequence[str]) -> list[str]:

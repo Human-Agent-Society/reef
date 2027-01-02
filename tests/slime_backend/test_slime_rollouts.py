@@ -53,6 +53,7 @@ from reef.train.slime_backend.rollouts import (
     GENERATE_FUNCTION_PATH,
     HarborRolloutSession,
     check_task_job_options,
+    check_weights_age_limit,
     generate_task_rollout,
 )
 from reef.train.task_rollouts import TooManyRolloutsFailedError
@@ -585,6 +586,20 @@ def test_an_option_that_cannot_work_is_refused(overrides: dict[str, Any], messag
         check_task_job_options(base)
         with pytest.raises(ValueError, match=message):
             check_task_job_options(Args(**{**vars(base), **overrides}))
+
+
+@pytest.mark.property
+def test_an_age_limit_needs_overlapping_rollouts_and_room_for_every_prefetched_batch() -> None:
+    with pytest.raises(ValueError, match="needs --rollout-function-path"):
+        check_weights_age_limit(Args(), 4)
+    check_weights_age_limit(Args(), None)
+    for factor, limit in product(range(4), range(1, 6)):
+        args = Args(rollout_function_path=TASK_ASYNC_ROLLOUT_PATH, fully_async_group_prefetch_factor=factor)
+        if limit < 1 + factor:
+            with pytest.raises(ValueError, match=f"max_weights_age must be at least {1 + factor}"):
+                check_weights_age_limit(args, limit)
+        else:
+            check_weights_age_limit(args, limit)
 
 
 @pytest.mark.property

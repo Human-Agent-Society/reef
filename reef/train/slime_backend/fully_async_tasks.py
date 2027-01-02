@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from slime.rollout.base_types import RolloutFnTrainOutput, finalize_rollout_groups, iter_samples
@@ -34,12 +35,22 @@ from reef.train.slime_backend.rollout_state import TaskBatch, TaskGroup
 CONSUMER_NAME = "fully_async"
 
 
+@dataclass(frozen=True)
+class RunningGroup:
+    """A group of the pool and the number of the pool's batch, from 1, during whose call it started."""
+
+    group: TaskGroup
+    batch: int
+
+
 class TaskGroupPool:
     """The prompt groups of a task job that run or wait for a batch, in the rollout manager.
 
     ``source`` serves the job's prompts. ``running`` maps the asyncio task of each group to the group, in the order in
-    which the groups started. ``token`` names the job run that they belong to, or is None before the first one. Every
-    method except ``pause``, ``resume``, ``state_dict`` and ``close`` runs on Slime's event loop.
+    which the groups started. ``token`` names the job run that they belong to, or is None before the first one.
+    ``batches`` counts the calls of ``batch`` for that run. One step trains each batch, so a group that started during
+    batch ``m`` trains in batch ``n`` with weights that are at most ``n - m`` steps old. Every method except ``pause``,
+    ``resume``, ``state_dict`` and ``close`` runs on Slime's event loop.
 
     Slime's rollout manager calls those four on a producer that its data source holds. A snapshot needs no pause,
     because the source's cursor holds every unfinished group as pending.
@@ -47,31 +58,35 @@ class TaskGroupPool:
 
     def __init__(self, source: ReefDatasetSource) -> None:
         self.source = source
-        self.running: dict[asyncio.Task[list[Any]], TaskGroup] = {}
+        self.running: dict[asyncio.Task[list[Any]], RunningGroup] = {}
         self.ending: set[asyncio.Task[list[Any]]] = set()
         self.token: str | None = None
+        self.batches = 0
 
     async def batch(self, args: SlimeArguments, rollout_id: int) -> list[list[Any]]:
         """The samples of the next ``rollout_batch_size`` groups, the earliest started of those that are complete.
 
+        With the job's ``max_weights_age``, it also waits for the groups that would pass that age later.
         A group that raises ends every group of the pool, and the error goes to the driver.
         """
         self.source.refresh()
         if self.source.token != self.token:
             self.cancel()
             self.token = self.source.token
+            self.batches = 0
+        self.batches += 1
         try:
             self.start_groups(args)
-            while len(complete := self.complete()) < args.rollout_batch_size:
+            while (chosen := self.choose(args.rollout_batch_size)) is None:
                 unfinished = [task for task in self.running if not task.done()]
                 if len(self.running) < args.rollout_batch_size:
                     raise RuntimeError(f"the task job has {len(self.running)} groups left, which fill no batch")
                 await asyncio.wait(unfinished, return_when=asyncio.FIRST_COMPLETED)
             samples: list[list[Any]] = []
             groups: list[TaskGroup] = []
-            for task in complete[: args.rollout_batch_size]:
+            for task in chosen:
                 samples.append(task.result())
-                group = self.running.pop(task)
+                group = self.running.pop(task).group
                 self.source.finish_prompt(group.prompt_id, status="completed")
                 groups.append(TaskGroup(group.prompt_id, group.task, group.group_index, trained_versions(samples[-1])))
             # These run while the workers train this batch.
@@ -81,6 +96,24 @@ class TaskGroupPool:
             self.cancel()
             raise
         return samples
+
+    def choose(self, size: int) -> list[asyncio.Task[list[Any]]] | None:
+        """The ``size`` groups of this batch, or None when it must wait for more groups to end.
+
+        The groups left behind train at the earliest in the order in which they started, ``size`` in each later batch.
+        The batch waits while one of them would then pass ``max_weights_age``. ``check_weights_age_limit`` makes sure
+        that none does when the batch takes the groups that started first.
+        """
+        chosen = self.complete()[:size]
+        if len(chosen) < size:
+            return None
+        limit = self.source.max_weights_age
+        if limit is not None:
+            left = [group for task, group in self.running.items() if task not in chosen]
+            for position, group in enumerate(left):
+                if self.batches + 1 + position // size > group.batch + limit:
+                    return None
+        return chosen
 
     def complete(self) -> list[asyncio.Task[list[Any]]]:
         """The groups that ended, in the order in which they started. The error of one that failed is raised here."""
@@ -96,7 +129,7 @@ class TaskGroupPool:
             # A removed sample leaves its group later, so the group's index is read here.
             group = TaskGroup(first.metadata["prompt_id"], first.metadata["task"], first.group_index)
             work = run_group(args, samples, state)
-            self.running[asyncio.ensure_future(work)] = group
+            self.running[asyncio.ensure_future(work)] = RunningGroup(group, self.batches)
 
     def record(self, rollout_id: int, groups: list[TaskGroup]) -> None:
         cursor, directory = self.source.cursor_snapshot(), self.source.job_directory

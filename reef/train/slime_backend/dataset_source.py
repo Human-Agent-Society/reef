@@ -68,6 +68,8 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         self.cursor_state: RolloutCursorState | None = None
         # The directory of the task job that this source serves, or None for a dataset job.
         self.job_directory: Path | None = None
+        # The task job's ``max_weights_age``.
+        self.max_weights_age: int | None = None
 
     def load_dataset(self, path: str) -> Dataset:
         """Read the JSONL file at ``path`` with Slime's prompt format and length limit.
@@ -136,10 +138,12 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             )
             self.cursor_state = source.cursor_state
             self.job_directory = Path(source.job_directory)
+            self.max_weights_age = source.harbor.max_weights_age
         else:
             self.dataset = self.load_dataset(record["path"])
             self.cursor_state = None
             self.job_directory = None
+            self.max_weights_age = None
         # The previous job's aborted groups are not this job's prompts.
         self.buffer: list[Any] = []
         if self.cursor_state is not None:

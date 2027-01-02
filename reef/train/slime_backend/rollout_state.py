@@ -26,8 +26,8 @@ from reef.protocol.base import JsonValue
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import append_line, read_json, write_json
-from reef.train.slime_backend.parameters import without_step_deadline
-from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
+from reef.train.slime_backend.parameters import SlimeHarborSettings, without_step_deadline
+from reef.train.task_rollouts import TooManyRolloutsFailedError
 
 #: The result of each rollout of a task job, one JSON object per line, in the job's directory.
 TASK_ROLLOUTS_FILE = "task-rollouts.jsonl"
@@ -49,15 +49,15 @@ class TaskJobSource:
     defined by ``tasks``, ``rollout_seed``, and ``rollout_shuffle``. When ``cursor_state`` is present, it is the
     authoritative resume position and ``ReefDatasetSource.refresh()`` ignores ``skip_rollouts``; when it is None,
     ``refresh()`` resumes after ``skip_rollouts * rollout_batch_size`` prompts. ``to_record()`` omits
-    ``"cursor_state"`` when it is None and omits ``harbor["max_failed_fraction"]`` when it is None to keep legacy
-    records byte-compatible, and ``from_record()`` maps missing or None fields to None. Purpose: the driver makes it;
+    ``"cursor_state"`` when it is None and omits ``max_failed_fraction`` and ``max_weights_age`` of ``harbor`` when they are None
+    to keep legacy records byte-compatible, and ``from_record()`` maps missing or None fields to None. Purpose: the driver makes it;
     ``ReefDatasetSource`` and ``task_session`` read it from the record in the rollout manager's process.
     """
 
     job_id: str
     token: str
     tasks: tuple[tuple[str, str], ...]
-    harbor: HarborSettings
+    harbor: SlimeHarborSettings
     job_directory: str
     timeout_seconds: float
     skip_rollouts: int
@@ -81,8 +81,9 @@ class TaskJobSource:
     def to_record(self) -> dict[str, Any]:
         """This value as the JSON object of ``DATASET_FILE``, which ``from_record`` reads back."""
         harbor_record = asdict(self.harbor)
-        if self.harbor.max_failed_fraction is None:
-            harbor_record.pop("max_failed_fraction", None)
+        for name in ("max_failed_fraction", "max_weights_age"):
+            if harbor_record.get(name) is None:
+                harbor_record.pop(name, None)
         record: dict[str, Any] = {
             "job_id": self.job_id,
             "token": self.token,
@@ -106,7 +107,7 @@ class TaskJobSource:
             record["job_id"],
             record["token"],
             tuple((name, path) for name, path in record["tasks"]),
-            HarborSettings(**harbor),
+            SlimeHarborSettings(**harbor),
             record["job_directory"],
             record["timeout_seconds"],
             record["skip_rollouts"],

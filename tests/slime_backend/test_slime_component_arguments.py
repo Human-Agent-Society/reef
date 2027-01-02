@@ -19,6 +19,7 @@ from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
@@ -144,6 +145,25 @@ def test_teacher_arguments_are_prefixed_once_and_conflicting_sources_never_reach
                 settings(teacher_options=teacher), opd, opd_parameters(**{"teacher-checkpoint": "/models/other"})
             )
         assert len(received) == 1
+
+
+@pytest.mark.property
+def test_overlapping_rollouts_correct_for_old_weights_unless_the_job_or_its_loss_does() -> None:
+    family = resolve_loss_family(SLIME_ALGORITHMS["sft"])
+    for overlaps, option, compares, loss, centers in product(
+        (False, True), (None, False, True), (False, True), (None, "ppo", "reinforce"), (False, True)
+    ):
+        with worker_launch() as (_, build_calls, patch):
+            patch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
+            args = build_calls["args"]
+            args.rollout_function_path = TASK_ASYNC_ROLLOUT_PATH if overlaps else SLIME_SYNC_ROLLOUT_PATH
+            args.use_tis = option is True
+            args.use_rollout_logprobs, args.pg_loss_type, args.use_score_centering = compares, loss, centers
+            options = {} if option is None else {"use-tis": option}
+            job = SlimeJobParameters.from_parameters({"objective": "sft", "options": options})
+            parsed, _, _ = argument_module.job_slime_arguments(settings(), family, job)
+            needed = not compares or loss == "reinforce" or centers
+            assert parsed.use_tis is (option is True or (option is None and overlaps and needed))
 
 
 def checked_component(tmp_path: Path, deployment: SlimeSettings) -> slime_component.SlimeTrainingComponent:
