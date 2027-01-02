@@ -21,11 +21,12 @@ from hypothesis import strategies as st
 
 from reef.execution.sandbox import remote
 from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
-from reef.execution.sandbox.process import ProgramLaunchError
-from reef.execution.sandbox.remote import RemoteExecutor
+from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
+from reef.execution.sandbox.remote import RemoteExecutor, RemoteSession
 from reef.execution.sandbox.tunnel import RELAY_SECRET_HEADER, LoopbackPort, RelayDestination, TunnelPump
 from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError
 from tests.support.local_session import LocalSession
+from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 
 
 class Service:
@@ -287,6 +288,44 @@ def test_a_run_brings_back_its_whole_root_or_nothing_when_it_is_over_a_limit(siz
         elif zeros:
             assert not over
         assert not list(home.glob("reef-pull-*")) and not list(host.parent.glob("reef-copy-*"))
+
+
+@pytest.mark.property
+@given(
+    st.sampled_from([ProcessOutcome(0, "done", ""), ProgramTimeoutError("too long"), ProgramLaunchError("no start")]),
+    st.booleans(),
+)
+@example(ProcessOutcome(0, "done", ""), True)
+@example(ProgramTimeoutError("too long"), True)
+def test_a_sandbox_that_does_not_stop_does_not_change_how_its_program_ended(end, stop_fails):
+    """A launch error says that the program did not run, so it drops the score of a run that ended."""
+    closed = []
+
+    class Session(LocalSession):
+        def launch(self, argv, **options) -> ProcessOutcome:
+            if isinstance(end, Exception):
+                raise end
+            return end
+
+        def stop(self) -> None:
+            closed.append(True)
+            if stop_fails:
+                raise OSError("connection lost")
+
+    class Executor(StandInRemoteExecutor):
+        def open(self) -> RemoteSession:
+            return Session(Path("/unused"))
+
+    def launch() -> ProcessOutcome:
+        return Executor().launch(["true"], root=Path("/r"), workspace=Path("/r/w"), env={}, timeout=1)
+
+    if isinstance(end, Exception):
+        with pytest.raises(type(end)) as raised:
+            launch()
+        assert raised.value is end
+    else:
+        assert launch() is end
+    assert closed == [True]
 
 
 @pytest.mark.property
