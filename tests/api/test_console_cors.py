@@ -159,24 +159,35 @@ def test_preflight_allows_conditional_delete_with_if_match():
     asyncio.run(run())
 
 
-def test_preflight_allows_a_data_transfer_with_an_idempotency_key():
+@given(
+    segment=st.sampled_from(("imports", "exports")),
+    others=st.lists(st.sampled_from(("Authorization", "Content-Type", "X-Forwarded-Host")), unique=True),
+    place=st.integers(0, 3),
+    name=st.sampled_from(("Idempotency-Key", "idempotency-key", "IDEMPOTENCY-KEY")),
+)
+@example(segment="imports", others=[], place=0, name="idempotency-key")
+@settings(max_examples=30, deadline=None)
+def test_preflight_of_a_transfer_allows_its_key_beside_any_allowed_headers(segment, others, place, name):
+    requested = [*others[:place], name, *others[place:]]
+
     async def run():
         client, calls = make_client()
         async with client:
             preflight = await client.options(
-                "/reef/namespaces/acme/data/imports",
+                f"/reef/namespaces/acme/data/{segment}",
                 headers={
                     "Origin": ORIGIN,
                     "Access-Control-Request-Method": "POST",
-                    "Access-Control-Request-Headers": "authorization, content-type, idempotency-key",
+                    "Access-Control-Request-Headers": ", ".join(requested),
                 },
             )
-            assert preflight.status == 204
-            allowed = {name.strip().lower() for name in preflight.headers["Access-Control-Allow-Headers"].split(",")}
-            assert "idempotency-key" in allowed
             assert calls == []
+            return preflight.status, preflight.headers.get("Access-Control-Allow-Headers", "")
 
-    asyncio.run(run())
+    status, allowed = asyncio.run(run())
+    refused = "X-Forwarded-Host" in others
+    assert status == (403 if refused else 204)
+    assert refused or {value.lower() for value in requested} <= set(allowed.split(", "))
 
 
 def test_streaming_responses_and_errors_have_cors_headers():
