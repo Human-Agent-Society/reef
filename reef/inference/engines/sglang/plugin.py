@@ -358,10 +358,13 @@ def install_fast_host_memory() -> None:
         count = math.prod(dims)
         if count == 0 or os.environ.get("SGLANG_HUGEPAGE_SIZE"):
             return original(dims, dtype)
+        memory = None
         try:
             memory = populated_memory(count * torch.empty([], dtype=dtype).element_size())
         except OSError as error:
             logger.warning("Allocating the host cache as SGLang does: %s", error)
+        # After the error, whose traceback holds the memory that was filled until then.
+        if memory is None:
             return original(dims, dtype)
         # The tensor keeps the mapping until it is freed.
         return torch.frombuffer(memory, dtype=dtype, count=count).reshape(dims)
