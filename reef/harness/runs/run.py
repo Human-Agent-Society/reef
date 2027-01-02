@@ -42,10 +42,11 @@ from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramExecutor,
     ProgramLaunchError,
+    ProgramOutputError,
     ProgramTimeoutError,
 )
 from reef.harness.adapters.descriptor import AdapterDescriptor
-from reef.harness.runs.trajectory import reader_for, session_copy
+from reef.harness.runs.trajectory import TrajectoryError, reader_for, session_copy
 from reef.protocol.base import ReefError
 
 
@@ -55,6 +56,10 @@ class TaskRunError(ReefError):
 
 class TaskTimeoutError(TaskRunError):
     """The run started and did not end within its time limit, so the tree, not the environment, failed it."""
+
+
+class TaskOutputError(TaskRunError):
+    """The run ended, and Reef cannot read what its own processes left, so the tree, not the environment, failed it."""
 
 
 class TrajectoryKeepError(ReefError):
@@ -293,10 +298,18 @@ def run_task(
             )
         except ProgramTimeoutError as exc:
             raise TaskTimeoutError(str(exc)) from exc
+        except ProgramOutputError as exc:
+            raise TaskOutputError(str(exc)) from exc
         except ProgramLaunchError as exc:
             raise TaskRunError(str(exc)) from exc
         with session_copy(root / descriptor.trajectory_path) as sessions:
-            trajectory = reader(sessions)
+            try:
+                trajectory = reader(sessions)
+            except TrajectoryError as exc:
+                # The runner of a task directory writes the log itself. Any other log is the agent's own.
+                if descriptor.takes_task_directory:
+                    raise
+                raise TaskOutputError(str(exc)) from exc
         written = {str(PurePosixPath(relative)) for relative in files}
         residue = tuple(
             sorted(

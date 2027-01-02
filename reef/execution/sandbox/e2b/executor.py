@@ -593,12 +593,10 @@ class E2BSession(RemoteSession, RecordedCommandIO):
         finally:
             if process_id is not None and not finished:
                 self.kill_command(process_id)
-            try:
-                self.pull(root)
-            except Exception as exc:
-                if finished:
-                    raise ProgramLaunchError(f"could not copy {root.name} back from the E2B sandbox") from exc
-                logger.warning("could not copy %s back from the failed E2B process", root.name)
+            if finished:
+                self.pull_outcome(root)
+            else:
+                self.pull_leftovers(root)
 
 
 __all__ = [

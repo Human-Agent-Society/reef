@@ -61,6 +61,7 @@ from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramExecutor,
     ProgramLaunchError,
+    ProgramOutputError,
     ProgramTimeoutError,
     SandboxProgram,
     SandboxUnavailableError,
@@ -690,6 +691,26 @@ class RemoteSession(ProgramExecutor):
         if not data:
             raise UntrustedArchiveError(f"its archive holds more than {MAX_RUN_BYTES} bytes")
         unpack(data, root / relative if relative else root)
+
+    def pull_outcome(self, root: Path) -> None:
+        """Copy ``root`` back after a program ran to its end.
+
+        Raise :class:`ProgramOutputError` when the program left more than the copy can hold, and
+        :class:`ProgramLaunchError` for any other failure.
+        """
+        try:
+            self.pull(root)
+        except UntrustedArchiveError as exc:
+            raise ProgramOutputError(f"Reef refused what the run left in the {self.provider} sandbox: {exc}") from exc
+        except Exception as exc:
+            raise ProgramLaunchError(f"could not copy {root.name} back from the {self.provider} sandbox") from exc
+
+    def pull_leftovers(self, root: Path) -> None:
+        """Copy ``root`` back after a failed process, when that is possible."""
+        try:
+            self.pull_outcome(root)
+        except ProgramLaunchError:
+            logger.warning("could not copy %s back from the failed %s process", root.name, self.provider)
 
     def stop_pumps(self) -> None:
         for pump in self.pumps:

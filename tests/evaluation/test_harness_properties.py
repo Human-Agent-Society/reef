@@ -22,6 +22,7 @@ from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramExecutor,
     ProgramLaunchError,
+    ProgramOutputError,
     ProgramTimeoutError,
 )
 from reef.harness.adapters import get_adapter
@@ -485,3 +486,45 @@ def test_no_event_of_an_agent_stops_the_evaluation_of_its_run(format_, events):
 class ZeroScorer(TaskScorer):
     def score(self, task: str, result: TaskResult) -> float:
         return 0.0
+
+
+class LoggingExecutor(ProgramExecutor):
+    """Ends each run with ``log`` as its session log, and refuses the copy of its files when ``log`` is None."""
+
+    def __init__(self, log: bytes | None) -> None:
+        self.log = log
+
+    def preflight(self) -> None:
+        return None
+
+    def launch(self, argv, *, root, **kwargs) -> ProcessOutcome:
+        if self.log is None:
+            raise ProgramOutputError("Reef refused what the run left: it holds more than 10 bytes")
+        sessions = root / get_adapter("pi").trajectory_path
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / "session.jsonl").write_bytes(self.log)
+        return ProcessOutcome(0, "", "")
+
+
+VOIDING_ROW = b'{"type": "verifier", "failed": true, "error": "no sandbox"}\n'
+
+
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    st.none()
+    | st.lists(st.sampled_from([VOIDING_ROW, b'{"type": "session"}\n', b"{\n", b"\xc3\n", b"[]\n"]) | st.binary()).map(
+        b"".join
+    )
+)
+@example(VOIDING_ROW)
+@example(b'{\n{"type": "session"}\n')
+@example(None)
+def test_nothing_that_an_agent_leaves_voids_its_zero(log):
+    """A failed score drops the pair from the comparison, so a candidate could hide the tasks that it gets wrong."""
+    worker = TaskEvaluationWorker(get_adapter("pi"), ZeroScorer(), None, 30.0, LoggingExecutor(log), False)
+    assert worker.run_and_score({}, "task", None, None).score == RolloutScore.scored(0.0)
+    # The runner of a task directory writes the log, so its word that the trial did not run counts.
+    descriptor = replace(get_adapter("pi"), task_on_stdin=False, takes_task_directory=True)
+    worker = TaskEvaluationWorker(descriptor, ZeroScorer(), None, 30.0, LoggingExecutor(VOIDING_ROW), False)
+    assert worker.run_and_score({}, "task", None, None).score.is_failed
