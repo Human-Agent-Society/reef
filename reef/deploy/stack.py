@@ -280,36 +280,33 @@ class _Stack:
             raise
         log_status(f"stack up. logs: {self.run_dir}/*.log")
 
-    def _watchdog(self) -> None:
-        while not self._stopping.is_set():
-            for name in list(self._executors):
-                try:
-                    if self._is_alive(name):
-                        self._drain_log(name)
-                        continue
-                except Exception as exc:
-                    self._worker_failed(name, exc)
-                    return
-                self._worker_failed(name)
-                return
-            self._stopping.wait(_WATCHDOG_INTERVAL)
-
-    def _worker_failed(self, name: str, failure: Exception | None = None) -> None:
+    def stop_for_worker_failure(self) -> None:
+        # A poll can finish after an intentional shutdown. Preserve the original cause.
         if self._stopping.is_set():
             return
-        # Wake the main loop and stop routing before a final log RPC or terminal write can block.
         self._unexpected_exit.set()
         self._stopping.set()
         if self.routing_controller is not None:
             self.routing_controller.request_stop()
-        if failure is None:
-            try:
-                self._drain_log(name)
-            except Exception as exc:
-                failure = exc
-        if failure is not None:
-            log_status(f"{name}: execution backend failed: {failure}")
-        log_status(f"{name}: exited; bringing down the stack")
+
+    def _watchdog(self) -> None:
+        while not self._stopping.is_set():
+            for name in list(self._executors):
+                try:
+                    alive = self._is_alive(name)
+                    if not alive:
+                        # Stop before a final log RPC or terminal write can block.
+                        self.stop_for_worker_failure()
+                    self._drain_log(name)
+                except Exception as exc:
+                    self.stop_for_worker_failure()
+                    log_status(f"{name}: execution backend failed: {exc}")
+                    alive = False
+                if not alive:
+                    if self._unexpected_exit.is_set():
+                        log_status(f"{name}: exited; bringing down the stack")
+                    return
+            self._stopping.wait(_WATCHDOG_INTERVAL)
 
     def block(self) -> None:
         def _request_stop(signum: int, frame: FrameType | None) -> None:
