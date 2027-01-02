@@ -16,6 +16,7 @@ from reef.artifact.sources import DirectorySource
 from reef.artifact.temporary_contents import TEMPORARY_CONTENTS
 from reef.control.dispatcher import Dispatcher
 from reef.control.scenario.artifact_changes import ArtifactChanges
+from reef.storage.sql.scenario.state_documents import SQLStateStore
 from tests.support.component_trainers import HARNESS, IMPORTING_HARNESS, _dispatcher
 
 #: The step of an import at which its control process ends: before the store of the files, after it, after the commit,
@@ -106,19 +107,60 @@ def test_the_next_control_process_discards_what_an_ended_import_left(tmp_path: P
             import_until(dispatcher, root, number, end, reloads)
         listed += end in ("discard", "forget", None)
 
-    with control("last") as dispatcher, pytest.MonkeyPatch.context() as patch:
+    left = runs[-1][0] is not None
+    if failing:
+        refusals = []
+
+        def refused(self, name: str) -> None:
+            refusals.append(name)
+            raise ArtifactPublicationError("the artifact store is away")
+
+        # Before the process starts, because its preload can load the scenario first.
+        with pytest.MonkeyPatch.context() as away:
+            away.setattr(InMemoryContents, "discard", refused)
+            with control("refused") as dispatcher:
+                dispatcher.lifecycle.registry.require("agent")
+        assert bool(refusals) == left
+
+    with control("last") as dispatcher:
         registry = dispatcher.lifecycle.registry
-        if failing:
-
-            def refused(self, name: str) -> None:
-                raise ArtifactPublicationError("the artifact store is away")
-
-            with patch.context() as away:
-                away.setattr(InMemoryContents, "discard", refused)
-                registry.require("agent")
-                registry.remove("agent").close()
         scenario = registry.require("agent")
         assert scenario.repository.backend.contents.by_name == {}
         assert scenario.store.states.open(TEMPORARY_CONTENTS).state_documents() == {}
         imports = [row for row in scenario.artifact_catalog.artifacts() if row["operation"] == "import"]
         assert len(imports) == listed
+
+
+@pytest.mark.integration
+def test_an_instance_that_lost_the_lease_keeps_what_another_one_noted(tmp_path: Path) -> None:
+    """It can go on with a load that it began before, while the next instance stores an import."""
+    shared = {"records_dir": tmp_path / "records", "backend_factory": InMemoryRepositoryBackend.factory()}
+    dispatcher, _ = _dispatcher(tmp_path, hold_local_cycles=True, components=frozenset({"control"}), **shared)
+    with closing(dispatcher), pytest.MonkeyPatch.context() as patch:
+        registry = dispatcher.lifecycle.registry
+        scenario = registry.get_or_create("agent")
+        backend = scenario.repository.backend
+        files = tmp_path / "files"
+        files.mkdir()
+        backend.contents.store("staged:next", files)
+        scenario.store.states.open(TEMPORARY_CONTENTS).write_state_document(key="staged:next", document="next")
+        publisher = type(registry.factory.control_writer)
+        read = SQLStateStore.state_documents
+        holds = publisher.holds_lease
+        lost = False
+
+        def state_documents(self, **filters):
+            nonlocal lost
+            lost = True
+            return read(self, **filters)
+
+        patch.setattr(SQLStateStore, "state_documents", state_documents)
+        patch.setattr(publisher, "holds_lease", lambda self: not lost and holds(self))
+        registry.remove("agent").close()
+        registry.require("agent")
+        assert lost
+        assert set(backend.contents.by_name) == {"staged:next"}
+        patch.undo()
+        registry.remove("agent").close()
+        registry.require("agent")
+        assert backend.contents.by_name == {}

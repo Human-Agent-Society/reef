@@ -372,7 +372,10 @@ class ScenarioFactory:
                 repository.temporary_contents = TemporaryContents(
                     backend.contents, store.states.open(TEMPORARY_CONTENTS), self.control_writer.writer_id
                 )
-                repository.temporary_contents.discard_abandoned()
+                abandoned = repository.temporary_contents.noted_by_others()
+                # The lease after the read: an instance that took over meanwhile can need what it noted.
+                if abandoned and self.control_writer.holds_lease():
+                    repository.temporary_contents.discard_abandoned(abandoned)
             root_artifacts = repository.selection(start_artifact, components.names or (RECORDS_COMPONENT,))
             trainers = self.recovered_trainers(
                 name,

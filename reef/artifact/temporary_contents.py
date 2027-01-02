@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -64,15 +65,17 @@ class TemporaryContents(StoredContents):
     def discard_all(self) -> None:
         self.contents.discard_all()
 
-    def discard_abandoned(self) -> None:
-        """Discard the temporary content that an earlier control instance left. Content of this instance can belong
-        to an import that still runs, so it stays. A failure is logged, and the next load of the scenario tries
-        again."""
+    def noted_by_others(self) -> tuple[str, ...]:
+        """The names that other control instances noted. Content of this instance can belong to an import that still
+        runs. While this instance has the control lease after the read, each name is from an earlier instance."""
         if self.notes is None:
-            return
-        for name, writer_id in self.notes.state_documents().items():
-            if writer_id == self.writer_id:
-                continue
+            return ()
+        return tuple(name for name, writer_id in self.notes.state_documents().items() if writer_id != self.writer_id)
+
+    def discard_abandoned(self, names: Iterable[str]) -> None:
+        """Discard the contents ``names`` of earlier control instances. A failure is logged, and the next load of the
+        scenario tries again."""
+        for name in names:
             try:
                 self.discard(name)
             except (ArtifactError, OSError):
