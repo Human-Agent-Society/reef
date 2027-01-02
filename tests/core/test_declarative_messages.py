@@ -140,6 +140,24 @@ def test_a_message_holds_the_settled_value_and_leaves_an_omitted_none_alone() ->
 
 
 @pytest.mark.property
+@given(st.dictionaries(st.text(max_size=3), st.integers(), max_size=3), st.text(max_size=3), st.booleans())
+def test_a_declared_default_is_checked_and_outlives_changes_to_the_callers_object(default, added, required) -> None:
+    given_default, given_missing = dict(default), dict(default)
+
+    class Configured(DeclarativeMessage):
+        needed: dict[str, JsonValue] = message_field("needed", OBJECT, "Needed.", missing=given_missing)
+        config: dict[str, JsonValue] = message_field("config", OBJECT, "A config.", default=given_default)
+
+    message = Configured({})
+    for changed in (given_default, given_missing):
+        changed[added] = "changed"
+    assert message == Configured({}) and message.config == default
+    assert Configured.from_json({}) == Configured(dict(default), dict(default))
+    with pytest.raises(MessageError):
+        message_field("name", TEXT, "A name.", default="", key_required=required)
+
+
+@pytest.mark.property
 def test_the_constructor_and_the_reader_refuse_a_value_at_the_same_key() -> None:
     invalid: dict[str, tuple[object, ...]] = {
         "name": ("", None, 1),
