@@ -321,10 +321,11 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
 def test_harness_jobs_of_the_training_service_call_inference_with_the_evaluation_token(tokens: list[str]) -> None:
     """The key that a harness job gets opens the evaluation routes of the inference service, for any token list."""
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
-        check_harness_endpoint(Path(directory), monkeypatch, tuple(tokens))
+        assert harness_call_status(Path(directory), monkeypatch, tuple(tokens)) == 200
 
 
-def check_harness_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokens: tuple[str, ...]) -> None:
+def harness_call_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokens: tuple[str, ...]) -> int:
+    """The status of an evaluation call with the key that the training service gives its harness jobs."""
     # The deployment declares weights (a training backend) and a harness (a harness section).
     config = replace(
         settings(tmp_path),
@@ -371,7 +372,7 @@ def check_harness_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toke
         async with TestClient(TestServer(app)) as client:
             return (await client.post(path, headers=headers)).status
 
-    assert asyncio.run(call_status()) == 200
+    return asyncio.run(call_status())
 
 
 def test_the_process_that_trains_reads_the_key_of_the_multimodal_gateway(
