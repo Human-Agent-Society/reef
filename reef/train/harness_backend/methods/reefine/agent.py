@@ -49,7 +49,7 @@ from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.adapters.parts import TreeLayout, template_pattern
 from reef.harness.gateway import AgentTool
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import headless_argv, launch_agent, read_session
+from reef.harness.runs.run import headless_command, launch_agent, read_session
 from reef.harness.runs.trajectory import final_assistant_text
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree, TreePatch
@@ -187,14 +187,14 @@ def launch_pi(
     session_env = agent_env(descriptor, binary, home)
     # An agent and its trials run online: pi's offline switch is for benchmark runs.
     session_env.pop("PI_OFFLINE", None)
-    argv = headless_argv(descriptor, binary, prompt_text, home)
+    argv, stdin = headless_command(descriptor, binary, prompt_text, home)
     if script is not None:
         home.mkdir(parents=True, exist_ok=True)
         (home / "trial-script.json").write_text(json.dumps(script), encoding="utf-8")
         driver = home / "trial-driver.mjs"
         shutil.copyfile(TRIAL_DRIVER, driver)
         shutil.copyfile(TRIAL_DRIVER.with_name("trial_messages.mjs"), home / "trial_messages.mjs")
-        argv = ["node", str(driver)]
+        argv, stdin = ["node", str(driver)], None
     outcome = launch_agent(
         descriptor,
         executor,
@@ -205,6 +205,7 @@ def launch_pi(
         home=home,
         cwd=root / "workspace" if workspace is None else workspace,
         timeout=timeout,
+        stdin=stdin,
         writable=writable,
     )
     return outcome, read_session(descriptor, home)

@@ -26,7 +26,7 @@ from reef.execution.sandbox.process import (
 )
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import TaskResult
+from reef.harness.runs.run import STDIN_FILE, TaskResult
 from reef.harness.runs.trajectory import (
     TRAJECTORY_READERS,
     TrajectoryError,
@@ -400,8 +400,8 @@ class ScriptedExecutor(ProgramExecutor):
     def preflight(self) -> None:
         return None
 
-    def launch(self, argv, **kwargs) -> ProcessOutcome:
-        end = self.ends[argv[-1]]
+    def launch(self, argv, *, root, **kwargs) -> ProcessOutcome:
+        end = self.ends[(root / STDIN_FILE).read_text(encoding="utf-8")]
         if end == "hangs":
             raise ProgramTimeoutError("run timed out after 30.0s")
         if end == "cannot start":
