@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from itertools import batched, product
+from itertools import batched, chain, product
 
 import pytest
 from hypothesis import example, given
@@ -194,7 +194,7 @@ def test_each_backend_preserves_attempt_advantages_through_rendering_and_optimiz
         ("another", [0.0, 2.0, 1.0], (1, 2, 1)),
         ("solo", [1.0], (3,)),
     ]
-    attempts, expected, betas = [], [], []
+    attempts, attempt_rows, betas = [], [], []
     for group, scores, turns in groups:
         rewards = [scores[0]] * len(scores) if constant else scores
         advantages, beta = adaptive_entropic_advantages(rewards) if len(scores) >= 3 else ((0.0,) * len(scores), 0.0)
@@ -202,7 +202,8 @@ def test_each_backend_preserves_attempt_advantages_through_rendering_and_optimiz
         for index, (count, reward, advantage) in enumerate(zip(turns, rewards, advantages, strict=True)):
             calls = (conversation(f"{group}-{index}-{turn}", turn) for turn in range(1, 2 * count, 2))
             attempts.append(replace(make_trajectory(calls, reward), group_id=group))
-            expected.extend([advantage] * (count if drop_history else 1))
+            attempt_rows.append([advantage] * (count if drop_history else 1))
+    expected = list(chain.from_iterable(attempt_rows))
 
     data, omitted = rendered_job_data(JobData("tttd", tuple(attempts)), CharTemplate(drop_history=drop_history))
     assert omitted == ()
@@ -216,8 +217,9 @@ def test_each_backend_preserves_attempt_advantages_through_rendering_and_optimiz
         assert type(tinker.loss) is TttdTinkerAlgorithm
         assert slime.payload["advantages"] == pytest.approx(expected)
         assert slime.payload["external_step_sizes"] == [len(step) for step in batched(expected, size)]
-        for step, wanted in zip(tinker.steps, batched(expected, size), strict=True):
-            assert [row.advantage for row in step] == pytest.approx(wanted)
+        # A step of Slime's external schedule counts rows. One of Tinker counts attempts and holds all their rows.
+        for step, wanted in zip(tinker.steps, batched(attempt_rows, size), strict=True):
+            assert [row.advantage for row in step] == pytest.approx(list(chain.from_iterable(wanted)))
         for prepared in (slime, tinker):
             assert prepared.next_algorithm_state == {"steps": 5}
             assert prepared.metrics["advantages"] == pytest.approx(expected)
