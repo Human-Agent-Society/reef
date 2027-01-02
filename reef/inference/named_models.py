@@ -86,8 +86,7 @@ def check_named_models(entries: Mapping[str, Any]) -> None:
 class ExternalModelHeaders(UpstreamRequestHeaders):
     """The headers of a call to a model outside Reef: the provider's key and API version, and nothing about Reef.
 
-    Values: ``api_key`` is the provider's key, or None for a provider that takes none. The answer is asked for without
-    a content encoding, so that Reef can read the events of a stream.
+    Values: ``api_key`` is the provider's key, or None for a provider that takes none.
     Purpose: ``NamedModelHandler`` sends them with each call.
     """
 
@@ -98,7 +97,7 @@ class ExternalModelHeaders(UpstreamRequestHeaders):
         return self.external_headers(path)
 
     def external_headers(self, path: str) -> Mapping[str, str]:
-        return {**provider_headers(path, self.api_key), "Accept-Encoding": "identity"}
+        return provider_headers(path, self.api_key)
 
 
 class NamedModelHandler(HttpInferenceHandler):
@@ -148,9 +147,7 @@ class NamedModelHandler(HttpInferenceHandler):
     ) -> InferenceStream:
         stream = await super().post_stream(path, payload, artifact=artifact)
         headers = {name.lower(): value.lower() for name, value in stream.headers.items()}
-        if "text/event-stream" not in headers.get("content-type", "") or (
-            headers.get("content-encoding", "identity") != "identity"
-        ):
+        if "text/event-stream" not in headers.get("content-type", ""):
             await stream.close()
             raise UpstreamStatusError(
                 f"{self.label} did not answer a streamed call with a plain event stream",

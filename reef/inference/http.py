@@ -481,16 +481,19 @@ class HttpInferenceHandler(InferenceHandler):
         auto_decompress: bool,
     ) -> aiohttp.ClientResponse:
         """Admit one call and send it (``send``). ``scope`` then holds the scope of ``call_policy`` and, without a
-        shared session, the session of this call; it closes the session first. The caller owns the response."""
+        shared session, the session of this call; it closes the session first. The caller owns the response. Without
+        ``auto_decompress`` the call asks for an answer without a content encoding."""
         if self.call_policy is not None:
             await scope.enter_async_context(self.call_policy.admit(artifact, path))
         session = self._shared_session()
         if session is None:
             session = await scope.enter_async_context(aiohttp.ClientSession())
         # The headers are made after the admission, whose wait can outlive a credential.
-        return await self.send(
-            session, {**self.post_arguments(artifact, path, payload), "auto_decompress": auto_decompress}
-        )
+        arguments = {**self.post_arguments(artifact, path, payload), "auto_decompress": auto_decompress}
+        if not auto_decompress:
+            others = {name: value for name, value in arguments["headers"].items() if name.lower() != "accept-encoding"}
+            arguments["headers"] = {**others, "Accept-Encoding": "identity"}
+        return await self.send(session, arguments)
 
     async def post_json(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
@@ -524,7 +527,11 @@ class HttpInferenceHandler(InferenceHandler):
     async def post_stream(
         self, path: str, payload: dict[str, Any], *, artifact: InferenceArtifact | None = None
     ) -> InferenceStream:
-        """Open the provider stream. Its owner closes it after consuming or cancelling it."""
+        """Open the provider stream. Its owner closes it after consuming or cancelling it.
+
+        Reef and its clients read the events as they arrive, so the call asks for a stream without a content encoding,
+        whatever the deployment's headers say. A provider that compresses it all the same raises
+        ``UpstreamStatusError`` with status 502 and ``is_unusable_answer``."""
         async with AsyncExitStack() as scope:
             response = await self.open_call(scope, artifact, path, payload, auto_decompress=False)
             # A stream read to its end gives its connection back to the pool; any other closes its connection.
@@ -532,6 +539,13 @@ class HttpInferenceHandler(InferenceHandler):
             if response.status >= 300:
                 body = error_text(await response.read(), response.headers.get("Content-Encoding"))
                 raise self.status_error(response.status, body, response.headers.get("Retry-After"))
+            encoding = response.headers.get("Content-Encoding", "").strip().lower()
+            if encoding not in {"", "identity"}:
+                raise UpstreamStatusError(
+                    f"{self._error_label} compressed a stream that was asked for without compression",
+                    status=502,
+                    is_unusable_answer=True,
+                )
             # The stream owns the call from here on: its close leaves the scope.
             stream_scope = scope.pop_all()
             chunks = UpstreamChunks(response.content, self.stream_idle_timeout_s)
