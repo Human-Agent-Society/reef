@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import stat
 import threading
 import unicodedata
@@ -37,7 +36,7 @@ from huggingface_hub.errors import (
 )
 
 from reef.artifact.artifact import ArtifactSourceError
-from reef.artifact.composite import link_or_copy
+from reef.artifact.composite import copy_file, link_or_copy
 from reef.artifact.files import ArtifactFiles, DirectoryFiles, path_order
 from reef.artifact.ranged_downloads import RangedDownloadError, RemoteFile, download_files, reached_directly
 from reef.core.config import config_option
@@ -60,6 +59,10 @@ S3_PART_BYTES = 8 << 20
 S3_READ_ATTEMPTS = 5
 #: The error codes of a request for an ETag that an object no longer has.
 S3_CHANGED_CODES = frozenset({"404", "412", "NoSuchKey", "PreconditionFailed"})
+#: Large files that one import of a directory copies at the same time, and the size of a large one. Threads are slower
+#: for small files, whose copies hold the interpreter lock.
+COPY_THREADS = 4
+LARGE_COPY_BYTES = 8 << 20
 #: How long the signed URLs of one download stay valid. A temporary credential can end earlier.
 PRESIGNED_SECONDS = 6 * 3600
 #: Files of the Hub that one import stages at the same time, as many as ``snapshot_download`` downloads.
@@ -206,15 +209,24 @@ class DirectorySource(DirectoryFiles, SourceFiles):
         return digest.hexdigest()
 
     def copy_into(self, directory: Path) -> None:
+        def _copy(relative: str) -> None:
+            self.checkpoint.check()
+            target = directory / relative
+            copy_file(str(self.directory / relative), str(target))
+            os.chmod(target, stat.S_IMODE(target.stat().st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
+
+        large = []
         for relative in self.paths():
             self.checkpoint.check()
             target = directory / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             if self.link:
                 link_or_copy(str(self.directory / relative), str(target))
+            elif (self.directory / relative).stat().st_size >= LARGE_COPY_BYTES:
+                large.append(relative)
             else:
-                shutil.copy2(self.directory / relative, target)
-                os.chmod(target, stat.S_IMODE(target.stat().st_mode) & ~(stat.S_ISUID | stat.S_ISGID))
+                _copy(relative)
+        transfer_files(_copy, large, COPY_THREADS)
 
     def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
         """Copy just the chosen files. Each digest covers the staged bytes. After the last copy, a second read of every
