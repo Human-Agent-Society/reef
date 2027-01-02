@@ -17,6 +17,7 @@ from aiohttp.test_utils import TestClient
 
 from reef.control.workers.serving import QueueStartupReporter
 from reef.core.http.data import task_incarnation, task_response, utc_time
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, STOP_REASON_METADATA
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobResult, StoredCheckpoint
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
@@ -936,6 +937,32 @@ def test_explicit_cancellation_survives_reads_and_retry_clears_it(tmp_path):
                 claim = local.take("jobs", "worker", [KIND])
                 failed = local.fail("jobs", claim.id, "worker", "cancelled", retryable=False)
                 assert task_response(failed)["terminal_reason"] == "permanent_error"
+
+    asyncio.run(run())
+
+
+def test_a_batch_cancel_sets_only_the_stop_reason_of_evaluation_items(tmp_path):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            local.append(NewWork(EVALUATIONS_QUEUE, "r1", "demo", EVALUATION_ROLLOUT_KIND, {}))
+            local.write_metadata(EVALUATIONS_QUEUE, "r1", "kept", 1)
+            local.append(job("j1"))
+            stop = {STOP_REASON_METADATA: {"reason": "cancelled", "error": "stop"}}
+            for path, body in (
+                ("evaluations", {"ids": ["r1"], "metadata": {**stop, "other": 1}}),
+                ("evaluations", {"ids": ["r1"], "metadata": {"other": 1}}),
+                ("training/jobs", {"ids": ["j1"], "metadata": stop}),
+            ):
+                response = await client.post(
+                    f"/internal/v1/{path}/cancel-batch", headers=headers(), json={**body, "reason": "stop"}
+                )
+                assert response.status == 422, await response.text()
+            assert local.read(EVALUATIONS_QUEUE, "r1").state == local.read("jobs", "j1").state == "queued"
+            with closing(remote(server, "control")) as control:
+                changed = await asyncio.to_thread(
+                    control.cancel_items, EVALUATIONS_QUEUE, ["r1"], "stop", metadata=stop
+                )
+            assert changed == 1 and local.read(EVALUATIONS_QUEUE, "r1").metadata == {"kept": 1, **stop}
 
     asyncio.run(run())
 

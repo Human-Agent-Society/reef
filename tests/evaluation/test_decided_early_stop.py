@@ -6,7 +6,7 @@ import json
 import math
 import time
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import product
 from types import SimpleNamespace
 from typing import Any, cast
@@ -21,11 +21,14 @@ from reef.control.evaluations.progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
     DECIDED_STOP_PREFIX,
+    ITEM_ERROR_STOP_REASONS,
     evaluation_stop_reason,
+    item_stop_reason,
     rollout_cancelled,
     rollout_work,
+    stop_metadata,
 )
-from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.reads.reads import EvaluationReads, with_ended_scored_share
 from reef.control.evaluations.service import ArtifactEvaluations
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
@@ -38,13 +41,14 @@ from reef.core.work.evaluation import (
     FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
+    STOP_REASON_METADATA,
     STOP_RUN_BYPASS_METADATA,
     EvaluationRollout,
     RolloutResult,
     rollout_item_id,
     rollout_of,
 )
-from reef.core.work.queue import NewWork
+from reef.core.work.queue import NewWork, WorkItem
 from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
 from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
@@ -473,3 +477,33 @@ def test_a_benchmark_without_a_score_decides_only_a_mean_of_benchmarks(average: 
         return
     assert (row.state, row.stop_reason) == ("failed", "decided_stop")
     assert "benchmark 'bench_a'" in present(row.error)
+
+
+def test_the_recorded_reason_of_an_item_decides_and_an_older_item_falls_back_to_its_error() -> None:
+    item = WorkItem(
+        queue=EVALUATIONS_QUEUE,
+        id="r1",
+        scenario="s1",
+        kind="evaluation_rollout",
+        payload={},
+        error="reworded",
+        ended_at=1.0,
+        state="failed",
+    )
+    recorded = replace(item, metadata=stop_metadata("decided_stop", "reworded"))
+    assert item_stop_reason(recorded) == "decided_stop" and rollout_cancelled(recorded)
+    # Another error came after the record, and an item that runs again has not failed.
+    assert item_stop_reason(replace(recorded, error="the agent crashed")) is None
+    assert item_stop_reason(replace(recorded, state="queued", ended_at=None)) is None
+    # A reason that this version does not know does not fall back to the text.
+    newer = {STOP_REASON_METADATA: {"reason": "a newer reason", "error": CANCELLED_ERROR}}
+    assert item_stop_reason(replace(item, error=CANCELLED_ERROR, metadata=newer)) is None
+    assert item_stop_reason(item) is None
+    for error, reason in ITEM_ERROR_STOP_REASONS.items():
+        assert item_stop_reason(replace(item, error=error)) == reason
+
+
+def test_progress_that_an_older_reef_kept_gets_the_ended_scored_share() -> None:
+    assert with_ended_scored_share({"scored": 1, "ended": 2, "total": 4})["ended_scored_share"] == 0.5
+    assert with_ended_scored_share({"scored": 0, "ended": 0, "total": 4})["ended_scored_share"] is None
+    assert with_ended_scored_share({"scored": 1, "total": 4})["ended_scored_share"] is None

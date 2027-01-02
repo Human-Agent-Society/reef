@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from functools import partial
 from typing import cast
 
-from reef.core.http.data import log_line, task_incarnation, task_response, utc_time, work_item
+from reef.core.http.data import log_line, object_value, task_incarnation, task_response, utc_time, work_item
 from reef.core.http.resources import (
     READS,
     RESOURCE_READS,
@@ -21,7 +21,7 @@ from reef.core.http.resources import (
 from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.messages import read_text, read_texts
 from reef.core.work.catalog import CONTRACTS
-from reef.core.work.evaluation import EVALUATIONS_QUEUE
+from reef.core.work.evaluation import EVALUATIONS_QUEUE, STOP_REASON_METADATA
 from reef.data.assignments import parse_claim_request, worker_operation
 from reef.data.serving import serving_operation
 from reef.data.tasks import (
@@ -230,8 +230,12 @@ def mutation_receipt(
         bound.forget_job_records(read_text(body, "scenario"))
         reply = {}
     elif action == "cancel-batch":
-        check_fields(body, "ids", "reason")
-        reply = {"count": bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"))}
+        check_fields(body, "ids", "reason", "metadata")
+        metadata = object_value(body["metadata"], "metadata") if "metadata" in body else None
+        if metadata is not None and (metadata.keys() != {STOP_REASON_METADATA} or name != EVALUATIONS_QUEUE):
+            raise ValueError(f"a cancel can set only the metadata key {STOP_REASON_METADATA!r}, on evaluations")
+        count = bound.cancel_items(name, read_texts(body, "ids"), read_text(body, "reason"), metadata=metadata)
+        reply = {"count": count}
     elif action in WORKER_ACTIONS or (action == "metadata" and "claim" in body):
         reply = worker_operation(
             bound,

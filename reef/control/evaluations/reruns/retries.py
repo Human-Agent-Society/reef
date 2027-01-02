@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from reef.control.evaluations.progress import (
-    DECIDED_ERROR,
     check_rollout_order,
     evaluation_stop_reason,
+    item_stop_reason,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -172,7 +172,7 @@ def plan_rerun(
         bypass = (
             request.stop_when_decided
             or stop_reason == "decided_stop"
-            or any(item.error == DECIDED_ERROR for item in items)
+            or any(item_stop_reason(item) == "decided_stop" for item in items)
             or any(item.metadata.get(RETRY_STOP_REASON_METADATA) == "decided_stop" for item in items)
         )
         if bypass:

@@ -6,7 +6,7 @@ these functions. The other modules of the package import them directly.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import cast
 
@@ -26,6 +26,7 @@ from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
+    STOP_REASON_METADATA,
     TASK_TEMPLATE_KIND,
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
@@ -41,7 +42,7 @@ from reef.core.work.queue import NewWork, WorkItem, WorkOutcome
 from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.evaluation.scores import mean_benchmark_score, mean_score
 from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR
-from reef.storage.scenario.evaluations import StoredEvaluation
+from reef.storage.scenario.evaluations import EVALUATION_STOP_REASONS, EvaluationStopReason, StoredEvaluation
 
 #: The error of an evaluation whose rollouts are no longer in the queue, so they never end.
 STOPPED_ERROR = "the service that held this evaluation stopped before it ended"
@@ -63,6 +64,13 @@ STOP_RUN_PREFIX = "rollouts failed for a cause that stops the evaluation:"
 DECIDED_STOP_PREFIX = "activation outcome decided:"
 #: The ``trial_exception`` of a rollout whose agent ran out of the task's time (``RolloutResult``).
 AGENT_TIMEOUT_EXCEPTION = "AgentTimeoutError"
+#: The stop reason of each item error that an older Reef wrote without ``STOP_REASON_METADATA``.
+ITEM_ERROR_STOP_REASONS: dict[str, EvaluationStopReason] = {
+    CANCELLED_ERROR: "cancelled",
+    FAILURES_ERROR: "failure_stop",
+    DECIDED_ERROR: "decided_stop",
+    ROLLOUTS_LOST_ERROR: "rollouts_lost",
+}
 #: The last seconds whose ended rollouts give the rate of an evaluation's time left.
 ETA_WINDOW_SECONDS = 1200.0
 
@@ -105,7 +113,7 @@ def rollout_failure_cause(item: WorkItem) -> str | None:
     """
     if item.state == "finished":
         return result_failure_cause(rollout_result(item))
-    if item.error == ROLLOUTS_LOST_ERROR:
+    if item_stop_reason(item) == "rollouts_lost":
         return OTHER_FAILURE_CAUSE
     record = item.metadata.get(FAILURE_CAUSE_METADATA)
     if not isinstance(record, dict) or record.get("attempt") != item.attempt_count:
@@ -154,14 +162,31 @@ def evaluation_stop_reason(stored: StoredEvaluation) -> str | None:
     return None
 
 
+def stop_metadata(reason: EvaluationStopReason, error: str) -> dict[str, JsonValue]:
+    """The ``STOP_REASON_METADATA`` update of the change that gives an item ``error`` for the stop ``reason``."""
+    return {STOP_REASON_METADATA: {"reason": reason, "error": error}}
+
+
+def item_stop_reason(item: WorkItem | WorkOutcome) -> EvaluationStopReason | None:
+    """Why control ended the failed ``item``: a name of ``EVALUATION_STOP_REASONS``, or None for an item that did not
+    fail or that failed on its own.
+
+    The record of the change that set the item's error decides (``STOP_REASON_METADATA``). An item that an older Reef
+    ended has none, so its reason comes from its error text. This is the one place that reads an item's reason from a
+    text."""
+    if item.state != "failed" or item.error is None:
+        return None
+    record = item.metadata.get(STOP_REASON_METADATA)
+    if isinstance(record, Mapping) and record.get("error") == item.error:
+        # A reason of a newer Reef reads as none, and the item as one that failed.
+        return next((reason for reason in EVALUATION_STOP_REASONS if reason == record.get("reason")), None)
+    return ITEM_ERROR_STOP_REASONS.get(item.error)
+
+
 def rollout_cancelled(item: WorkItem | WorkOutcome) -> bool:
     """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work. A rollout that the
     cancel or the stop found parked for want of capacity gets its error too (``clear_wait_marks``)."""
-    return (
-        rollout_ended(item)
-        and item.state == "failed"
-        and item.error in (CANCELLED_ERROR, FAILURES_ERROR, DECIDED_ERROR)
-    )
+    return rollout_ended(item) and item_stop_reason(item) in ("cancelled", "failure_stop", "decided_stop")
 
 
 def check_rollout_order(items: Sequence[WorkItem]) -> None:
@@ -227,7 +252,7 @@ def current_rollout_attempt(item: WorkItem) -> RolloutAttempt | None:
             started_at=started_at,
             ended_at=item.ended_at,
         )
-    if item.state == "failed" and item.error in (CANCELLED_ERROR, FAILURES_ERROR, DECIDED_ERROR):
+    if item_stop_reason(item) in ("cancelled", "failure_stop", "decided_stop"):
         return RolloutAttempt(
             "cancelled", error=compact_attempt_error(item.error), started_at=started_at, ended_at=item.ended_at
         )
@@ -300,12 +325,13 @@ class RolloutCounts:
 
 def evaluation_progress(stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue]:
     """The progress of ``stored`` from ``items``, its rollouts in the queue (RFC #1287): ``{total, ended, scored,
-    failed, failed_by_cause, scored_share, cancelled, running, trial_end_known, timed_out, truncated, mean_score,
-    eta_seconds, benchmarks}``.
+    failed, failed_by_cause, scored_share, ended_scored_share, cancelled, running, trial_end_known, timed_out,
+    truncated, mean_score, eta_seconds, benchmarks}``.
 
     ``failed_by_cause`` counts the failed rollouts by their cause (``rollout_failure_cause``, RFC #1632): its counts
     add up to ``failed``. ``scored_share`` is ``scored / total``, the part of the evaluation that ``mean_score``
-    covers, or None when ``total`` is 0.
+    covers, or None when ``total`` is 0. ``ended_scored_share`` is ``scored / ended``, the health of the work that ended,
+    or None when ``ended`` is 0.
 
     ``trial_end_known`` counts the scored rollouts whose result says how the trial ended: all but those that an older
     Reef stored (``RolloutResult.truncated_calls`` is None). ``timed_out`` and ``truncated`` count among those, so they
@@ -371,6 +397,7 @@ def count_rollouts(stored: StoredEvaluation, items: Sequence[WorkItem]) -> Rollo
             "failed": len(ended) - scored,
             "failed_by_cause": {cause: causes.count(cause) for cause in sorted(set(causes))},
             "scored_share": scored / total if total else None,
+            "ended_scored_share": scored / len(ended) if ended else None,
             "cancelled": cancelled,
             "running": sum(item.state in ("assigned", "running") for item in rollouts),
             "trial_end_known": len(known),
@@ -454,6 +481,7 @@ __all__ = [
     "current_rollout_attempt",
     "evaluation_progress",
     "evaluation_stop_reason",
+    "item_stop_reason",
     "planned_rollout",
     "rollout_cancelled",
     "rollout_ended",
@@ -466,5 +494,6 @@ __all__ = [
     "rollout_waits",
     "rollout_work",
     "settled_state",
+    "stop_metadata",
     "template_work",
 ]

@@ -17,6 +17,7 @@ from reef.control.evaluations.progress import (
     ROLLOUTS_LOST_ERROR,
     STOP_RUN_PREFIX,
     check_rollout_order,
+    item_stop_reason,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -280,9 +281,10 @@ def evaluation_end(
     the scores of its rollouts by task.
     """
     if cancelled:
-        if any(item.error == CANCELLED_ERROR for item in cancelled):
+        reasons = {item_stop_reason(item) for item in cancelled}
+        if "cancelled" in reasons:
             return EvaluationFailure(CANCELLED_ERROR, "cancelled")
-        if any(item.error == DECIDED_ERROR for item in cancelled):
+        if "decided_stop" in reasons:
             return EvaluationFailure(
                 f"{DECIDED_STOP_PREFIX} {len(cancelled)} rollouts stopped and wait for a resume",
                 "decided_stop",

@@ -11,6 +11,7 @@ from reef.control.evaluations.progress import (
     evaluation_progress,
     evaluation_stop_reason,
     rollout_ended,
+    stop_metadata,
 )
 from reef.control.evaluations.settlement import polling
 from reef.control.evaluations.settlement.polling import SettlementSchedule
@@ -24,7 +25,7 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import ReefError
-from reef.storage.scenario.evaluations import EvaluationStore, StoredEvaluation
+from reef.storage.scenario.evaluations import EvaluationStopReason, EvaluationStore, StoredEvaluation
 
 SERVER_FAILURE = "inference could not serve the evaluation: "
 
@@ -67,8 +68,10 @@ class EvaluationCleanup:
         templates = self.reads.templates(evaluation_id, scenario, payload=False)
         item_ids = [item.id for item in (*items, *templates.values())]
         if item_ids:
-            self.reads.queue.cancel_items(EVALUATIONS_QUEUE, item_ids, CANCELLED_ERROR)
-        updated_items = self.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR)
+            self.reads.queue.cancel_items(
+                EVALUATIONS_QUEUE, item_ids, CANCELLED_ERROR, metadata=stop_metadata("cancelled", CANCELLED_ERROR)
+            )
+        updated_items = self.clear_wait_marks(scenario, evaluation_id, CANCELLED_ERROR, "cancelled")
         if not self.complete_ended_items(cancelled, updated_items, time.time()):
             return
         # Preserve progress already saved for this end, even if retention pruned some or all items.
@@ -115,15 +118,18 @@ class EvaluationCleanup:
             return len(items) == planned
         return True
 
-    def clear_wait_marks(self, scenario: str, evaluation_id: str, error: str) -> tuple[WorkItem, ...]:
+    def clear_wait_marks(
+        self, scenario: str, evaluation_id: str, error: str, stop_reason: EvaluationStopReason | None
+    ) -> tuple[WorkItem, ...]:
         """Take ``RETRY_WAIT_METADATA`` off each rollout of an evaluation whose items a cancel or a stop just ended
         with ``error`` (``WorkQueue.cancel_items``), so that none of them waits. A rollout that a retry or a resume
         chose keeps the error of its last attempt. A rollout parked for want of capacity (``CAPACITY_WAIT_ERROR``)
-        gets ``error`` in the same change (``WorkQueue.relabel_failed``), as if the cancel had ended it queued, so
+        gets ``error`` and the record of ``stop_reason`` in the same change (``WorkQueue.relabel_failed``), as if the cancel had ended it queued, so
         that ``rollout_cancelled`` and the evaluation's error say what ended it. The rollouts are read after the
         cancel: a worker parks only a rollout that it holds (``EvaluationRolloutWorker.defer``), and a cancelled one
         is final, so this read finds every rollout that a worker parked before the cancel."""
         items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+        relabelled = {} if stop_reason is None else stop_metadata(stop_reason, error)
         updated: list[WorkItem] = []
         for item in items:
             if item.metadata.get(RETRY_WAIT_METADATA) is not True:
@@ -131,7 +137,7 @@ class EvaluationCleanup:
                 continue
             if item.error == CAPACITY_WAIT_ERROR:
                 changed = self.reads.queue.relabel_failed(
-                    EVALUATIONS_QUEUE, item.id, error, {RETRY_WAIT_METADATA: False}
+                    EVALUATIONS_QUEUE, item.id, error, {RETRY_WAIT_METADATA: False, **relabelled}
                 )
             else:
                 changed = self.reads.queue.write_metadata(EVALUATIONS_QUEUE, item.id, RETRY_WAIT_METADATA, False)
@@ -177,7 +183,7 @@ class EvaluationCleanup:
         *,
         item_error: str,
         error: str,
-        stop_reason: str,
+        stop_reason: EvaluationStopReason,
     ) -> None:
         """Stop the evaluation ``evaluation_id`` of ``scenario``: end each of its queue ``items`` that is not final
         with ``item_error``, take the wait marks off its rollouts, fail it in ``store`` with ``error`` and
@@ -186,7 +192,9 @@ class EvaluationCleanup:
         The rollouts end first, so that a reader that sees the failed evaluation counts them. The caller holds the
         scenario's lock, so no settle adds a rollout to the evaluation meanwhile.
         """
-        self.reads.queue.cancel_items(EVALUATIONS_QUEUE, [item.id for item in items], item_error)
-        updated_items = self.clear_wait_marks(scenario, evaluation_id, item_error)
+        self.reads.queue.cancel_items(
+            EVALUATIONS_QUEUE, [item.id for item in items], item_error, metadata=stop_metadata(stop_reason, item_error)
+        )
+        updated_items = self.clear_wait_marks(scenario, evaluation_id, item_error, stop_reason)
         stopped = store.fail(evaluation_id, error=error, finished_at=time.time(), stop_reason=stop_reason)
         self.keep_progress(scenario, store, stopped, items=updated_items)

@@ -84,7 +84,7 @@ async def interrupt_cancel(client: TestClient, route: str, queue: WorkQueue) -> 
     """Fail the first queue write after the evaluation is marked cancelled, then restore the real queue."""
     interrupted = False
 
-    def fail_once(queue_name: str, item_ids: Sequence[str], error: str) -> int:
+    def fail_once(queue_name: str, item_ids: Sequence[str], error: str, *, metadata: object = None) -> int:
         nonlocal interrupted
         interrupted = True
         patch.undo()
@@ -790,7 +790,7 @@ def test_one_402_refusal_stops_an_evaluation_when_auxiliary_calls_follow_it(
             assert answer["error"] == (
                 "rollouts failed for a cause that stops the evaluation: 1 with provider_credit, of 1 ended"
             )
-            assert "stop_reason" not in answer, "the reason is not in the HTTP answer"
+            assert answer["stop_reason"] == "failure_stop"
             with dispatcher.lifecycle.access.locked("s") as current:
                 assert current.store.evaluations.read(accepted["evaluation_id"]).stop_reason == "failure_stop"
             assert (

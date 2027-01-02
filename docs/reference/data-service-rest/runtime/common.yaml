@@ -233,6 +233,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/Identifier'}
         reason: {type: string, minLength: 1}
+        metadata: {$ref: ../messages.schema.json#/$defs/JsonObject}
       required: [ids, reason]
       additionalProperties: false
     Count:
