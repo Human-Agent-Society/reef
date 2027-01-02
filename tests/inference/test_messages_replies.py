@@ -258,6 +258,47 @@ def test_calls_that_share_an_index_are_told_apart_by_their_id():
     assert [(block["id"], block["input"]) for block in message["content"]] == [("a", {}), ("b", {})]
 
 
+@given(st.integers(0, 2), st.sampled_from([None, "late"]))
+@example(0, "late")
+def test_a_call_whose_id_or_name_comes_late_stays_one_call(named_at, late_id):
+    """The client keeps the ID that it got first, and a name that the backend repeats begins no other call."""
+    events = MessagesEvents("msg", model="m")
+    frames = events.start()
+    for place, piece in enumerate(('{"a"', ": 1", "}")):
+        name = {"name": "f"} if place >= named_at else {}
+        call_id = {"id": late_id} if place and late_id else {}
+        frames += add_call(events, index=0, **call_id, function={**name, "arguments": piece})
+    frames += events.finish({})
+    (block,) = folded([json.loads(frame_data(frame)) for frame in frames])["content"]
+    assert (block["name"], block["input"]) == ("f", {"a": 1})
+
+
+def test_calls_without_ids_that_share_an_index_are_told_apart_by_whole_arguments():
+    events = MessagesEvents("msg", model="m")
+    frames = events.start()
+    for value in ("1", "2"):
+        frames += add_call(events, index=0, function={"name": "f", "arguments": f'{{"a": {value}}}'})
+        frames += add_call(events, index=0, function={"name": "f", "arguments": ""})
+    frames += events.finish({})
+    content = folded([json.loads(frame_data(frame)) for frame in frames])["content"]
+    assert [block["input"] for block in content] == [{"a": 1}, {"a": 2}]
+
+
+def test_a_nameless_call_before_another_block_waits_for_its_name():
+    for name in ("f", ""):
+        events = MessagesEvents("msg", model="m")
+        frames = [*events.start(), *add_call(events, index=0, id="a", function={"arguments": "{}"})]
+        frames += events.add({"choices": [{"index": 0, "delta": {"content": "then"}}]})
+        frames += add_call(events, index=0, function={"name": name})
+        if not name:
+            with pytest.raises(EngineAnswerError, match="no name"):
+                events.finish({})
+            continue
+        frames += events.finish({})
+        message = folded([json.loads(frame_data(frame)) for frame in frames])
+        assert [block["type"] for block in message["content"]] == ["tool_use", "text"]
+
+
 def test_a_stream_that_no_message_can_express_fails():
     nameless = MessagesEvents("msg", model="m")
     add_call(nameless, index=0, id="a", function={"arguments": "{}"})

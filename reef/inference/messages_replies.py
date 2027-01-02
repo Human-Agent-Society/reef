@@ -104,7 +104,7 @@ class ReplyPart:
     """One content block of a streamed reply, from its first chunk to its last event.
 
     Values: ``kind`` is ``thinking``, ``text`` or ``tool``. ``position`` counts the tool calls before it. ``call_id``
-    and ``name`` are those of a tool call, empty until the backend sent them. ``arrived`` holds its text or arguments
+    and ``name`` are those of a tool call, as the backend sent them and empty until then. ``arrived`` holds its text or arguments
     so far, in order, and the first ``sent`` of them went to the client. ``is_open`` is true once the client knows the
     block.
     """
@@ -122,9 +122,20 @@ class ReplyPart:
         text of a whole object has no longer text that is JSON too, except for white space."""
         if self.kind != "tool":
             return True
+        if not self.name:
+            return False
         if not self.arrived or self.arrived[-1].rstrip()[-1:] not in ("}", ""):
             return False  # Most fragments cannot end an object, so they cost no parse of all the text before them.
         return has_whole_arguments({"function": {"arguments": "".join(self.arrived)}})
+
+
+def begins_another(call: ReplyPart, call_id: str, arguments: str) -> bool:
+    """Whether a named fragment with the index of ``call`` begins a new call. Backends that give every call index 0 do
+    that with another ID or, without IDs, with arguments after whole ones. Other backends repeat the name of one call
+    in each fragment."""
+    if call_id and call.call_id:
+        return call_id != call.call_id
+    return bool(arguments.strip()) and call.is_whole()
 
 
 class MessagesEvents:
@@ -193,7 +204,7 @@ class MessagesEvents:
                 text_of(function, "arguments"),
             )
             call = self.calls.get(index)
-            if call is None or (name and call_id and call.call_id and call_id != call.call_id):
+            if call is None or (name and begins_another(call, call_id, arguments)):
                 call = self.calls[index] = ReplyPart("tool", position=self.call_count)
                 self.call_count += 1
                 self.parts.append(call)
@@ -222,9 +233,10 @@ class MessagesEvents:
             return self.writer.text(text) if text else []
         if part.is_open and not text:
             return []
-        part.call_id = part.call_id or new_call_id()
         is_first, part.is_open = not part.is_open, True
-        return self.writer.tool_call(part.position, part.call_id, part.name, text, announced=is_first)
+        # Only the first event of a block names the ID, so one that the backend sends later changes nothing.
+        call_id = part.call_id or new_call_id()
+        return self.writer.tool_call(part.position, call_id, part.name, text, announced=is_first)
 
     def finish(self, extra: Mapping[str, Any]) -> list[bytes]:
         """The rest of the blocks and the end of the message, whose ``message_delta`` also holds ``extra``."""
