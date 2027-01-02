@@ -88,6 +88,8 @@ MAX_CREATE_BYTES = 10 * 1024 * 1024
 VALIDATOR_ETAG_PATTERN = re.compile(r'"([^":]+):([1-9][0-9]*)"')
 #: A strong quoted validator holding a single hold generation token.
 GENERATION_ETAG_PATTERN = re.compile(r'"([^"]+)"')
+#: An idempotency key: 1 to 256 printable ASCII characters.
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"[ -~]{1,256}")
 
 
 def parse_if_match_validator(header: str | None) -> tuple[str, int] | None:
@@ -116,6 +118,17 @@ def parse_if_match_generation(header: str | None) -> str | None:
     if match is None or not INSTANCE_ID_PATTERN.fullmatch(match.group(1)):
         raise ValueError('If-Match must be a single strong quoted "<generation>" validator')
     return match.group(1)
+
+
+def idempotency_key(request: web.Request) -> str | None:
+    """The ``Idempotency-Key`` header of ``request``, or None without one. Raise ``ValueError`` for more than one
+    header or a key that ``IDEMPOTENCY_KEY_PATTERN`` refuses."""
+    keys = request.headers.getall("Idempotency-Key", [])
+    if not keys:
+        return None
+    if len(keys) > 1 or not IDEMPOTENCY_KEY_PATTERN.fullmatch(keys[0]):
+        raise ValueError("Idempotency-Key must be one header of 1 to 256 printable ASCII characters")
+    return keys[0]
 
 
 def download_seconds(request: web.Request) -> int:
@@ -361,7 +374,9 @@ def register_transfer_routes(app: web.Application, data: DataAccess) -> None:
     async def start(request: web.Request) -> web.Response:
         body = await read_object(request)
         segment = request.match_info["transfer"]
-        status = await asyncio.to_thread(start_transfer, data, request.match_info["owner"], segment, body)
+        status = await asyncio.to_thread(
+            start_transfer, data, request.match_info["owner"], segment, body, key=idempotency_key(request)
+        )
         return web.json_response(status, status=202)
 
     async def transfer(request: web.Request) -> web.Response:

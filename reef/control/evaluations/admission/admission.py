@@ -15,8 +15,8 @@ from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
-from reef.control.evaluations.accepted import AcceptedEvaluations, EvaluationPlan
-from reef.control.evaluations.tasks import EvaluationTasks, MissingEvaluationTasksError, inputs_changed
+from reef.control.evaluations.admission.accepted import AcceptedEvaluations, EvaluationPlan
+from reef.control.evaluations.admission.tasks import EvaluationTasks, MissingEvaluationTasksError, inputs_changed
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyModel

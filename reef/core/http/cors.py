@@ -9,7 +9,7 @@ from reef.core.http.errors import error_response, model_route, raised_answer
 from reef.core.http.origins import allowed_request_hostnames, console_origins, host_header_allowed
 
 METHODS = frozenset({"GET", "POST", "DELETE"})
-HEADERS = frozenset({"authorization", "content-type", "if-match", "x-reef-scenario"})
+HEADERS = frozenset({"authorization", "content-type", "idempotency-key", "if-match", "x-reef-scenario"})
 EXPOSE_HEADERS = "etag, x-reef-agent-record-id, x-reef-artifact-id"
 
 

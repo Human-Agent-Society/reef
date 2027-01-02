@@ -21,10 +21,10 @@ from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.candidates import ScenarioCandidates
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluations import automatic as automatic_evaluations
-from reef.control.evaluations.admission import ModelNotReadyError
-from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
-from reef.control.evaluations.reruns import AutomaticOwnership
+from reef.control.evaluations.activation import automatic as automatic_evaluations
+from reef.control.evaluations.activation.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
+from reef.control.evaluations.admission.admission import ModelNotReadyError
+from reef.control.evaluations.reruns.reruns import AutomaticOwnership
 from reef.control.scenario.live_objects import LiveObjects
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, EvaluationRollout

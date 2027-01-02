@@ -17,10 +17,12 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence, Sized
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from itertools import pairwise
 from typing import Any
 
 from reef.core.chat_requests import prompt_text_parts
+from reef.core.prompt_encoding import PromptEncoder, copied_prompt_encoder, shapes_only_text
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
 from reef.core.trajectory.payloads import arguments_value, reef_extension, wrapped_arguments
@@ -175,19 +177,47 @@ class ChatTemplate(ABC):
         return None
 
 
+class TemplateEncoder:
+    """The prompt encoder of a tokenizer, made at its first use.
+
+    Values: ``encoder`` is the ``copied_prompt_encoder`` of ``tokenizer``, None when it needs the full encode.
+    Purpose: every ``TokenizerChatTemplate`` of one tokenizer shares one, so that they share its cache.
+    """
+
+    def __init__(self, tokenizer: object) -> None:
+        self.tokenizer = tokenizer
+
+    @cached_property
+    def encoder(self) -> PromptEncoder | None:
+        return copied_prompt_encoder(self.tokenizer)
+
+
 class TokenizerChatTemplate(ChatTemplate):
     """The chat template of a Hugging Face tokenizer, with fixed template arguments.
 
     Values: ``tokenizer`` has ``apply_chat_template``; ``template_kwargs`` are the arguments of every render, such as
     ``{"enable_thinking": False}``. They must equal the arguments that the serving engine rendered with.
+    ``shared_encoder`` is the ``TemplateEncoder`` of ``tokenizer``; by default the template makes one.
+
+    Each turn of a trajectory renders the conversation before it again. When the tokenizer allows it, a render encodes
+    only the text that no earlier one held, with the IDs of one full encode (``reef.core.prompt_encoding``).
     """
 
-    def __init__(self, tokenizer: Any, template_kwargs: Mapping[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        tokenizer: Any,
+        template_kwargs: Mapping[str, Any] | None = None,
+        *,
+        shared_encoder: TemplateEncoder | None = None,
+    ) -> None:
         self.tokenizer = tokenizer
         self.template_kwargs = dict(template_kwargs or {})
+        self.shared_encoder = TemplateEncoder(tokenizer) if shared_encoder is None else shared_encoder
 
     def with_arguments(self, arguments: Mapping[str, Any]) -> TokenizerChatTemplate:
-        return TokenizerChatTemplate(self.tokenizer, {**self.template_kwargs, **arguments})
+        return TokenizerChatTemplate(
+            self.tokenizer, {**self.template_kwargs, **arguments}, shared_encoder=self.shared_encoder
+        )
 
     @property
     def vocabulary_size(self) -> int | None:
@@ -196,20 +226,24 @@ class TokenizerChatTemplate(ChatTemplate):
     def render(
         self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None, *, prompt: bool
     ) -> list[int]:
-        # tokenize=True and return_dict=False return a flat list of token IDs. A template raises what its Jinja code
-        # raises, so every failure becomes the ValueError of a conversation that cannot render.
+        encoder = self.shared_encoder.encoder
+        if encoder is not None and not shapes_only_text(self.tokenizer.apply_chat_template, self.template_kwargs):
+            encoder = None
+        # return_dict=False returns a flat list of token IDs, or the text without tokenize. A template raises what its
+        # Jinja code raises, and an encode refuses text with a lone surrogate, so every failure becomes the ValueError
+        # of a conversation that cannot render.
         try:
-            ids = self.tokenizer.apply_chat_template(
+            rendered = self.tokenizer.apply_chat_template(
                 list(messages),
                 tools=list(tools) if tools else None,
-                tokenize=True,
+                tokenize=encoder is None,
                 add_generation_prompt=prompt,
                 return_dict=False,
                 **self.template_kwargs,
             )
+            return [int(token) for token in rendered] if encoder is None else encoder.encode(rendered)
         except Exception as exc:
             raise ValueError(f"the chat template cannot render the conversation: {exc}") from exc
-        return [int(token) for token in ids]
 
 
 @dataclass(frozen=True)

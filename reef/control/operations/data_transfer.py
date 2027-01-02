@@ -60,6 +60,7 @@ from reef.control.operations.data import (
 )
 from reef.control.operations.data_tasks import create_task_directories
 from reef.control.operations.file_export import EXPORT_HEADER, existing_file_export, publish_file_export
+from reef.core.errors import RequestStatusError
 from reef.core.http.public import TRANSFER_KINDS
 from reef.core.work.data import (
     DATA_EXPORT_KIND_CONTRACT,
@@ -76,8 +77,8 @@ from reef.core.work.data import (
     check_owner,
 )
 from reef.core.work.queue import WorkItem
-from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import WorkLeaseLostError
+from reef.protocol.base import JsonValue, canonical_json
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
@@ -95,16 +96,27 @@ MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 EXPORT_READ_ITEMS = 16
 
 
-def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+def keyed_transfer_id(owner: str, kind: str, key: str) -> str:
+    """The ID of the transfer of ``kind`` that ``owner`` starts with the idempotency key ``key``."""
+    return f"{kind}:{hashlib.sha256(canonical_json([owner, kind, key]).encode()).hexdigest()}"
+
+
+def start_transfer(
+    data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue], *, key: str | None = None
+) -> dict[str, JsonValue]:
     """Check the request ``body`` of an import or an export of ``owner`` and queue it; return its status.
 
     An import body is ``{uri, metadata, set_instances?}`` (``DataImportRequest``); an export body is ``{uri}`` with
     ``ids``, ``set``, or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for
     another owner name or body.
+
+    ``key`` is the request's idempotency key, or None to start a new transfer. The ID of the work item derives from
+    it, so the queue keeps the key as long as the item: the same key and body return the first transfer in its
+    current state, also when it failed, and another body raises a 409 ``RequestStatusError``.
     """
     check_owner(owner)
     kind = TRANSFER_KINDS[segment]
-    item_id = f"{kind}:{uuid.uuid4().hex}"
+    item_id = f"{kind}:{uuid.uuid4().hex}" if key is None else keyed_transfer_id(owner, kind, key)
     if kind == DATA_IMPORT_KIND:
         work = DATA_IMPORT_KIND_CONTRACT.new_work(
             DATA_QUEUE, item_id, owner, kind, DataImportRequest.of_body(owner, body)
@@ -113,7 +125,14 @@ def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str
         work = DATA_EXPORT_KIND_CONTRACT.new_work(
             DATA_QUEUE, item_id, owner, kind, DataExportRequest.of_body(owner, body)
         )
-    return transfer_json(data.queue.append(work))
+    try:
+        return transfer_json(data.queue.append(work))
+    except WorkConflictError:
+        raise RequestStatusError(
+            f"the Idempotency-Key already started another {segment[:-1]} of {owner!r}",
+            code="idempotency_conflict",
+            status=409,
+        ) from None
 
 
 def transfer_status(data: DataAccess, owner: str, segment: str, transfer_id: str) -> dict[str, JsonValue]:

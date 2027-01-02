@@ -518,8 +518,10 @@ class GitWorkspace:
             "filter.lfs.required=false",
         ]
         if paths is not None:
-            # A line is a pattern. After a backslash, a special character names itself.
-            patterns = "".join("/" + re.sub(r"([\\*?\[ ])", r"\\\1", path) + "\n" for path in paths)
+            # A line is a pattern. After a backslash, a special character names itself. Nothing names a line break, so
+            # "?", which matches any character, stands in its place.
+            escaped = (re.sub(r"([\\*?\[ ])", r"\\\1", path) for path in paths)
+            patterns = "".join("/" + re.sub(r"[\r\n]", "?", pattern) + "\n" for pattern in escaped)
             (git_directory / "info" / "sparse-checkout").write_text(patterns, encoding="utf-8")
             settings += ["core.sparseCheckout=true", "core.sparseCheckoutCone=false"]
         options = [option for setting in settings for option in ("-c", setting)]
@@ -532,9 +534,16 @@ class GitWorkspace:
                 "GIT_WORK_TREE": str(destination.resolve()),
             },
         )
+        directories = tuple(path for path in paths or () if path.endswith("/"))
         pointers: list[tuple[Path, str, int]] = []
-        for path in destination.rglob("*"):
+        for path in tuple(destination.rglob("*")):
             status = path.lstat()
+            if paths is not None and not stat.S_ISDIR(status.st_mode):
+                # A pattern also matches the files of a directory of its name, and "?" another character.
+                name = path.relative_to(destination).as_posix()
+                if name not in paths and not name.startswith(directories):
+                    path.unlink()
+                    continue
             if stat.S_ISREG(status.st_mode) and (named := read_lfs_pointer(path, status.st_size)) is not None:
                 pointers.append((path, *named))
         missing = [pointer for pointer in pointers if not link_lfs_object(self.lfs_objects, *pointer, self.linking)]
@@ -552,7 +561,8 @@ class GitWorkspace:
         only: tuple[str, ...] = ()
         if paths is not None:
             # A comma ends a pattern of Git LFS. A "?" matches any character, so also the special one in its place.
-            names = (re.sub(r"[\\*?\[,]", "?", path) for path in paths)
+            # Without the leading slash, a file name matches in every directory. Git LFS trims space at the end.
+            names = ("/" + re.sub(r"[\\*?\[,]|\s\Z", "?", path) for path in paths)
             only = ("--include", ",".join(f"{name}**" if name.endswith("/") else name for name in names))
         self.client.git("-c", f"lfs.storage={storage.resolve()}", "lfs", "fetch", *only, "origin", commit)
         for path, object_id, byte_count in missing:

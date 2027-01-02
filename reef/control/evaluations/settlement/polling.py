@@ -7,10 +7,10 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.activation.activations import ActivationRetry, EvaluationActivations
+from reef.control.evaluations.progress import (
     settled_state,
 )
-from reef.control.evaluations.activations import ActivationRetry, EvaluationActivations
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     TASK_TEMPLATE_KIND,

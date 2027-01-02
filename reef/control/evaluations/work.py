@@ -8,7 +8,7 @@ from collections.abc import Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 
-from reef.control.evaluation_progress import RolloutCounts, count_rollouts, evaluation_progress
+from reef.control.evaluations.progress import RolloutCounts, count_rollouts, evaluation_progress
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,

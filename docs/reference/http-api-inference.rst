@@ -42,9 +42,13 @@ How a request selects its artifact
   - Rollout calls and requests that name an artifact skip the split.
   - The record keeps ``artifact_id`` and ``metadata.traffic`` (the bucket and the weights).
 
-- **Retry.** Reef runs a call once more when the engine aborts a non-streaming answer, or refuses the model name before
-  any output. A request that selected its artifact keeps it, or gets 503 with ``Retry-After: 1``. Another request can
-  reach a new active artifact.
+- **Weight loads.** An engine refuses calls while it loads weights. Reef holds such a call, streaming or not, and sends
+  it again until the engine accepts it. After 60 seconds, or ``inference.timeout-s`` when that is shorter, the answer is
+  503 with ``Retry-After: 1``. Give the client a time limit longer than the load. A call with binding headers is not
+  held: it gets the 503 at once.
+- **Aborted answers.** Reef runs a call once more when the engine aborts a non-streaming answer. A second abort is 409.
+- **The artifact of a retry.** In both cases, a request that selected its artifact keeps it, or gets 503 with
+  ``Retry-After: 1`` at once when the artifact is no longer served. Another request can reach a new active artifact.
 - **Streams.** A stream does not run again after its first frame. When it fails later, Reef closes the connection: the
   client reads a transport error and gets no receipt. When the engine aborts it, the stream ends normally, but without
   a receipt. Neither record trains.

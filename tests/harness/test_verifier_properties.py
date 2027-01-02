@@ -11,6 +11,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.harness.harbor.capture_mode import NoModelCalls
 from reef.harness.harbor.rollouts import RolloutRow, TaskRolloutRunner, missing_reward_error, rollout_reward
 
 SCORES = st.floats(0, 1, allow_nan=False)
@@ -48,7 +49,7 @@ def test_scoring_and_missing_reward_diagnostics_follow_the_recorded_trial_outcom
                 agent=None,
                 lab=SimpleNamespace(run=AsyncMock(return_value=row)),
                 is_reporting=False,
-                is_unrecorded=False,
+                capture_mode=NoModelCalls(),
                 verifier_timeout_reward=fallback,
             )
             result = asyncio.run(TaskRolloutRunner.run_async(runner, task))
