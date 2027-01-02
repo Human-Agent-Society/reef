@@ -225,3 +225,14 @@ def loss_metrics(
         "distill_divergence": sum_of_sample_mean(divergence.detach()),
         "distill_sample_weight": sum_of_sample_mean(torch.cat(sample_weight_rows, dim=0)),
     }
+
+
+__all__ = [
+    "batch_sample_weights",
+    "leave_out_first_response_tokens",
+    "loss_metrics",
+    "sequence_importance_weight",
+    "sum_of_weighted_sample_means",
+    "token_importance_weights",
+    "truncated_importance_weights",
+]

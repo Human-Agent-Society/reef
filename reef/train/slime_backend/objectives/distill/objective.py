@@ -54,9 +54,7 @@ from reef.train.slime_backend.objectives.distill.reduction import (
     batch_sample_weights,
     leave_out_first_response_tokens,
     loss_metrics,
-    sequence_importance_weight,
     sum_of_weighted_sample_means,
-    token_importance_weights,
     truncated_importance_weights,
 )
 from reef.train.slime_backend.objectives.distill.teacher_engine import ENGINE_TEACHER_BATCH_KEYS
@@ -813,24 +811,17 @@ def distill_actor_pre_train(actor: Any, rollout_data: dict[str, Any]) -> None:
 
 
 __all__ = [
-    "batch_sample_weights",
     "check_teacher_engine_columns",
     "chunked_token_divergence",
     "distill_actor_pre_train",
     "distill_loss",
     "full_vocabulary_divergences",
     "full_vocabulary_divergences_with_sampled",
-    "leave_out_first_response_tokens",
-    "loss_metrics",
     "restricted_divergence",
     "sampled_reverse_kl",
     "score_centering_correction",
-    "sequence_importance_weight",
     "student_response_rows",
-    "sum_of_weighted_sample_means",
     "token_divergence",
-    "token_importance_weights",
     "top_k_divergences",
     "top_k_divergences_with_stats",
-    "truncated_importance_weights",
 ]

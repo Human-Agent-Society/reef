@@ -6,7 +6,8 @@ from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
-from reef.train.slime_backend.objectives.distill.objective import restricted_divergence, token_importance_weights
+from reef.train.slime_backend.objectives.distill.objective import restricted_divergence
+from reef.train.slime_backend.objectives.distill.reduction import token_importance_weights
 from reef.train.slime_backend.vocab_parallel import gather_log_probs_at_ids, native_topk_ids
 
 

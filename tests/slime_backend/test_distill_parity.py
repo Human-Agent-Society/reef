@@ -30,9 +30,9 @@ from reef.train.slime_backend.objectives.distill.objective import (
     chunked_token_divergence,
     restricted_divergence,
     sampled_reverse_kl,
-    sequence_importance_weight,
     token_divergence,
 )
+from reef.train.slime_backend.objectives.distill.reduction import sequence_importance_weight
 from reef.train.slime_backend.objectives.distill.teacher import (
     ACTOR_TAG,
     TEACHER_TAG,
