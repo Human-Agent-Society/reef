@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 import random
 import threading
 import time
@@ -36,7 +35,6 @@ from reef.execution.sandbox.e2b.command_io import RecordedCommandIO
 from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramLaunchError,
-    ProgramTimeoutError,
     SandboxCapacityError,
     SandboxCreateError,
     SandboxProgram,
@@ -46,6 +44,7 @@ from reef.execution.sandbox.process import (
 )
 from reef.execution.sandbox.relay import ANSWER_SECONDS
 from reef.execution.sandbox.remote import (
+    MAX_OUTPUT_BYTES,
     PROVIDER_CALL_THREADS,
     SANDBOX_MARGIN_S,
     RemoteExecutor,
@@ -82,9 +81,8 @@ KILL_TIMEOUT_S = 10.0
 #: The seconds that the request to delete a sandbox may take, whatever the options say. The end of a run waits for it, and
 #: the timeout of the sandbox ends one that stays.
 DELETE_TIMEOUT_S = 30.0
-#: How much earlier than its time limit, in seconds, a program can end for the limit: the clock of the sandbox is not the
-#: one of the Reef host.
-CLOCK_SLACK_S = 1.0
+#: The most bytes of each output stream that :meth:`E2BSession.launch` returns: the last ones.
+MAX_PROGRAM_OUTPUT_BYTES = 16 * 1024 * 1024
 #: The templates that this process found or built (:func:`template_key`), and one lock for each template that it looked
 #: for, so that concurrent opens build a missing one once.
 CONFIRMED_TEMPLATES: set[tuple[str, str]] = set()
@@ -549,7 +547,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
     def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
         from reef.execution.sandbox.e2b.commands import run_recorded
 
-        return run_recorded(self.sandbox, self, command, env, timeout)
+        return run_recorded(self.sandbox, self, command, env, timeout, max_output=MAX_OUTPUT_BYTES)
 
     def launch(
         self,
@@ -562,37 +560,31 @@ class E2BSession(RemoteSession, RecordedCommandIO):
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> ProcessOutcome:
-        from e2b import CommandExitException, TimeoutException
-
-        from reef.execution.sandbox.e2b.commands import LAUNCH_RETRIES, wait_process
+        from reef.execution.sandbox.e2b.commands import run_recorded
 
         command, envs = remote_command(argv, {**env, **self.env}, root)
         command = protected_command(command, envs, root, workspace, writable_paths, readonly_paths)
-        cwd = f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}"
-        process_id: int | None = None
         finished = False
-        deadline = math.inf
         try:
-            self.push(root)
-            deadline = time.monotonic() + timeout
-            process = self.sandbox.commands.run(command, envs=envs, cwd=cwd, timeout=timeout, background=True)
-            process_id = process.pid
-            result = wait_process(self.sandbox, process, deadline, LAUNCH_RETRIES)
+            try:
+                self.push(root)
+            except Exception as exc:
+                raise ProgramLaunchError(f"could not copy {root.name} to the E2B sandbox: {exc}") from exc
+            outcome = run_recorded(
+                self.sandbox,
+                self,
+                command,
+                envs,
+                timeout,
+                user=None,
+                cwd=f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}",
+                # The jail has a /tmp of its own, so the program cannot change its record.
+                directory="/tmp",
+                max_output=MAX_PROGRAM_OUTPUT_BYTES,
+            )
             finished = True
-            return ProcessOutcome(result.exit_code, result.stdout, result.stderr)
-        except CommandExitException as exc:
-            finished = True
-            return ProcessOutcome(exc.exit_code, exc.stdout, exc.stderr)
-        except TimeoutException as exc:
-            # The SDK also raises it for its own requests, such as the start, and for a lost connection.
-            if process_id is None or time.monotonic() < deadline - CLOCK_SLACK_S:
-                raise ProgramLaunchError(f"the E2B sandbox could not run the process: {exc}") from exc
-            raise ProgramTimeoutError(f"the process ran past its {timeout:g} s limit in the E2B sandbox") from exc
-        except Exception as exc:
-            raise ProgramLaunchError(f"the E2B sandbox could not run the process: {exc}") from exc
+            return outcome
         finally:
-            if process_id is not None and not finished:
-                self.kill_command(process_id)
             try:
                 self.pull(root)
             except Exception as exc:

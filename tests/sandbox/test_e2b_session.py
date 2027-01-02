@@ -20,6 +20,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.execution.sandbox.e2b import executor
 from reef.execution.sandbox.e2b.executor import E2BExecutor, E2BSession
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
 from tests.support.polling import wait_until
@@ -34,6 +35,11 @@ import os, sys
 os.setsid()
 os.execvp(sys.argv[1], sys.argv[1:])
 """
+
+
+def in_home(text: str, home: Path) -> str:
+    """``text`` with the records of root and of the sandbox's user in ``home``."""
+    return text.replace("/root/", f"{home}/").replace("/tmp/reef-command-", f"{home}/reef-command-")
 
 
 class Stream:
@@ -67,7 +73,7 @@ class Stream:
 
 
 class Commands:
-    """The SDK's ``commands`` of a sandbox whose ``/root`` is ``home``.
+    """The SDK's ``commands`` of a sandbox whose ``/root`` and records are in ``home``.
 
     ``failures`` holds the error of each output stream in turn, and None for a stream that lasts. With
     ``after_exit``, a stream fails only once the command has ended.
@@ -91,7 +97,7 @@ class Commands:
         if self.unreachable:
             raise e2b.SandboxUnreachableException("no route")
         process = subprocess.Popen(
-            ["/bin/bash", "-c", command.replace("/root/", f"{self.home}/")],
+            ["/bin/bash", "-c", in_home(command, self.home)],
             env={"PATH": f"{self.home}/bin:/usr/bin:/bin", **(envs or {})},
             start_new_session=True,
         )
@@ -131,7 +137,7 @@ class Files:
 
     def read(self, path: str, *, format: str, user: str) -> Reader:
         assert (format, user) == ("stream", "root")
-        return Reader(self, Path(path.replace("/root/", f"{self.home}/")).read_bytes())
+        return Reader(self, Path(in_home(path, self.home)).read_bytes())
 
 
 class Reader:
@@ -214,7 +220,7 @@ def test_recovery_after_a_failed_launch_preserves_command_identity_across_lost_e
     assert session.execute("true", env={}, timeout=60) == ProcessOutcome(0, "", "")
     expected.append((0, "", ""))
     assert runner.connects == 3
-    assert runner.options == [{"user": "root", "timeout": 60}] * len(expected)
+    assert runner.options == [{"user": "root", "cwd": None, "timeout": 60}] * len(expected)
     assert records(tmp_path) == sorted(["err", "out", "status"] * len(expected))
     saved = [
         (int(file.read_text()), file.with_suffix(".out").read_text(), file.with_suffix(".err").read_text())
@@ -229,7 +235,7 @@ def test_both_output_streams_keep_the_last_bytes_and_a_growing_record_is_read_on
 ) -> None:
     text = "é" * 3000 + "end\n"
     for limit in (1, 4095, 4096, 4097, 4999, 5000, 6004, 6005):
-        monkeypatch.setattr(commands, "MAX_OUTPUT_BYTES", limit)
+        monkeypatch.setattr(executor, "MAX_OUTPUT_BYTES", limit)
         outcome = session.execute(
             'printf "%s" "$OUT"; printf "%s" "$ERR" >&2', env={"OUT": text, "ERR": "ok"}, timeout=60
         )
@@ -285,6 +291,38 @@ def test_stream_drops_reconnect_to_the_original_process_without_repeating_its_si
         assert runner.connects == attempt * len(drops()) and len(runner.started) == attempt
         assert effects.read_text().splitlines() == ["once"] * attempt
         finished.unlink()
+
+
+@pytest.mark.property
+@settings(max_examples=8, deadline=None)
+@given(
+    st.lists(st.tuples(st.text("ab é", max_size=5), st.integers(0, 4)), min_size=1, max_size=4),
+    st.integers(0, 3),
+    st.booleans(),
+)
+@example([("before", 2), ("after", 4)], 3, False)
+@example([("lost", 0)], 0, True)
+def test_a_program_keeps_its_output_and_its_time_over_each_drop_of_its_stream(pieces, exit_code, after_exit) -> None:
+    """The program prints one piece after another. The stream drops with a different error of the SDK for each."""
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        home = Path(directory)
+        (home / "bin").mkdir()
+        (home / "bin" / "setsid").write_text(SETSID)
+        (home / "bin" / "setsid").chmod(0o755)
+        provider = Sandbox(home)
+        provider.commands.after_exit = after_exit
+        provider.commands.failures = [drops()[kind] for _, kind in pieces]
+        # The jail is tested with a real bwrap elsewhere, and the sandbox's paths do not exist here.
+        patch.setattr(executor, "protected_command", lambda command, *jail: command)
+        patch.setattr(commands, "RECORDED_RETRIES", replace(commands.RECORDED_RETRIES, pause_s=0.0))
+        with closing(E2BSession(provider)) as session:
+            patch.setattr(session, "push", lambda root: None)
+            patch.setattr(session, "pull", lambda root: None)
+            script = "".join(f"printf '%s\\n' '{text}'; sleep 0.01; " for text, _ in pieces) + f"exit {exit_code}"
+            outcome = session.launch(["/bin/sh", "-c", script], root=home, workspace=home, env={}, timeout=60)
+        assert outcome == ProcessOutcome(exit_code, "".join(f"{text}\n" for text, _ in pieces), "")
+        assert len(provider.commands.started) == 1 and provider.commands.started[0].wait(10) == exit_code
+        assert provider.commands.options == [{"user": None, "cwd": f"/home/user/reef/{home.name}/.", "timeout": 60}]
 
 
 def alive(pid: int) -> bool:
@@ -357,7 +395,7 @@ def test_lost_exit_events_require_a_valid_status_strictly_before_the_deadline(
             with pytest.raises(ProgramTimeoutError, match="ran past its 1 s limit"):
                 session.execute("true", env={}, timeout=1)
     with monkeypatch.context() as patch:
-        patch.setattr(commands, "recorded_command", lambda command, record: "exit 0")
+        patch.setattr(commands, "recorded_command", lambda command, record, max_output: "exit 0")
         runner.failures = drops()[:1]
         with pytest.raises(ProgramLaunchError, match="lost the command"):
             session.execute("true", env={}, timeout=60)

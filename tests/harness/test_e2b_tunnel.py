@@ -45,85 +45,10 @@ from reef.harness.harbor import bridge_client
 from tests.support.polling import wait_until
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    "drops, elapsed, failure",
-    [
-        (1, 2, None),
-        (2, 2, None),
-        (3, 2, ProgramLaunchError),
-        (1, 60, ProgramTimeoutError),
-        (2, 59, ProgramTimeoutError),
-    ],
-)
-def test_disconnected_process_resumes_only_within_both_retry_and_time_budgets(
-    tmp_path, monkeypatch, drops, elapsed, failure
-):
-    pytest.importorskip("e2b")
-    rpc = pytest.importorskip("connectrpc.errors")
-    from connectrpc.code import Code
-
-    from reef.execution.sandbox.e2b import commands, executor
-
-    events = []
-    now = 0
-    clock = SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None)
-    for module in (executor, commands):
-        monkeypatch.setattr(module, "time", clock)
-
-    class Process:
-        pid = 42
-
-        def wait(self):
-            nonlocal now
-            now += elapsed
-            if now <= drops * elapsed:
-                raise rpc.ConnectError(Code.INTERNAL, "connection interrupted")
-            return SimpleNamespace(exit_code=0, stdout="complete output", stderr="")
-
-        def disconnect(self):
-            events.append("disconnect")
-
-    class Commands:
-        def run(self, command, *, background, **kwargs):
-            assert background
-            events.append("start")
-            return Process()
-
-        def connect(self, pid, *, timeout):
-            events.append(("resume", pid, timeout))
-            return Process()
-
-        def kill(self, pid):
-            events.append(("kill", pid))
-
-    sandbox = SimpleNamespace(commands=Commands(), kill=lambda **kwargs: None)
-    with closing(E2BSession(sandbox)) as session:
-        monkeypatch.setattr(session, "push", lambda root: events.append(("push", root)))
-        monkeypatch.setattr(session, "pull", lambda root: events.append(("pull", root)))
-
-        def launch():
-            return session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
-
-        if failure:
-            with pytest.raises(failure, match="connection" if failure == ProgramLaunchError else "60 s"):
-                launch()
-        else:
-            assert launch() == ProcessOutcome(0, "complete output", "")
-    expected = [("push", tmp_path), "start"]
-    for attempt in range(1, min(2, drops) + 1):
-        expected.append("disconnect")
-        if attempt * elapsed < 60:
-            expected.append(("resume", 42, 60 - attempt * elapsed))
-    if failure:
-        expected.append(("kill", 42))
-    assert events == [*expected, ("pull", tmp_path)]
-
-
 @pytest.mark.parametrize("step", ["copy", "start"])
 def test_a_timeout_before_the_program_runs_is_a_failed_launch(tmp_path, monkeypatch, step) -> None:
     e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import executor
+    from reef.execution.sandbox.e2b import commands
 
     now = 0.0
 
@@ -136,7 +61,7 @@ def test_a_timeout_before_the_program_runs_is_a_failed_launch(tmp_path, monkeypa
     with closing(E2BSession(sandbox)) as session:
         monkeypatch.setattr(session, "push", time_out if step == "copy" else lambda root: None)
         monkeypatch.setattr(session, "pull", lambda root: None)
-        monkeypatch.setattr(executor, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None))
+        monkeypatch.setattr(commands, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None))
         sandbox.commands.run.side_effect = time_out
         with pytest.raises(ProgramLaunchError, match="no answer"):
             session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
@@ -150,9 +75,9 @@ def test_a_timeout_before_the_program_runs_is_a_failed_launch(tmp_path, monkeypa
 def test_timed_out_command_is_killed_before_pull_and_the_session_accepts_a_new_process(
     pid: int, limit: int, ran_to_its_limit: bool
 ) -> None:
-    """A timeout that the SDK raises before the program's limit is its own request's, so the program did not fail."""
+    """A timeout that the SDK raises before the program's limit is the stream's own, so Reef opens another."""
     e2b = pytest.importorskip("e2b")
-    from reef.execution.sandbox.e2b import executor
+    from reef.execution.sandbox.e2b import commands
 
     now = 0.0
 
@@ -162,15 +87,21 @@ def test_timed_out_command_is_killed_before_pull_and_the_session_accepts_a_new_p
         raise e2b.TimeoutException("deadline exceeded")
 
     limit += 2
-    waits = [wait_until_the_timeout, lambda: SimpleNamespace(exit_code=0, stdout="retry", stderr="")]
+    first, second = Mock(pid=pid), Mock(pid=pid + 1)
+    first.wait.side_effect = wait_until_the_timeout
+    reconnected = Mock(pid=pid)
+    for stream in (reconnected, second):
+        stream.wait.return_value = SimpleNamespace(exit_code=0, stdout="", stderr="")
     sandbox = Mock()
-    command = sandbox.commands.run.return_value
-    command.pid = pid
-    command.wait.side_effect = lambda: waits.pop(0)()
+    sandbox.commands.run.side_effect = lambda command, **options: started.pop(0) if "background" in options else Mock()
+    sandbox.commands.connect.return_value = reconnected
+    started = [first, second]
+    killed: list[int] = []
+    sandbox.commands.kill.side_effect = killed.append
     pulled = []
 
     def pull(root):
-        sandbox.commands.kill.assert_called_once_with(pid)
+        assert killed == ([pid] if ran_to_its_limit else [])
         pulled.append(root)
 
     with (
@@ -181,16 +112,21 @@ def test_timed_out_command_is_killed_before_pull_and_the_session_accepts_a_new_p
         tmp_path = Path(folder)
         monkeypatch.setattr(session, "push", lambda root: None)
         monkeypatch.setattr(session, "pull", pull)
-        monkeypatch.setattr(executor, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None))
-        with pytest.raises(ProgramTimeoutError if ran_to_its_limit else ProgramLaunchError):
-            session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=limit)
+        monkeypatch.setattr(session, "read_start", lambda path, size: b"done" if path.endswith(".out") else b"")
+        monkeypatch.setattr(commands, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None))
+
+        def launch(timeout: int) -> ProcessOutcome:
+            return session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=timeout)
+
+        if ran_to_its_limit:
+            with pytest.raises(ProgramTimeoutError):
+                launch(limit)
+        else:
+            assert launch(limit) == ProcessOutcome(0, "done", "")
         assert pulled == [tmp_path]
-        command.pid = pid + 1
-        assert session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60) == ProcessOutcome(
-            0, "retry", ""
-        )
-    assert pulled == [tmp_path, tmp_path]
-    sandbox.commands.connect.assert_not_called()
+        assert launch(60) == ProcessOutcome(0, "done", "")
+    assert pulled == [tmp_path, tmp_path] and not started
+    assert sandbox.commands.connect.call_count == int(not ran_to_its_limit)
 
 
 class Gateway:
