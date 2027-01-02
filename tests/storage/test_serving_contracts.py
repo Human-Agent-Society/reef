@@ -142,7 +142,11 @@ def test_legacy_stop_and_candidate_payloads_round_trip_through_claims_and_termin
         assert claim is not None and STOP_SERVING_KIND_CONTRACT.payload_of(claim) == stop
         queue.finish(SERVING_QUEUE, "stop", "worker", {}, claim=claim)
         for index, fields in enumerate((None, {}, {"replicas": replicas})):
-            request = candidate if fields is None else ServeArtifactRequest(SELECTION, "weights", fields, "eval-1")
+            request = (
+                candidate
+                if fields is None
+                else ServeArtifactRequest(SELECTION, "weights", fields, evaluation_id="eval-1")
+            )
             if fields is not None:
                 assert ServeArtifactRequest.from_json(request.to_json()) == request
                 assert request.to_json()["serving_config"] == fields
@@ -167,7 +171,7 @@ def test_legacy_stop_and_candidate_payloads_round_trip_through_claims_and_termin
         (ServeRequest, {**OLD_SERVE, "artifact_id": ""}, "artifact_id must be a non-empty string"),
         (ServeRequest, {key: value for key, value in OLD_SERVE.items() if key != "aliases"}, "aliases must be"),
         (ServeRequest, {key: value for key, value in OLD_SERVE.items() if key != "beside"}, "beside must be"),
-        (ServeRequest, {**OLD_SERVE, "selection": {"weights": 3}}, "selection must be an artifact selection"),
+        (ServeRequest, {**OLD_SERVE, "selection": {"weights": 3}}, "selection: an artifact selection maps"),
         (ServeRequest, {**OLD_SERVE, "beside": {"artifact-0": {"component": "weights"}}}, "selection must be"),
         (
             ServeRequest,
@@ -178,7 +182,7 @@ def test_legacy_stop_and_candidate_payloads_round_trip_through_claims_and_termin
         (ScheduledStop, {"served": SERVED.to_json(), "stop_after": True}, "stop_after must be a finite number"),
         (ScheduledStop, {"stop_after": 1.0}, "a served artifact is an object"),
         (ServeArtifactRequest, {"selection": {"weights": "a"}}, "component must be a non-empty string"),
-        (ServeArtifactResult, {}, "served must be a served artifact or null"),
+        (ServeArtifactResult, {}, "served must be present"),
         (ServeResult, {"active": {"artifact_id": "a"}}, "a served artifact is an object"),
         (StartupReport, {"startup": {"artifact_id": "a", "phase": "idle", "at": 1.0}}, "phase must be one of"),
         (StartupReport, {"startup": {"artifact_id": "a", "phase": "load", "detail": 3, "at": 1}}, "detail must be"),

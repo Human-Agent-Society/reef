@@ -297,7 +297,7 @@ def queue_request(
     if action == "read-results" and name == EVALUATIONS_QUEUE:
         return 200, encode_response(evaluation_results(queue, item_id, query))
     if action == "read-logs":
-        # Read both the work item and its log lines from one snapshot without taking WORK_SEQUENCE.
+        # Read both the work item and its log lines from one snapshot without taking a counter.
         with queue.read_transaction() as bound:
             page = read_task(bound, name, item_id, action, query)
         return 200, encode_response(page)
@@ -308,7 +308,7 @@ def queue_request(
     if action == "current-request":
         return 200, encode_response(serving_operation(queue, action, body, secret))
     if action == "logs" or (action == "heartbeat" and "expected_revision" not in body):
-        # Lease extensions and log appends are idempotent without WORK_SEQUENCE or 7-day receipts. A heartbeat that
+        # Lease extensions and log appends are idempotent without a queue counter or 7-day receipts. A heartbeat that
         # names a revision runs in the request transaction below, which keeps its check and its write together.
         reply = worker_operation(queue, name, item_id, action, body, secret)
         result = with_leases(reply, action, secret, queue, replayed=False)
@@ -318,6 +318,8 @@ def queue_request(
     # Keep receipt identities distinct from any earlier, differently shaped transport.
     path = ROOT + canonical_json([name, item_id, action])
     request_id = request_receipt_id(principal, "POST", path, key)
+    # A maintenance request can change each queue.
+    queues = (name,) if name in CONTRACTS else tuple(CONTRACTS)
     recovery_limit = 16
     excluded_item_ids: set[str] = set()
     # An oversized reply rolls back. Try again with one item: a claim skips each oversized assignment, and a
@@ -348,7 +350,9 @@ def queue_request(
             excluded_item_ids=excluded_item_ids,
         )
         try:
-            receipt, replayed = request_transaction(queue, principal, "POST", path, key, fingerprint, operation)
+            receipt, replayed = request_transaction(
+                queue, principal, "POST", path, key, fingerprint, operation, queues=queues
+            )
             break
         except QueueResponseTooLargeError:
             if action == "claims" and (len(excluded_item_ids) > previous_excluded or body.get("limit", 1) != 1):

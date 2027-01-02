@@ -57,7 +57,7 @@ def test_terminal_job_selects_only_its_own_completed_record_upload(open_coordina
     with pytest.raises(ValueError, match="current claim"):
         queue.retry("jobs", "one", metadata={RECORD_UPLOADS_KEY: {}})
     # Neither side of the selection survives a transaction failure.
-    with pytest.raises(InterruptedError), queue.transaction() as transaction:
+    with pytest.raises(InterruptedError), queue.transaction("jobs") as transaction:
         complete(transaction)
         assert transaction.retained_job_records("s", "one") == expected
         raise InterruptedError
@@ -320,7 +320,7 @@ def test_training_stop_redelivery_survives_job_reuse_and_replacement_success(ope
 
         # A new consumer sees each lost delivery at its exact deadline, up to the one-minute cap.
         for delay in (1, 2, 4, 8, 16, 32, 60, 60)[:losses]:
-            with pytest.raises(InterruptedError), queue.transaction() as tx:
+            with pytest.raises(InterruptedError), queue.transaction("jobs") as tx:
                 tx.training_stops.acknowledge(kind, scope, retained)
                 assert not tx.training_stops.pending(retained)
                 raise InterruptedError

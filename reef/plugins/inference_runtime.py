@@ -39,7 +39,7 @@ from reef.core.errors import (
     UpstreamStatusError,
 )
 from reef.core.evaluation.policy import PolicyModel
-from reef.core.messages import Message
+from reef.core.messages import DeclarativeMessage, Message
 from reef.core.plugin_references import PluginConfigError
 from reef.core.plugins import Plugin, PluginReference
 from reef.core.serving import ServedArtifact
@@ -132,6 +132,7 @@ __all__ = [
     "ArtifactSourceError",
     "ComponentEntry",
     "ConfiguredFactory",
+    "DeclarativeMessage",
     "EngineReplica",
     "EngineReplicaLoad",
     "EngineReplicas",

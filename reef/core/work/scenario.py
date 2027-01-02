@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Self
 
-from reef.core.messages import EmptyMessage, Message, read_bool, read_texts
+from reef.core.message_fields import BOOLEAN, TEXT, listed
+from reef.core.messages import DeclarativeMessage, EmptyMessage, message_field
 from reef.core.work.queue import QueueContract, WorkKind
 from reef.protocol.base import JsonValue, MessageError
 
@@ -21,44 +21,37 @@ def cleanup_key(scenario: str) -> str:
     return f"scenario:{scenario}"
 
 
-@dataclass(frozen=True)
-class ScenarioCleanupResult(Message):
+class ScenarioCleanupResult(DeclarativeMessage):
     """The result of a ``scenario_delete`` item: what the cleanup of a deleted scenario did.
 
     ``archived`` is present exactly when ``deleted`` is true.
-
-    JSON keys:
-
-    - ``deleted`` (boolean): whether the scenario was marked deleted, so that the cleanup removed it. False when the
-      delete stopped before its mark: the scenario is whole, and the cleanup removed nothing.
-    - ``archived`` (list of string): the non-empty archive locations of the scenario's storage. Left out when
-      ``deleted`` is false.
 
     Purpose: control's sweep makes it in ``DeletedScenarioCleanup.clean_up_scenario`` and stores it in ``clean_up``;
     no service reads it.
     """
 
-    deleted: bool
-    archived: tuple[str, ...] | None = None
+    deleted: bool = message_field(
+        "deleted",
+        BOOLEAN,
+        "whether the scenario was marked deleted, so that the cleanup removed it. False when the delete stopped "
+        "before its mark: the scenario is whole, and the cleanup removed nothing.",
+    )
+    archived: tuple[str, ...] | None = message_field(
+        "archived",
+        listed(TEXT),
+        "the non-empty archive locations of the scenario's storage. Left out when ``deleted`` is false.",
+        default=None,
+        omit_default=True,
+    )
 
-    def __post_init__(self) -> None:
-        read_bool({"deleted": self.deleted}, "deleted")
+    def check_values(self) -> None:
         if self.deleted != (self.archived is not None):
             raise MessageError("a cleanup result names its archives exactly when the scenario was deleted")
-        if self.archived is not None and (
-            not isinstance(self.archived, tuple) or not all(isinstance(path, str) and path for path in self.archived)
-        ):
-            raise MessageError("archived must be a list of non-empty strings")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        if self.archived is None:
-            return {"deleted": self.deleted}
-        return {"deleted": self.deleted, "archived": list(self.archived)}
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        deleted = read_bool(value, "deleted")
-        return cls(deleted, read_texts(value, "archived") if deleted else None)
+        # A result that removed nothing has no archives, whatever else its object holds.
+        return cls(False) if value.get("deleted") is False else super().from_json(value)
 
 
 #: A cleanup item: its payload is ``{}``, because the item's scenario names the deleted scenario.

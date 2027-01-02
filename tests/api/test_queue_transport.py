@@ -1241,22 +1241,21 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
     import sqlalchemy
 
     from reef.core.http.data import utc_time
-    from reef.storage.sql.coordination.database import WORK_SEQUENCE
 
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
-            seq_table = local.database.tables.sequence
+            seq_table = local.database.tables.queue_sequence
             req_table = local.database.tables.work_request
 
             def snapshot():
                 with local.database.read() as conn:
                     seq = conn.execute(
-                        sqlalchemy.select(seq_table.c.value).where(seq_table.c.id == WORK_SEQUENCE)
-                    ).scalar_one()
+                        sqlalchemy.select(seq_table.c.value).where(seq_table.c.queue == "jobs")
+                    ).scalar()
                     receipts = conn.execute(
                         sqlalchemy.select(sqlalchemy.func.count()).select_from(req_table)
                     ).scalar_one()
-                return int(seq), int(receipts)
+                return seq, int(receipts)
 
             # Invalid body on an empty queue still returns 422 before short-circuiting.
             bad = await client.post(
@@ -1289,9 +1288,9 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
                 json={"worker_id": "w1", "backends": ["tinker"], "limit": 1},
             )
             assert claim_resp.status == 200
+            after_claim = snapshot()
             assignment = (await claim_resp.json())["assignments"][0]
             claim = {name: value for name, value in assignment["lease"].items() if name != "expires_at"}
-            after_claim = snapshot()
             replay = await client.post(
                 "/internal/v1/training/jobs/claim",
                 headers=headers("training", "real-claim"),
@@ -1299,7 +1298,7 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
             )
             assert replay.status == 200
             assert (await replay.json())["assignments"][0]["job_id"] == "hot"
-            # Heartbeat, logs, and read-logs take no WORK_SEQUENCE and write no work_request row.
+            # Heartbeat, logs, and read-logs take no queue counter and write no work_request row.
             hb = await client.post(
                 "/internal/v1/training/jobs/hot/heartbeat",
                 headers=headers("training", "hb-1"),

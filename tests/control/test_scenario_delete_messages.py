@@ -52,11 +52,11 @@ def test_a_malformed_cleanup_result_is_refused() -> None:
                     ScenarioCleanupResult(deleted, items)
     with pytest.raises(MessageError, match="deleted must be true or false"):
         ScenarioCleanupResult.from_json({})
-    with pytest.raises(MessageError, match="archived must be a list of non-empty strings"):
+    with pytest.raises(MessageError, match="names its archives exactly when"):
         ScenarioCleanupResult.from_json({"deleted": True})
     with pytest.raises(MessageError, match="exactly when the scenario was deleted"):
         ScenarioCleanupResult(False, ())
     with pytest.raises(MessageError, match="deleted must be true or false"):
         ScenarioCleanupResult(1, ())
-    with pytest.raises(MessageError, match="archived must be a list"):
+    with pytest.raises(MessageError, match="archived must be a non-empty string"):
         ScenarioCleanupResult(True, (1,))

@@ -25,6 +25,8 @@ from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from tests.support.work_queue import job
 
 REQUEST_FINGERPRINT = hashlib.sha256(b"request-body").hexdigest()
+#: The queues that the operations of these requests change.
+QUEUES = ("jobs",)
 
 
 def test_queue_request_commits_multiple_steps_and_replays_once(open_coordination):
@@ -43,9 +45,11 @@ def test_queue_request_commits_multiple_steps_and_replays_once(open_coordination
         finished = transaction.finish("jobs", claim.id, "worker", {"done": True}, claim=claim, now=3)
         return {"id": finished.id, "revision": finished.changed_sequence}
 
-    first = request_transaction(queue, "worker", "POST", "/tasks", "request-1", REQUEST_FINGERPRINT, operation, now=0)
+    first = request_transaction(
+        queue, "worker", "POST", "/tasks", "request-1", REQUEST_FINGERPRINT, operation, queues=QUEUES, now=0
+    )
     replay = request_transaction(
-        queue, "worker", "POST", "/tasks", "request-1", REQUEST_FINGERPRINT, operation, now=10
+        queue, "worker", "POST", "/tasks", "request-1", REQUEST_FINGERPRINT, operation, queues=QUEUES, now=10
     )
     assert first == ({"id": "first", "revision": 6}, False)
     assert replay == (first[0], True)
@@ -64,14 +68,16 @@ def test_queue_request_rolls_back_effects_and_receipt_on_failure(open_coordinati
         raise ValueError("response construction failed")
 
     with pytest.raises(ValueError, match="response construction failed"):
-        request_transaction(queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, failed, now=0)
+        request_transaction(
+            queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, failed, queues=QUEUES, now=0
+        )
     assert queue.read("jobs", "rollback") is None
 
     def succeeded(transaction):
         return {"sequence": transaction.append(job("rollback"), now=0).created_sequence}
 
     assert request_transaction(
-        queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, succeeded, now=0
+        queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, succeeded, queues=QUEUES, now=0
     ) == (
         {"sequence": 1},
         False,
@@ -88,7 +94,9 @@ def test_queue_request_cannot_commit_a_caught_nested_queue_failure(open_coordina
         return {"ignored": True}
 
     with pytest.raises(ReefError, match="failed queue operation"):
-        request_transaction(queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, operation, now=0)
+        request_transaction(
+            queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, operation, queues=QUEUES, now=0
+        )
     assert queue.read("jobs", "rollback") is None
 
 
@@ -109,6 +117,7 @@ def test_queue_request_refuses_to_persist_lease_tokens(open_coordination):
                 "request",
                 REQUEST_FINGERPRINT,
                 partial(operation, credential_field),
+                queues=QUEUES,
                 now=0,
             )
     assert queue.read("jobs", "secret") is None
@@ -137,11 +146,17 @@ def test_queue_request_scope_and_fingerprint_prevent_ambiguous_replay(open_coord
         ("first", "POST", "/tasks", "other"),
     ]
     for number, scope in enumerate(scopes, start=1):
-        assert request_transaction(queue, *scope, REQUEST_FINGERPRINT, operation, now=0) == ({"call": number}, False)
+        assert request_transaction(queue, *scope, REQUEST_FINGERPRINT, operation, queues=QUEUES, now=0) == (
+            {"call": number},
+            False,
+        )
     with pytest.raises(WorkRequestConflictError):
-        request_transaction(queue, *scopes[0], hashlib.sha256(b"changed").hexdigest(), operation, now=1)
+        request_transaction(queue, *scopes[0], hashlib.sha256(b"changed").hexdigest(), operation, queues=QUEUES, now=1)
     assert len(calls) == len(scopes)
-    assert request_transaction(queue, *scopes[0], REQUEST_FINGERPRINT, operation, now=1) == ({"call": 1}, True)
+    assert request_transaction(queue, *scopes[0], REQUEST_FINGERPRINT, operation, queues=QUEUES, now=1) == (
+        {"call": 1},
+        True,
+    )
 
 
 def test_queue_request_concurrent_replays_allocate_one_attempt(open_coordination):
@@ -155,7 +170,9 @@ def test_queue_request_concurrent_replays_allocate_one_attempt(open_coordination
 
     def request():
         barrier.wait(timeout=10)
-        return request_transaction(queue, "worker", "POST", "/claims", "same", REQUEST_FINGERPRINT, operation, now=1)
+        return request_transaction(
+            queue, "worker", "POST", "/claims", "same", REQUEST_FINGERPRINT, operation, queues=QUEUES, now=1
+        )
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         replies = list(executor.map(lambda _: request(), range(8)))
@@ -206,6 +223,7 @@ def test_request_receipt_and_signing_key_survive_reopen_and_mode_upgrade(backend
             "same",
             REQUEST_FINGERPRINT,
             lambda transaction: {"id": transaction.append(job("saved")).id},
+            queues=QUEUES,
             now=0,
         )
         table_name = database.tables.work_item.name if backend == "sqlite" else f"{schema}.work_item"
@@ -225,6 +243,7 @@ def test_request_receipt_and_signing_key_survive_reopen_and_mode_upgrade(backend
             "same",
             REQUEST_FINGERPRINT,
             lambda transaction: {"unexpected": True},
+            queues=QUEUES,
             now=1,
         ) == ({"id": "saved"}, True)
 
@@ -253,6 +272,7 @@ def test_queue_request_prunes_expired_receipts_in_bounded_batches(open_coordinat
         "fresh",
         REQUEST_FINGERPRINT,
         lambda transaction: {"new": True},
+        queues=QUEUES,
         now=2,
         retention_seconds=1,
     )
@@ -260,7 +280,15 @@ def test_queue_request_prunes_expired_receipts_in_bounded_batches(open_coordinat
         remaining = connection.execute(sqlalchemy.select(sqlalchemy.func.count()).select_from(table)).scalar_one()
     assert remaining == 205 - 100 + 1
     assert request_transaction(
-        queue, "worker", "POST", "/tasks", "fresh", REQUEST_FINGERPRINT, lambda transaction: {"expired": True}, now=3
+        queue,
+        "worker",
+        "POST",
+        "/tasks",
+        "fresh",
+        REQUEST_FINGERPRINT,
+        lambda transaction: {"expired": True},
+        queues=QUEUES,
+        now=3,
     ) == ({"expired": True}, False)
 
 
@@ -274,9 +302,19 @@ def test_caught_validation_before_opening_sql_aborts_receipt_and_work(open_coord
         return {"ignored": True}
 
     with pytest.raises(ReefError, match="failed queue operation"):
-        request_transaction(queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, operation, now=0)
+        request_transaction(
+            queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, operation, queues=QUEUES, now=0
+        )
     assert queue.read("jobs", "rollback-validation") is None
     response, replayed = request_transaction(
-        queue, "worker", "POST", "/tasks", "request", REQUEST_FINGERPRINT, lambda transaction: {"new": True}, now=1
+        queue,
+        "worker",
+        "POST",
+        "/tasks",
+        "request",
+        REQUEST_FINGERPRINT,
+        lambda transaction: {"new": True},
+        queues=QUEUES,
+        now=1,
     )
     assert not replayed and response == {"new": True}
