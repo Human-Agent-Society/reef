@@ -909,6 +909,28 @@ def test_prefill_continuations_agree_on_the_wire_and_keep_unsplit_training_token
     assert capture["response_message"] == buffered
 
 
+@pytest.mark.property
+@given(
+    st.text("ab\n", max_size=8),
+    st.one_of(st.text("ab\n", max_size=3), st.lists(st.one_of(st.text("ab\n", max_size=3), st.just(7)), max_size=3)),
+)
+@example("a\nb", ["\nb"])
+@example("aab", ["aab", "a"])
+def test_a_reply_ends_before_the_first_stop_string_and_training_keeps_its_tokens(reply, stop):
+    sampler = TemplateSampler({"go": "assistant:"}, reply)
+    response = chat(sampler, stop=stop)
+    stops = [value for value in ([stop] if isinstance(stop, str) else stop) if isinstance(value, str) and value]
+    # Read the reply as the engine writes it: one character at a time, until it ends with a stop string.
+    expected = reply
+    for end in range(1, len(reply) + 1):
+        lengths = [len(value) for value in stops if reply[:end].endswith(value)]
+        if lengths:
+            expected = reply[: end - max(lengths)]
+            break
+    assert response["choices"][0]["message"]["content"] == expected
+    assert response["training"]["tokens"] == [*sampler.tokenizer.encode("assistant:"), *sampler.reply]
+
+
 @pytest.mark.integration
 def test_stray_closers_warn_once_per_handler_without_changing_later_replies(caplog):
     messages = [{"role": "user", "content": "go"}]
