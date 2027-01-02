@@ -27,7 +27,7 @@ from reef.inference.contracts import InferenceRuntime
 from reef.inference.engines.process import ENGINE_PROCESS_TOKEN_ENV, PRESERVE_ENVIRON_ENV, stop_process_tree
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, config_string
-from reef.inference.startup import StartupFailedError, redeploying
+from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, stopping
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +106,8 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         return model
 
     def start(self, model: str) -> None:
-        """Start the engine with ``model`` and wait until it is ready; ``StartupFailedError`` when it does not start."""
+        """Start the engine with ``model`` and wait until it is ready; ``StartupFailedError`` when it does not start,
+        and ``StartupStoppedError`` when the serving work ends first (``stopping``)."""
         try:
             directory = model_directory(model)
         except ArtifactSourceError as error:
@@ -121,6 +122,9 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         )
         deadline = time.monotonic() + self.ready_timeout_seconds
         while time.monotonic() < deadline:
+            if stopping():
+                stop_process(process, token=token)
+                raise StartupStoppedError(f"the start of the local engine for model {model!r} was stopped")
             if process.poll() is not None:
                 stop_process(process, token=token)
                 raise StartupFailedError(f"the local engine for model {model!r} exited with code {process.returncode}")
