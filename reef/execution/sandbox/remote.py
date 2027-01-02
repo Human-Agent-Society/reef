@@ -634,6 +634,8 @@ class RemoteSession(ProgramExecutor):
                     unpack_untrusted(packed, directory, max_bytes=max_bytes, max_files=max_files)
             except UntrustedArchiveError as exc:
                 raise ProgramLaunchError(f"Reef refused {remote} of the {self.provider} sandbox: {exc}") from exc
+            except OSError as exc:
+                raise ProgramLaunchError(f"could not write the copy of {remote} to this host: {exc}") from exc
 
     @contextmanager
     def copy_archive(self) -> Iterator[str]:

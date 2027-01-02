@@ -238,8 +238,21 @@ def test_run_cleanup_failure_is_not_suppressed(tmp_path: Path, monkeypatch) -> N
         raise OSError("locked")
 
     monkeypatch.setattr("reef.harness.runs.run.shutil.rmtree", fail)
-    with pytest.raises(TaskRunError, match=r"cannot remove run root.*locked"):
-        remove_run_root(root)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rmdir", fail)
+        with pytest.raises(TaskRunError, match=r"cannot remove run root.*locked"):
+            remove_run_root(root)
+    # The second way to remove it needs no ``rmtree``.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_text("kept")
+    deep = root / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    (deep / "file").write_text("x")
+    (root / "a" / "link").symlink_to(outside)
+    (root / "a" / "b").chmod(0)
+    remove_run_root(root)
+    assert not root.exists() and (outside / "file").read_text() == "kept"
 
 
 def test_nonzero_exit_code_is_reported_not_raised(tmp_path: Path) -> None:

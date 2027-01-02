@@ -1,6 +1,7 @@
 """The counters, logs and model limits read by a harness evaluation."""
 
 import json
+import os
 import stat
 from contextlib import closing
 from dataclasses import replace
@@ -550,3 +551,36 @@ def test_a_run_cannot_take_its_log_away_from_reef(file_mode, directory_mode):
         result = run_task(get_adapter("pi"), {}, "task", executor=executor, keep_dir=kept)
         assert list(result.trajectory) == [{"type": "session"}]
         assert (kept / "session.jsonl").stat().st_mode & stat.S_IRUSR and kept.stat().st_mode & stat.S_IRWXU == 0o700
+
+
+@pytest.mark.parametrize("keeps", [False, True])
+@pytest.mark.parametrize("log", [b'{"type": "session"}\n', b"{\n{}\n"], ids=["log", "broken log"])
+@pytest.mark.parametrize("shape", ["pipe", "directory", "deep", "long"])
+def test_no_entry_beside_its_log_stops_the_evaluation_of_a_run(tmp_path, shape, log, keeps):
+    """An agent can leave any tree where its log goes. An error past its zero would stop the whole job."""
+
+    class ShapingExecutor(LoggingExecutor):
+        def launch(self, argv, *, root, **kwargs) -> ProcessOutcome:
+            outcome = super().launch(argv, root=root, **kwargs)
+            sessions = root / get_adapter("pi").trajectory_path
+            if shape == "pipe":
+                os.mkfifo(sessions / "pipe.jsonl")
+            elif shape == "directory":
+                (sessions / "other.jsonl").mkdir()
+            else:
+                # Each step is relative to the last one, so the whole path can be longer than one call takes.
+                directory = os.open(sessions, os.O_RDONLY)
+                for _ in range(1500 if shape == "deep" else 30):
+                    name = "d" if shape == "deep" else "d" * 200
+                    os.mkdir(name, dir_fd=directory)
+                    below = os.open(name, os.O_RDONLY, dir_fd=directory)
+                    os.close(directory)
+                    directory = below
+                os.close(directory)
+            return outcome
+
+    worker = TaskEvaluationWorker(get_adapter("pi"), ZeroScorer(), None, 30.0, ShapingExecutor(log), False)
+    kept = tmp_path / "kept" if keeps else None
+    assert worker.run_and_score({}, "task", kept, None).score == RolloutScore.scored(0.0)
+    if kept is not None:
+        assert next(kept.rglob("session.jsonl")).read_bytes() == log
