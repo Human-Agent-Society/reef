@@ -1,5 +1,6 @@
 """Git transport and blob round trips through local processes."""
 
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -45,7 +46,6 @@ def test_git_blob_round_trips_across_timed_and_untimed_commands(payload):
 @example(b"", b"second", False)
 def test_staging_s3_files_requires_the_etag_listed_for_each_key(first, second, reverse):
     from hashlib import sha256
-    from io import BytesIO
 
     from botocore.exceptions import ClientError
 
@@ -64,19 +64,92 @@ def test_staging_s3_files_requires_the_etag_listed_for_each_key(first, second, r
             client.get_object.side_effect = ClientError({"Error": {"Code": code}}, "GetObject")
             with pytest.raises(ArtifactSourceError if code == "SlowDown" else SourceChangedError):
                 source.stage_files(folder, paths)
-            key, tag, _ = listed[paths[0]]
-            client.get_object.assert_called_once_with(Bucket="bucket", Key=key, IfMatch=tag)
+            # The objects are read at once, so the second request can start before the first one fails.
+            wanted = [{"Bucket": "bucket", "Key": key, "IfMatch": tag} for key, tag, _ in listed.values()]
+            requests = [request.kwargs for request in client.get_object.call_args_list]
+            assert 1 <= len(requests) <= 2 and all(request in wanted for request in requests)
             assert not list(folder.iterdir())
             client.get_object.reset_mock()
 
-        bodies = [BytesIO(listed[path][2]) for path in paths]
-        client.get_object.side_effect = [{"Body": body} for body in bodies]
+        bodies = {key: BytesIO(data) for key, _, data in listed.values()}
+        client.get_object.side_effect = lambda **request: {"Body": bodies[request["Key"]]}
         digests = source.stage_files(folder, paths)
         assert digests == {name: sha256(data).hexdigest() for name, (_, _, data) in listed.items()}
-        for request, path, body in zip(client.get_object.call_args_list, paths, bodies, strict=True):
-            key, tag, data = listed[path]
-            assert request.kwargs == {"Bucket": "bucket", "Key": key, "IfMatch": tag}
-            assert body.closed and (folder / path).read_bytes() == data
+        requests = {request.kwargs["Key"]: request.kwargs for request in client.get_object.call_args_list}
+        assert client.get_object.call_count == len(listed)
+        for path, (key, tag, data) in listed.items():
+            assert requests[key] == {"Bucket": "bucket", "Key": key, "IfMatch": tag}
+            assert bodies[key].closed and (folder / path).read_bytes() == data
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(
+    st.dictionaries(
+        st.sampled_from(["a.jsonl", "b.jsonl", "sub/c", "weights.bin"]), st.binary(max_size=64), min_size=1
+    ),
+    st.data(),
+)
+def test_staging_a_directory_copies_the_chosen_files_only_and_refuses_one_that_changes(contents, data):
+    from hashlib import sha256
+
+    from reef.artifact.sources import DirectorySource, SourceChangedError, write_hashed
+
+    chosen = data.draw(st.lists(st.sampled_from(sorted(contents)), unique=True))
+    # A writer replaces ``changed`` right after the copy of ``copied``, which is that file or a later one.
+    changed = data.draw(st.sampled_from([None, *chosen]))
+    copied = None if changed is None else data.draw(st.sampled_from(chosen[chosen.index(changed) :]))
+
+    def write_then_change(chunks, target):
+        digest = write_hashed(chunks, target)
+        if copied is not None and target == folder / copied:
+            (source / changed).write_bytes(contents[changed] + b"more")
+        return digest
+
+    with TemporaryDirectory() as root:
+        source, folder = Path(root) / "source", Path(root) / "staged"
+        folder.mkdir()
+        for path, value in contents.items():
+            (source / path).parent.mkdir(parents=True, exist_ok=True)
+            (source / path).write_bytes(value)
+        files = DirectorySource(source, source_version="", link=False)
+        with patch("reef.artifact.sources.write_hashed", write_then_change):
+            if changed is not None:
+                with pytest.raises(SourceChangedError):
+                    files.stage_files(folder, chosen)
+                return
+            digests = files.stage_files(folder, chosen)
+        staged = {
+            path.relative_to(folder).as_posix(): path.read_bytes() for path in folder.rglob("*") if path.is_file()
+        }
+    assert staged == {path: contents[path] for path in chosen}
+    assert digests == {path: sha256(contents[path]).hexdigest() for path in chosen}
+
+
+def test_staging_s3_files_reads_as_many_objects_at_once_as_it_has_threads():
+    from threading import Barrier
+
+    from reef.artifact.sources import S3_DOWNLOAD_THREADS
+
+    # No request answers before all threads have sent one.
+    together = Barrier(S3_DOWNLOAD_THREADS, timeout=20)
+    client = Mock()
+    names = [f"{number}.jsonl" for number in range(2 * S3_DOWNLOAD_THREADS)]
+    client.get_paginator.return_value.paginate.return_value = [
+        {"Contents": [{"Key": f"set/{name}", "ETag": name} for name in names]}
+    ]
+
+    def get_object(**request):
+        together.wait()
+        return {"Body": BytesIO(request["Key"].encode())}
+
+    client.get_object.side_effect = get_object
+    with TemporaryDirectory() as root:
+        digests = S3PrefixFiles("s3://bucket/set", client, ()).stage_files(Path(root), names)
+        assert {path.name: path.read_text() for path in Path(root).iterdir()} == {
+            name: f"set/{name}" for name in names
+        }
+    assert digests.keys() == set(names)
 
 
 @pytest.mark.property
