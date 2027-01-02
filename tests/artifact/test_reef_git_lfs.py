@@ -1889,6 +1889,21 @@ def test_a_named_directory_is_no_file_and_downloads_nothing(tmp_path: Path, git_
     assert git_lfs_server.downloaded == []
 
 
+def test_a_named_file_is_downloaded_without_a_nested_file_of_its_name(
+    tmp_path: Path, git_lfs_server: GitLFSServer
+) -> None:
+    writer, reader = (
+        GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
+        for base in (tmp_path / "writer", tmp_path / "reader")
+    )
+    root = writer.register(root_tree(tmp_path / "root", {"a.bin": "root", "sub/a.bin": "nested"}), metadata={})
+
+    read = reader.materialize_component_files(root, None, ("a.bin",))
+
+    assert read.local_path is not None and (read.local_path / "a.bin").read_text() == "root"
+    assert len(git_lfs_server.downloaded) == 1
+
+
 def object_bytes(repository: Path) -> int:
     """The bytes of the LFS objects that the local ``repository`` holds."""
     return sum(path.stat().st_size for path in (repository / "lfs" / "objects").rglob("*") if path.is_file())
