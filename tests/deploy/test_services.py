@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import threading
-import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
@@ -42,7 +41,7 @@ from reef.control.training_requests import TrainingRequestQueue
 from reef.control.workers.data_sync import DataSyncWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.control.workers.served_models import ServedModelsPublisher
-from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, StoreChangesWatcher
+from reef.control.workers.store_changes import ROUNDS_PER_READ, TRAINING_WAKE_QUEUES, StoreChanges, StoreChangesWatcher
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import DeployConfigError
@@ -91,7 +90,7 @@ from tests.support.artifact_versions import ImportingComponent
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import runtime
 from tests.support.job_queue import ACCEPT_ALL, StepComponent, queued_step, registered_backends
-from tests.support.polling import async_wait_until, became_true
+from tests.support.polling import async_wait_until, became_true, wait_until
 from tests.support.runtime_stubs import (
     VERSION_FILE,
     DeclaredFacts,
@@ -1441,21 +1440,27 @@ def test_inference_app_wires_serving_priority_listener_before_starting_worker(
 @pytest.mark.integration
 def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interval(tmp_path: Path) -> None:
     """Both workers would look again only after a minute."""
-    watched, woken = threading.Event(), threading.Event()
+    woken = threading.Event()
 
     class WaitingWatcher(StoreChangesWatcher):
-        """Tells when it read the queue and starts to wait."""
+        """Tells for which announcements it read the queues when it starts to wait."""
+
+        read: Mapping[str, int] | None = None
 
         def wait_for_round(self) -> None:
-            watched.set()
+            self.read = self.seen
             super().wait_for_round()
+
+        def waits(self) -> bool:
+            """Whether it read the queues after every announcement so far, so only another one wakes it."""
+            return self.read == queue.arrivals.counts(TRAINING_WAKE_QUEUES)
 
     class WokenChanges(Changes):
         def wake_training(self, scenario: str) -> None:
             woken.set()
 
     class LateSteps(StepComponent):
-        """Saves its checkpoints after the worker looked and waits, and ends the job only after ``released``."""
+        """Saves its checkpoints after both workers looked and wait, and ends the job only after ``released``."""
 
         looked, released = threading.Event(), threading.Event()
 
@@ -1466,7 +1471,7 @@ def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interva
 
         def run(self, job: TrainingJob, directory: Path) -> Mapping[str, object]:
             assert self.looked.wait(20)
-            time.sleep(0.2)
+            wait_until(watcher.waits)
             result = super().run(job, directory)
             assert self.released.wait(40)
             return result
@@ -1487,7 +1492,6 @@ def test_a_checkpoint_reaches_control_when_it_is_stored_and_waits_for_no_interva
         watcher.start()
         worker.start()
         try:
-            assert watched.wait(20)
             queue.append(queued_step())
             assert woken.wait(20)
             (item,) = queue.items(JOBS_QUEUE)
