@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 from itertools import product
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, template_item_id
@@ -184,6 +186,35 @@ def test_the_next_check_is_bounded_and_leaves_time_for_a_last_one(retry, left):
     )
     # Until the last check had its time, the item never sleeps through to the deadline.
     assert left <= TEMPLATE_LAST_CHECK_S or at <= left - TEMPLATE_LAST_CHECK_S
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(
+    reasons=st.lists(st.text("abcdefgh ", min_size=1).map(str.strip).filter(bool), min_size=1, max_size=3),
+    restarts=st.booleans(),
+    outage=st.sampled_from([0.0, 1.0, TEMPLATE_WAIT_S]),
+)
+@example(reasons=["the registry builds it"], restarts=False, outage=0.0)
+def test_an_expired_template_names_what_it_last_waited_for_and_the_next_attempt_does_not(reasons, restarts, outage):
+    with TemporaryDirectory() as root:
+        bench = TestBench(Path(root), "slow")
+        for reason in reasons:
+            bench.builder.outcomes["slow"] = TemplatePendingError(60, reason)
+            assert bench.worker().run_once()
+            bench.now = bench.item().available_at
+            if restarts:
+                bench.builder.outcomes["slow"] = WorkerStoppedError()
+                assert bench.worker().run_once()
+        # No check runs after the deadline, so only the item can say what the templates waited for.
+        deadline = bench.item().metadata[ATTEMPT_DEADLINE]["at"]
+        bench.now = deadline + outage
+        calls = len(bench.builder.calls)
+        assert bench.worker().run_once()
+        assert len(bench.builder.calls) == calls
+        assert bench.item().error.endswith(f"was not ready after {TEMPLATE_WAIT_S:.0f} s: {reasons[-1]}")
+        retaken = bench.queue.take(EVALUATIONS_QUEUE, "w", [TASK_TEMPLATE_KIND])
+        assert (retaken.attempt_deadline, retaken.attempt_waits_for) == (None, None)
 
 
 @pytest.mark.parametrize("seconds", [-1, float("nan"), float("inf"), True, "60", None])
