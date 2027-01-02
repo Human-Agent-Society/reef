@@ -88,6 +88,7 @@ ROUTES = MappingProxyType(
         "data.delete_hold": PublicRoute("DELETE", HOLDS + "/{name}", access="manage"),
         "data.get_set_holds": PublicRoute("GET", "/reef/namespaces/{owner}/holds", access="read"),
         "evaluations.get_newest": PublicRoute("GET", "/reef/scenarios/{scenario}/evaluations", access="read"),
+        "evaluations.get_owner_evaluations": PublicRoute("GET", "/reef/namespaces/{owner}/evaluations", access="read"),
         "evaluations.get_evaluation": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/evaluations/{evaluation_id}", access="read"
         ),

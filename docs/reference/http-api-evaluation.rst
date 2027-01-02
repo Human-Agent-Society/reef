@@ -610,20 +610,27 @@ List evaluations
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists the evaluations of a scenario, newest first.
+Lists the evaluations of a scenario, newest first, in pages.
 
 **Request:** no body. Query parameters:
 
 .. container:: config
 
+   ``state`` : string
+       Only the evaluations in this state: ``queued``, ``running``, ``finished`` or ``failed``.
+
    ``limit`` : integer : 50
-       The most evaluations, from 1.
+       The most evaluations of a page, from 1.
+
+   ``before`` : string
+       The ``next`` of the previous page.
 
    ``summary`` : boolean : false
        ``true`` gives short rows.
 
-**Response:** 200 with ``{"scenario": string, "evaluations": list}``. Each entry has the fields of
-`Read an evaluation`_, without ``task_digests``. With ``summary=true``, an entry has these differences:
+**Response:** 200 with ``{"scenario": string, "evaluations": list, "next": string or null}``. ``next`` is the
+``before`` of the next page, or null after the last evaluation. Each entry has the fields of `Read an evaluation`_,
+without ``task_digests``. With ``summary=true``, an entry has these differences:
 
 .. container:: config
 
@@ -645,7 +652,7 @@ Lists the evaluations of a scenario, newest first.
 .. container:: errors
 
    400
-       A ``limit`` that is no positive integer.
+       A ``limit`` that is no positive integer, an unknown ``state``, or a ``before`` that no page returned.
 
 **Example:**
 
@@ -654,6 +661,53 @@ Lists the evaluations of a scenario, newest first.
    .. code:: bash
 
       curl -sS "http://127.0.0.1:8900/reef/scenarios/my-agent/evaluations?summary=true&limit=10" \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+List the evaluations of an owner
+--------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/evaluations``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Lists the evaluations of every scenario of the owner, newest first, in pages. The evaluations of a deleted scenario are
+not listed.
+
+**Request:** no body. Query parameters:
+
+.. container:: config
+
+   ``state`` : string
+       Only the evaluations in this state, as in `List evaluations`_.
+
+   ``limit`` : integer : 50
+       The most evaluations of a page, from 1 to 200.
+
+   ``before`` : string
+       The ``next`` of the previous page.
+
+**Response:** 200 with ``{"owner": string, "evaluations": list, "next": string or null}``. Each entry is the short row of
+`List evaluations`_ with ``summary=true``, and has ``scenario``. ``next`` is the ``before`` of the next page, or null
+after the last evaluation. A page can have fewer entries than ``limit`` before the last one, when an evaluation leaves
+``state`` or its scenario is deleted during the read, so go on until ``next`` is null. To see the evaluations that
+started since your first page, read that page again.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A ``limit`` outside 1 to 200, an unknown ``state``, or a ``before`` that no page returned.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS "http://127.0.0.1:8900/reef/namespaces/acme/evaluations?state=running&limit=20" \
         -H "Authorization: Bearer $REEF_TOKEN"
 
 Read an evaluation

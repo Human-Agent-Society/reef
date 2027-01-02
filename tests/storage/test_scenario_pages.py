@@ -1,4 +1,4 @@
-"""The reads over the scenarios of one owner: a page of the work queue over several scenarios, and their owners."""
+"""The reads over the scenarios of one owner: a page of the work queue, a page of evaluations, and their owners."""
 
 from __future__ import annotations
 
@@ -8,12 +8,16 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from reef.core.errors import ScenarioNotFoundError
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.work.queue import NewWork
+from reef.storage.scenario.evaluations import EvaluationPosition, newest_first
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase, SQLiteCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 SCENARIOS = ("a", "b", "other")
+REQUEST = ArtifactEvaluationRequest("a", "harness", {"name": "terminus-2"})
 #: An item of one scenario that is added, or None to read one more page.
 STEPS = st.lists(st.one_of(st.none(), st.sampled_from(SCENARIOS)), max_size=25)
 
@@ -83,3 +87,85 @@ def test_stored_owners_names_only_the_scenarios_with_stored_state(storage):
     # The read made no storage for the missing scenario.
     assert storage.stored_owners(asked) == {"owned": "acme", "own": "own"}
     assert storage.stored_owners(()) == {}
+
+
+def add_evaluation(storage, scenario: str, evaluation_id: str, created_at: float, *, failed: bool = False) -> None:
+    with closing(storage.open(scenario)) as session:
+        session.evaluations.create(
+            evaluation_id=evaluation_id, owner="service", request=REQUEST, created_at=created_at
+        )
+        if failed:
+            session.evaluations.fail(evaluation_id, error="stopped", finished_at=created_at + 1)
+
+
+#: One evaluation: its scenario, its creation time, the start of its ID, and whether it failed. The times repeat, and
+#: the IDs sort in another order in the collation of a language than by code point.
+EVALUATIONS = st.tuples(
+    st.sampled_from(SCENARIOS), st.sampled_from((1.0, 1.5, 2.0)), st.sampled_from("aB_"), st.booleans()
+)
+
+
+@pytest.mark.property
+def test_evaluation_pages_are_the_merged_lists_while_evaluations_come_and_scenarios_go(storage):
+    runs = iter(range(10**6))
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        stored=st.lists(EVALUATIONS, max_size=10),
+        # Between two pages: an evaluation is added, a scenario is deleted, or nothing happens.
+        changes=st.lists(st.one_of(st.none(), EVALUATIONS, st.sampled_from(("a", "b"))), max_size=5),
+        limit=st.integers(1, 4),
+        state=st.sampled_from((None, "failed", "running")),
+    )
+    def check(stored, changes, limit, state):
+        run = next(runs)
+        asked = [f"{run}-a", f"{run}-b", f"{run}-missing"]
+        gone: set[str] = set()
+
+        def add(evaluation) -> None:
+            scenario, created_at, start, failed = evaluation
+            if f"{run}-{scenario}" not in gone:
+                add_evaluation(storage, f"{run}-{scenario}", f"{start}{next(runs)}", created_at, failed=failed)
+
+        for evaluation in stored:
+            add(evaluation)
+        merged = []
+        for scenario in asked[:2]:
+            with closing(storage.open(scenario)) as session:
+                merged += [(scenario, key) for key in session.evaluations.newest_keys(limit=100, state=state)]
+        order = newest_first(key for _, key in merged)
+        assert [key for _, key in storage.newest_evaluations(asked, limit=100, state=state)] == list(order)
+
+        seen: list[tuple[str, EvaluationPosition]] = []
+        before = None
+        steps = iter(changes)
+        while True:
+            page = storage.newest_evaluations(asked, limit=limit, state=state, before=before)
+            seen += [(scenario, key.position) for scenario, key in page]
+            if len(page) < limit:
+                break
+            before = page[-1][1].position
+            change = next(steps, None)
+            if isinstance(change, str):
+                gone.add(f"{run}-{change}")
+                storage.archive(f"{run}-{change}")
+            elif change is not None:
+                add(change)
+        places = [(position.created_at, position.evaluation_id) for _, position in seen]
+        assert places == sorted(set(places), reverse=True)
+        kept = {(scenario, key.position) for scenario, key in merged if scenario not in gone}
+        assert kept <= set(seen)
+        assert {scenario for scenario, _ in seen} <= set(asked[:2])
+
+    check()
+
+
+def test_evaluation_reads_open_no_storage_for_a_scenario_without_one(storage):
+    add_evaluation(storage, "math", "e1", 1.0)
+    with storage.evaluation_reads("math") as store:
+        assert store.read("e1").created_at == 1.0
+    storage.archive("math")
+    for scenario in ("math", "missing"):
+        with pytest.raises(ScenarioNotFoundError), storage.evaluation_reads(scenario):
+            pass
+        assert storage.stored_owners((scenario,)) == {}
