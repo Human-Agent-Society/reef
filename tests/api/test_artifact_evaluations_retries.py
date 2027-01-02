@@ -1146,7 +1146,7 @@ def test_retention_after_read_preserves_legacy_rollout_names_and_scores(tmp_path
             assert result.scores.to_json() == [{"task": "add", "scores": [0.0]}, {"task": "sort", "scores": [1.0]}]
             # A writer that used the absent task list as its denominator saved zero.
             store.keep_ended_progress("eval", ended.finished_at, {"total": 0, "scored": 2, "benchmarks": []})
-        progress = results.reads.status_json("s", [ended])[0]["progress"]
+        progress = dispatcher.evaluation_reads.status_json("s", [ended])[0]["progress"]
         assert (progress["total"], progress["scored"], progress["scored_share"]) == (2, 2, 1.0)
     finally:
         dispatcher.close()
@@ -1349,13 +1349,13 @@ def test_the_end_of_an_evaluation_keeps_its_progress_and_a_list_reads_no_rollout
 
     def counted(service: EvaluationReads) -> list[str]:
         reads: list[str] = []
-        read_rollouts = service.rollouts
+        read_rollouts = service.work.rollouts
 
         def counted_rollouts(evaluation_id: str, scenario: str, *, payload: bool = True) -> tuple[WorkItem, ...]:
             reads.append(evaluation_id)
             return read_rollouts(evaluation_id, scenario, payload=payload)
 
-        monkeypatch.setattr(service, "rollouts", counted_rollouts)
+        monkeypatch.setattr(service.work, "rollouts", counted_rollouts)
         return reads
 
     async def run() -> None:

@@ -183,10 +183,11 @@ TASK_NAMES = ("t1", "t2", "t3", "t4")
 
 def evaluation_control(queue: WorkQueue, scenario: SimpleNamespace) -> ArtifactEvaluations:
     """Use one stored evaluation and a real work queue for settlement and retries."""
-    registry = {scenario.name: scenario}
-    access = SimpleNamespace(registry=registry, locked=lambda name: nullcontext(registry[name]))
+    scenarios = {scenario.name: scenario}
+    registry = SimpleNamespace(storage=SimpleNamespace(journals_automatic_evaluations=False))
+    access = SimpleNamespace(registry=registry, locked=lambda name: nullcontext(scenarios[name]))
     source = SimpleNamespace(
-        evaluation_store=lambda name: nullcontext(registry[name].store.evaluations),
+        evaluation_store=lambda name: nullcontext(scenarios[name].store.evaluations),
         scenario_owner=lambda name: "owner-1",
     )
     dispatcher = SimpleNamespace(

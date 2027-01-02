@@ -24,7 +24,7 @@ from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import StoredEvaluation
 
-#: The most evaluations whose rollouts ``EvaluationReads.running_rollouts`` keeps, in the order of their last read.
+#: The most evaluations whose rollouts ``EvaluationWork.running_rollouts`` keeps, in the order of their last read.
 RUNNING_ROLLOUTS_KEPT = 16
 
 
@@ -72,7 +72,7 @@ class EvaluationWork:
 
     def rollout_items_by_id(self, item_ids: Sequence[str]) -> tuple[WorkItem, ...]:
         """The rollout items ``item_ids`` that the queue holds, in that order, without their payload
-        (``EvaluationReads.rollouts``)."""
+        (``rollouts``)."""
         if not item_ids:
             return ()
         return self.queue.read_items(EVALUATIONS_QUEUE, item_ids, payload=False)

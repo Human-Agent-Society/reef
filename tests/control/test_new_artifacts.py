@@ -123,7 +123,7 @@ def evaluation_scenario(idle_dispatcher, monkeypatch):
         monkeypatch.setattr(idle_dispatcher.lifecycle.registry, "require", lambda name: scenario)
         monkeypatch.setattr(idle_dispatcher.storage, "read_settings", lambda name: settings)
         if queue is not None:
-            monkeypatch.setattr(idle_dispatcher.evaluation_reads, "queue", queue)
+            monkeypatch.setattr(idle_dispatcher.evaluation_reads.work, "queue", queue)
         return assemble_evaluations(idle_dispatcher), settings
 
     return bind
@@ -281,7 +281,7 @@ def test_evaluate_new_supersedes_only_older_automatic_same_component(
         evaluations, _ = evaluation_scenario(
             LockedScenario(store, (NEW_ARTIFACT_ROW,)), automatic_settings(supersede_older), SQLWorkQueue(database)
         )
-        evaluations.automatic.automatic_evaluations[("s", "model")] = {"old-run-auto"}
+        evaluations.automatic.ownership.running[("s", "model")] = {"old-run-auto"}
         newest = store.read("new")
         assert newest is not None
         monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: newest)
@@ -328,8 +328,8 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(evaluation_scen
     monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", flaky_cancel)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert attempted == ["old-2", "old-1"]
-    assert evaluations.automatic.automatic_evaluations[("s", "model")] == {"new", "old-2"}
-    assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
+    assert evaluations.automatic.ownership.running[("s", "model")] == {"new", "old-2"}
+    assert ("s", "model") not in evaluations.automatic.ownership.cleanup
 
 
 def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_cancel_cleanup(
@@ -364,10 +364,10 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     evaluations, settings = evaluation_scenario(
         LockedScenario(StubEvaluationStore(by_id), artifact_rows), automatic_settings(False), queue
     )
-    evaluations.automatic.automatic_evaluations[("s", "model")] = {"ended-auto", "active-auto"}
+    evaluations.automatic.ownership.running[("s", "model")] = {"ended-auto", "active-auto"}
     monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: newest)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
-    assert evaluations.automatic.automatic_evaluations[("s", "model")] == {"active-auto", "new"}
+    assert evaluations.automatic.ownership.running[("s", "model")] == {"active-auto", "new"}
 
     # 2. With >200 newer manual runs, supersede_older=True still cancels active-auto.
     # Simulate cancel failing after marking active-auto as failed/cancelled.
@@ -381,8 +381,8 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
             raise RuntimeError("cancel_items failed mid-way")
 
     monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", partial_cancel)
-    monkeypatch.setattr(evaluations.reads, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
-    monkeypatch.setattr(evaluations.reads, "templates", lambda eid, s, payload=False: {})
+    monkeypatch.setattr(evaluations.reads.work, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
+    monkeypatch.setattr(evaluations.reads.work, "templates", lambda eid, s, payload=False: {})
     monkeypatch.setattr(evaluations.results.cleanup, "clear_wait_marks", lambda s, eid, err, reason: ())
     monkeypatch.setattr(
         evaluations.results.cleanup,
@@ -390,67 +390,67 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
         lambda s, store, ended_eval, *, items=None, only_if_missing=False: None,
     )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
-    assert evaluations.automatic.pending_cancel_cleanup[("s", "model")] == {"active-auto"}
+    assert evaluations.automatic.ownership.cleanup[("s", "model")] == {"active-auto"}
 
     # 3. Next automatic evaluation retries remaining cleanup for failed/cancelled active-auto.
     monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: next_eval)
     monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", lambda scenario, store, eval_id: None)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
-    assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
+    assert ("s", "model") not in evaluations.automatic.ownership.cleanup
     assert queue.cancelled_items == [("evaluations", ["r1"])]
 
     # 4. Through evaluate_new, a resumed pending-cleanup run is never cancelled by the outer scan.
     by_id["new"] = stored_evaluation("new", 300.0, state="finished")
     by_id["active-auto"] = stored_evaluation("active-auto", 2.0, state="running")
-    evaluations.automatic.automatic_evaluations[("s", "model")] = {"active-auto"}
-    evaluations.automatic.pending_cancel_cleanup[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.running[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.cleanup[("s", "model")] = {"active-auto"}
     cancelled_calls: list[str] = []
     monkeypatch.setattr(
         evaluations.results.cleanup, "cancel_active", lambda scenario, store, eval_id: cancelled_calls.append(eval_id)
     )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert cancelled_calls == []
-    assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
+    assert ("s", "model") not in evaluations.automatic.ownership.cleanup
 
     # 5. With supersede_older=False, evaluate_new still retries pending cancel cleanup.
     settings.artifact_evaluation = automatic_settings(False)
     queue.cancelled_items.clear()
     by_id["active-auto"] = stored_evaluation("active-auto", 2.0, state="failed", stop_reason="cancelled")
-    evaluations.automatic.pending_cancel_cleanup[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.cleanup[("s", "model")] = {"active-auto"}
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
-    assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
+    assert ("s", "model") not in evaluations.automatic.ownership.cleanup
     assert queue.cancelled_items == [("evaluations", ["r1"])]
 
-    # 6. With supersede_older=False, retiring a resumed pending-cleanup entry also drops it from automatic_evaluations.
+    # 6. With supersede_older=False, retiring a resumed pending-cleanup entry also drops it from the running ones.
     by_id["active-auto"] = stored_evaluation("active-auto", 2.0, state="running")
-    evaluations.automatic.automatic_evaluations[("s", "model")] = {"active-auto"}
-    evaluations.automatic.pending_cancel_cleanup[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.running[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.cleanup[("s", "model")] = {"active-auto"}
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
-    assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
-    assert "active-auto" not in evaluations.automatic.automatic_evaluations.get(("s", "model"), set())
+    assert ("s", "model") not in evaluations.automatic.ownership.cleanup
+    assert "active-auto" not in evaluations.automatic.ownership.running.get(("s", "model"), set())
 
     # 7. An unresolved cancel whose follow-up read failed stays retryable once storage recovers.
     settings.artifact_evaluation = automatic_settings(True)
     by_id["active-auto"] = stored_evaluation("active-auto", 2.0, state="running")
-    evaluations.automatic.automatic_evaluations[("s", "model")] = {"active-auto"}
-    evaluations.automatic.unresolved_cancels[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.running[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.unresolved[("s", "model")] = {"active-auto"}
     retried_cancels: list[str] = []
     monkeypatch.setattr(
         evaluations.results.cleanup, "cancel_active", lambda scenario, store, eval_id: retried_cancels.append(eval_id)
     )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert retried_cancels == ["active-auto"]
-    assert ("s", "model") not in evaluations.automatic.unresolved_cancels
+    assert ("s", "model") not in evaluations.automatic.ownership.unresolved
 
     # 8. Explicit ownership release (resume/retry) drops the ID from all tracking sets and stops cancellation.
     by_id["active-auto"] = stored_evaluation("active-auto", 2.0, state="running")
-    evaluations.automatic.automatic_evaluations[("s", "model")] = {"active-auto"}
-    evaluations.automatic.pending_cancel_cleanup[("s", "model")] = {"active-auto"}
-    evaluations.automatic.unresolved_cancels[("s", "model")] = {"active-auto"}
-    evaluations.automatic.release_automatic_ownership("s", "model", "active-auto")
-    assert "active-auto" not in evaluations.automatic.automatic_evaluations.get(("s", "model"), set())
-    assert "active-auto" not in evaluations.automatic.pending_cancel_cleanup.get(("s", "model"), set())
-    assert "active-auto" not in evaluations.automatic.unresolved_cancels.get(("s", "model"), set())
+    evaluations.automatic.ownership.running[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.cleanup[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.unresolved[("s", "model")] = {"active-auto"}
+    evaluations.automatic.ownership.release("s", "model", "active-auto")
+    assert "active-auto" not in evaluations.automatic.ownership.running.get(("s", "model"), set())
+    assert "active-auto" not in evaluations.automatic.ownership.cleanup.get(("s", "model"), set())
+    assert "active-auto" not in evaluations.automatic.ownership.unresolved.get(("s", "model"), set())
     retried_cancels.clear()
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert retried_cancels == []
@@ -485,27 +485,27 @@ def test_superseding_cannot_restore_released_ownership_or_drop_a_concurrent_addi
         evaluations, _ = evaluation_scenario(LockedScenario(store))
         key = ("s", "model")
         auto = evaluations.automatic
-        auto.automatic_evaluations[key] = {"released-active", "released-failing", "new"}
+        auto.ownership.running[key] = {"released-active", "released-failing", "new"}
         cancelled = []
 
         def cleanup(scenario, component):
-            auto.release_automatic_ownership(scenario, component, "released-active")
+            auto.ownership.release(scenario, component, "released-active")
             if add:
-                auto.automatic_evaluations[key].add("concurrent")
+                auto.ownership.running[key].add("concurrent")
             return set(), set()
 
         def cancel(scenario, store, eval_id):
             cancelled.append(eval_id)
             if eval_id == "released-failing":
-                auto.release_automatic_ownership(scenario, "model", eval_id)
+                auto.ownership.release(scenario, "model", eval_id)
             raise RuntimeError("cancel failed")
 
         monkeypatch.setattr(auto, "retry_pending_cancel_cleanup", cleanup)
         monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", cancel)
         auto.supersede_older_automatic("s", store.read("new"))
         assert sorted(cancelled) == ["released-failing", "untracked-failing"]
-        assert auto.automatic_evaluations[key] == ({"new", "untracked-failing"} | ({"concurrent"} if add else set()))
-        assert not auto.pending_cancel_cleanup.get(key) and not auto.unresolved_cancels.get(key)
+        assert auto.ownership.running[key] == ({"new", "untracked-failing"} | ({"concurrent"} if add else set()))
+        assert not auto.ownership.cleanup.get(key) and not auto.ownership.unresolved.get(key)
 
     check()
 

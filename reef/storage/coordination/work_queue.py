@@ -172,7 +172,7 @@ class PrefixChanges:
     one state counts last, so that an item that comes or goes in between makes the numbers differ. A queue that
     reads the set in parts at different times gives as ``sequence`` a change that it read before the first part.
 
-    Purpose: a ``WorkQueue`` makes it. ``EvaluationReads.running_rollouts`` reads the rollouts of a running
+    Purpose: a ``WorkQueue`` makes it. ``EvaluationWork.running_rollouts`` reads the rollouts of a running
     evaluation with it, whose status a client asks for again and again while few of them change.
     """
 

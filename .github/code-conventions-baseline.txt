@@ -166,7 +166,8 @@ broad-except|reef/control/dispatcher.py|3
 broad-except|reef/control/dispatcher_lifecycle.py|2
 broad-except|reef/control/evaluations/activation/activations.py|3
 broad-except|reef/control/evaluations/activation/automatic.py|7
-broad-except|reef/control/evaluations/settlement/results.py|6
+broad-except|reef/control/evaluations/settlement/reader.py|3
+broad-except|reef/control/evaluations/settlement/results.py|3
 broad-except|reef/control/operational_metrics.py|1
 broad-except|reef/control/operations/recipe_actions.py|1
 broad-except|reef/control/recipe/rounds/loop.py|1
