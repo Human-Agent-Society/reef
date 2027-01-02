@@ -258,6 +258,9 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
         - No request runs on it.
         - No trainer has a training request or a commit that waits.
         - No trainer has a training job that runs.
+        - The training request queue holds no request that a trainer of it must still take
+          (``Scenario.pending_requests``). A worker moves a request from the queue to its trainer some time after the
+          client got its answer, and the wake of an unloaded scenario does nothing.
         - No reload or close of an instance waits.
         - The round loop has no step to take on it (``ScenarioRecipeRuns.need_steps``): it steps loaded scenarios
           alone.
@@ -274,10 +277,11 @@ class DispatcherLifecycle(ScenarioLifecycle, ControlInstance):
             return False
         if scenario_recipe_runs(current).need_steps():
             return False
-        return not any(
-            component_trainer.trainer.job_running or component_trainer.trainer.holds_waiting_work()
-            for component_trainer in current.trainers
-        )
+        trainers = [component_trainer.trainer for component_trainer in current.trainers]
+        if any(trainer.job_running or trainer.holds_waiting_work() for trainer in trainers):
+            return False
+        # Without a trainer that trains, nothing takes a queued request, so it holds no scenario.
+        return not (any(trainer.trains for trainer in trainers) and current.pending_requests())
 
     def unload_if_idle(self, scenario: str) -> bool:
         """Unload ``scenario`` if it is idle, and return whether it was unloaded.
