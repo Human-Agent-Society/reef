@@ -808,7 +808,13 @@ class ServingWorker(QueueWorker):
                 beside_models[name] = serve_beside(name)
                 check_stop()
             activate()
-        check_stop()
+        try:
+            check_stop()
+        except ItemFailedError:
+            # The published route names replaced weights, and the newer request can still fail. So the routes of what
+            # serves now publish first (``ServingRequests.complete_request``).
+            if not self.published_route_ended(item.scenario, runtime):
+                raise
         if has_weight_component:
             active = runtime.served_artifact(artifact_id, item.scenario)
         else:
@@ -828,6 +834,14 @@ class ServingWorker(QueueWorker):
                 # The endpoint model answers this artifact too. Its route keeps the artifact's own ID.
                 models[beside_name] = ServedArtifact(beside_name, active.url, active.model_name)
         return ServeResult(models)
+
+    def published_route_ended(self, scenario: str, runtime: InferenceRuntime) -> bool:
+        """Whether a published route of ``scenario`` names weights that ``runtime`` no longer serves. False for a
+        scenario without a weight component, whose routes name no weights."""
+        return scenario_components(self.live).loaded_component is not None and any(
+            runtime.served_artifact(route.artifact_id, scenario) != route
+            for route in self.routes.read_scenario(scenario).values()
+        )
 
     def repository(self, scenario: str) -> Repository:
         """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it: calls for

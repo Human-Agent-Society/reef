@@ -18,7 +18,7 @@ from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import EvaluationRollout, candidate_work
-from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest
+from reef.core.work.inference import WITHDRAWAL, ScenarioModel, ServePayload, ServeRequest, ServeResult
 from reef.core.work.queue import NewWork
 from reef.data.serving_client import RemoteServingRequests
 from reef.storage.coordination.served_models import ControlLeaseConflictError
@@ -28,6 +28,9 @@ from reef.storage.sql.coordination.control_lease import SQLControlLease
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from tests.support.queue_transport import headers, queue_server, remote
 from tests.support.serving import published_round, take_inference_owner
+
+A0_ROUTE = ServedArtifact("a0", "http://engine:8000", "demo-a0")
+A1_ROUTE = ServedArtifact("a1", "http://engine:8000", "demo-a1")
 
 
 def selection(artifact: str, *, redeploy: int | None = None) -> ServePayload:
@@ -178,13 +181,30 @@ def test_serving_idempotency_and_stale_owner_do_not_republish(tmp_path: Path) ->
     asyncio.run(run())
 
 
-def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("before", "models", "after"),
+    [
+        ({}, {"active": A1_ROUTE}, {}),
+        ({"active": A0_ROUTE}, {"active": A1_ROUTE}, {"active": A1_ROUTE}),
+        ({"active": A0_ROUTE}, {"active": A1_ROUTE, "a0": A0_ROUTE}, {"active": A0_ROUTE}),
+        ({"active": A0_ROUTE}, {}, {"active": A0_ROUTE}),
+    ],
+    ids=["no-route", "route-replaced", "route-kept", "never-started"],
+)
+def test_superseded_serving_claim_publishes_only_when_it_drops_a_published_route(
+    tmp_path: Path,
+    before: dict[str, ServedArtifact],
+    models: dict[str, ServedArtifact],
+    after: dict[str, ServedArtifact],
+) -> None:
     async def run() -> None:
         async with queue_server(tmp_path / "coordination") as (server, queue):
             lease = SQLControlLease(queue.database)
             holder = lease.acquire("control-1")
             assert holder is not None
             local = SQLServedModels(queue, lease)
+            for name, route in before.items():
+                local.write(ScenarioModel("demo", name), route, control_lease_number=holder.number)
             with (
                 closing(remote(server, "control")) as control_queue,
                 closing(remote(server, "inference")) as inference_queue,
@@ -198,20 +218,21 @@ def test_superseded_serving_claim_finishes_without_publishing(tmp_path: Path) ->
                 newer = await asyncio.to_thread(
                     control.request, "demo", selection("a2"), control_lease_number=holder.number
                 )
-                old_route = ServedArtifact("a1", "http://engine:8000", "old")
                 result = await asyncio.to_thread(
                     inference.complete_request,
                     item,
                     "worker",
-                    {"active": old_route},
+                    models,
                     serving_config={},
                     stop_delay_seconds=0,
                     owner=owner,
                 )
-                assert result.result == {} and result.state == "finished"
-                assert local.read_scenario("demo") == {}
+                published = models if after == models else {}
+                assert ServeResult.from_json(result.result).routes == published and result.state == "finished"
+                assert local.read_scenario("demo") == after
                 assert (await asyncio.to_thread(control.current_request, "demo")).id == newer.id
-                assert any(stop.served == old_route for stop in local.due_stops(time.time() + 1))
+                stopped = {stop.served for stop in local.due_stops(time.time() + 1)}
+                assert stopped == {*before.values(), *models.values()} - set(after.values())
 
     asyncio.run(run())
 

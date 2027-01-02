@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import shutil
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -18,7 +20,14 @@ from reef.control.workers.serving import ServingWorker
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.http.remote import ENGINE_GROUP_NAME
 from reef.core.serving import ServedArtifact
-from reef.core.work.inference import SERVING_KIND, ServedBesideArtifact, ServeRequest
+from reef.core.work.inference import (
+    SERVING_KIND,
+    SERVING_QUEUE,
+    WITHDRAWAL,
+    ServedBesideArtifact,
+    ServeRequest,
+)
+from reef.execution.workers import ItemFailedError
 from reef.inference.contracts import ArtifactServingConfigurer, InferenceHandler
 from reef.inference.engine_groups import (
     AdapterGroupsRuntime,
@@ -30,8 +39,9 @@ from reef.inference.engine_groups import (
 from reef.inference.serving import AdapterServingRuntime, FullWeightServingRuntime
 from reef.inference.types import InferenceOwnerLostError, full_weight_name
 from reef.protocol.base import ReefError
+from tests.support.coordination import memory_coordination
 from tests.support.runtime_stubs import RunningEngines
-from tests.support.serving import Engines
+from tests.support.serving import Engines, serve_payload, take_inference_owner
 from tests.support.serving_runtimes import (
     Handler,
     PartialFullWeightEngines,
@@ -543,6 +553,80 @@ def test_an_active_artifact_that_is_also_listed_beside_needs_no_engine_group_of_
                     for route in published.values():
                         assert serving.served_artifact(route.artifact_id, "math") == route
                     assert len(serving.bindings) == len(names)
+        finally:
+            serving.shutdown()
+
+
+@settings(max_examples=16, deadline=None)
+@given(
+    newer=st.sampled_from(["request", "withdrawal"]),
+    noticed=st.booleans(),
+    replaces=st.booleans(),
+)
+@example(newer="request", noticed=True, replaces=True)
+@example(newer="request", noticed=False, replaces=True)
+@example(newer="withdrawal", noticed=True, replaces=True)
+@example(newer="request", noticed=True, replaces=False)
+def test_a_request_replaced_during_its_switch_publishes_only_when_the_old_route_ended(newer, noticed, replaces):
+    """``noticed`` is whether the worker sees the newer request before it finishes the replaced one. ``replaces`` is
+    whether the switch ends the old route: a checkpoint that serves beside the next one keeps it."""
+    switched, seen = Event(), Event()
+
+    class SwitchingGroups(EngineGroupsRuntime):
+        def activate_checkpoint(self, artifact, *, scenario=None):
+            version = super().activate_checkpoint(artifact, scenario=scenario)
+            if artifact.artifact_id == "b":
+                payload = WITHDRAWAL if newer == "withdrawal" else serve_payload("c")
+                store.serving_requests.request("math", payload, control_lease_number=lease)
+                switched.set()
+                assert not noticed or seen.wait(5)
+            return version
+
+    def watch(item, lease_lost, stop, done):
+        while not done.wait(0.001):
+            if noticed and switched.is_set():
+                stop.set()
+                seen.set()
+                return
+
+    serving = opened(SwitchingGroups(GroupLauncher(capacity=3)))
+    with TemporaryDirectory() as directory, closing(memory_coordination()) as store:
+        lease = store.control_lease.acquire("control").number
+        worker = ServingWorker(Mock(runtime=serving), Mock(), store, worker_id="inference")
+        worker.owner = Mock(lease_lost=Event(), item=take_inference_owner(store.work_queue, "inference"))
+        worker.owner.lifecycle.runtime = serving
+        worker.watch_replaced = watch
+        saved = {artifact.artifact_id: artifact for artifact in checkpoints(Path(directory))}
+        worker.repository = lambda scenario: Mock(select=lambda selection: saved[selection.components["weights"]])
+        components = Mock(loaded_component="weights", component_artifact=lambda artifact, name: artifact)
+
+        def serve(artifact_id, beside=()):
+            store.serving_requests.request(
+                "math", serve_payload(artifact_id, beside=beside), control_lease_number=lease
+            )
+            item = store.work_queue.take(SERVING_QUEUE, "inference", [SERVING_KIND])
+            worker.finish_item(item, worker.run_item(item, Event()))
+
+        try:
+            with patch.object(serving_module, "scenario_components", return_value=components):
+                serve("a")
+                before = store.served_models.read_scenario("math")
+                if noticed and (newer == "withdrawal" or not replaces):
+                    # Nothing ended that a route still names, so the work ends as replaced.
+                    with pytest.raises(ItemFailedError, match="newer serving request"):
+                        serve("b", beside=() if replaces else ("a",))
+                else:
+                    serve("b", beside=() if replaces else ("a",))
+            routes = store.served_models.read_scenario("math")
+            if newer == "withdrawal":
+                assert routes == {}
+            elif replaces:
+                assert routes["active"].artifact_id == "b"
+            else:
+                assert routes == before
+            # The newer request has not run, and may fail. Every route serves until then.
+            for route in routes.values():
+                assert serving.served_artifact(route.artifact_id, "math") == route
         finally:
             serving.shutdown()
 
