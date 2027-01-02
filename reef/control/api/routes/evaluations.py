@@ -15,6 +15,7 @@ from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.evaluations.service import ArtifactEvaluations
 from reef.core.errors import MissingResourceError
 from reef.core.evaluation.calls import CALLERS, Caller
+from reef.core.http.json_answer import json_response, page_response
 from reef.core.http.paging import page_cursor, query_before, query_page_limit
 from reef.core.http.payload import query_int, read_object
 from reef.core.http.web import add_public_route
@@ -76,7 +77,7 @@ def register_owner_evaluation_reads(app: web.Application, *, request_handling: R
         views, following = await asyncio.to_thread(
             evaluations.page_json, scenarios, limit=limit, state=state, before=before
         )
-        return web.json_response(
+        return json_response(
             {"owner": owner, "evaluations": views, "next": position_cursor(following)},
             headers={"Cache-Control": "no-store"},
         )
@@ -106,7 +107,7 @@ def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: Ev
             before=before_query(request),
             summary=request.query.get("summary") == "true",
         )
-        return web.json_response(
+        return json_response(
             {"scenario": scenario, "evaluations": views, "next": position_cursor(following)},
             headers={"Cache-Control": "no-store"},
         )
@@ -128,14 +129,14 @@ def register_evaluation_list_reads(app: web.Application, *, evaluation_reads: Ev
             score_levels=score_levels == "true",
             include_task_digests=True,
         )
-        return web.json_response(view, headers={"Cache-Control": "no-store"})
+        return json_response(view, headers={"Cache-Control": "no-store"})
 
     async def find_start(request: web.Request) -> web.Response:
         scenario, start_id = request.match_info["scenario"], request.match_info["start_id"]
         found = await asyncio.to_thread(evaluation_reads.find_start, scenario, start_id)
         if found is None:
             raise MissingResourceError(f"no evaluation start {start_id!r}")
-        return web.json_response(found.to_json(), headers={"Cache-Control": "no-store"})
+        return json_response(found.to_json(), headers={"Cache-Control": "no-store"})
 
     add_public_route(app, "evaluations.get_start", find_start)
     add_public_route(app, "evaluations.get_newest", newest)
@@ -178,7 +179,7 @@ def register_rollout_reads(app: web.Application, *, evaluation_reads: Evaluation
             page = None if views is None else {"rollouts": views}
         if page is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
-        return web.json_response(
+        return json_response(
             {"scenario": scenario, "evaluation_id": evaluation_id, **page},
             headers={"Cache-Control": "no-store"},
         )
@@ -230,7 +231,7 @@ def register_rollout_call_reads(app: web.Application, *, evaluation_reads: Evalu
         )
         if views is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
-        return web.json_response(
+        return await page_response(
             {
                 "scenario": scenario,
                 "evaluation_id": evaluation_id,
@@ -253,7 +254,7 @@ def register_rollout_call_reads(app: web.Application, *, evaluation_reads: Evalu
         )
         if view is None:
             raise MissingResourceError(f"evaluation {evaluation_id!r} keeps no call {'/'.join(map(str, key))}")
-        return web.json_response(view, headers={"Cache-Control": "no-store"})
+        return json_response(view, headers={"Cache-Control": "no-store"})
 
     async def trajectories(request: web.Request) -> web.Response:
         scenario, evaluation_id = request.match_info["scenario"], request.match_info["evaluation_id"]
@@ -269,7 +270,7 @@ def register_rollout_call_reads(app: web.Application, *, evaluation_reads: Evalu
         )
         if views is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
-        return web.json_response(
+        return await page_response(
             {
                 "scenario": scenario,
                 "evaluation_id": evaluation_id,
@@ -295,19 +296,19 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
         result = await asyncio.to_thread(
             evaluations.capabilities, request.match_info["scenario"], harbor_packages=packages == "1"
         )
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return json_response(result, headers={"Cache-Control": "no-store"})
 
     async def start(request: web.Request) -> web.Response:
         body = await read_object(request)
         stored = await asyncio.to_thread(evaluations.start, request.match_info["scenario"], body)
-        return web.json_response(stored.to_json(), status=202)
+        return json_response(stored.to_json(), status=202)
 
     async def cancel(request: web.Request) -> web.Response:
         evaluation_id = request.match_info["evaluation_id"]
         stored = await asyncio.to_thread(evaluations.cancel, request.match_info["scenario"], evaluation_id)
         if stored is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
-        return web.json_response(stored.to_json())
+        return json_response(stored.to_json())
 
     async def retry(request: web.Request) -> web.Response:
         evaluation_id = request.match_info["evaluation_id"]
@@ -328,7 +329,7 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
         )
         if stored is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
-        return web.json_response(stored.to_json(), status=202)
+        return json_response(stored.to_json(), status=202)
 
     async def resume(request: web.Request) -> web.Response:
         evaluation_id = request.match_info["evaluation_id"]
@@ -339,7 +340,7 @@ def register_evaluation_writes(app: web.Application, *, evaluations: ArtifactEva
         )
         if stored is None:
             raise MissingResourceError(f"no evaluation {evaluation_id!r}")
-        return web.json_response(stored.to_json(), status=202)
+        return json_response(stored.to_json(), status=202)
 
     add_public_route(app, "evaluations.get_capabilities", capabilities)
     add_public_route(app, "evaluations.post_start", start)

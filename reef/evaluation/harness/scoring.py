@@ -23,6 +23,8 @@ from reef.protocol.evaluation.scores import RolloutScore
 
 #: The stage of a run that passed its time limit (``FailureObservation``).
 TIMEOUT_STAGE = "timeout"
+#: The stage of a run that left a log or files that Reef cannot read.
+OUTPUT_STAGE = "output"
 
 
 class TaskScorer(ConfiguredPlugin, ABC):
@@ -106,7 +108,7 @@ class FailureObservation:
     """Why one run failed, as the evaluation saw it.
 
     Values: ``task`` is the task the run completed; ``stage`` names where it
-    failed (``launch``, ``timeout``, ``trajectory``, ``residue``, ``trial``, ``verifier``,
+    failed (``launch``, ``timeout``, ``output``, ``trajectory``, ``residue``, ``trial``, ``verifier``,
     ``graph``, ``loop`` or ``exit``); ``cause`` is the error text.
     Purpose: the evaluation makes one per failed run; the history keeps
     it with the run's record.
@@ -132,7 +134,7 @@ class ScoredRun:
     could not launch, its trial never ran, its trajectory could not be read
     or its verifier gave no reward (``VerifierFailedError``): the environment,
     not the tree, decided it. It is 0 when the tree gave no
-    answer: it passed the time limit, an error ended its turn, or ``forbid_residue`` refused the files it
+    answer: it passed the time limit, it left output that Reef cannot read, an error ended its turn, or ``forbid_residue`` refused the files it
     left. ``failure`` says why in each of these cases, and is also set for a
     scored run that exited nonzero (stage ``exit``). ``residue`` ≥ 0 counts files the
     run left outside the cleanup whitelist. ``agents`` sums the work of
@@ -162,6 +164,7 @@ class ScoredRun:
 
 
 __all__ = [
+    "OUTPUT_STAGE",
     "TIMEOUT_STAGE",
     "FailureObservation",
     "ScoredRun",

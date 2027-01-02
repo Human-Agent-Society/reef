@@ -15,6 +15,7 @@ from reef.core.errors import (
     inference_aborted,
 )
 from reef.core.http.auth import client_credential
+from reef.core.http.json_answer import json_response
 from reef.core.http.payload import read_object
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER, ROLLOUT_HEADER
 from reef.inference.api.routed_inference import RoutedAttempt, RoutedInference
@@ -207,4 +208,4 @@ async def serve_routed_chat(
         response, item = await routed.infer_routed(
             request.headers, payload, request.path, decision, handler, scenario_model=scenario_model, create=create
         )
-    return web.json_response(response, headers={RECORD_HEADER: item.agent_record_id})
+    return json_response(response, headers={RECORD_HEADER: item.agent_record_id})

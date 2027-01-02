@@ -18,14 +18,16 @@ pytest.importorskip("ray", reason="requires the optional Ray runtime")
 from reef.storage.data.training_job import TrainingJob
 from reef.train.slime_backend import arguments as argument_module
 from reef.train.slime_backend import component as slime_component
+from reef.train.slime_backend.objectives.base import LOSS_TERM_OPTIONS
 from reef.train.slime_backend.objectives.distill import algorithm as distill_algorithm
-from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
+from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
 from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.reef_adapters import startup
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
 from reef.train.slime_backend.runner import start_slime_runner
 from reef.train.slime_backend.settings import SlimeSettings
+from tests.support.grouped_pg import PG_FAMILY
 from tests.support.job_data import job_data_ref
 from tests.support.objectives import SLIME_ALGORITHMS
 from tests.support.slime_component_jobs import (
@@ -215,6 +217,55 @@ def test_a_job_is_checked_as_the_kind_of_job_it_is_whichever_came_before(task_jo
             assert component.loss_family_args(family, job).use_tis is is_task
 
 
+@pytest.mark.property
+@given(
+    objective=st.sampled_from(["sft", "sdft", "openclawrl", "tttd", "sao", PG_FAMILY]),
+    option=st.sampled_from(sorted(LOSS_TERM_OPTIONS)),
+    coefficient=st.sampled_from([0, "0.0", 0.01, "0.3"]),
+    is_on=st.booleans(),
+)
+@example(objective="sft", option="entropy-coef", coefficient=0.01, is_on=True)
+@example(objective="sao", option="kl-coef", coefficient="0.3", is_on=True)
+@example(objective="openclawrl", option="use-tis", coefficient=0, is_on=True)
+@hypothesis_settings(max_examples=40, deadline=None)
+def test_a_job_is_refused_exactly_when_it_turns_on_a_term_that_its_loss_ignores(
+    objective: str, option: str, coefficient: object, is_on: bool
+) -> None:
+    trained = {"tttd": {"kl-coef"}, "openclawrl": {"entropy-coef", "use-kl-loss"}}
+    trained |= {"sao": {"entropy-coef", "use-kl-loss", "use-tis"}, PG_FAMILY: set(LOSS_TERM_OPTIONS)}
+    value = coefficient if option.endswith("coef") else is_on
+    family = resolve_loss_family(SLIME_ALGORITHMS.get(objective, objective))
+    with worker_launch() as (root, build_calls, patch):
+        args = build_calls["args"]
+        setattr(args, option.replace("-", "_"), float(value) if option.endswith("coef") else value)
+        patch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
+        component = checked_component(root, settings())
+        try:
+            job = TrainingJob(
+                "job-0",
+                "slime",
+                component.base_start,
+                job_data_ref(batch_for(0)),
+                {"objective": SLIME_ALGORITHMS.get(objective, objective), "options": {option: value}},
+                scenario="s",
+            )
+            if value and float(value) and option not in trained.get(objective, set()):
+                with pytest.raises(ValueError, match=f"{family.loss_family}.* does not train with {option}"):
+                    component.check_job(job)
+            else:
+                component.check_job(job)
+        finally:
+            component.close()
+
+
+def test_every_bundled_algorithm_says_which_loss_terms_it_trains() -> None:
+    for name in BUILTIN_LOSS_FAMILIES:
+        trained = resolve_loss_family(name).trained_loss_terms(
+            SimpleNamespace(custom_advantage_function_path=None, advantage_estimator="grpo")
+        )
+        assert trained is not None and trained <= LOSS_TERM_OPTIONS, name
+
+
 def checked_component(tmp_path: Path, deployment: SlimeSettings) -> slime_component.SlimeTrainingComponent:
     """The component of ``deployment``, whose options name the model of ``worker_args``."""
     model = f"--hf-checkpoint={tmp_path / 'model'}"
@@ -316,7 +367,7 @@ def test_kl_uses_exactly_one_reference_with_or_without_a_deployment_model(coef, 
                 "slime",
                 component.base_start,
                 job_data_ref(batch_for(0)),
-                {**parameters("sft"), "options": {"kl-coef": str(coef)}},
+                {**parameters(PG_FAMILY), "options": {"kl-coef": str(coef)}},
                 scenario="s",
             )
             component.check_job(job)

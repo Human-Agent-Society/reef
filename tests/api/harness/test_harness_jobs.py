@@ -12,6 +12,7 @@ import json
 import re
 import tarfile
 from contextlib import closing
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -764,6 +765,8 @@ def test_a_task_trial_that_never_ran_ranks_as_a_run_that_could_not_run() -> None
     """A task run records a trial whose image did not build or whose agent could not start as a failed
     verifier row with the error; it ranks below every real score and the error reaches the manifest."""
     worker = run_worker_for("pi", verifier_reward)
+    # Only the runner of a task directory writes this log itself, so only its word voids the run.
+    worker.descriptor = replace(worker.descriptor, task_on_stdin=False, takes_task_directory=True)
 
     def row(error: str) -> dict:
         return {"type": "verifier", "task": "task one", "rewards": {}, "reward": None, "failed": True, "error": error}

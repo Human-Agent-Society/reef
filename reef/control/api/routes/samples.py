@@ -7,6 +7,7 @@ from aiohttp import web
 
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.operations.samples import MAX_SAMPLES_PER_PAGE, list_samples
+from reef.core.http.json_answer import json_response
 from reef.core.http.payload import query_int
 from reef.core.http.web import add_public_route
 from reef.protocol.samples import SAMPLE_KINDS, SampleKind
@@ -32,7 +33,7 @@ def register_sample_reads(app: web.Application, *, records: DispatcherRecords) -
             limit=limit,
             kind=None if kind is None else cast(SampleKind, kind),
         )
-        return web.json_response(listing)
+        return json_response(listing)
 
     add_public_route(app, "samples.get_samples", samples)
 
