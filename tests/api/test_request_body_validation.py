@@ -9,16 +9,18 @@ from urllib.parse import quote
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from yarl import URL
 
 from reef.control.api.app import create_app
+from reef.core.http.payload import read_object
 from reef.core.http.public import ROUTES
 from reef.core.http.records import request_identifier
 from reef.core.http.scenarios import creation_fields
 from reef.core.http.web import add_public_route, service_application
+from reef.inference.api.served_models import read_object as read_model_request
 from reef.storage.data.queries import ItemFilter
 
 HEADERS = {"x-reef-scenario": "body-validation"}
@@ -101,8 +103,8 @@ def test_report_route_refuses_an_invalid_report_and_stores_nothing(idle_dispatch
                 ({"score": 1.0, "references": ["missing"]}, "existing inference"),
                 ({"score": 1.0, "references": [3]}, "references"),
                 ({"score": "high"}, "score must be a number"),
-                ({"score": float("nan")}, "score must be finite"),
-                ({"score": float("-inf")}, "score must be finite"),
+                ({"score": float("nan")}, "NaN is not allowed"),
+                ({"score": float("-inf")}, "-Infinity is not allowed"),
                 ({"score": 10**400}, "score must be finite"),
                 ({"feedback": ["not", "valid"]}, "feedback must be a string or an object"),
                 ({"feedback": 42}, "feedback must be a string or an object"),
@@ -116,7 +118,7 @@ def test_report_route_refuses_an_invalid_report_and_stores_nothing(idle_dispatch
             overflow = await client.post(
                 "/reef/report", data=b'{"score": 1e999}', headers={**HEADERS, "Content-Type": "application/json"}
             )
-            assert overflow.status == 400 and "score must be finite" in await overflow.text()
+            assert overflow.status == 400 and "JSON number is not finite" in await overflow.text()
             scenario = dispatcher.lifecycle.registry.get_or_create(HEADERS["x-reef-scenario"])
             assert scenario.records.count(scenario.name) == 0
 
@@ -165,3 +167,65 @@ def test_requests_cannot_name_an_id_with_a_nul(before: str, after: str, training
             refused()
     assert set(asyncio.run(run(f"x{before}{after}"))) == {200}
     assert len(seen) == 2 * len(operations)
+
+
+#: Numbers that Python's ``json`` reads and that JSON does not have, or that no float holds.
+NON_FINITE = ("NaN", "Infinity", "-Infinity", "1e999", "-1e999")
+
+
+@given(
+    body=st.recursive(
+        st.one_of(st.none(), st.integers(), st.floats(allow_nan=False, allow_infinity=False), st.text(max_size=5)),
+        lambda inner: st.one_of(st.lists(inner, max_size=3), st.dictionaries(st.text(max_size=5), inner, max_size=3)),
+        max_leaves=8,
+    ),
+    number=st.sampled_from(NON_FINITE),
+    strict=st.booleans(),
+)
+@example(body=None, number="NaN", strict=False)
+def test_request_bodies_hold_only_numbers_that_json_has(body: object, number: str, strict: bool) -> None:
+    """A body with a non-finite number at any depth is refused, and any other body is read unchanged."""
+
+    async def read(text: str) -> list[object]:
+        answers: list[object] = []
+        for reader in (lambda request: read_object(request, strict=strict), read_model_request):
+            request = make_mocked_request("POST", "/reef/report", app=web.Application())
+            request._read_bytes = text.encode()
+            try:
+                answers.append(await reader(request))
+            except (ValueError, web.HTTPBadRequest) as exc:
+                answers.append(type(exc))
+        return answers
+
+    finite = json.dumps({"metadata": [body, "#"]})
+    assert asyncio.run(read(finite)) == [{"metadata": [body, "#"]}] * 2
+    # The marker is the last string, so that the number replaces a value and never a part of the generated text.
+    head, tail = finite.rsplit('"#"', 1)
+    refused = asyncio.run(read(f"{head}{number}{tail}"))
+    assert all(isinstance(answer, type) for answer in refused), refused
+
+
+@pytest.mark.integration
+def test_reports_and_record_imports_refuse_non_finite_numbers(idle_dispatcher) -> None:
+    """A stored NaN would make each answer that holds the record unreadable for a browser or another strict reader."""
+
+    async def run() -> None:
+        dispatcher = idle_dispatcher.start()
+        async with TestClient(TestServer(create_app(dispatcher))) as client:
+            headers = {**HEADERS, "Content-Type": "application/json"}
+            assert (await client.post("/reef/scenarios", json={"name": "body-validation"})).status == 201
+            for number in NON_FINITE:
+                report = f'{{"score": 1, "metadata": {{"loss": {number}}}}}'
+                record = f'{{"agent_record_id": "r", "request_type": "report", "payload": {report}}}'
+                for path, body in (
+                    ("/reef/report", report),
+                    ("/reef/records", record),
+                    ("/reef/records/batch", f'{{"records": [{record}]}}'),
+                ):
+                    answer = await client.post(path, data=body, headers=headers)
+                    assert answer.status == 400, (path, number, answer.status)
+                    assert (await answer.json())["error"]["code"] == "invalid_request"
+            stored = await client.get("/reef/scenarios/body-validation/records")
+            assert (await stored.json())["records"] == []
+
+    asyncio.run(run())

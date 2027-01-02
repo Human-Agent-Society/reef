@@ -279,6 +279,85 @@ def test_a_job_that_failed_returns_its_tasks_and_serves_nothing(start: Callable[
     assert rounds.serving() == first and rounds.job() == ["one", "two"] and rounds.progress()["jobs"] == 2
 
 
+@pytest.mark.property
+@settings(deadline=None, max_examples=6)
+@given(st.lists(st.booleans(), min_size=1, max_size=6), st.booleans())
+@example([False] * 4, True)
+@example([False, False, True, False, False, True], False)
+def test_the_run_ends_at_the_third_failed_job_in_a_row_and_at_no_other(outcomes: list[bool], stops: bool) -> None:
+    """``outcomes`` says which jobs finish. With ``stops``, each attempt that ends the run stops right after it said
+    so, and the next one says it again."""
+    with TemporaryDirectory() as directory:
+        rounds = Rounds(Path(directory), NamedTasks(("one", "two")), CheckLab(), **SMALL)
+        try:
+            rounds.accept(*failed_window("a", "b"))
+            drain(rounds, lambda: rounds.job() is not None)
+            if stops:
+                rounds.stop_after("POST", "/finish")
+            failures = 0
+            for number, finishes in enumerate(outcomes, 1):
+                rounds.end_job({}, error=None if finishes else f"error of job {number}")
+                failures = 0 if finishes else failures + 1
+                rounds.step()
+                if failures == 3:
+                    if stops:
+                        assert rounds.stops == 1
+                        rounds.step()
+                    assert rounds.run_state() == ("finished", f"3 jobs in a row failed: error of job {number}")
+                    assert len(rounds.component.submitted) == number
+                    return
+                assert rounds.run_state()[0] == "running" and rounds.job() == ["one", "two"]
+        finally:
+            rounds.close()
+
+
+@pytest.mark.integration
+def test_a_run_that_ends_cancels_the_runs_of_the_generation_service(start: Callable[..., Rounds]) -> None:
+    service = NamedTasks(("one", "two"), ("three",), polls_to_end=99)
+    rounds = start(service)
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    for _ in range(3):
+        rounds.end_job({}, error="unknown option")
+        rounds.step()
+    assert rounds.run_state() == ("finished", "3 jobs in a row failed: unknown option")
+    assert service.cancelled == [record["run_id"] for record in rounds.progress()["runs"]] != []
+
+
+@pytest.mark.integration
+def test_a_run_that_ends_cancels_the_run_of_a_start_whose_answer_was_lost(start: Callable[..., Rounds]) -> None:
+    service = NamedTasks(("one", "two"), ("three",), polls_to_end=99)
+    rounds = start(service)
+    rounds.accept(*failed_window("a", "b"))
+    drain(rounds, lambda: rounds.job() is not None)
+    rounds.accept(*failed_window("c", "d"))
+    for _ in range(2):
+        rounds.end_job({}, error="unknown option")
+        rounds.platform.answers["lost start"] = service_module.ATTEMPTS
+        rounds.step()
+    assert len(service.started) == 2 and [lost["sent"] for lost in rounds.progress()["starts"]] == [True]
+    rounds.platform.answers.clear()
+    rounds.end_job({}, error="unknown option")
+    rounds.step()
+    assert rounds.run_state()[0] == "finished"
+    assert len(service.started) == 2 and "run-2" in service.cancelled
+
+
+@pytest.mark.integration
+def test_a_run_ends_after_one_call_to_a_service_that_does_not_answer(start: Callable[..., Rounds]) -> None:
+    service = NamedTasks(("one", "two"), ("three",), ("four",), polls_to_end=99)
+    rounds = start(service)
+    rounds.accept(*failed_window("a", "b"), *failed_window("c", "d"))
+    drain(rounds, lambda: rounds.job() is not None and len(rounds.progress()["runs"]) >= 2)
+    for number in range(3):
+        rounds.end_job({}, error="unknown option")
+        if number == 2:
+            rounds.platform.answers["cancel"] = 503
+        rounds.step()
+    assert rounds.run_state() == ("finished", "3 jobs in a row failed: unknown option")
+    assert rounds.platform.calls["cancel"] == service_module.ATTEMPTS
+
+
 @pytest.mark.integration
 def test_a_full_pool_starts_no_window(start: Callable[..., Rounds]) -> None:
     service = NamedTasks(("one", "two"), ("three",))
@@ -557,8 +636,8 @@ def test_a_start_goes_out_as_it_was_after_retention_removed_its_records(
     rounds = start(service)
     rounds.accept(*failed_window("a", "b"))
     if start_was == "accepted":
-        # The third save has the ID of the run. It stops before the value that makes it count.
-        rounds.stop_after("PUT", "/state/src/progress", 5)
+        # The fourth save has the ID of the run. It stops before the value that makes it count.
+        rounds.stop_after("PUT", "/state/src/progress", 7)
     else:
         rounds.platform.answers["runs"] = 429
     rounds.step()

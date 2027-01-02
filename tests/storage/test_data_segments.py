@@ -6,12 +6,14 @@ import itertools
 import json
 import os
 import sqlite3
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import event, func, select
 
@@ -387,6 +389,65 @@ def test_pack_preserves_a_concurrent_trajectory_replacement(open_store, monkeypa
             assert store.read(owner, "t").content == replacement.content
 
     check()
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@settings(max_examples=6, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(held=st.sets(st.sampled_from("abcdef")))
+@example(held={"b", "e"})
+@example(held=set("abcdef"))
+def test_a_compaction_waits_for_no_row_that_another_transaction_holds(postgres_config, tmp_path, merge, held):
+    """A delete of several items locks them in the order of their IDs, so a compaction that waits for one of them while
+    it holds others can deadlock with the delete. The rows left behind move in the next compaction."""
+    url, schema = postgres_config
+    owner = uuid.uuid4().hex
+    items = [trajectory(name, name * 100) for name in "fedcba"]
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(
+            PostgresDataStore(url, files, schema=schema, segments=LocalSegmentStore(tmp_path / "segments"))
+        ) as store,
+        pytest.MonkeyPatch.context() as patch,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        for module in (writes, compaction):
+            patch.setattr(module, "CREATE_SEGMENT_BYTES", 0 if merge else 2**20)
+        for item in items:
+            store.create(owner, [item])
+        patch.setattr(compaction, "CREATE_SEGMENT_BYTES", 2**20)
+        # Each segment takes two rows.
+        patch.setattr(compaction, "PACK_BYTES", 250)
+        compact = store.segment_compaction.merge_small_segments if merge else store.segment_compaction.pack
+        with store.database.transaction() as connection:
+            store.database.rows(connection, owner, sorted(held), lock=True)
+            assert pool.submit(compact, owner).result(timeout=5) == len(items) - len(held)
+        assert compact(owner) == len(held) // 2 * 2
+        assert [store.read(owner, item.item_id).content for item in items] == [item.content for item in items]
+
+
+def test_a_compaction_finds_each_row_by_its_key(tmp_path, monkeypatch):
+    """The key of a node begins with its owner, so an update without the owner reads the whole table for each row."""
+    monkeypatch.setattr(compaction, "PACK_BYTES", 1)
+    updates = []
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(SQLiteDataStore(tmp_path / "data", files, LocalSegmentStore(tmp_path / "segments"))) as store,
+    ):
+
+        def record_update(connection, cursor, statement, parameters, context, many):
+            if statement.startswith("UPDATE data_"):
+                updates.append((statement, parameters[0] if many else parameters))
+
+        store.create("acme", calls(1, 2))
+        event.listen(store.database.engine, "before_cursor_execute", record_update)
+        assert store.segment_compaction.pack("acme") > 0
+        event.remove(store.database.engine, "before_cursor_execute", record_update)
+        assert any("data_record_node" in statement for statement, _ in updates)
+        with store.database.transaction() as connection:
+            for statement, parameters in updates:
+                rows = connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+                plan = [row[3] for row in rows]
+                assert not [step for step in plan if step.startswith("SCAN")], plan
 
 
 def test_merging_small_segments_counts_only_the_items_still_at_their_old_locations(open_store, tmp_path, monkeypatch):

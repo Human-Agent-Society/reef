@@ -25,6 +25,18 @@ ARCHIVE_ROWS = 4096
 UNUSED_SEGMENT_SECONDS = 24 * 3600
 
 
+def unlocked_row(key: ColumnElement[int], matches: ColumnElement[bool]) -> ColumnElement[bool]:
+    """The condition of an UPDATE that it changes the one row of ``matches``, whose unique column is ``key``, unless
+    another transaction holds that row.
+
+    A compaction moves rows in the order of their sequences. Other writes lock items in item ID order, so a
+    compaction that waited for a row could deadlock with them. It waits for none: the next one moves the row.
+    ``matches`` stands outside the subquery too, because the index of the nodes begins with the owner.
+    """
+    free = select(key).where(matches).correlate(None).with_for_update(skip_locked=True)
+    return and_(matches, key == free.scalar_subquery())
+
+
 class SegmentCompaction:
     """The segments of the content of a data store: their compaction, and the delete of the unused ones.
 
@@ -54,7 +66,8 @@ class SegmentCompaction:
 
     def pack(self, owner: str) -> int:
         """Move content of ``owner`` from the database into segments, oldest first, while at least ``PACK_BYTES`` of
-        it waits, and return the number of rows moved. Each segment holds at least ``PACK_BYTES``.
+        it waits, and return the number of rows moved. Each segment holds at least ``PACK_BYTES``. A row that another
+        transaction holds stays for the next call (``unlocked_row``).
 
         The caller holds ``pack_lock(owner)``, so no other call moves the same rows at once.
         """
@@ -111,7 +124,7 @@ class SegmentCompaction:
         *,
         budget: int | None = None,
     ) -> int:
-        """Pack complete segments, or move at least the given byte budget if enough rows remain."""
+        """Pack complete segments, or the given byte budget if enough rows remain, and read each row at most once."""
         partition = self.database.partition(owner)
         if partition is None:
             return 0
@@ -124,17 +137,18 @@ class SegmentCompaction:
             else (table.c.entries_json, table.c.shape_json, table.c.call_json)
         )
         condition = and_(table.c.owner == owner, waiting)
+        remaining = condition
         while budget is None or budget > 0:
             rows: list[dict[str, object]] = []
             lines: list[str] = []
             total = 0
             with self.database.transaction(read_only=True) as connection:
-                if budget is None and (connection.scalar(select(func.sum(size)).where(condition)) or 0) < PACK_BYTES:
+                if budget is None and (connection.scalar(select(func.sum(size)).where(remaining)) or 0) < PACK_BYTES:
                     break
                 # The query selects all the waiting content of the owner, which can fill many segments. The
                 # rows come ``PACK_READ_ROWS`` at a time, so the process holds the content of one segment only.
                 result = connection.execute(
-                    select(key.label("key"), size.label("size"), *texts).where(condition).order_by(key),
+                    select(key.label("key"), size.label("size"), *texts).where(remaining).order_by(key),
                     execution_options={"yield_per": PACK_READ_ROWS},
                 ).mappings()
                 for row in result:
@@ -151,6 +165,7 @@ class SegmentCompaction:
                 result.close()
             if not rows:
                 break
+            remaining = condition & (key > rows[-1]["row_key"])
             places = self.database.write_segment(partition, lines)
             cleared = (
                 {"content_json": None} if is_items else {"entries_json": None, "shape_json": None, "call_json": None}
@@ -168,7 +183,7 @@ class SegmentCompaction:
                 self.database.check_segments(connection, owner, [places[0].segment_id])
                 moved += connection.execute(
                     update(table)
-                    .where(matches)
+                    .where(unlocked_row(key, matches))
                     .values(**cleared, **{name: bindparam(f"new_{name}") for name in SEGMENT_COLUMNS}),
                     rows,
                 ).rowcount
@@ -190,7 +205,8 @@ class SegmentCompaction:
         of at least ``PACK_BYTES``, oldest first, while at least ``PACK_BYTES`` of it is there; return the number of
         rows moved. A read of many items then sends fewer requests to the segment store.
 
-        The old segments stay until ``delete_unused_segments``. The caller holds ``pack_lock(owner)``.
+        The old segments stay until ``delete_unused_segments``. A row that another transaction holds stays for the next
+        call (``unlocked_row``). The caller holds ``pack_lock(owner)``.
         """
         partition = self.database.partition(owner)
         if partition is None:
@@ -199,6 +215,11 @@ class SegmentCompaction:
         joined, small = self.small_segment_items()
         source = items.join(segment, joined)
         condition = and_(items.c.owner == owner, small)
+        matches = and_(
+            items.c.owner == owner,
+            items.c.sequence == bindparam("row_sequence"),
+            items.c.segment_id == bindparam("old_segment_id"),
+        )
         moved = 0
         while True:
             rows: list[RowMapping] = []
@@ -227,17 +248,14 @@ class SegmentCompaction:
                 if not lines:
                     break
                 text = partition.read_text(lines)
+            condition = and_(items.c.owner == owner, small, items.c.sequence > rows[-1]["sequence"])
             places = self.database.write_segment(partition, text)
             with self.database.transaction() as connection:
                 self.database.check_segments(connection, owner, [places[0].segment_id])
                 # A row that another write moved meanwhile keeps its new place.
                 moved += connection.execute(
                     update(items)
-                    .where(
-                        items.c.owner == owner,
-                        items.c.sequence == bindparam("row_sequence"),
-                        items.c.segment_id == bindparam("old_segment_id"),
-                    )
+                    .where(unlocked_row(items.c.sequence, matches))
                     .values(**{name: bindparam(f"new_{name}") for name in SEGMENT_COLUMNS}),
                     [
                         {

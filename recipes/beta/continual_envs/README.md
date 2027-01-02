@@ -115,7 +115,10 @@ GRPO loop, with the rewards of the tasks' verifiers. The traffic itself needs no
 score of a judge.
 
 The spec of the generation service mines environments from the failed sessions, and builds and reviews the tasks. Later
-windows hold traffic of the trained policy. [How a round goes](#how-a-round-goes) gives the steps.
+windows hold traffic of the trained policy.
+
+After three failed jobs in a row, the run ends, and its `reason` gives the error of the last one. Correct the config or
+the deployment, and start the recipe again.
 
 ## When to use it
 

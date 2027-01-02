@@ -52,11 +52,12 @@ def tttd_loss(
     logits: torch.Tensor,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Each micro-batch: the importance-sampling loss, summed over every token of every response.
+    """Each micro-batch: the importance-sampling loss, summed over every sampled token of every response.
 
     The reference passes sampled log-probabilities and token advantages to Tinker's ``importance_sampling``
-    loss, which computes ``-(exp(logp - logq) * advantage).sum()`` over every submitted token. Slime's stock
-    ``policy_loss`` both clips the ratio and takes the mean, so it is deliberately not used here.
+    loss, which computes ``-(exp(logp - logq) * advantage).sum()``, with the advantage 0 for each token of an
+    observation, such as a tool result between two replies. Slime's stock ``policy_loss`` both clips the ratio and
+    takes the mean, so it is deliberately not used here.
 
     ``batch`` is one micro-batch, with the advantages that ``tttd_advantages`` left. ``logits`` is the training
     forward pass. ``sum_of_sample_mean`` takes the mean over the tokens of each sample and adds the means; only
@@ -68,8 +69,11 @@ def tttd_loss(
     #    returns none), and the advantages of each token.
     rollout_log_probs_list = batch.get("log_probs")
     advantages_list = batch.get("advantages")
-    if not rollout_log_probs_list or not advantages_list:
-        raise ValueError("TTTD importance sampling requires the actor's old-policy log_probs and advantages")
+    loss_masks_list = batch.get("loss_masks")
+    if not rollout_log_probs_list or not advantages_list or not loss_masks_list:
+        raise ValueError(
+            "TTTD importance sampling requires the actor's old-policy log_probs, advantages and loss_masks"
+        )
     step_global_batch_size = batch.get("step_global_batch_size")
     if (
         not isinstance(step_global_batch_size, Integral)
@@ -91,13 +95,11 @@ def tttd_loss(
     log_probs = torch.cat(outputs["log_probs"], dim=0)
     rollout_log_probs = torch.cat(rollout_log_probs_list, dim=0)
     advantages = torch.cat(advantages_list, dim=0)
+    loss_mask = torch.cat(loss_masks_list, dim=0).to(device=log_probs.device)
 
-    # 3. The token loss -(p / q) * advantage, summed over every response token. The response loss mask is
-    #    intentionally not used for this policy term. In the reference, that mask selects the tokens of the
-    #    frozen-base KL before ``remove_mask`` sends the Datum to Tinker's built-in loss, so the forced prefill
-    #    tokens of the two-phase completion keep their trajectory advantage in the policy term.
+    # 3. The token loss -(p / q) * advantage, summed over the tokens that the loss mask selects.
     token_loss = importance_sampling_surrogate(log_probs, rollout_log_probs, advantages)
-    tinker_loss_sum = token_loss.sum()
+    tinker_loss_sum = (token_loss * loss_mask).sum()
 
     # 4. Slime's Megatron adapter divides a custom loss by the global batch size of the step. Multiplying by
     #    the same value cancels only that division. After the accumulation over micro-batches and data-parallel
@@ -172,7 +174,7 @@ def tttd_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
     average_difference = numerator / denominator
 
     # 3. The centered penalty: a selected token whose difference is above the average loses advantage, and one
-    #    below the average gains it, scaled by ``--kl-coef``. A token outside the mask keeps its advantage.
+    #    below the average gains it, scaled by ``--kl-coef``. The loss leaves out a token outside the mask.
     coefficient = float(args.kl_coef)
     adjusted: list[torch.Tensor] = []
     for advantage, difference, mask in zip(

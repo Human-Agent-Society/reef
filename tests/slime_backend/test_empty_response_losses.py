@@ -36,6 +36,7 @@ def empty_loss(name, logits, monkeypatch):
         "log_probs": [rows],
         "rollout_log_probs": [rows],
         "advantages": [rows],
+        "loss_masks": [rows],
     }
     if name == "tttd":
         return tttd_loss(Namespace(), batch, logits, torch.sum)[0]

@@ -32,6 +32,11 @@ from reef.inference.chat_streaming import (
     StreamingToolParser,
     argument_text,
 )
+from reef.inference.engines.sglang.sampling import (
+    check_sampling_params,
+    check_stop_token_ids,
+    check_top_logprobs,
+)
 from reef.inference.native_stream import IncrementalChatHandler, NativeStreamDecoder
 from reef.inference.types import EngineAnswerError
 
@@ -84,6 +89,9 @@ class SGLangGenerateClient(NativeGenerateClient):
         When neither the request nor ``defaults`` sets a token limit, sends ``"max_new_tokens": None`` (JSON
         ``null``): omitting the field lets SGLang's ``SamplingParams`` default cap the reply at 128 tokens,
         whereas ``null`` asks ``Scheduler.init_req_max_new_tokens`` for the rest of the context window.
+
+        Raises ``ValueError`` for a value that SGLang cannot take (``check_sampling_params``), since one such call can
+        stop the engine for every other call.
         """
         sampling: dict[str, Any] = {"max_new_tokens": positive_max_tokens(request, defaults, "max_new_tokens")}
         for key in (
@@ -118,6 +126,9 @@ class SGLangGenerateClient(NativeGenerateClient):
         if request.get("tools") and request.get("tool_choice") != "none":
             # SGLang decodes before returning text, so keep the tool parser's special markers here.
             sampling["skip_special_tokens"] = False
+        check_sampling_params(sampling)
+        if requests_logprobs(request):
+            check_top_logprobs(request.get("top_logprobs"))
         return sampling
 
     def payload(
@@ -136,12 +147,7 @@ class SGLangGenerateClient(NativeGenerateClient):
             "stream": stream,
         }
         top_logprobs = request.get("top_logprobs")
-        if (
-            wants_logprobs
-            and isinstance(top_logprobs, int)
-            and not isinstance(top_logprobs, bool)
-            and top_logprobs >= 0
-        ):
+        if wants_logprobs and top_logprobs is not None:
             native_payload["top_logprobs_num"] = top_logprobs
         for key in ("lora_path", "rid"):
             if key in request:
@@ -526,14 +532,21 @@ class SGLangStreamDecoder(NativeStreamDecoder):
 class SGLangInferenceHandler(IncrementalChatHandler):
     """Serve OpenAI or Anthropic chat over SGLang, streaming its incremental output.
 
-    It is a ``TokenNativeChatHandler`` whose default client is ``SGLangGenerateClient``, and it adds conditions to
-    streams. A stream's ``stream_interval`` defaults to 1, every decode step, and keeps a value that the sampling
+    It is a ``TokenNativeChatHandler`` whose default client is ``SGLangGenerateClient``. It refuses stop tokens outside
+    the model's vocabulary with ``ValueError``, and it adds conditions to streams. A stream's ``stream_interval`` defaults to 1, every decode step, and keeps a value that the sampling
     parameters set. The handler reads the events with a ``NativeStreamCapture``. A stream without a finish reason
     emits an SSE error frame, raises ``ValueError``, and records no response.
     """
 
     default_client = SGLangGenerateClient
     stream_decoder = SGLangStreamDecoder
+
+    def call_sampling_params(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        sampling = super().call_sampling_params(request)
+        if sampling.get("stop_token_ids"):
+            self.load_tokenizers()
+            check_stop_token_ids(sampling, len(self._tokenizer))
+        return sampling
 
     def stream_parameters(self, call: ChatCall) -> tuple[str, Mapping[str, Any]]:
         # Flush each decode step by default, keeping a caller's explicit interval.

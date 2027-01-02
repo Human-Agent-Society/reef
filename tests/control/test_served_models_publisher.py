@@ -245,10 +245,13 @@ def test_lease_thirds_and_expiry_fence_the_old_publisher_but_leave_engine_stops_
     assert store.control_lease.acquire("control-2", now=100 + third) is None
     expired = 101.0 + 4 * third
     standby = publisher_for(Registry(runtime), store, second, name="control-2")
-    if standby_first:
-        standby.acquire(now=expired)
-    assert not published_round(publisher, now=expired)
+    if not standby_first:
+        # No instance took the expired lease, so the holder still has it.
+        assert published_round(publisher, now=expired)
+        assert store.control_lease.acquire("control-2", now=expired) is None
+        expired += 3 * third + 1
     standby.acquire(now=expired)
+    assert not published_round(publisher, now=expired)
     assert published_round(standby, now=expired + 1)
     assert current_lease(store).instance_id == "control-2"
     assert current_lease(store).number == epoch + 1
@@ -258,6 +261,42 @@ def test_lease_thirds_and_expiry_fence_the_old_publisher_but_leave_engine_stops_
     assert store.served_models.due_stops(expired + 2) == (scheduled,)
     publisher.stop()
     standby.stop()
+    store.close()
+
+
+CLOCK_STEPS = st.floats(-7200, 7200)
+
+
+@settings(max_examples=12, deadline=None)
+@given(holder=CLOCK_STEPS, standby=CLOCK_STEPS, later_step=CLOCK_STEPS, step_at=st.integers(1, 100))
+@example(holder=0, standby=0, later_step=-60, step_at=15)
+@example(holder=0, standby=0, later_step=32, step_at=15)
+@example(holder=0, standby=40, later_step=0, step_at=15)
+def test_a_live_holder_keeps_the_lease_whatever_the_host_clocks_say(holder, standby, later_step, step_at):
+    """The holder and the standby run on hosts whose clocks are wrong by ``holder`` and ``standby`` seconds, and the
+    clock of the holder steps by ``later_step`` meanwhile. The database has its own clock."""
+    store = coordination()
+    lost = Instance()
+    publisher = publisher_for(Registry(Runtime()), store, lost)
+    now = {"true": 1_000_000.0, "host_error": holder}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(store.control_lease.database, "current_time", lambda: now["true"])
+        patch.setattr(time, "time", lambda: now["true"] + now["host_error"])
+        patch.setattr(time, "monotonic", lambda: now["true"])
+        publisher.acquire()
+        for second in range(120):
+            now["true"] += 1
+            now["host_error"] = holder + (later_step if second >= step_at else 0)
+            assert publisher.run_once()
+            now["host_error"] = standby
+            assert store.control_lease.acquire("standby") is None
+        # The holder stops its rounds: the standby gets the lease once it ends, and the holder learns of it.
+        now["true"] += store.control_lease.lease_seconds + 1
+        assert store.control_lease.acquire("standby") is not None
+        now["host_error"] = holder + later_step
+        assert not publisher.run_once()
+    assert lost.lost == 1
+    publisher.stop()
     store.close()
 
 
