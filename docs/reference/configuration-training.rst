@@ -254,7 +254,9 @@ The model
   <http-api-scenarios.rst#the-model-of-a-scenario>`__). Its jobs load the model's Hugging Face config, tokenizer and
   weights as ``hf-checkpoint``. ``training.options`` cannot set ``hf-checkpoint``.
 - Reef derives the architecture flags that ``training.options`` leaves out from the model's config. It knows the layout
-  of Llama, Mistral, Qwen2 and Qwen3 models, dense and MoE.
+  of Llama, Mistral, Qwen2 and Qwen3 models, dense and MoE, and the ``llama3`` rotary scaling of Llama 3.1, 3.2 and
+  3.3. It refuses a model with a rotary scaling that Megatron does not compute, such as ``yarn``, unless
+  ``training.options`` sets ``custom-model-provider-path``.
 - The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe the model of each
   scenario. A model of another type trains when ``training.options`` sets its layout, ``swiglu`` and
   ``normalization``. Otherwise its job fails.

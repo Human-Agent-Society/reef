@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import ipaddress
 import logging
 import os
 import random
@@ -85,6 +86,13 @@ def ports_in_use(address: str, ports: Iterable[int]) -> list[int]:
     return held_ports
 
 
+def socket_address(address: str) -> str:
+    """``address`` with an IPv4 address that is written as IPv6 (``::ffff:127.0.0.1``) in its IPv4 form."""
+    ip = ipaddress.ip_address(address)
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    return address if mapped is None else str(mapped)
+
+
 def check_server_owner(address: str, port: int, server_pid: int) -> None:
     """Raise :class:`PortConflictError` if a process outside ``server_pid``'s tree listens on ``port``.
 
@@ -92,26 +100,36 @@ def check_server_owner(address: str, port: int, server_pid: int) -> None:
     readiness check. SGLang binds its HTTP port only after the model loads.
     vLLM binds its port with ``SO_REUSEADDR`` early but listens only after the
     load, and on Linux another server can bind the same port and listen first.
-    Call this after the server answers. A listener with no visible process,
+    Call this after the server answers. An IPv4 connection goes to an IPv4
+    listener before one on ``::``, so a listener on ``::`` cannot answer for a
+    server that holds an IPv4 one on an IPv4 address. A listener with no visible process,
     such as one in another container on the host network, counts as another
-    process.
+    process. Without ``psutil``, or when it cannot read the socket table, the
+    check logs a warning and passes.
 
     Raises:
         PortConflictError: Another process listens on ``address:port`` or on a wildcard address.
         RuntimeError: Nothing listens on the port, or the server process exited. The engine
             failed, and the port check of :class:`EngineStartup` decides whether to relaunch it.
     """
-    import psutil
+    try:
+        import psutil
+    except ModuleNotFoundError:
+        logger.warning("psutil is not installed, so the owner of port %d is not checked", port)
+        return
 
-    resolved = {info[4][0] for info in socket.getaddrinfo(address.strip("[]"), port, type=socket.SOCK_STREAM)}
+    resolved = {
+        socket_address(str(info[4][0]))
+        for info in socket.getaddrinfo(address.strip("[]"), port, type=socket.SOCK_STREAM)
+    }
     addresses = {"0.0.0.0", "::", *resolved}
     try:
-        listener_pids = [
-            connection.pid
+        listeners = [
+            (socket_address(connection.laddr.ip), connection.pid)
             for connection in psutil.net_connections(kind="tcp")
             if connection.status == psutil.CONN_LISTEN
             and connection.laddr.port == port
-            and connection.laddr.ip in addresses
+            and socket_address(connection.laddr.ip) in addresses
         ]
         # Read the tree after the sockets, so that a process that holds a listener is already in it.
         server_pids = {server_pid, *(child.pid for child in psutil.Process(server_pid).children(recursive=True))}
@@ -121,9 +139,11 @@ def check_server_owner(address: str, port: int, server_pid: int) -> None:
         return
     except psutil.NoSuchProcess as error:
         raise RuntimeError(f"inference process exited after its server answered on port {port}") from error
-    if not listener_pids:
+    if not any(":" in ip for ip in resolved) and any(":" not in ip and pid in server_pids for ip, pid in listeners):
+        listeners = [(ip, pid) for ip, pid in listeners if ":" not in ip]
+    if not listeners:
         raise RuntimeError(f"nothing listens on inference port {address}:{port} after the server answered")
-    if any(pid not in server_pids for pid in listener_pids):
+    if any(pid not in server_pids for _, pid in listeners):
         raise PortConflictError(f"another process listens on inference port {address}:{port}")
 
 
@@ -503,6 +523,17 @@ def stop_process_tree(
     require_stopped(process, remaining, timeout=timeout)
 
 
+def engine_session() -> requests.Session:
+    """An HTTP session for an engine's own address, which ignores the proxies of the environment.
+
+    An engine listens on this host or next to it. A proxy from ``http_proxy`` cannot reach that address, or answers
+    for it.
+    """
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
 def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_generate") -> None:
     """Poll ``url + path`` until it answers 200, the process dies, or ``timeout`` seconds pass."""
     deadline = time.monotonic() + timeout
@@ -515,7 +546,7 @@ def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_g
             raise RuntimeError(f"inference process timed out waiting for readiness at {url}")
         return budget
 
-    with requests.Session() as session:
+    with engine_session() as session:
         while True:
             try:
                 response = session.get(url + path, timeout=min(5, remaining()))
@@ -701,6 +732,7 @@ __all__ = [
     "PortConflictError",
     "RayHealthProbe",
     "check_server_owner",
+    "engine_session",
     "has_live_processes",
     "local_gpu_id",
     "node_address_and_port",

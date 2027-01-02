@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,31 +83,6 @@ def exclusive_file_lock(lock_file: Path) -> Iterator[None]:
         os.close(descriptor)
 
 
-def fsync_file(path: Path) -> None:
-    """Flush the file ``path`` to stable storage so its data and metadata survive a crash."""
-    if os.name == "nt":
-        return
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def fsync_tree(root: Path, *, skip_files: Collection[Path] = ()) -> None:
-    """Flush every regular file and directory under ``root``, bottom-up, before renaming it into place."""
-    if os.name == "nt":
-        return
-    skipped = set(skip_files)
-    for directory, _, files in os.walk(root, topdown=False):
-        directory_path = Path(directory)
-        for name in files:
-            file_path = directory_path / name
-            if file_path not in skipped and not file_path.is_symlink():
-                fsync_file(file_path)
-        durable_files.fsync_dir(directory_path)
-
-
 def file_state(path: Path) -> tuple[int, int, int, int] | None:
     """Snapshot inode, timestamps, and byte size for ``path``, or None when it does not exist."""
     try:
@@ -132,7 +107,7 @@ def fsync_local_refs(
         ref_path = root / name
         if not ref_path.is_symlink() and ref_path.is_file():
             with suppress(FileNotFoundError):
-                fsync_file(ref_path)
+                durable_files.fsync_file(ref_path)
         current = ref_path.parent
         while current != root.parent:
             directories.add(current)
@@ -143,7 +118,7 @@ def fsync_local_refs(
         packed_refs = root / "packed-refs"
         if not packed_refs.is_symlink() and packed_refs.is_file():
             with suppress(FileNotFoundError):
-                fsync_file(packed_refs)
+                durable_files.fsync_file(packed_refs)
             directories.add(root)
     for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
         if os.path.isdir(directory):
