@@ -245,7 +245,7 @@ def stream_error_frame(path: str, message: str) -> bytes:
     return sse_frame({"error": {"type": "server_error", "message": message}})
 
 
-def _new_call_id() -> str:
+def new_call_id() -> str:
     return f"call_{uuid.uuid4().hex[:24]}"
 
 
@@ -309,7 +309,7 @@ class _StreamedToolCalls:
             return False
         if not name:
             raise ValueError("tool stream emitted arguments before the tool name")
-        self.ids[index] = _new_call_id()
+        self.ids[index] = new_call_id()
         self.names[index] = name
         return True
 
@@ -521,13 +521,17 @@ class _AnthropicEventWriter(_StreamWriter):
         return output
 
     def finish(self, response: Mapping[str, Any], *, output_tokens: int) -> list[bytes]:
+        return self.end(response, usage={"output_tokens": output_tokens})
+
+    def end(self, response: Mapping[str, Any], *, usage: Mapping[str, int]) -> list[bytes]:
+        """The end of a message with this ``usage``; ``response`` holds its stop reason, stop sequence and tokens."""
         return [
             *self._close(),
             _sse_event(
                 {
                     "type": "message_delta",
                     "delta": {"stop_reason": response["stop_reason"], "stop_sequence": response["stop_sequence"]},
-                    "usage": {"output_tokens": output_tokens},
+                    "usage": dict(usage),
                     **{field: response[field] for field in ANTHROPIC_TOKEN_FIELDS if field in response},
                     # Anthropic has no stop reason for an engine abort: the message names it in meta_info, which
                     # a client's fold keeps, so a capture sees the abort (inference_aborted).

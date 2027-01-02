@@ -118,9 +118,9 @@ def anthropic_tool_choice(value: Any) -> Any:
     raise ValueError(f"unsupported Anthropic tool_choice type {kind!r}")
 
 
-def anthropic_response(original_request: Mapping[str, Any], response: Mapping[str, Any]) -> dict[str, Any]:
-    choice = response["choices"][0]
-    message = choice["message"]
+def message_blocks(message: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The content blocks of the chat ``message`` of a reply: its thinking, its text and its tool calls, each only when it
+    is there. ``EngineAnswerError`` for a tool call whose arguments are not the JSON text of an object."""
     content: list[dict[str, Any]] = []
     reasoning = message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
@@ -156,7 +156,12 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
                 "input": dict(arguments),
             }
         )
+    return content
 
+
+def anthropic_response(original_request: Mapping[str, Any], response: Mapping[str, Any]) -> dict[str, Any]:
+    choice = response["choices"][0]
+    content = message_blocks(choice["message"])
     # Anthropic has no stop reason for an engine abort: the response names it in its meta_info, which the
     # service reads (inference_aborted). A buffered aborted response never reaches the client; a stream sends the
     # meta_info in its message_delta, so the client's fold names the abort too.
