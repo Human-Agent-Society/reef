@@ -25,11 +25,6 @@ TOKEN_REQUEST_KEYS = ("logprobs", "return_token_ids")
 LOCAL_THINKING_SIGNATURE = "reef-unsigned"
 
 
-def thinking_signature(value: object) -> str:
-    """Return ``value`` when it is a non-blank string, else ``LOCAL_THINKING_SIGNATURE``."""
-    return value if isinstance(value, str) and value.strip() else LOCAL_THINKING_SIGNATURE
-
-
 def anthropic_request(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize an Anthropic Messages request to the internal chat shape.
 

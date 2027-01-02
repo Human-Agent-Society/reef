@@ -64,7 +64,9 @@ def native_engine(monkeypatch):
     )
     launched, events = [], []
     process = SimpleNamespace(pid=4321)
-    monkeypatch.setattr(module, "launch_engine", lambda options: launched.append(options) or process)
+    monkeypatch.setattr(
+        module, "launch_engine", lambda options, *, optional_host_cache: launched.append(options) or process
+    )
     monkeypatch.setattr(module, "wait_ready", lambda *args: events.append("ready"))
     monkeypatch.setattr(module, "check_server_owner", lambda *args: events.append(("owner", *args)))
     monkeypatch.setattr(ReefSGLangEngine, "get_runtime_load_id", lambda self: "engine:1")
@@ -158,9 +160,11 @@ def test_engine_process_starts_the_http_server_without_the_training_allocator_se
     monkeypatch.setitem(sys.modules, "sglang.srt.server_args", SimpleNamespace(ServerArgs=lambda **options: options))
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setenv(module.OPTIONAL_HOST_CACHE_ENV, "1")
     options = {"model_path": "model"}
-    module._run_engine(options)
+    module._run_engine(options, False)
     assert started == [options]
+    assert os.environ[module.OPTIONAL_HOST_CACHE_ENV] == "0"
     assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
     assert "PYTORCH_ALLOC_CONF" not in os.environ
 
@@ -182,7 +186,7 @@ def test_engine_starts_in_its_own_spawned_process(monkeypatch):
     )
     options = {"model_path": "model"}
     assert isinstance(module.launch_engine(options), Process)
-    assert events == ["spawn", (module._run_engine, (options,)), "start"]
+    assert events == ["spawn", (module._run_engine, (options, False)), "start"]
 
 
 def test_sglang_enables_reef_plugin_without_training_preflight(monkeypatch):

@@ -46,6 +46,7 @@ from reef.control.scenario.scenario import Scenario
 from reef.core.recipe_rounds.manifest import RecipeManifest, RecipeManifestError, read_recipe_manifest
 from reef.core.recipe_rounds.round_values import RoundSummary
 from reef.core.work.evaluation import RECIPE_ROUNDS_CONTRACT, round_result_of
+from reef.core.work.queue import WorkItem
 from reef.core.work.recipe_rounds import (
     ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
@@ -257,7 +258,7 @@ class RoundLoop(IntervalWorker):
         if record is None or record.stage == "decided":
             self.open(current, run, manifest, rounds, 0 if record is None else record.round + 1, 1)
             return
-        item = self.queue.read(RECIPE_ROUNDS_QUEUE, round_item_id(run.run_id, record.round, record.attempt))
+        item = self.round_item(run, record)
         if item is None:
             # The round opened, and its item was never queued, such as when control stopped in between.
             self.queue_trial(current, run, manifest, rounds, record)
@@ -269,10 +270,18 @@ class RoundLoop(IntervalWorker):
             # First of all, so that no later step that stops leaves the attempt without its output.
             rounds.write_output(record, result.output)
         if result is None or result.error is not None:
-            error = "the round's trial failed" if result is None else result.error
+            # An item without a result says why it ended, such as that no worker can receive it.
+            error = (item.error or "the round's trial failed") if result is None else result.error
             self.retry(current, run, manifest, runs, rounds, record, str(error))
             return
         self.decide(current, run, manifest, runs, rounds, record, result)
+
+    def round_item(self, run: RecipeRun, record: RoundRecord) -> WorkItem | None:
+        """The queued trial of ``record`` without its payload, which holds the run's history and the carried files: each
+        step of a trial that runs for hours reads it."""
+        item_id = round_item_id(run.run_id, record.round, record.attempt)
+        found = self.queue.read_items(RECIPE_ROUNDS_QUEUE, [item_id], payload=False)
+        return found[0] if found else None
 
     def resumes(self, current: Scenario, rounds: ScenarioRounds, resume: RoundResume) -> bool:
         """Whether the condition ``resume`` of the next round of ``rounds``' run holds now."""
@@ -310,10 +319,9 @@ class RoundLoop(IntervalWorker):
             (runs or scenario_recipe_runs(current)).mark_closed(run.run_id)
             return
         reason = failure_text(run.reason or "", default=f"the run {run.state}")
-        item_id = round_item_id(run.run_id, record.round, record.attempt)
-        item = self.queue.read(RECIPE_ROUNDS_QUEUE, item_id)
+        item = self.round_item(run, record)
         if item is not None and not item.final:
-            item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, item_id, reason)
+            item = self.queue.cancel(RECIPE_ROUNDS_QUEUE, item.id, reason)
         result = None if item is None else round_result_of(item)
         if result is not None and result.output is not None:
             rounds.write_output(record, result.output)

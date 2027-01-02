@@ -71,8 +71,8 @@ class GeneratedResults:
         if share is not None and share > RECOMPUTED_SHARE_WARNING:
             logger.warning(
                 "The engines computed %.0f%% of %d repeated prompt tokens again. Mostly their KV cache is too small for "
-                "the conversations of agents that wait for a tool. Then set sglang-enable-hierarchical-cache in the "
-                "component's options to keep them in the host's memory.",
+                "the conversations of agents that wait for a tool. Then give them more of the host's memory with "
+                "sglang-enable-hierarchical-cache and sglang-hicache-size in the component's options.",
                 100 * share,
                 metrics["reusable_prompt_tokens"],
             )

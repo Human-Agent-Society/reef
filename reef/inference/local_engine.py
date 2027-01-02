@@ -16,15 +16,23 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any
+from urllib.parse import urlsplit
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
 from reef.core.config import config_option
+from reef.execution.group_guard import GroupGuard
 from reef.inference.contracts import InferenceRuntime
-from reef.inference.engines.process import ENGINE_PROCESS_TOKEN_ENV, PRESERVE_ENVIRON_ENV, stop_process_tree
+from reef.inference.engines.process import (
+    ENGINE_PROCESS_TOKEN_ENV,
+    PRESERVE_ENVIRON_ENV,
+    PortConflictError,
+    check_server_owner,
+    stop_process_tree,
+)
 from reef.inference.http import InferenceProxyRuntime
 from reef.inference.registry import RuntimeFactory, config_string
 from reef.inference.startup import StartupFailedError, StartupStoppedError, redeploying, stopping
@@ -41,6 +49,12 @@ STOP_TIMEOUT_SECONDS = 30.0
 #: The same for an engine that is not ready yet. It answers no call, and the 30 seconds in which a supervisor stops the
 #: service must also do for the return of the request to the queue.
 STARTUP_STOP_TIMEOUT_SECONDS = 5.0
+
+
+def option_names(command: Sequence[str]) -> str:
+    """The names of the options of ``command``, for a log. All else can be a secret, such as the value of a token
+    option or an assignment before the program."""
+    return " ".join(token.partition("=")[0] for token in command if token.startswith("--"))
 
 
 class LocalEngineRuntime(InferenceProxyRuntime):
@@ -79,6 +93,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
         self.process: subprocess.Popen[bytes] | None = None
         self.process_token: str | None = None
         self.start_lock = threading.Lock()
+        self.guard = GroupGuard()
 
     def endpoint_model_name(self, scenario: str, model: str | None = None) -> str | None:
         """Start the engine with ``model`` when it serves nothing yet, when its process stopped, or on a redeploy,
@@ -101,9 +116,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
             redeploy = redeploying()
             dead = self.process is None or self.process.poll() is not None
             if self.process is not None and (dead or redeploy):
-                stop_process(self.process, token=self.process_token)
-                self.process = None
-                self.process_token = None
+                self.stop_engine(self.process, self.process_token)
             if dead or redeploy or self.serving_model is None:
                 self.start(model)
         return model
@@ -117,41 +130,75 @@ class LocalEngineRuntime(InferenceProxyRuntime):
             raise StartupFailedError(f"the local engine cannot start with model {model!r}: {error}") from error
         bindings = {"{model_path}": str(directory), "{served_model_name}": model}
         command = [bindings.get(token, token) for token in self.command]
-        logger.info("starting the local engine for model %s: %s", model, " ".join(command))
+        logger.info("starting the local engine for model %s with the options %s", model, option_names(self.command))
         token = uuid.uuid4().hex
-        # The engine stays in this process's group, so the deployment stops it with the Reef server.
-        process = subprocess.Popen(
+        # In a group of its own, which the guard stops when this process ends without ``shutdown``.
+        process = self.guard.spawn(
             command, env={**os.environ, ENGINE_PROCESS_TOKEN_ENV: token, PRESERVE_ENVIRON_ENV: "1"}
         )
+        # Known from its start, so that ``shutdown`` also stops an engine that is not ready yet.
+        self.process, self.process_token = process, token
         deadline = time.monotonic() + self.ready_timeout_seconds
         while time.monotonic() < deadline:
             if stopping():
-                stop_process(process, token=token, timeout=STARTUP_STOP_TIMEOUT_SECONDS)
+                self.stop_engine(process, token, timeout=STARTUP_STOP_TIMEOUT_SECONDS)
                 raise StartupStoppedError(f"the start of the local engine for model {model!r} was stopped")
             if process.poll() is not None:
-                stop_process(process, token=token)
+                self.stop_engine(process, token)
                 raise StartupFailedError(f"the local engine for model {model!r} exited with code {process.returncode}")
-            # URLError, a refused connection and a timeout are all OSError: the engine is not ready yet.
-            with (
-                suppress(OSError),
-                urllib.request.urlopen(self.health_url, timeout=HEALTH_INTERVAL_SECONDS) as response,
-            ):
-                if response.status == 200:
-                    self.process, self.process_token, self.serving_model = process, token, model
-                    return
+            try:
+                ready = self.is_ready(process)
+            except PortConflictError as error:
+                self.stop_engine(process, token)
+                raise StartupFailedError(
+                    f"the local engine for model {model!r} cannot serve: {error}. Stop that process, or give the "
+                    "engine another port"
+                ) from error
+            if ready:
+                self.serving_model = model
+                return
             time.sleep(HEALTH_INTERVAL_SECONDS)
-        stop_process(process, token=token)
+        self.stop_engine(process, token)
         raise StartupFailedError(
             f"the local engine for model {model!r} was not ready in {self.ready_timeout_seconds:g} seconds; "
             "read the engine's log in the Reef server's output"
         )
 
+    def stop_engine(
+        self, process: subprocess.Popen[bytes], token: str | None, *, timeout: float = STOP_TIMEOUT_SECONDS
+    ) -> None:
+        """Stop ``process`` and its descendants, and then a process of its group that no longer descends from it."""
+        stop_process(process, token=token, timeout=timeout)
+        self.guard.stop(process.pid, timeout)
+        self.process, self.process_token = None, None
+
+    def is_ready(self, process: subprocess.Popen[bytes]) -> bool:
+        """Whether ``process`` answers 200 on the health URL; ``PortConflictError`` when another process answers."""
+        # A proxy of the environment cannot reach the engine's address, or answers for it.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(self.health_url, timeout=HEALTH_INTERVAL_SECONDS) as response:
+                if response.status != 200:
+                    return False
+        except (OSError, HTTPException):
+            return False
+        url = urlsplit(self.health_url)
+        try:
+            port = url.port or (443 if url.scheme == "https" else 80)
+            check_server_owner(url.hostname or "", port, process.pid)
+        except PortConflictError:
+            raise
+        except (OSError, RuntimeError):
+            # The engine exited or closed its port after the answer, or its host name did not resolve this time.
+            # The next look at the process reports an exit.
+            return False
+        return True
+
     def shutdown(self) -> None:
         """Stop the engine, if it started."""
         if self.process is not None:
-            stop_process(self.process, token=self.process_token)
-            self.process = None
-            self.process_token = None
+            self.stop_engine(self.process, self.process_token)
+        self.guard.close()
 
 
 def stop_process(

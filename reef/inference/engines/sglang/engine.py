@@ -10,10 +10,18 @@ from typing import Any
 
 import requests
 
-from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction, host_gpu_count
+from reef.execution.executor.placement import (
+    DEFAULT_HOST_CACHE_FRACTION,
+    HOST_CACHE_FRACTION,
+    HOST_CACHE_SIZES,
+    host_cache_by_default,
+    host_cache_fraction,
+    host_gpu_count,
+)
 from reef.inference.engine_contracts import InferenceEngine
 from reef.inference.engines.process import (
     check_server_owner,
+    engine_session,
     local_gpu_id,
     node_address_and_port,
     ports_in_use,
@@ -40,7 +48,7 @@ class ReefSGLangEngine(InferenceEngine):
         self.router_port: int | None = None
         self.server_host = ""
         self.server_port = 0
-        self.http_session = requests.Session()
+        self.http_session = engine_session()
 
     def init(
         self,
@@ -54,17 +62,23 @@ class ReefSGLangEngine(InferenceEngine):
         options = self._server_options(dist_init_addr, port, nccl_port, host)
         self.server_host, self.server_port = host, port
         self.router_ip, self.router_port = router_ip, router_port
-        process = launch_engine(options)
+        process = launch_engine(options, optional_host_cache=host_cache_by_default(self.configured_options()))
         self.process = process
         wait_ready(self.get_url(), process, self.config.startup_timeout)
         check_server_owner(host, port, process.pid)
         self._register_to_router()
 
+    def configured_options(self) -> dict[str, Any]:
+        """The deployment's ``ServerArgs`` fields, with the types that SGLang declares."""
+        from sglang.srt.server_args import ServerArgs
+
+        return typed_options(ServerArgs, self.config.options)
+
     def _server_options(self, dist_init_addr: str, port: int, nccl_port: int | None, host: str) -> dict[str, Any]:
         """The ``ServerArgs`` fields for this engine: the configured options, then placement."""
         from sglang.srt.server_args import ServerArgs
 
-        options = typed_options(ServerArgs, self.config.options)
+        options = self.configured_options()
         pp = int(options.get("pp_size") or 1)
         tp = int(options.get("tp_size") or self.config.gpus_per_engine // pp)
         if tp * pp != self.config.gpus_per_engine:
@@ -80,10 +94,15 @@ class ReefSGLangEngine(InferenceEngine):
             base_gpu_id=local_gpu_id(self.base_gpu_id),
             gpu_id_step=1,
         )
+        by_default = host_cache_by_default(options)
+        if by_default:
+            options["enable_hierarchical_cache"] = True
         if options.get("enable_hierarchical_cache") and all(options.get(name) is None for name in HOST_CACHE_SIZES):
             # The engines of other groups start on this host too, so the group's own GPU count does not do.
             options["hicache_host_memory_fraction"] = host_cache_fraction(
-                self.config.gpus_per_engine, host_gpu_count(self.config.gpus_per_node)
+                self.config.gpus_per_engine,
+                host_gpu_count(self.config.gpus_per_node),
+                DEFAULT_HOST_CACHE_FRACTION if by_default else HOST_CACHE_FRACTION,
             )
         if is_dataclass(ServerArgs):
             names = {item.name for item in fields(ServerArgs)}

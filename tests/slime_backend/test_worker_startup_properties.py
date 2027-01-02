@@ -11,7 +11,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.train.slime_backend.arguments import slime_arguments
+from reef.train.slime_backend.arguments import OPTIONAL_HOST_CACHE_FLAG, slime_arguments
 from reef.train.slime_backend.objectives.loss_families import (
     BUILTIN_LOSS_FAMILIES,
     loss_family_reference,
@@ -60,7 +60,9 @@ def test_slime_paths_survive_launch_from_a_different_job_directory(name, prefix,
             name,
             str(base / "input.jsonl"),
             f"--custom-rm-path=recipes.{name}:score",
+            OPTIONAL_HOST_CACHE_FLAG,
         ]
+        parser.add_argument(OPTIONAL_HOST_CACHE_FLAG, action="store_true")
         parsed = parser.parse_args(flags)
         assert Path(parsed.save_hf.format(rollout_id=rollout)).parent.parent == Path(parsed.save).parent == base
         assert Path(parsed.eval_prompt_data[1]).parent == base and parsed.eval_prompt_data[0] == name

@@ -4,47 +4,30 @@ A client calls Chat Completions, the OpenAI Responses API or the Anthropic Messa
 that its backend serves (``InferenceHandler.native_apis``). ``model_call`` prepares one call: a dialect that the backend
 serves goes to it unchanged, and any other becomes a Chat Completions call, whose answer is converted back.
 
-A Messages call whose prompt is text alone needs no library: ``reef.core.chat_requests`` converts its request and
-``reef.inference.messages_replies`` its answer. LiteLLM converts every other call, such as one with an image and every
-Responses call. It runs in this process and sends nothing itself: its HTTP
-transport is ``ChatExchange``, which calls the backend's handler. This module decides which request fields LiteLLM sees.
-It never gives LiteLLM a field that LiteLLM would read as a setting of its own, such as ``api_base``. LiteLLM takes
-seconds to import. The inference service loads it when it starts, and any other process at its first converted call, off
-the event loop.
+The conversions are in ``reef.core``, where training reads the same prompts from the records: ``chat_requests`` for the
+Messages API and ``responses_requests`` for the Responses API. The answers are in ``messages_replies`` and
+``responses_replies`` beside this module.
 """
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import importlib
-import json
-import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextvars import ContextVar
-from types import ModuleType
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
-import httpx
 from reef_client.provider_protocol import SSE_DONE, SSEFrameDecoder, frame_data
 
-from reef.core.chat_requests import (
-    RESPONSES_CONVERTED,
-    anthropic_prompt,
-    chat_messages,
-    responses_fields,
-    responses_prompt,
-    strip_billing_header_blocks,
-)
+from reef.core.chat_requests import anthropic_prompt
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
+from reef.core.responses_requests import RESPONSES_ITEMS, ResponsesPrompt
 from reef.core.trajectory.streams import without_partial_tool_calls
-from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, anthropic_tool_choice, thinking_signature
-from reef.inference.chat_streaming import chat_stream, sse_failure, sse_frame
+from reef.inference.anthropic import anthropic_tool_choice
+from reef.inference.chat_streaming import chat_stream, read_event, sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
 from reef.inference.messages_replies import MessagesEvents, messages_reply
+from reef.inference.responses_replies import ResponsesEvents, responses_reply
 from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 
@@ -52,7 +35,7 @@ CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 RESPONSES_PATH = "/v1/responses"
 MESSAGES_PATH = "/v1/messages"
 
-#: The request fields of the Messages API that LiteLLM converts.
+#: The request fields of the Messages API that Reef converts.
 MESSAGES_CONVERTED = frozenset(
     {
         "max_tokens",
@@ -77,6 +60,22 @@ MESSAGES_BLOCKS = {
     "system": frozenset({"text"}),
 }
 
+#: The same fields of the Responses API.
+RESPONSES_CONVERTED = frozenset(
+    {
+        "include",
+        "input",
+        "instructions",
+        "max_output_tokens",
+        "parallel_tool_calls",
+        "reasoning",
+        "temperature",
+        "text",
+        "tool_choice",
+        "tools",
+        "top_p",
+    }
+)
 #: The fields of the Responses API that ask a provider for a service, as ``MESSAGES_SERVICE_FIELDS``.
 RESPONSES_SERVICE_FIELDS = frozenset(
     {
@@ -94,66 +93,10 @@ RESPONSES_SERVICE_FIELDS = frozenset(
 )
 #: The fields of the Responses API that need state or work of the provider.
 RESPONSES_REFUSED = frozenset({"background", "conversation", "previous_response_id", "prompt"})
-#: The types of ``text.format`` that LiteLLM gives to Chat Completions, or that ask for plain text.
-RESPONSES_TEXT_FORMATS = ("text", "json_object", "json_schema")
-RESPONSES_ITEMS = frozenset(
-    {
-        "additional_tools",
-        "custom_tool_call",
-        "custom_tool_call_output",
-        "function_call",
-        "function_call_output",
-        "message",
-        "reasoning",
-    }
-)
-#: ``namespace`` groups tools of the other two types. LiteLLM gives the model ``<namespace>__<name>`` for each.
-RESPONSES_TOOLS = frozenset({"custom", "function", "namespace"})
 RESPONSES_LOG_PROBS = "message.output_text.logprobs"
 
-#: More equal stream chunks in a row than a reply can have. LiteLLM ends a stream with an error after 100 of them, but
-#: a model may repeat a token.
-UNLIMITED_REPEATED_CHUNKS = 2**62
-
-
-#: How long later text of a stream that LiteLLM converts waits for more, in seconds (``DeltaBatch``). LiteLLM spends
-#: milliseconds on each event.
-LITELLM_BATCH_SECONDS = 0.2
-#: The same wait for a stream that Reef converts itself, where an event costs microseconds.
-DIRECT_BATCH_SECONDS = 0.05
-#: In place of a LiteLLM router, which only ``context_management`` uses, a field that Reef does not pass on. Without a
-#: value, LiteLLM tries to import its proxy server for one in each Messages call, which holds the event loop for 80 ms.
-NO_ROUTER = object()
-
-
-LOADED_LITELLM: list[tuple[ModuleType, ContextVar[bool]]] = []
-LITELLM_LOAD_LOCK = threading.Lock()
-
-
-def load_litellm() -> tuple[ModuleType, ContextVar[bool]]:
-    """LiteLLM, set up to convert calls: quiet, without telemetry, and without its limit on equal stream chunks. The
-    second value is its mark of a call that it makes itself. Cached once loaded."""
-    if LOADED_LITELLM:
-        return LOADED_LITELLM[0]
-    with LITELLM_LOAD_LOCK:
-        if LOADED_LITELLM:
-            return LOADED_LITELLM[0]
-        import litellm
-        from litellm._internal_context import is_internal_call
-
-        litellm.telemetry = False
-        litellm.suppress_debug_info = True
-        # LiteLLM reads the limit at each chunk. Its environment variable works only before the first import.
-        litellm.REPEATED_STREAMING_CHUNK_LIMIT = UNLIMITED_REPEATED_CHUNKS  # type: ignore[misc]
-        # Pre-import Anthropic modules off the event loop so the first /v1/messages call does not stall.
-        for module_name in (
-            "litellm.llms.anthropic.messages.deferred_tool_emulation",
-            "litellm.llms.anthropic.messages.native.streaming_iterator",
-        ):
-            with contextlib.suppress(ImportError):
-                importlib.import_module(module_name)
-        LOADED_LITELLM.append((litellm, is_internal_call))
-        return LOADED_LITELLM[0]
+#: How long later text of a converted stream waits for more, in seconds (``DeltaBatch``).
+BATCH_SECONDS = 0.05
 
 
 def refused(message: str) -> UpstreamStatusError:
@@ -258,50 +201,41 @@ class NativeCall(ModelCall):
 class ConvertedCall(ModelCall):
     """A call that reaches the backend as Chat Completions and is answered in the client's dialect.
 
-    A subclass is one dialect. It checks the body at construction and raises ``UpstreamStatusError`` with status 400
+    A subclass is one dialect. It converts the prompt at construction and raises ``UpstreamStatusError`` with status 400
     for a field, a content block or a tool that Chat Completions cannot express, and names it. A field that Reef does
     not know goes to the backend unchanged, as in a call without a conversion.
     """
 
     @abstractmethod
-    def chat_prompt(self, converted: Mapping[str, Any]) -> dict[str, Any]:
-        """The ``messages`` and ``tools`` that the backend receives for ``converted``, a Chat Completions body."""
+    def request(self, *, stream: bool) -> dict[str, Any]:
+        """The Chat Completions body of the call, without ``extensions``."""
 
     @abstractmethod
     def extensions(self) -> dict[str, Any]:
-        """The fields of the Chat Completions body that Reef sets, not LiteLLM: the client's reasoning effort, the
-        requested log probabilities, and each field that is not of the dialect."""
+        """The fields of the Chat Completions body that the dialect names in its own way, or not at all: the client's
+        reasoning effort, the requested log probabilities, and each field that is not of the dialect."""
 
     @abstractmethod
-    async def convert(self, litellm: ModuleType, exchange: ChatExchange, *, stream: bool) -> Any:
-        """LiteLLM's answer to the client's body, through ``exchange``."""
+    def reply(self, completion: Mapping[str, Any]) -> dict[str, Any]:
+        """``completion``, the backend's whole answer, in the client's dialect. ``ValueError`` when the dialect cannot
+        express it."""
 
     @abstractmethod
-    def reply(self, converted: Any, chat: Mapping[str, Any]) -> dict[str, Any]:
-        """The JSON answer in the client's dialect: ``converted`` with what LiteLLM leaves out of ``chat``, the
-        backend's chat completion."""
-
-    @abstractmethod
-    def event_frames(self, event: Any, chat: Mapping[str, Any]) -> tuple[bytes, ...]:
-        """One event of LiteLLM's stream as Server-Sent Events frames of the client's dialect. The event that ends the
-        reply also gets what LiteLLM leaves out of ``chat``, as in ``reply``."""
+    def frames(
+        self, first: Mapping[str, Any] | None, rest: AsyncIterator[Mapping[str, Any] | None], exchange: ChatExchange
+    ) -> AsyncIterator[bytes]:
+        """The client's frames for the event ``first`` of ``exchange`` and the ``rest``."""
 
     @abstractmethod
     def error_frame(self, message: str) -> bytes:
         """The event that ends a failed stream in the client's dialect."""
 
     def chat_body(
-        self, converted: Mapping[str, Any], serving_config: Mapping[str, JsonValue], *, with_effort: bool = True
+        self, request: Mapping[str, Any], serving_config: Mapping[str, JsonValue], *, with_effort: bool = True
     ) -> dict[str, Any]:
-        """The body that the backend's handler receives for ``converted``, a Chat Completions body, without the
-        client's reasoning effort when ``with_effort`` is false. ``recorded`` gets each value that the handler set or
-        changed."""
-        # LiteLLM derives these two from other fields. The client's own effort is in ``extensions``.
-        body = {
-            key: value for key, value in converted.items() if key not in ("reasoning_effort", "web_search_options")
-        }
-        body.update(self.chat_prompt(converted))
-        body.update(self.extensions())
+        """The body that the backend's handler receives for ``request``, without the client's reasoning effort when
+        ``with_effort`` is false. ``recorded`` gets each value that the handler set or changed."""
+        body = {**request, **self.extensions()}
         if not with_effort:
             body = {key: value for key, value in body.items() if key != "reasoning_effort"}
         try:
@@ -326,53 +260,29 @@ class ConvertedCall(ModelCall):
         rest = {key: value for key, value in body.items() if key != "reasoning_effort"}
         return self.handler.request_payload(rest, serving_config=serving_config)
 
-    async def exchanged(self, artifact: InferenceArtifact, *, stream: bool) -> tuple[Any, ChatExchange]:
-        """LiteLLM's answer and the exchange with the backend behind it. The backend's own failure is raised, not
-        LiteLLM's description of it."""
-        exchange = ChatExchange(self, artifact)
-        try:
-            if LOADED_LITELLM:
-                litellm, is_internal_call = LOADED_LITELLM[0]
-            else:
-                litellm, is_internal_call = await asyncio.to_thread(load_litellm)
-            # LiteLLM logs each call on one worker of the process, which breaks when calls run on several event loops,
-            # as the rollouts of an evaluation do. It does not log a call that it takes for one of its own.
-            token = is_internal_call.set(True)
-            try:
-                converted = await self.convert(litellm, exchange, stream=stream)
-            finally:
-                is_internal_call.reset(token)
-        except BaseException as exc:
-            await exchange.close()
-            if not isinstance(exc, Exception):
-                raise
-            if exchange.failure is not None:
-                raise exchange.failure from exc
-            if exchange.answered:
-                raise unusable(exc) from exc
-            raise refused(f"the request could not be converted: {exc}") from exc
-        return converted, exchange
-
     async def send(self, artifact: InferenceArtifact) -> dict[str, Any]:
-        converted, exchange = await self.exchanged(artifact, stream=False)
+        exchange = ChatExchange(self, artifact)
+        await exchange.open(self.request(stream=False))
         try:
-            reply = self.reply(converted, exchange.completion)
-        finally:
-            # The whole answer is read, so the exchange and the HTTP client that it owns close here.
-            await exchange.close()
+            reply = self.reply(for_conversion(exchange.completion))
+        except (ValueError, RecursionError) as exc:  # Python also refuses a number with too many digits.
+            raise unusable(exc) from exc
         return with_abort(reply, exchange.completion)
 
     async def open_stream(self, artifact: InferenceArtifact) -> InferenceStream:
-        events, exchange = await self.exchanged(artifact, stream=True)
-
-        async def frames() -> AsyncIterator[bytes]:
-            async for event in events:
-                if exchange.failure is not None:
-                    break
-                for frame in self.event_frames(event, exchange.completion):
-                    yield frame
-
-        return self.client_stream(frames(), exchange)
+        exchange = ChatExchange(self, artifact)
+        try:
+            await exchange.open(self.request(stream=True))
+            if exchange.stream is None:
+                raise unusable("it is no stream")
+            events = exchange.events(exchange.stream.chunks)
+            # Read here, so a backend that ends at once fails the call before the client's stream starts, and the
+            # caller can send the call again.
+            first = await anext(events, None)
+        except BaseException:
+            await exchange.close()
+            raise
+        return self.client_stream(self.frames(first, events, exchange), exchange)
 
     def client_stream(self, frames: AsyncIterator[bytes], exchange: ChatExchange) -> InferenceStream:
         """The client's stream of ``frames``, converted from ``exchange``, which closes with it. A failure of the
@@ -398,60 +308,40 @@ class ConvertedCall(ModelCall):
         )
 
 
-# -- The backend behind LiteLLM ------------------------------------------------
+# -- The backend --------------------------------------------------------------
 
 
-class ChatExchange(httpx.AsyncBaseTransport):
-    """One call of the backend's handler, and the HTTP transport in place of a network when LiteLLM makes the call.
+class ChatExchange:
+    """One call of the backend's handler, and what it answered.
 
     Values: ``call`` is the converted call and ``artifact`` what it samples. ``completion`` is the backend's chat
     completion of a buffered call, empty before the answer. For a stream it holds one choice with the ``logprobs`` and
-    ``token_ids`` that arrived so far, and the ``prompt_token_ids``. ``answered`` is true once the backend answered.
-    ``failure`` is the first error of the handler or of its stream, or None. ``stream`` is the handler's open stream,
-    or None.
+    ``token_ids`` that arrived so far, and the ``prompt_token_ids``. ``failure`` is the first error of the handler's
+    stream, or None. ``stream`` is the handler's open stream, or None.
 
-    Purpose: ``ConvertedCall`` makes one for each send. LiteLLM, or the call itself through ``open``, reads the
-    answer from it, and the call reads ``failure`` to raise the backend's own error. ``close`` closes the handler's stream; a second call does nothing.
+    Purpose: ``ConvertedCall`` makes one for each send. ``close`` closes the handler's stream; a second call does
+    nothing.
     """
 
     def __init__(self, call: ConvertedCall, artifact: InferenceArtifact) -> None:
         self.call = call
         self.artifact = artifact
         self.completion: dict[str, Any] = {}
-        self.answered = False
         self.failure: Exception | None = None
         self.stream: InferenceStream | None = None
-        self.http_client: httpx.AsyncClient | None = None
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        try:
-            await self.open(json.loads(await request.aread()))
-            if self.stream is None:
-                return httpx.Response(200, json=for_conversion(self.completion), request=request)
-            frames = self.frames(self.stream.chunks)
-            # The first frame is read here, so a backend that ends at once fails the call before the client's stream
-            # starts, and the caller can send the call again.
-            first = await anext(frames)
-        except Exception as exc:
-            self.failure = exc
-            raise
-        return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, stream=ChatFrames(first, frames), request=request
-        )
-
-    async def open(self, converted: Mapping[str, Any]) -> None:
-        """Call the backend with ``converted`` and keep its answer: the whole one in ``completion``, or ``stream`` when
+    async def open(self, request: Mapping[str, Any]) -> None:
+        """Call the backend with ``request`` and keep its answer: the whole one in ``completion``, or ``stream`` when
         the body asks for one. Raise what the handler raises."""
         try:
-            answer = await self.ask(converted)
+            answer = await self.ask(request)
         except UpstreamStatusError as exc:
             # A model can know other efforts than the provider's models, for which Claude Code and Codex name one
             # in each call. The model's chat template then refuses the call before it generates anything.
             named = "reasoning_effort" in self.call.extensions() and "effort" in str(exc).lower()
             if exc.status != 400 or not named:
                 raise
-            answer = await self.ask(converted, with_effort=False)
-        self.answered = True
+            answer = await self.ask(request, with_effort=False)
         if not isinstance(answer, InferenceStream):
             self.completion = answer
             return
@@ -464,33 +354,26 @@ class ChatExchange(httpx.AsyncBaseTransport):
                 is_unusable_answer=True,
             )
 
-    async def ask(self, converted: Mapping[str, Any], *, with_effort: bool = True) -> dict[str, Any] | InferenceStream:
-        """The handler's answer to ``converted``, a Chat Completions body: a stream when the body asks for one."""
-        body = self.call.chat_body(converted, self.artifact.serving_config, with_effort=with_effort)
-        if converted.get("stream") is True:
+    async def ask(self, request: Mapping[str, Any], *, with_effort: bool = True) -> dict[str, Any] | InferenceStream:
+        """The handler's answer to ``request``, a Chat Completions body: a stream when the body asks for one."""
+        body = self.call.chat_body(request, self.artifact.serving_config, with_effort=with_effort)
+        if request.get("stream") is True:
             return await self.call.backend_stream(self.artifact, CHAT_COMPLETIONS_PATH, body)
         return await self.call.handler.inference(self.artifact, CHAT_COMPLETIONS_PATH, body)
 
-    async def frames(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-        """``events`` as the frames that LiteLLM reads."""
-        async for event in self.events(chunks, LITELLM_BATCH_SECONDS):
-            yield b": \n\n" if event is None else sse_frame(event)
-        yield f"data: {SSE_DONE}\n\n".encode()
-
-    async def events(
-        self, chunks: AsyncIterator[bytes], batch_seconds: float
-    ) -> AsyncIterator[Mapping[str, Any] | None]:
+    async def events(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[Mapping[str, Any] | None]:
         """The events of the backend's Chat Completions stream, up to its ``[DONE]``; None for a frame without one,
         such as a comment that keeps the connection open. Set ``failure`` and raise it for a frame that reports an
         error or an abort, for an error of the transport, and for a stream that ends without ``[DONE]``, which would
-        pass for a complete answer. Text waits up to ``batch_seconds`` for more (``DeltaBatch``)."""
+        pass for a complete answer. Text waits up to ``BATCH_SECONDS`` for more (``DeltaBatch``)."""
         decoder = SSEFrameDecoder()
-        batch = DeltaBatch(batch_seconds)
+        batch = DeltaBatch(BATCH_SECONDS)
         try:
             async for chunk in chunks:
                 for frame in decoder.feed(chunk):
                     data = frame_data(frame).strip()
-                    event = json.loads(data) if data.startswith("{") else None
+                    value = read_event(data) if data.startswith("{") else None
+                    event = value if isinstance(value, dict) else None
                     if event is not None:
                         self.keep_tokens(event)
                         if (delta := text_delta(event)) is not None:
@@ -531,13 +414,8 @@ class ChatExchange(httpx.AsyncBaseTransport):
                 kept.setdefault("token_ids", []).extend(choice["token_ids"])
 
     async def close(self) -> None:
-        try:
-            if self.stream is not None:
-                await self.stream.close()
-        finally:
-            if self.http_client is not None:
-                await self.http_client.aclose()
-                self.http_client = None
+        if self.stream is not None:
+            await self.stream.close()
 
 
 def text_delta(chunk: Mapping[str, Any]) -> tuple[tuple[str, int], str] | None:
@@ -606,20 +484,6 @@ class DeltaBatch:
         return event
 
 
-class ChatFrames(httpx.AsyncByteStream):
-    """The body of a streamed chat completion: the frame ``first``, then ``rest``. ``ChatExchange`` makes it for
-    LiteLLM, which reads it once."""
-
-    def __init__(self, first: bytes, rest: AsyncIterator[bytes]) -> None:
-        self.first = first
-        self.rest = rest
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        yield self.first
-        async for frame in self.rest:
-            yield frame
-
-
 def stopped(completion: Mapping[str, Any]) -> dict[str, Any]:
     """``completion`` for a conversion: no other dialect knows the finish reason of an engine abort."""
     choices = completion.get("choices")
@@ -674,17 +538,11 @@ def event_bytes(event: Mapping[str, Any]) -> bytes:
 
 
 class MessagesCall(ConvertedCall):
-    """A call to the Anthropic Messages API.
-
-    ``signed_thinking`` maps each open thinking block's index to whether it has already carried a non-blank signature
-    (in ``content_block_start`` or a ``signature_delta``), so a blank signature is replaced with
-    ``LOCAL_THINKING_SIGNATURE`` and an unsigned block receives one before ``content_block_stop``.
-    """
+    """A call to the Anthropic Messages API. ``prompt`` holds the ``messages`` and ``tools`` of its Chat Completions
+    body."""
 
     def __init__(self, handler: InferenceHandler, payload: Mapping[str, Any], *, model_name: str | None) -> None:
         super().__init__(handler, payload, model_name=model_name)
-        self.signed_thinking: dict[int, bool] = {}
-        self.text_prompt: dict[str, Any] | None = None
         if named := sorted(MESSAGES_REFUSED & payload.keys()):
             raise refused(f"it cannot take the field {named[0]!r}")
         max_tokens = payload.get("max_tokens")
@@ -705,21 +563,18 @@ class MessagesCall(ConvertedCall):
         for tool in objects(payload.get("tools"), "tools"):
             if tool.get("type") not in (None, "custom"):
                 raise refused(f"it cannot run the provider's tool {tool['type']!r}")
-        # Only LiteLLM converts rich content such as images.
-        with contextlib.suppress(ValueError):
-            self.text_prompt = anthropic_prompt(self.payload)
+        try:
+            self.prompt = anthropic_prompt(self.payload)
+        except ValueError as exc:
+            raise refused(str(exc)) from exc
 
-    def chat_prompt(self, converted: Mapping[str, Any]) -> dict[str, Any]:
-        return {"messages": chat_messages(converted["messages"])} if self.text_prompt is None else self.text_prompt
-
-    def text_request(self, prompt: Mapping[str, Any], *, stream: bool) -> dict[str, Any]:
-        """The Chat Completions body of this call for ``prompt``, its ``text_prompt``, without ``extensions``."""
+    def request(self, *, stream: bool) -> dict[str, Any]:
         payload = self.payload
-        body = {"model": payload.get("model") or "active", **prompt, "max_tokens": payload["max_tokens"]}
+        body = {"model": payload.get("model") or "active", **self.prompt, "max_tokens": payload["max_tokens"]}
         body.update({key: payload[key] for key in ("temperature", "top_p", "top_k") if payload.get(key) is not None})
         if payload.get("stop_sequences"):
             body["stop"] = payload["stop_sequences"]
-        if "tools" in prompt and payload.get("tool_choice") is not None:
+        if "tools" in self.prompt and payload.get("tool_choice") is not None:
             try:
                 body["tool_choice"] = anthropic_tool_choice(payload["tool_choice"])
             except ValueError as exc:
@@ -728,37 +583,12 @@ class MessagesCall(ConvertedCall):
             body.update(stream=True, stream_options={"include_usage": True})
         return body
 
-    async def send(self, artifact: InferenceArtifact) -> dict[str, Any]:
-        if self.text_prompt is None:
-            return await super().send(artifact)
-        exchange = ChatExchange(self, artifact)
-        await exchange.open(self.text_request(self.text_prompt, stream=False))
-        try:
-            reply = messages_reply(for_conversion(exchange.completion))
-        except (ValueError, RecursionError) as exc:  # Python also refuses a number with too many digits.
-            raise unusable(exc) from exc
-        return with_abort({**reply, **requested_tokens(exchange.completion)}, exchange.completion)
+    def reply(self, completion: Mapping[str, Any]) -> dict[str, Any]:
+        return {**messages_reply(completion), **requested_tokens(completion)}
 
-    async def open_stream(self, artifact: InferenceArtifact) -> InferenceStream:
-        if self.text_prompt is None:
-            return await super().open_stream(artifact)
-        exchange = ChatExchange(self, artifact)
-        try:
-            await exchange.open(self.text_request(self.text_prompt, stream=True))
-            if exchange.stream is None:
-                raise unusable("it is no stream")
-            events = exchange.events(exchange.stream.chunks, DIRECT_BATCH_SECONDS)
-            # Read here, so a backend that ends at once fails the call before the client's stream starts.
-            first = await anext(events, None)
-        except BaseException:
-            await exchange.close()
-            raise
-        return self.client_stream(self.message_frames(first, events, exchange), exchange)
-
-    async def message_frames(
+    async def frames(
         self, first: Mapping[str, Any] | None, rest: AsyncIterator[Mapping[str, Any] | None], exchange: ChatExchange
     ) -> AsyncIterator[bytes]:
-        """The client's frames for the event ``first`` of ``exchange`` and the ``rest``."""
         message = MessagesEvents(f"msg_{uuid.uuid4().hex}", model=str(self.payload.get("model") or "active"))
         for frame in [*message.start(), *message.add(first or {})]:
             yield frame
@@ -791,134 +621,46 @@ class MessagesCall(ConvertedCall):
             }
         return fields
 
-    async def convert(self, litellm: ModuleType, exchange: ChatExchange, *, stream: bool) -> Any:
-        self.signed_thinking.clear()
-        fields = {key: value for key, value in self.payload.items() if key in MESSAGES_CONVERTED and value is not None}
-        system = fields.get("system")
-        if isinstance(system, list):
-            blocks = objects(system, "system")
-            if any(block.get("type") != "text" for block in blocks):
-                raise refused("system takes only text blocks")
-            fields["system"] = strip_billing_header_blocks(blocks)
-        return await litellm.anthropic.messages.acreate(
-            **fields, stream=stream, litellm_router=NO_ROUTER, **litellm_settings(self.payload, exchange)
-        )
-
-    def reply(self, converted: Any, chat: Mapping[str, Any]) -> dict[str, Any]:
-        content = [
-            (
-                {**block, "signature": thinking_signature(block.get("signature"))}
-                if block.get("type") == "thinking"
-                else block
-            )
-            for block in converted["content"]
-        ]
-        return {
-            **{key: value for key, value in converted.items() if key != "stop_details"},
-            "content": content,
-            **requested_tokens(chat),
-        }
-
-    def event_frames(self, event: Any, chat: Mapping[str, Any]) -> tuple[bytes, ...]:
-        if event.startswith(b"event: message_delta"):
-            tokens = requested_tokens(chat)
-            return (event_bytes({**json.loads(frame_data(event)), **tokens}),) if tokens else (event,)
-        if event.startswith(b"event: content_block_start") and b"thinking" in event:
-            payload = json.loads(frame_data(event))
-            block = payload.get("content_block")
-            index = payload.get("index")
-            if (
-                isinstance(block, Mapping)
-                and block.get("type") == "thinking"
-                and isinstance(index, int)
-                and not isinstance(index, bool)
-            ):
-                signature = block.get("signature")
-                self.signed_thinking[index] = isinstance(signature, str) and bool(signature.strip())
-            return (event,)
-        if event.startswith(b"event: content_block_delta") and b"signature_delta" in event:
-            payload = json.loads(frame_data(event))
-            delta = payload.get("delta")
-            if isinstance(delta, Mapping) and delta.get("type") == "signature_delta":
-                index = payload.get("index")
-                has_index = isinstance(index, int) and not isinstance(index, bool)
-                signature = delta.get("signature")
-                resolved = thinking_signature(signature)
-                if resolved != signature:
-                    if has_index and self.signed_thinking.get(index):
-                        return ()
-                    if has_index:
-                        self.signed_thinking[index] = True
-                    return (event_bytes({**payload, "delta": {**delta, "signature": resolved}}),)
-                if has_index:
-                    self.signed_thinking[index] = True
-            return (event,)
-        if self.signed_thinking and event.startswith(b"event: content_block_stop"):
-            payload = json.loads(frame_data(event))
-            index = payload.get("index")
-            if (
-                isinstance(index, int)
-                and not isinstance(index, bool)
-                and index in self.signed_thinking
-                and not self.signed_thinking.pop(index)
-            ):
-                signature_event = {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": {"type": "signature_delta", "signature": LOCAL_THINKING_SIGNATURE},
-                }
-                return (event_bytes(signature_event), event)
-            return (event,)
-        return (event,)
-
     def error_frame(self, message: str) -> bytes:
         return event_bytes({"type": "error", "error": {"type": "api_error", "message": message}})
 
 
 class ResponsesCall(ConvertedCall):
-    """A call to the OpenAI Responses API. ``event_count`` numbers emitted events. ``finished`` holds
-    completed items waiting for an earlier output index. ``next_output`` is the first index not yet emitted."""
+    """A call to the OpenAI Responses API. ``prompt`` holds its messages and tools, and ``event_count`` how many events
+    the newest stream sent."""
 
     def __init__(self, handler: InferenceHandler, payload: Mapping[str, Any], *, model_name: str | None) -> None:
         super().__init__(handler, payload, model_name=model_name)
         self.event_count = 0
-        self.next_output = 0
-        self.finished: dict[int, dict[str, Any]] = {}
         if named := sorted(key for key in RESPONSES_REFUSED if payload.get(key)):
             raise refused(f"it cannot take the field {named[0]!r}")
-        items = payload.get("input")
-        if not isinstance(items, str):
-            if not items:
-                raise refused("input must not be empty")
-            for item in objects(items, "input"):
-                if item.get("type", "message") not in RESPONSES_ITEMS:
-                    raise refused(f"it cannot take an input item of type {item['type']!r}")
-        for tool in objects(payload.get("tools"), "tools"):
-            grouped = objects(tool.get("tools"), "a namespace's tools") if tool.get("type") == "namespace" else []
-            for entry in (tool, *grouped):
-                if entry.get("type") not in RESPONSES_TOOLS:
-                    raise refused(f"it cannot run the provider's tool {entry.get('type')!r}")
-        reasoning = payload.get("reasoning")
-        if reasoning is not None and not isinstance(reasoning, Mapping):
-            raise refused("reasoning must be an object")
-        text = payload.get("text")
-        if text is not None and not isinstance(text, Mapping):
-            raise refused("text must be an object")
-        shape = (text or {}).get("format")
-        if shape is not None:
-            # LiteLLM drops a type that it does not know and replaces a missing schema by {}: the reply would be free
-            # text that the client takes for the format it asked for.
-            if not isinstance(shape, Mapping) or shape.get("type") not in RESPONSES_TEXT_FORMATS:
-                raise refused(f"text.format must have one of the types {', '.join(RESPONSES_TEXT_FORMATS)}")
-            if shape["type"] == "json_schema" and not isinstance(shape.get("schema"), Mapping):
-                raise refused("text.format of type json_schema needs a schema object")
+        for item in payload["input"] if isinstance(payload.get("input"), list) else ():
+            if isinstance(item, Mapping) and (item.get("type") or "message") not in RESPONSES_ITEMS:
+                raise refused(f"it cannot take an input item of type {item['type']!r}")
+        try:
+            self.prompt = ResponsesPrompt(payload)
+            choice = payload.get("tool_choice")
+            self.tool_choice = None if choice is None else self.prompt.tools.choice(choice)
+        except ValueError as exc:
+            raise refused(str(exc)) from exc
+        for name in ("reasoning", "text"):
+            if not isinstance(payload.get(name) or {}, Mapping):
+                raise refused(f"{name} must be an object")
+        self.response_format = responses_format((payload.get("text") or {}).get("format"))
 
-    def chat_prompt(self, converted: Mapping[str, Any]) -> dict[str, Any]:
-        return responses_prompt(self.payload, converted)
+    def request(self, *, stream: bool) -> dict[str, Any]:
+        payload, prompt = self.payload, self.prompt.body()
+        fields = {name: payload.get(name) for name in ("temperature", "top_p")}
+        fields |= {"max_tokens": payload.get("max_output_tokens"), "response_format": self.response_format}
+        if "tools" in prompt:
+            fields |= {"tool_choice": self.tool_choice, "parallel_tool_calls": payload.get("parallel_tool_calls")}
+        if stream:
+            fields |= {"stream": True, "stream_options": {"include_usage": True}}
+        given = {name: value for name, value in fields.items() if value is not None}
+        return {"model": payload.get("model") or "active", **prompt, **given}
 
     def extensions(self) -> dict[str, Any]:
-        known = RESPONSES_CONVERTED | RESPONSES_SERVICE_FIELDS | RESPONSES_REFUSED
-        known |= {"include", "model", "reasoning", "stream"}
+        known = RESPONSES_CONVERTED | RESPONSES_SERVICE_FIELDS | RESPONSES_REFUSED | {"model", "stream"}
         fields = {key: value for key, value in self.payload.items() if key not in known}
         effort = (self.payload.get("reasoning") or {}).get("effort")
         if effort is not None:
@@ -927,63 +669,33 @@ class ResponsesCall(ConvertedCall):
             fields["logprobs"] = True
         return fields
 
-    async def convert(self, litellm: ModuleType, exchange: ChatExchange, *, stream: bool) -> Any:
-        self.event_count = 0
-        self.next_output = 0
-        self.finished.clear()
-        fields = responses_fields(self.payload)
-        return await litellm.aresponses(
-            **fields, stream=stream, use_chat_completions_api=True, **litellm_settings(self.payload, exchange)
-        )
+    def logprobs(self, chat: Mapping[str, Any]) -> list[Any] | None:
+        """The log probabilities of ``chat``, when the client asked for them."""
+        if "logprobs" not in self.extensions():
+            return None
+        return (requested_tokens(chat).get("logprobs") or {}).get("content")
 
-    def reply(self, converted: Any, chat: Mapping[str, Any]) -> dict[str, Any]:
-        reply = converted.model_dump(mode="json", exclude_none=True)
-        return {**reply, "output": self.output(reply["output"], chat)}
+    def reply(self, completion: Mapping[str, Any]) -> dict[str, Any]:
+        return responses_reply(completion, self.payload, self.prompt.tools, self.logprobs(completion))
 
-    def output(self, items: Sequence[dict[str, Any]], chat: Mapping[str, Any]) -> list[dict[str, Any]]:
-        """The output ``items`` of a finished response, with the log probabilities of ``chat`` when the client asked
-        for them. LiteLLM gives the text of the reasoning as message content; the Responses API, and LiteLLM's own
-        stream events, give it as a summary."""
-        logprobs = (requested_tokens(chat).get("logprobs") or {}).get("content")
-        output: list[dict[str, Any]] = []
-        for item in items:
-            parts = item.get("content") or ()
-            if item["type"] == "reasoning" and "summary" not in item:
-                summary = [{"type": "summary_text", "text": part["text"]} for part in parts]
-                item = {"type": "reasoning", "id": item["id"], "summary": summary}
-            elif item["type"] == "message" and logprobs is not None and "logprobs" in self.extensions():
-                item = {**item, "content": [{**part, "logprobs": logprobs} for part in parts]}
-            output.append(item)
-        return output
+    async def frames(
+        self, first: Mapping[str, Any] | None, rest: AsyncIterator[Mapping[str, Any] | None], exchange: ChatExchange
+    ) -> AsyncIterator[bytes]:
+        response = ResponsesEvents(self.payload, self.prompt.tools, model=str(self.payload.get("model") or "active"))
+        for event in self.counted(response, response.start()):
+            yield event
+        for event in self.counted(response, response.add(first or {})):
+            yield event
+        async for chunk in rest:
+            for event in self.counted(response, response.add(chunk or {})):
+                yield event
+        for event in self.counted(response, response.finish(self.logprobs(exchange.completion))):
+            yield event
 
-    def event_frames(self, event: Any, chat: Mapping[str, Any]) -> tuple[bytes, ...]:
-        fields = event.model_dump(mode="json", exclude_none=True)
-        response = fields.get("response")
-        if response is not None and response.get("output"):
-            fields["response"] = {**response, "output": self.output(response["output"], chat)}
-        if fields.get("item", {}).get("type") == "reasoning":
-            # Codex does not read an item without its summary, which LiteLLM leaves out while it is empty.
-            fields["item"].setdefault("summary", [])
-        if fields["type"] == "response.output_item.done":
-            # LiteLLM finishes tools before the message. Clients such as Codex append each item as it arrives.
-            index = fields["output_index"]
-            if type(index) is not int or index < self.next_output or index in self.finished:
-                raise ValueError("a finished output item needs a unique non-negative output index")
-            self.finished[index] = fields
-            frames = []
-            while self.next_output in self.finished:
-                frames.append(self.numbered_frame(self.finished.pop(self.next_output)))
-                self.next_output += 1
-            return tuple(frames)
-        if fields["type"] == "response.completed" and self.finished:
-            raise ValueError("a Responses stream completed with a missing output item")
-        return (self.numbered_frame(fields),)
-
-    def numbered_frame(self, fields: dict[str, Any]) -> bytes:
-        """Number in emission order, including events held by ``event_frames``."""
-        fields["sequence_number"] = self.event_count
-        self.event_count += 1
-        return event_bytes(fields)
+    def counted(self, response: ResponsesEvents, events: list[dict[str, Any]]) -> list[bytes]:
+        """The frames of ``events``, the next of ``response``."""
+        self.event_count = response.event_count
+        return [event_bytes(event) for event in events]
 
     def error_frame(self, message: str) -> bytes:
         return event_bytes(
@@ -991,21 +703,19 @@ class ResponsesCall(ConvertedCall):
         )
 
 
-def litellm_settings(payload: Mapping[str, Any], exchange: ChatExchange) -> dict[str, Any]:
-    """The arguments of one LiteLLM call that send it to ``exchange``, once, whatever the client's model is called."""
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-
-    http_client = httpx.AsyncClient(transport=exchange, follow_redirects=True)
-    exchange.http_client = http_client
-    return {
-        "model": f"hosted_vllm/{payload.get('model') or 'active'}",
-        "client": AsyncHTTPHandler(transport=exchange, client=http_client),
-        # The transport reads neither value. LiteLLM looks in the environment for a missing one.
-        "api_base": "http://reef.invalid/v1",
-        "api_key": "unused",
-        "num_retries": 0,
-        "max_retries": 0,
-    }
+def responses_format(shape: object) -> dict[str, Any] | None:
+    """``shape``, the ``text.format`` of a Responses call, as a ``response_format``; None for plain text."""
+    if shape is None:
+        return None
+    kind = shape.get("type") if isinstance(shape, Mapping) else None
+    if not isinstance(shape, Mapping) or kind not in ("text", "json_object", "json_schema"):
+        raise refused("text.format must have one of the types text, json_object, json_schema")
+    if kind != "json_schema":
+        return None if kind == "text" else {"type": kind}
+    if not isinstance(shape.get("schema"), Mapping):
+        raise refused("text.format of type json_schema needs a schema object")
+    named = {"name": shape.get("name") or "response_schema", "schema": shape["schema"]}
+    return {"type": kind, "json_schema": {**named, "strict": bool(shape.get("strict"))}}
 
 
 #: The dialect of each path that Reef converts, with its call.
