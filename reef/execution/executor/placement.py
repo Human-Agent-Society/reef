@@ -5,7 +5,8 @@ workers on the ordered bundles. Bundles are ordered by node address and
 device id, so a tensor-parallel engine or a Megatron group always lands on
 contiguous devices of one node. Training and serving never share a bundle.
 ``DeploymentResources`` is the allocation that a training or inference
-component starts and closes.
+component starts and closes. ``host_cache_fraction`` divides a host's memory
+among the engines placed on it.
 
 Ray is imported lazily so the base installation stays CPU-only.
 """
@@ -17,12 +18,38 @@ import socket
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, NamedTuple
 
 logger = logging.getLogger(__name__)
 
 #: How often a reservation that cannot be placed yet logs the cluster's GPU counts.
 WAIT_LOG_INTERVAL_S = 30.0
+#: The SGLang ``ServerArgs`` fields that size SGLang's KV cache in host memory, with the values that leave the size to
+#: SGLang: each engine then takes up to 80% of the memory that its host has free when it starts, as if it were the only
+#: one.
+HOST_CACHE_SIZES = {"hicache_size": 0, "hicache_ratio": None, "hicache_host_memory_fraction": 0.8}
+#: The share of a host's free memory for the KV caches of all its engines. An engine reads the free memory and then
+#: fills its cache for a while, so others can start in between. At 0.75 or less the caches fit in any order of starts
+#: and exits, also while the memory of one dead engine is not free yet: for an engine with the share ``s``, they take at
+#: most ``0.75 + 0.75 * s * (1 - 0.75 * s)``, which is at most 1.
+HOST_CACHE_FRACTION = 0.75
+NVIDIA_GPUS = Path("/proc/driver/nvidia/gpus")
+
+
+def host_gpu_count(at_least: int, gpus: Path = NVIDIA_GPUS) -> int:
+    """The GPUs of this host, or ``at_least`` where the driver lists fewer or none."""
+    try:
+        return max(at_least, sum(1 for _ in gpus.iterdir()))
+    except OSError:
+        return at_least
+
+
+def host_cache_fraction(gpus_per_engine: int, host_gpus: int) -> float:
+    """The ``hicache_host_memory_fraction`` of an engine: the part of ``HOST_CACHE_FRACTION`` for its share of the
+    host's GPUs. Engines hold GPUs of their own, so the fractions of a host's engines add up to at most
+    ``HOST_CACHE_FRACTION``, whichever group, size or deployment they belong to. Each argument is a positive int."""
+    return HOST_CACHE_FRACTION * min(gpus_per_engine / host_gpus, 1)
 
 
 class GpuBundles(NamedTuple):

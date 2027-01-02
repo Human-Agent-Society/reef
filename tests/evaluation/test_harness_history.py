@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.evaluation.harness.history import RUNS_FILE, DecisionRecord, History, RunRecord, append_jsonl, read_jsonl
-from reef.evaluation.harness.scoring import FailureObservation
+from reef.evaluation.harness.scoring import TIMEOUT_STAGE, FailureObservation
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore
 
@@ -37,6 +38,21 @@ def test_the_cache_reuses_scored_runs_only_and_survives_a_reopen(tmp_path: Path)
     assert reopened.cached(TREE.checksum(), "key", 0, "context") == scored
     assert reopened.cached(TREE.checksum(), "key", 0, "another context") is None
     assert reopened.runs == [failed, scored] and reopened.tree(TREE.checksum()) == TREE
+
+
+def test_the_cache_never_reuses_a_run_that_passed_its_time_limit(tmp_path: Path) -> None:
+    history = History.open(tmp_path)
+    history.add_candidate(TREE, step=1, origin="seed")
+    scored = task_run(history, 0.5)
+    slow = replace(
+        task_run(history, 0.0), failure=FailureObservation("task", TIMEOUT_STAGE, "run timed out after 30.0s")
+    )
+    history.add_run(slow)
+    assert history.cached(TREE.checksum(), "key", 0, "context") is None
+    history.add_run(scored)
+    history.add_run(slow)
+    for kept in (history, History(tmp_path)):
+        assert kept.cached(TREE.checksum(), "key", 0, "context") == scored
 
 
 def test_the_scores_of_a_tree_are_the_latest_run_of_each_task_and_repeat(tmp_path: Path) -> None:

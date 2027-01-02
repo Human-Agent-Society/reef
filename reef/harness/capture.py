@@ -39,6 +39,7 @@ from reef_client.serve import (
 from reef_client.upstream import UpstreamPool
 
 from reef.core.errors import InternalError, inference_aborted
+from reef.execution.sandbox.relay import read_request_body
 from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PREFIX
 
 #: URL prefix used by ``SharedCaptureProxy`` to isolate concurrent trials on one listening socket.
@@ -85,6 +86,18 @@ def wait_for_proxy(port: int, timeout_s: float = 5.0) -> bool:
     return False
 
 
+def tag_headers(tags: Mapping[str, str]) -> dict[str, str]:
+    """Each of ``tags`` as ``x-reef-tag-<name>``, for ``http.client``.
+
+    Reef reads a header as UTF-8 and ``http.client`` writes each character as the byte of its number, so a value, such
+    as the name of a task directory, holds the bytes of its UTF-8 text.
+    """
+    return {
+        f"{TAG_HEADER_PREFIX}{name}": value.encode("utf-8", "surrogateescape").decode("latin-1")
+        for name, value in tags.items()
+    }
+
+
 class ProxyTags(MutableMapping[str, str]):
     """The proxy's tag channel: each name rides every forwarded call as ``x-reef-tag-<name>``."""
 
@@ -96,8 +109,7 @@ class ProxyTags(MutableMapping[str, str]):
 
     def publish(self) -> None:
         # A fresh dict per change: a handler reads config.override_headers whole per request, never a torn one.
-        tagged = {f"{TAG_HEADER_PREFIX}{name}": value for name, value in self.tag_values.items()}
-        self.config.override_headers = {**self.fixed, **tagged}
+        self.config.override_headers = {**self.fixed, **tag_headers(self.tag_values)}
 
     def __getitem__(self, name: str) -> str:
         return self.tag_values[name]
@@ -243,7 +255,7 @@ def forwarded_headers(
         headers["authorization"] = f"Bearer {token}"
     if is_unrecorded:
         headers[ROLLOUT_HEADER] = "1"
-    return {**headers, **{f"{TAG_HEADER_PREFIX}{name}": value for name, value in tags.items()}}
+    return {**headers, **tag_headers(tags)}
 
 
 def refuse(client: BaseHTTPRequestHandler, status: int, message: str) -> None:
@@ -552,8 +564,11 @@ class SharedCaptureProxy(BaseCaptureProxy):
                 forward_path = request_route_path
                 if split.query:
                     forward_path += f"?{split.query}"
-                length = int(self.headers.get("Content-Length", 0))
-                raw = self.rfile.read(length) if length else None
+                try:
+                    raw = read_request_body(self.headers, self.rfile) or None
+                except ValueError as exc:
+                    refuse(self, 400, str(exc))
+                    return
                 body_json: dict[str, Any] | None = None
                 if raw:
                     try:

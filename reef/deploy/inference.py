@@ -19,7 +19,7 @@ from reef.core.errors import DeployConfigError
 from reef.core.http.origins import loopback_host
 from reef.deploy.process import log_status
 from reef.execution.executor.arguments import native_arguments
-from reef.execution.processes import http_readiness_command
+from reef.execution.process_key import own_server_command
 from reef.inference.remote.config import RemoteComponent, RemoteInferenceSettings
 from reef.inference.types import PROVIDER_APIS, normalize_provider_apis
 
@@ -368,7 +368,7 @@ def reef_server_process(config: Mapping[str, Any], settings: ServiceSettings) ->
         "executor": "uni",
         "command": [python, "-m", "reef.deploy.service_process"],
         "endpoint": endpoint,
-        "ready": http_readiness_command(python, f"{endpoint}/healthz"),
+        "ready": own_server_command(python, f"{endpoint}/healthz"),
         "ready_timeout": config.get("ready_timeout", 30),
     }
 

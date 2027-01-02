@@ -19,7 +19,6 @@ import os
 import platform
 import re
 import shutil
-import tarfile
 import tempfile
 import threading
 import urllib.error
@@ -27,6 +26,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+from reef.harness.harbor.uv_runtime import unpack_archive
 from reef.protocol.base import ReefError
 
 #: The Node release that every build below is of.
@@ -141,11 +141,7 @@ def host_node(cache: Path) -> Path:
     directory = cache / f"host-{NODE_VERSION}-{name}"
     with download_lock:
         if not directory.is_dir():
-            with tempfile.TemporaryDirectory(prefix="node-host-", dir=cache) as work:
-                with tarfile.open(archive, "r:gz") as tar:
-                    tar.extractall(work, filter="tar")
-                (unpacked,) = Path(work).iterdir()
-                unpacked.replace(directory)
+            unpack_archive(archive, directory)
     return directory
 
 

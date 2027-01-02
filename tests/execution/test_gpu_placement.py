@@ -7,7 +7,14 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.execution.executor.placement import GpuBundles, ModelGpuLayout, ModelGpuReservation, reserve_model_gpus
+from reef.execution.executor.placement import (
+    GpuBundles,
+    ModelGpuLayout,
+    ModelGpuReservation,
+    host_cache_fraction,
+    host_gpu_count,
+    reserve_model_gpus,
+)
 
 
 @pytest.mark.property
@@ -93,3 +100,37 @@ def test_real_ray_reservation_orders_bundles_by_node_and_device(monkeypatch):
         )
     finally:
         ray.shutdown()
+
+
+def test_the_host_gpu_count_is_never_below_what_the_deployment_says(tmp_path) -> None:
+    assert host_gpu_count(3, tmp_path / "missing") == 3
+    for name in ("0000:01:00.0", "0000:02:00.0"):
+        (tmp_path / name).mkdir()
+    assert (host_gpu_count(1, tmp_path), host_gpu_count(8, tmp_path)) == (2, 8)
+
+
+@pytest.mark.property
+@given(st.data())
+def test_engine_caches_fit_in_host_memory_in_any_order_of_starts_and_exits(data) -> None:
+    """SGLang's two steps, a reading of the free memory and a slow fill, in any order for engines of any size.
+
+    One dead engine at a time can hold its memory for longer. The TLA+ model and the proof of the bound say the same.
+    """
+    sizes = data.draw(st.lists(st.sampled_from([1, 2, 4, 8]), min_size=1, max_size=6))
+    gpus = sum(sizes) + data.draw(st.integers(0, 4))
+    budget = data.draw(st.floats(-50, 2000))
+    planned, filled, dead = [0.0] * len(sizes), [0.0] * len(sizes), 0.0
+    for _ in range(data.draw(st.integers(0, 40))):
+        engine = data.draw(st.integers(0, len(sizes) - 1))
+        step = data.draw(st.sampled_from(["start", "fill", "fill", "exit", "crash", "free"]))
+        if step == "start" and not planned[engine]:
+            # An engine without memory for its cache refuses to start.
+            planned[engine] = max((budget - sum(filled) - dead) * host_cache_fraction(sizes[engine], gpus), 0)
+        elif step == "fill":
+            filled[engine] += (planned[engine] - filled[engine]) * data.draw(st.sampled_from([0.3, 1]))
+        elif step == "free":
+            dead = 0.0
+        elif step in ("exit", "crash") and (step == "exit" or not dead):
+            dead = filled[engine] if step == "crash" else dead
+            planned[engine] = filled[engine] = 0.0
+        assert sum(filled) + dead <= max(budget, 0) * (1 + 1e-9)

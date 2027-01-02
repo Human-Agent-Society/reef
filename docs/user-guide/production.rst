@@ -257,7 +257,9 @@ Tell Reef the addresses that others use, and keep the engine addresses private:
 Restart a service
 ~~~~~~~~~~~~~~~~~
 
-A service that stops loses no work: its work waits in the queues until a process takes it again. While it is down:
+A service that stops loses no work: its work waits in the queues until a process takes it again. Its open requests
+have 20 seconds to end. Then Reef cuts them and stores the record of each cut stream. Give a process 30 seconds between
+the stop signal and a kill, for example ``docker stop --time 30``. While it is down:
 
 .. list-table::
    :header-rows: 1
@@ -268,7 +270,8 @@ A service that stops loses no work: its work waits in the queues until a process
    * - control
      - Inference and queued work go on. New work and data sync wait. After 30 seconds, a data write returns
        ``synced: false`` and a harness import returns 503; both stay queued
-     - A standby takes over. To upgrade, start the new standby before you stop the active one, except for
+     - A standby takes over. A control that starts after a crash, or beside an active one, is a standby: ``reef serve``
+       waits for it without a deadline, and reports it. To upgrade, start the new standby before you stop the active one, except for
        `this upgrade <../reference/data-service-rest/overview.rst#upgrade-to-a-counter-for-each-queue>`__
    * - inference
      - Requests in flight end
@@ -320,7 +323,8 @@ With PostgreSQL, an autoscaler can read the open work of each queue from the vie
 
 A queue without open work has no row. The view counts all scenarios, at the database's time:
 
-- ``ready``: items that a worker can take now.
+- ``ready``: items that a worker can take now. An item that was queued again also counts while a later item with the
+  same serial key is held, although it must wait for that item. The evaluation items that Reef makes have no serial key.
 - ``waiting``: queued items that must wait for a later time or for an earlier item.
 - ``held``: items that a worker has.
 - ``oldest_ready_age_seconds``: how long the oldest ready item has been available, or null without a ready item.
@@ -428,6 +432,30 @@ start Reef with ``data-store: sqlite``.
 
 Keep the directory of ``reef.recipe-sources``. A run whose source is missing fails, and its scenario still loads. Start
 a new run with ``reef recipe run``, which uploads the directory again.
+
+Move to one copy of each token ID
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Earlier versions stored the token IDs of the whole prompt with each recorded call. This version stores each ID of a
+conversation once. It refuses a data store that holds recorded calls of an earlier version, also calls without token IDs,
+until you convert them:
+
+1. Stop every Reef service of the deployment. An earlier version that still runs can damage the calls.
+2. Back up the database of the data store and its segment store together.
+3. Run ``reef migrate`` with the configuration and the setting overrides of ``reef serve``, once for the deployment.
+   Leave out ``--service``: the command starts no service.
+4. Start the services of the new version.
+
+The command converts the calls in small transactions and compares each call with the stored one before it commits. When it
+stops early, run it again: it goes on from there, and no service starts before it is done. To roll back, restore both
+backups. Training reads the same token IDs before and after.
+
+Check the free disk space first. A converted call that was in a segment moves back into the database until Reef packs it
+again, so the database can grow by the text of those calls. The segments on disk stay until the services run.
+
+Afterwards the file or the tables keep their size, and Reef fills the free space. To give the space back, run ``VACUUM`` in SQLite or
+``VACUUM FULL data_record_node`` in the schema of the data store in PostgreSQL before you start the services. Reef deletes
+the old segments after it starts.
 
 Check for older queue items before the next upgrade
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

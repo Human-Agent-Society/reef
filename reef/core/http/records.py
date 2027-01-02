@@ -6,6 +6,7 @@ from typing import Any
 from reef.core.http.data import closed_fields, number_value, object_value
 from reef.core.http.wire import ReportPayload, parse_request_headers, with_request_tags
 from reef.core.messages import read_optional_text, read_text, read_texts
+from reef.core.values import check_no_nul
 from reef.protocol.base import require_text
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -101,6 +102,7 @@ def request_identifier(payload: dict[str, object], *, training: bool = False) ->
     request_id = payload.pop("agent_record_id")
     if not isinstance(request_id, str) or not request_id.strip():
         raise ValueError("agent_record_id must be a non-empty string")
+    check_no_nul(request_id, "agent_record_id")
     if training and reserved_request_id(request_id):
         raise ValueError("agent_record_id uses a reserved recipe: training request ID")
     return request_id

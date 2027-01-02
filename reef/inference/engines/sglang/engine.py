@@ -10,6 +10,7 @@ from typing import Any
 
 import requests
 
+from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction, host_gpu_count
 from reef.inference.engine_contracts import InferenceEngine
 from reef.inference.engines.process import (
     check_server_owner,
@@ -80,6 +81,11 @@ class ReefSGLangEngine(InferenceEngine):
             base_gpu_id=local_gpu_id(self.base_gpu_id),
             gpu_id_step=1,
         )
+        if options.get("enable_hierarchical_cache") and all(options.get(name) is None for name in HOST_CACHE_SIZES):
+            # The engines of other groups start on this host too, so the group's own GPU count does not do.
+            options["hicache_host_memory_fraction"] = host_cache_fraction(
+                self.config.gpus_per_engine, host_gpu_count(self.config.gpus_per_node)
+            )
         if is_dataclass(ServerArgs):
             names = {item.name for item in fields(ServerArgs)}
         else:

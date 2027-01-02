@@ -11,7 +11,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.storage.data.segments import SegmentLine
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.tables import node_of_scenario_call
-from reef.storage.sql.data.trajectory_nodes import SEGMENT_COLUMNS, node_line
+from reef.storage.sql.data.trajectory_nodes import SEGMENT_COLUMNS, NodeTexts
 from reef.storage.sql.data.writes import CREATE_SEGMENT_BYTES
 
 #: The content bytes that an owner's rows hold before ``maintain`` moves them into one segment.
@@ -132,9 +132,7 @@ class SegmentCompaction:
         is_items = table is self.database.items_table
         key = table.c.sequence if is_items else table.c.node_sequence
         texts = (
-            (table.c.content_json, table.c.digest)
-            if is_items
-            else (table.c.entries_json, table.c.shape_json, table.c.call_json)
+            (table.c.content_json, table.c.digest) if is_items else tuple(table.c[name] for name in NodeTexts._fields)
         )
         condition = and_(table.c.owner == owner, waiting)
         remaining = condition
@@ -158,7 +156,7 @@ class SegmentCompaction:
                         parameters["expected_digest"] = row["digest"]
                         lines.append(row["content_json"])
                     else:
-                        lines.append(node_line(row["entries_json"], row["shape_json"], row["call_json"]))
+                        lines.append(NodeTexts(*(row[name] for name in NodeTexts._fields)).line())
                     total += int(row["size"])
                     if total >= PACK_BYTES or (budget is not None and len(rows) >= ARCHIVE_ROWS):
                         break
@@ -167,9 +165,7 @@ class SegmentCompaction:
                 break
             remaining = condition & (key > rows[-1]["row_key"])
             places = self.database.write_segment(partition, lines)
-            cleared = (
-                {"content_json": None} if is_items else {"entries_json": None, "shape_json": None, "call_json": None}
-            )
+            cleared = {"content_json": None} if is_items else dict.fromkeys(NodeTexts._fields)
             matches = condition & (key == bindparam("row_key"))
             if is_items:
                 matches &= table.c.digest == bindparam("expected_digest")

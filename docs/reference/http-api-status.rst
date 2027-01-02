@@ -26,8 +26,11 @@ Says that the process answers. Use it as a liveness probe: it does not check the
        ``true``. ``false`` comes with 503.
 
    ``workers`` : list
-       Only from a service that takes its work from a queue, such as `evaluation <services.rst#evaluation>`__: the
-       state of each of its workers.
+       Only from `evaluation <services.rst#evaluation>`__ and `training <services.rst#training>`__, which take their
+       work from a queue: the state of each of its workers.
+
+The server of ``reef serve`` also sends the header ``x-reef-process-key``, a random value of this run. With it,
+``reef serve`` knows its own server from another one on the same address.
 
 **Example:**
 

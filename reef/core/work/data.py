@@ -106,8 +106,10 @@ def check_set_instances(value: object) -> dict[str, dict[str, str]]:
         if not isinstance(names, Mapping) or not names:
             raise MessageError(f"set_instances.{kind} is an object that names at least one set", key="set_instances")
         for name, instance_id in names.items():
-            if not isinstance(name, str) or not name:
-                raise MessageError(f"a set name of set_instances.{kind} is a non-empty string", key="set_instances")
+            if not isinstance(name, str) or not name or "\0" in name:
+                raise MessageError(
+                    f"a set name of set_instances.{kind} is a non-empty string without a NUL", key="set_instances"
+                )
             if not isinstance(instance_id, str) or not INSTANCE_ID_PATTERN.fullmatch(instance_id):
                 raise MessageError(
                     f"set_instances.{kind}.{name} is an instance ID that matches {INSTANCE_ID_PATTERN.pattern}",

@@ -662,6 +662,24 @@ class ItemRecordStore(RecordStore):
         )
         return {record.agent_record_id: record for record in records}
 
+    def artifact_ids(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, str | None]:
+        """The artifact of each record that ``read_many`` gives: the one that the item's metadata names, which the
+        store checks against the content when it writes the record. A record whose metadata names none is read, since
+        its payload may name one (``stored_record_artifact_id``)."""
+        if scenario != self.scenario:
+            return {}
+        prefix = f"{scenario}/"
+        item_ids = [prefix + record_id for record_id in agent_record_ids]
+        found: dict[str, str | None] = {
+            item.item_id.removeprefix(prefix): item.metadata["origin"]["artifact_id"]
+            for item in self.data.read_many(self.owner, item_ids, content=False)
+            if item.kind == "record" and scenario in item.scenarios
+        }
+        unnamed = [record_id for record_id, artifact_id in found.items() if artifact_id is None]
+        named = {record_id: artifact_id for record_id, artifact_id in found.items() if artifact_id is not None}
+        # The records can be deleted between the two reads, so only the second one says which unnamed records are kept.
+        return named | super().artifact_ids(scenario, unnamed)
+
     def replay(self, scenario: str, *, offset: int = 0, limit: int | None = None) -> tuple[AgentRecord, ...]:
         if offset < 0 or (limit is not None and limit < 0):
             raise ValueError("offset and limit must be non-negative")

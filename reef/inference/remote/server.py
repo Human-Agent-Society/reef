@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
+import orjson
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, TCPConnector, web
 
 from reef.core.cancellation import run_to_end, wait_ended
@@ -20,7 +21,12 @@ from reef.core.http.wire import SERVED_MODEL_HEADER
 from reef.inference.http import HOP_BY_HOP_HEADERS
 from reef.inference.remote.config import require_no_external_kv_cache
 from reef.inference.remote.engine_group import EngineGroup
-from reef.inference.remote.pins import StreamCompletionVerifier, generation_stopped
+from reef.inference.remote.pins import (
+    StreamCompletionVerifier,
+    generation_stopped,
+    is_single_generation,
+    sglang_ended_generation,
+)
 from reef.inference.remote.server_control import EngineControl, authorize, control_call
 from reef.inference.remote.server_weights import RemoteInferenceWeights
 
@@ -32,24 +38,38 @@ FORWARD_EXCLUDED_HEADERS = HOP_BY_HOP_HEADERS | {"host", "authorization"}
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 
+def with_request_id(body: bytes, payload: Mapping[str, object], field: str, request_id: str) -> bytes:
+    """The JSON object ``body``, which holds ``payload``, with ``request_id`` as its only ``field``.
+
+    Every other byte of the client stays, so a number of any size reaches the engine as it came, and the prompt is not
+    encoded again. Only a body with a ``field`` of its own is: a duplicate name is an error for SGLang's router.
+    """
+    if field in payload:
+        return json.dumps({**json.loads(body), field: request_id}).encode()
+    separator = b", " if payload else b""
+    return body.rstrip()[:-1] + separator + orjson.dumps({field: request_id})[1:]
+
+
 class PinnedGeneration:
     """One native request and the matching engine abort. A peer cannot select another request's ID.
 
-    Values: the engine-specific ID in ``body`` also determines ``abort_body`` and ``abort_path``.
+    Values: the client sent ``payload`` as the bytes ``body``. The engine-specific ID in the attribute ``body`` also
+    determines ``abort_body`` and ``abort_path``. ``single`` is whether SGLang runs the request as one generation.
     Purpose: a write failure and a cancelled handler may observe the same disconnect. One task retries
     the abort until the relay ends. An acknowledgement alone cannot establish that the engine has stopped.
     """
 
-    def __init__(self, engine: str, payload: Mapping[str, object]) -> None:
+    def __init__(self, engine: str, payload: Mapping[str, object], body: bytes) -> None:
         request_id = uuid4().hex
         self.engine = engine
+        self.single = is_single_generation(payload)
         self.abort_body: dict[str, object]
         if engine == "sglang":
-            self.body = json.dumps({**payload, "rid": request_id}).encode()
+            self.body = with_request_id(body, payload, "rid", request_id)
             self.abort_path = "/abort_request"
             self.abort_body = {"rid": request_id, "abort_all": False}
         else:
-            self.body = json.dumps({**payload, "request_id": request_id}).encode()
+            self.body = with_request_id(body, payload, "request_id", request_id)
             self.abort_path = "/inference/v1/abort_requests"
             self.abort_body = {"request_ids": ["generate-tokens-" + request_id]}
         self.abort_task: asyncio.Task[None] | None = None
@@ -175,6 +195,8 @@ async def relay_generation(
                     verifier = StreamCompletionVerifier(generation.engine)
                 else:
                     captured = bytearray()
+            elif upstream.status >= 500:
+                captured = bytearray()
             if not generation.disconnected:
                 try:
                     await response.prepare(request)
@@ -191,12 +213,15 @@ async def relay_generation(
                     except ConnectionResetError:
                         generation.disconnect(session, upstream_url)
             if upstream.status >= 500:
-                raise ValueError("the upstream failed without establishing whether generation stopped")
-            stopped = (
-                verifier.finish()
-                if verifier is not None
-                else captured is None or generation_stopped(bytes(captured), generation.engine)
-            )
+                if generation.engine != "sglang" or not sglang_ended_generation(
+                    upstream.status, bytes(captured or b""), single=generation.single
+                ):
+                    raise ValueError("the upstream failed without establishing whether generation stopped")
+                stopped = True
+            elif verifier is not None:
+                stopped = verifier.finish()
+            else:
+                stopped = captured is None or generation_stopped(bytes(captured), generation.engine)
             if not stopped:
                 raise ValueError("the upstream ended without a verified native generation")
             if not generation.disconnected:
@@ -474,7 +499,7 @@ class RemoteInferenceServer:
         if method != "POST" or path_qs != path:
             raise web.HTTPNotFound(text="not a pinned generation route")
         try:
-            payload = json.loads(body)
+            payload = orjson.loads(body)
         except ValueError as exc:
             raise web.HTTPBadRequest(text="generation needs a JSON object") from exc
         if not isinstance(payload, Mapping):
@@ -494,7 +519,7 @@ class RemoteInferenceServer:
         pin = None
         if pins.enabled:
             payload = self.pinned_payload(request.method, path_qs, body)
-            generation = PinnedGeneration(self.engine, payload)
+            generation = PinnedGeneration(self.engine, payload, body)
             pin = pins.admit(request.headers.get(SERVED_MODEL_HEADER, ""), payload)
         upstream_url = group.inference_url
         session = self.pinned_session if pin is not None else self.session

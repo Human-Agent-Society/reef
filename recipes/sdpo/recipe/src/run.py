@@ -183,9 +183,10 @@ def teacher_records(attempts: dict) -> list[dict]:
     return records
 
 
-def make_plan() -> dict:
+def make_plan() -> tuple[dict, dict]:
     """What this round does, from the state that the rounds before left: the key of the last job, and the cursor,
-    ``through``, the sequence of the last report that a job took, and the versions that served."""
+    ``through``, the sequence of the last report that a job took, and the versions that served. Then the attempts of
+    the step that trains, by place; empty without one."""
     plan: dict = {"propose": None, "train": None, "through": reef.state.get("through", 0)}
     versions = plan["versions"] = served_versions()
     training_key = reef.state.get("training")
@@ -193,11 +194,11 @@ def make_plan() -> dict:
         training = reef.training(training_key)
         if not training.ended:
             # The next round opens when the job ends; this one only waits on.
-            return {**plan, "wait": training_key}
+            return {**plan, "wait": training_key}, {}
         if training.state == "finished" and training.artifact_id is not None:
             # The candidate serves once Reef decides this round, and the next job trains on from it. The next round
             # chooses the reports of that job, against the version that serves then.
-            return {**plan, "propose": training.artifact_id}
+            return {**plan, "propose": training.artifact_id}, {}
     # The attempt at each place of each step's grid, by step; the first report of a place counts.
     steps: dict[int, dict[tuple[int, int], dict]] = {}
     # The complete steps that do not train: they never will.
@@ -223,15 +224,16 @@ def make_plan() -> dict:
         # same teacher requests of them again, as a plan of their texts would be too large to keep.
         plan["train"] = [attempts[group, rollout]["report"] for group, rollout in sorted(attempts)]
         plan["through"] = plan["read"]
-        return plan
+        return plan, attempts
     most = max((len(attempts) for step, attempts in steps.items() if step not in failed), default=0)
     plan["missing"] = groups_per_step * rollouts_per_group - most
-    return plan
+    return plan, {}
 
 
 plan = reef.state.get(f"round-{number}")
+attempts: dict = {}
 if plan is None:
-    plan = make_plan()
+    plan, attempts = make_plan()
     reef.state.set(f"round-{number}", plan)
 
 if plan.get("wait") is not None:
@@ -250,8 +252,8 @@ if plan["train"] is not None:
     # An attempt that stopped after the registration left the set, also when retention removed a report since.
     made = reef.registered_set(f"round-{number}-step")
 if plan["train"] is not None and made is None:
-    attempts = {}
-    for report_id in plan["train"]:
+    # An attempt of the round that found the plan of an earlier one reads the step's reports again.
+    for report_id in plan["train"] if not attempts else ():
         attempt = attempt_of(report_id)
         if attempt is not None:
             attempts[attempt["place"]] = attempt

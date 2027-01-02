@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
@@ -24,6 +25,8 @@ import yaml
 from reef.core.config import interpolate_config
 from reef.execution import owner_guard
 from reef.execution.listener import LISTENER_FD_ENV
+from reef.execution.process_key import PROCESS_KEY_ENV
+from reef.execution.standby import STANDBY_FILE_ENV, seconds_since_standby
 
 DEFAULT_GRACE_TIMEOUT_SECONDS = 30
 _PROCESS_REAP_TIMEOUT = 5
@@ -90,6 +93,8 @@ class ProcessWorker:
         self._log_fps: dict[str, TextIO] = {}
         self.log_starts: dict[str, int] = {}
         self._names = [process["name"] for process in processes]
+        #: The random key of each process, which its readiness probe expects (``reef.execution.process_key``).
+        self.process_keys = {name: uuid.uuid4().hex for name in self._names}
         self.routing_owner_descriptors: list[int] = []
 
     def _pid_file(self, name: str) -> Path:
@@ -97,6 +102,10 @@ class ProcessWorker:
 
     def _log_file(self, name: str) -> Path:
         return self.run_dir / f"{name}.log"
+
+    def standby_file(self, name: str) -> Path:
+        # Two deployments can share a run directory during an upgrade, so each supervisor has its own file.
+        return self.run_dir / f"{name}.{os.getpid()}.standby"
 
     def _is_alive(self, name: str) -> bool:
         proc = self._procs.get(name)
@@ -114,6 +123,7 @@ class ProcessWorker:
             env["PYTHONPATH"] = _with_path_entry(env.get("PYTHONPATH"), self.source_root)
         for k, v in (process.get("env") or {}).items():
             env[k] = interpolate_config(self.config, str(v))
+        env[PROCESS_KEY_ENV] = self.process_keys[process["name"]]
         cuda = process.get("cuda")
         if cuda is not None:
             env["CUDA_VISIBLE_DEVICES"] = interpolate_config(self.config, str(cuda))
@@ -126,6 +136,9 @@ class ProcessWorker:
             return
         command = _command_argv(self.config, process["command"])
         env = self._process_env(process)
+        # A report that an earlier run left does not speak for this process.
+        self.standby_file(name).unlink(missing_ok=True)
+        env[STANDBY_FILE_ENV] = str(self.standby_file(name))
         log_status(f"starting {name}: {shlex.join(command)}")
         # The handle outlives this scope (closed in stop()); a context manager
         # would close it under the running process.
@@ -280,6 +293,7 @@ class ProcessWorker:
                 except subprocess.TimeoutExpired:
                     log_status(f"{name}: leader pid {proc.pid} could not be reaped after SIGKILL")
             self._pid_file(name).unlink(missing_ok=True)
+            self.standby_file(name).unlink(missing_ok=True)
         for descriptor in self.routing_owner_descriptors:
             os.close(descriptor)
         self.routing_owner_descriptors.clear()
@@ -345,6 +359,10 @@ class ProcessWorker:
                     probe.kill()
                 probe.wait()
                 return False
+
+    def seconds_since_standby(self, name: str) -> float | None:
+        """The seconds since the standby wait of the process ended: 0 while it waits, None when it never waited."""
+        return seconds_since_standby(self.standby_file(name))
 
     def status(self) -> dict[str, Any]:
         return {name: proc.poll() for name, proc in self._procs.items()}

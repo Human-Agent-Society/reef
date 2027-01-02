@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from reef.control.dispatcher import Dispatcher
 from reef.control.operations import recipe_actions
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
+from reef.core.http.auth import RoundCredential
 from tests.support.records import inference, report
 from tests.support.round_scripts import REPLY, ServedReef, current_resume, run_round
 from tests.support.stale_samples import StaleSampleTests
@@ -41,6 +44,24 @@ def accept_grid(
         reef.dispatcher.records.accept_record(
             report(f"r{name}", f"i{name}", scenario="s", score=score, metadata=metadata)
         )
+
+
+@pytest.mark.integration
+def test_a_round_reads_each_record_of_its_step_once(
+    reef: ServedReef, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    accept_grid(reef, 0, 2, 2)
+    read: Counter[str] = Counter()
+    original = recipe_actions.read_record
+
+    def counted(dispatcher: Dispatcher, credential: RoundCredential, record_id: str) -> dict | None:
+        read[record_id] += 1
+        return original(dispatcher, credential, record_id)
+
+    monkeypatch.setattr(recipe_actions, "read_record", counted)
+    run_round(tmp_path, reef, "sdpo", {"groups_per_step": 2, "rollouts_per_group": 2})
+    assert len(reef.wait_for_job().samples) == 4
+    assert read == Counter(f"{kind}0-{group}-{rollout}" for kind in "ir" for group in (0, 1) for rollout in (0, 1))
 
 
 @pytest.mark.integration
