@@ -32,6 +32,8 @@ ROLLOUT_FAILURE_CAUSES = (
 TRIAL_EXCEPTION_CAUSES = {
     "VerifierTimeoutError": "verifier_failed",
     "RewardFileNotFoundError": "verifier_failed",
+    "RewardFileEmptyError": "verifier_failed",
+    "VerifierOutputParseError": "verifier_failed",
     "SandboxBuildFailedError": "sandbox_start_failed",
     "EnvironmentStartTimeoutError": "sandbox_start_failed",
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import random
 import socket
 import sys
 import threading
@@ -20,10 +21,12 @@ from hypothesis import strategies as st
 
 from reef.execution.sandbox import remote
 from reef.execution.sandbox.modal.executor import ModalExecutor, ModalSession
-from reef.execution.sandbox.process import ProgramLaunchError
-from reef.execution.sandbox.remote import RemoteExecutor
+from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
+from reef.execution.sandbox.remote import RemoteExecutor, RemoteSession
 from reef.execution.sandbox.tunnel import RELAY_SECRET_HEADER, LoopbackPort, RelayDestination, TunnelPump
+from reef.execution.sandbox.untrusted_archive import UntrustedArchiveError
 from tests.support.local_session import LocalSession
+from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 
 
 class Service:
@@ -226,6 +229,103 @@ def test_copying_a_task_keeps_its_file_modes_under_the_session_mask(mask, modes)
         with pytest.raises(FileExistsError):
             local.read_tree(str(target), copy, max_bytes=100000, max_files=10)
         assert not list(local.home.iterdir()) and list(copy.parent.iterdir()) == [copy]
+
+
+class RunSession(LocalSession):
+    """Keeps the run's root and the archives of its copies in ``home`` too. ``read`` holds the size of each archive
+    that the Reef host read."""
+
+    def __init__(self, home: Path) -> None:
+        super().__init__(home)
+        self.read: list[int] = []
+
+    def here(self, text: str) -> str:
+        home = self.home.as_posix()
+        return text.replace("/tmp/reef-pull-", f"{home}/reef-pull-").replace(remote.REMOTE_BASE, home)
+
+    def read_file(self, path: str) -> bytes:
+        data = super().read_file(path)
+        self.read.append(len(data))
+        return data
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(
+    st.lists(st.integers(0, 3000), max_size=4),
+    st.booleans(),
+    st.sampled_from([-1, 0, 1]),
+    st.sampled_from([-1, 0, 1]),
+)
+@example([3000], True, -1, 0)
+@example([3000], False, -1, 0)
+@example([0, 0], True, 0, -1)
+def test_a_run_brings_back_its_whole_root_or_nothing_when_it_is_over_a_limit(sizes, zeros, spare_bytes, spare_files):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        host, home = Path(directory) / "host" / "run", Path(directory) / "home"
+        sandbox = home / "run" / "workspace"
+        host.mkdir(parents=True)
+        sandbox.mkdir(parents=True)
+        (host / "input").write_text("kept")
+        made = {f"workspace/{i}": b"\0" * n if zeros else random.Random(i).randbytes(n) for i, n in enumerate(sizes)}
+        for name, data in made.items():
+            (home / "run" / name).write_bytes(data)
+        # Each copy also holds its root and the workspace; an archive of little data is larger than the data.
+        max_bytes, max_files = max(sum(sizes) + spare_bytes, 400), len(sizes) + 2 + spare_files
+        patch.setattr(remote, "MAX_RUN_BYTES", max_bytes)
+        patch.setattr(remote, "MAX_RUN_FILES", max_files)
+        with closing(RunSession(home)) as session:
+            try:
+                session.pull(host)
+                over = False
+            except UntrustedArchiveError:
+                over = True
+            assert all(size <= max_bytes for size in session.read)
+        found = {path.relative_to(host).as_posix(): path.read_bytes() for path in host.rglob("*") if path.is_file()}
+        assert found == ({"input": b"kept"} if over else made)
+        if sum(sizes) > max_bytes or spare_files < 0:
+            assert over
+        elif zeros:
+            assert not over
+        assert not list(home.glob("reef-pull-*")) and not list(host.parent.glob("reef-copy-*"))
+
+
+@pytest.mark.property
+@given(
+    st.sampled_from([ProcessOutcome(0, "done", ""), ProgramTimeoutError("too long"), ProgramLaunchError("no start")]),
+    st.booleans(),
+)
+@example(ProcessOutcome(0, "done", ""), True)
+@example(ProgramTimeoutError("too long"), True)
+def test_a_sandbox_that_does_not_stop_does_not_change_how_its_program_ended(end, stop_fails):
+    """A launch error says that the program did not run, so it drops the score of a run that ended."""
+    closed = []
+
+    class Session(LocalSession):
+        def launch(self, argv, **options) -> ProcessOutcome:
+            if isinstance(end, Exception):
+                raise end
+            return end
+
+        def stop(self) -> None:
+            closed.append(True)
+            if stop_fails:
+                raise OSError("connection lost")
+
+    class Executor(StandInRemoteExecutor):
+        def open(self) -> RemoteSession:
+            return Session(Path("/unused"))
+
+    def launch() -> ProcessOutcome:
+        return Executor().launch(["true"], root=Path("/r"), workspace=Path("/r/w"), env={}, timeout=1)
+
+    if isinstance(end, Exception):
+        with pytest.raises(type(end)) as raised:
+            launch()
+        assert raised.value is end
+    else:
+        assert launch() is end
+    assert closed == [True]
 
 
 @pytest.mark.property

@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -76,7 +77,8 @@ class Platform:
     """The generation API of a Reef Platform on a port of this host, over the runs of ``service``.
 
     ``answers`` maps the last part of a call's path, or the item of an archive, to an answer that the API gives in its
-    place: a status, or a text with status 200. A test changes it while the API runs. Each task's archive comes from a signed address, which gets
+    place: a status, or a text with status 200. Under ``lost start``, it holds the number of accepted starts whose answer
+    is lost. A test changes it while the API runs. Each task's archive comes from a signed address, which gets
     no access token.
     """
 
@@ -84,6 +86,7 @@ class Platform:
         self.service = service
         self.answers: dict[str, int | str] = {}
         self.signed_with_token = False
+        self.calls: Counter[str] = Counter()
         app = web.Application()
         app.router.add_route("*", "/api/v1/generation/{path:.*}", self.generation)
         app.router.add_get("/downloads/{run}/{item}", self.signed)
@@ -95,6 +98,7 @@ class Platform:
             return web.Response(status=401)
         parts = request.match_info["path"].split("/")
         name = "archive" if "archive" in parts else "run" if len(parts) == 2 else parts[-1]
+        self.calls[name] += 1
         answer = self.answers.get(name, self.answers.get(parts[4]) if name == "archive" else None)
         if isinstance(answer, int):
             return web.Response(status=answer, text="the test says so")
@@ -131,7 +135,9 @@ class Platform:
             run = await self.service.start(**{"targets": {}, **body})
         except RefusedError as exc:
             return web.Response(status=exc.status, text=str(exc))
-        if self.answers.pop("lost start", None):
+        lost = self.answers.get("lost start", 0)
+        if isinstance(lost, int) and lost > 0:
+            self.answers["lost start"] = lost - 1
             return web.Response(status=503)
         return web.json_response(run_json(run), status=202)
 

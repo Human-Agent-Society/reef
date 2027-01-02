@@ -459,7 +459,13 @@ class SandboxExecutor(ProgramExecutor):
         return replace(self, forward_ports=ports)
 
     def run_sandboxed(
-        self, argv: Sequence[str], *, cwd: Path, env: Mapping[str, str], timeout: float
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout: float,
+        stdin_text: str | None = None,
     ) -> ProcessOutcome:
         """Run ``argv``, the command that starts one program in this sandbox, on a host that passed :meth:`preflight`.
 
@@ -480,7 +486,7 @@ class SandboxExecutor(ProgramExecutor):
         if not passed_before:
             self.preflight()
             PASSED_PROBES.add(probe)
-        outcome = run_process(argv, cwd=cwd, env=env, timeout=timeout, limits=self.limits)
+        outcome = run_process(argv, cwd=cwd, env=env, timeout=timeout, limits=self.limits, stdin_text=stdin_text)
         if passed_before and outcome.exit_code != 0 and not outcome.stdout:
             PASSED_PROBES.discard(probe)
             self.preflight()

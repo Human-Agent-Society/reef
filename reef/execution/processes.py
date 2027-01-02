@@ -446,7 +446,8 @@ class ProcessRequest:
     cwd is an absolute Path. env is a copied, read-only string mapping whose
     nonempty keys contain neither '=' nor NUL, and whose values contain no NUL.
     timeout_seconds is None (no deadline) or finite and positive; grace_seconds
-    is finite and nonnegative. stdin_text is UTF-8-encoded text or None for closed stdin.
+    is finite and nonnegative. stdin_text is UTF-8-encoded text or None for closed stdin; a surrogate escape in it, as
+    ``os.environ`` has for a byte that is not UTF-8, is sent as that byte.
     capture_stdout selects capture versus discard; stderr is always captured.
     new_session selects process-group versus direct-child signals. pass_fds is
     a tuple of distinct nonnegative integer file descriptors borrowed until spawn.
@@ -760,7 +761,7 @@ class ProcessScope(Execution):
         with self.condition:
             if self.closed:
                 raise ProcessScopeClosedError("the process scope is stopping; no new process")
-            stdin_bytes = None if request.stdin_text is None else request.stdin_text.encode("utf-8")
+            stdin_bytes = None if request.stdin_text is None else request.stdin_text.encode("utf-8", "surrogateescape")
             process = subprocess.Popen(
                 request.argv,
                 cwd=request.cwd,
