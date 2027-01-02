@@ -33,6 +33,10 @@ from reef.storage.sql.coordination.work_queue_rows import (
 from reef.storage.sql.setup import prefix_range
 from reef.storage.sql.tables import batches
 
+#: The most changes of a queue since the last read of a set that ``SQLWorkReads.prefix_changes`` looks through for
+#: those of the set. After more, it looks through the set.
+FEW_CHANGES = 1000
+
 
 class SQLWorkReads(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
     """The read operations of a SQL work queue.
@@ -172,21 +176,28 @@ class SQLWorkReads(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
         self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
     ) -> PrefixChanges:
         check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
-        matches = (
-            self.table.c.queue == queue,
-            self.table.c.scenario == scenario,
-            self.table.c.kind == kind,
-            prefix_range(self.database.code_point_order(self.table.c.item_id), id_prefix),
-        )
-        changed = (
-            item_columns(self.table, payload=False)
-            .where(*matches, self.table.c.changed_sequence > after_sequence)
-            .order_by(self.table.c.created_sequence)
-        )
+        c = self.table.c
+        item_id = self.database.code_point_order(c.item_id)
+        of_set = (c.queue == queue, c.scenario == scenario, c.kind == kind)
+        in_range = prefix_range(item_id, id_prefix)
         with self.database.read() as connection:
+            newest = connection.execute(select(func.max(c.changed_sequence)).where(c.queue == queue)).scalar_one()
+            if newest is not None and after_sequence > 0 and newest - after_sequence <= FEW_CHANGES:
+                # SQLite keeps no statistics, so it would look through every row of the set. It cannot search an
+                # index for a concatenation, so it takes the index of the change numbers.
+                changed_range = prefix_range(item_id.concat(""), id_prefix)
+            else:
+                changed_range = in_range
+            changed = (
+                item_columns(self.table, payload=False)
+                .where(*of_set, changed_range, c.changed_sequence > after_sequence)
+                .order_by(c.created_sequence)
+            )
             items = tuple(item_from_row(row) for row in connection.execute(changed).mappings().all())
             # The count comes last: PostgreSQL reads each statement from a state of its own.
-            count = connection.execute(select(func.count()).select_from(self.table).where(*matches)).scalar_one()
+            count = connection.execute(
+                select(func.count()).select_from(self.table).where(*of_set, in_range)
+            ).scalar_one()
         return PrefixChanges(count, items, max((item.changed_sequence for item in items), default=after_sequence))
 
     @queue_operation

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 
@@ -16,7 +17,7 @@ from reef.core.work.evaluation import (
     TASK_TEMPLATE_KIND,
     item_position,
 )
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.storage.coordination.work_queue import WorkQueue
 
 #: The seconds between two reads of the queue's changes when nothing changed.
@@ -57,11 +58,33 @@ class SettlementSchedule:
         return retries
 
 
+class SettlementSteps(ABC):
+    """The three steps of settlement that ``ResultReader`` runs on its thread."""
+
+    @abstractmethod
+    def settle_changed(self, scenario: str, evaluation_id: str) -> bool:
+        """Settle one evaluation, and return whether that ended without a failure."""
+
+    @abstractmethod
+    def begin_changed(self, scenario: str, evaluation_id: str) -> bool:
+        """Settle one evaluation that has not begun, since a worker may have taken its first work; leave any other as
+        it is. Return whether that ended without a failure."""
+
+    @abstractmethod
+    def fail_stopped(self, scenarios: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        """Fail the evaluations of ``scenarios``, by default of all, whose rollouts the queue lost. Return the
+        scenarios that need another scan."""
+
+
 class SettlementCursor:
     """One reader's queue position and last successfully settled states.
 
     Restarting the reader replays every item. Lease extensions and progress lines
     that leave the state unchanged require no further settlement.
+
+    A settle decides from the rollouts and templates that ended. An item that was not final and is not final now
+    can only show that a worker took the evaluation's first work, so the cursor calls
+    ``begin_changed`` for it.
     """
 
     def __init__(self) -> None:
@@ -71,27 +94,30 @@ class SettlementCursor:
     def apply(
         self,
         changes: Sequence[WorkItem],
-        settle: Callable[[str, str], bool],
+        steps: SettlementSteps,
         schedule: SettlementSchedule,
         queue: WorkQueue,
         retry_seconds: float,
     ) -> None:
         """Advance over every change, scheduling failures that may never change again."""
-        touched: dict[str, str] = {}
+        touched: dict[str, tuple[str, bool]] = {}
         states: dict[str, dict[str, tuple[str, int, bool]]] = {}
         for item in changes:
             self.sequence = item.changed_sequence
             if item.kind not in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
                 continue
             state = settled_state(item)
-            if self.settled.get(item.id) != state:
+            before = self.settled.get(item.id)
+            if before != state:
                 # The ID names the evaluation, as the payload does.
                 evaluation_id = item_position(item.id)[0]
-                touched[evaluation_id] = item.scenario
+                settles = item.final or before is None or before[0] in FINAL_STATES
+                touched[evaluation_id] = item.scenario, settles or touched.get(evaluation_id, ("", False))[1]
                 states.setdefault(evaluation_id, {})[item.id] = state
-        for evaluation_id, scenario in touched.items():
+        for evaluation_id, (scenario, settles) in touched.items():
             # A final rollout may never change again after the queue cursor advances.
-            if settle(scenario, evaluation_id):
+            step = steps.settle_changed if settles else steps.begin_changed
+            if step(scenario, evaluation_id):
                 for item_id, item_state in states[evaluation_id].items():
                     self.settled[item_id] = item_state
                     self.settled.move_to_end(item_id)
