@@ -184,6 +184,8 @@ How work completes
    Recovery commits even when a single SQL resource is too large to return.
    Data logs its sequence, omits that resource from the response and returns
    ``has_more: true``. Continue until ``has_more`` is false, even on an empty page.
+   A claim ends an item that alone exceeds the 64 MiB limit of a response as ``failed``
+   and returns no assignment. Claim again for the next item.
 
 Message fields
 --------------
