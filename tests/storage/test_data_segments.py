@@ -328,6 +328,14 @@ def test_a_replaced_trajectory_goes_to_a_new_segment_and_maintain_deletes_the_ol
         assert store.read("acme", "t1").content == replaced
 
 
+def test_a_publication_writes_large_trajectories_to_a_segment(open_store, tmp_path):
+    with closing(open_store()) as store:
+        store.trajectory_writes.publish("acme", ["s"], [trajectory("t1", "one"), trajectory("t2", "two")], [], [])
+        assert waiting_rows(store) == (0, 0) and len(segment_files(tmp_path)) == 1
+        found = store.query("acme", ItemFilter(trajectory_set="s"))
+        assert [item.content["steps"][0]["message"] for item in found] == ["one", "two"]
+
+
 # Fixes: 3d649e13d
 def test_pack_preserves_a_concurrent_trajectory_replacement(open_store, monkeypatch):
     owners = itertools.count()
