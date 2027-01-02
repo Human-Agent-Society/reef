@@ -27,6 +27,7 @@ from reef.inference.engines.process import (
     PortConflictError,
     check_server_owner,
     ports_in_use,
+    socket_address,
 )
 from reef.inference.engines.sglang import launch as sglang_launch
 from reef.inference.engines.sglang.config import SGLangSettings
@@ -531,22 +532,23 @@ def test_server_owner_check_reports_another_listener_as_a_port_conflict(monkeypa
 
 
 @given(
+    st.sampled_from(["10.0.0.5", "::ffff:10.0.0.5", "[::ffff:10.0.0.5]"]),
     st.lists(
         st.tuples(
             st.sampled_from(["10.0.0.5", "0.0.0.0", "::", "127.0.0.2"]), st.sampled_from([SERVER_PID, 900, None])
         ),
         max_size=5,
-    )
+    ),
 )
-def test_server_owner_check_accepts_only_a_server_that_gets_every_ipv4_connection(listeners):
+def test_server_owner_check_accepts_only_a_server_that_gets_every_ipv4_connection(address, listeners):
     # Linux looks for a listener on the exact address, then on 0.0.0.0, then on a "::" that also takes IPv4.
     receivers: list[int | None] = []
-    for address in ("10.0.0.5", "0.0.0.0", "::"):
-        receivers = receivers or [pid for ip, pid in listeners if ip == address]
+    for bound in ("10.0.0.5", "0.0.0.0", "::"):
+        receivers = receivers or [pid for ip, pid in listeners if ip == bound]
     with pytest.MonkeyPatch.context() as patch:
         install_psutil(patch, [(ip, 18000, pid, "LISTEN") for ip, pid in listeners])
         try:
-            check_server_owner("10.0.0.5", 18000, SERVER_PID)
+            check_server_owner(address, 18000, SERVER_PID)
             accepted = True
         except RuntimeError:
             accepted = False
@@ -554,6 +556,12 @@ def test_server_owner_check_accepts_only_a_server_that_gets_every_ipv4_connectio
         assert receivers and set(receivers) == {SERVER_PID}
     elif receivers and set(receivers) == {SERVER_PID}:
         assert any(ip in {"10.0.0.5", "0.0.0.0"} and pid != SERVER_PID for ip, pid in listeners)
+
+
+@given(st.ip_addresses(v=4), st.ip_addresses(v=6))
+def test_an_ipv4_address_is_the_same_socket_address_in_its_ipv6_form(ipv4, ipv6):
+    assert socket_address(str(ipv4)) == socket_address(f"::ffff:{ipv4}") == str(ipv4)
+    assert socket_address(str(ipv6)) == str(ipv6.ipv4_mapped or ipv6)
 
 
 def test_an_ipv6_only_listener_does_not_refuse_an_ipv4_server():

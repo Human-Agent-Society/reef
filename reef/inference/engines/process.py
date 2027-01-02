@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import ipaddress
 import logging
 import os
 import random
@@ -85,6 +86,13 @@ def ports_in_use(address: str, ports: Iterable[int]) -> list[int]:
     return held_ports
 
 
+def socket_address(address: str) -> str:
+    """``address`` with an IPv4 address that is written as IPv6 (``::ffff:127.0.0.1``) in its IPv4 form."""
+    ip = ipaddress.ip_address(address)
+    mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+    return address if mapped is None else str(mapped)
+
+
 def check_server_owner(address: str, port: int, server_pid: int) -> None:
     """Raise :class:`PortConflictError` if a process outside ``server_pid``'s tree listens on ``port``.
 
@@ -110,15 +118,18 @@ def check_server_owner(address: str, port: int, server_pid: int) -> None:
         logger.warning("psutil is not installed, so the owner of port %d is not checked", port)
         return
 
-    resolved = {str(info[4][0]) for info in socket.getaddrinfo(address.strip("[]"), port, type=socket.SOCK_STREAM)}
+    resolved = {
+        socket_address(str(info[4][0]))
+        for info in socket.getaddrinfo(address.strip("[]"), port, type=socket.SOCK_STREAM)
+    }
     addresses = {"0.0.0.0", "::", *resolved}
     try:
         listeners = [
-            (connection.laddr.ip, connection.pid)
+            (socket_address(connection.laddr.ip), connection.pid)
             for connection in psutil.net_connections(kind="tcp")
             if connection.status == psutil.CONN_LISTEN
             and connection.laddr.port == port
-            and connection.laddr.ip in addresses
+            and socket_address(connection.laddr.ip) in addresses
         ]
         # Read the tree after the sockets, so that a process that holds a listener is already in it.
         server_pids = {server_pid, *(child.pid for child in psutil.Process(server_pid).children(recursive=True))}

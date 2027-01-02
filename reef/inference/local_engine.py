@@ -13,13 +13,13 @@ import os
 import subprocess
 import threading
 import time
+import urllib.request
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any
 from urllib.parse import urlsplit
-
-import requests
 
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.sources import model_directory
@@ -30,7 +30,6 @@ from reef.inference.engines.process import (
     PRESERVE_ENVIRON_ENV,
     PortConflictError,
     check_server_owner,
-    engine_session,
     stop_process_tree,
 )
 from reef.inference.http import InferenceProxyRuntime
@@ -152,12 +151,13 @@ class LocalEngineRuntime(InferenceProxyRuntime):
 
     def is_ready(self, process: subprocess.Popen[bytes]) -> bool:
         """Whether ``process`` answers 200 on the health URL; ``PortConflictError`` when another process answers."""
-        with engine_session() as session:
-            try:
-                response = session.get(self.health_url, timeout=HEALTH_INTERVAL_SECONDS)
-            except requests.RequestException:
-                return False
-        if response.status_code != 200:
+        # A proxy of the environment cannot reach the engine's address, or answers for it.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(self.health_url, timeout=HEALTH_INTERVAL_SECONDS) as response:
+                if response.status != 200:
+                    return False
+        except (OSError, HTTPException):
             return False
         url = urlsplit(self.health_url)
         try:

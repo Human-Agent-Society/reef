@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -13,7 +15,7 @@ import time
 import urllib.request
 import weakref
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,7 +24,6 @@ from typing import Any
 
 import psutil
 import pytest
-import requests
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
@@ -649,10 +650,12 @@ class Answering(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def answering(status: int) -> Iterator[tuple[type[Answering], int]]:
-    """Serve ``status`` on a free loopback port; yield the handler and the port."""
+def answering(status: int, tls: ssl.SSLContext | None = None) -> Iterator[tuple[type[Answering], int]]:
+    """Serve ``status`` on a free loopback port, over HTTPS with ``tls``; yield the handler and the port."""
     handler = type("Handler", (Answering,), {"status": status})
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        if tls is not None:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
         try:
@@ -686,10 +689,56 @@ def test_the_owner_check_looks_at_the_port_that_the_url_means(scheme: str, port:
     )
     this_process: Any = SimpleNamespace(pid=7)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(requests.Session, "get", lambda *arguments, **options: SimpleNamespace(status_code=200))
+        answer = nullcontext(SimpleNamespace(status=200))
+        patch.setattr(urllib.request.OpenerDirector, "open", lambda *arguments, **options: answer)
         patch.setattr(local_engine, "check_server_owner", lambda *arguments: checked.append(arguments))
         assert runtime.is_ready(this_process)
     assert checked == [("127.0.0.1", port or {"http": 80, "https": 443}[scheme], 7)]
+
+
+@pytest.mark.integration
+def test_an_https_engine_is_ready_with_a_certificate_that_only_this_host_trusts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("needs openssl to make a certificate")
+    key, certificate = tmp_path / "key.pem", tmp_path / "certificate.pem"
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=engine",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(certificate),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    with answering(200, context) as (_, port):
+        runtime = LocalEngineRuntime(
+            command=["engine", "{model_path}", "{served_model_name}"],
+            base_url=f"https://127.0.0.1:{port}",
+            health_path="/health",
+            ready_timeout_seconds=1,
+        )
+        this_process: Any = SimpleNamespace(pid=os.getpid())
+        assert not runtime.is_ready(this_process)
+        monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
+        assert runtime.is_ready(this_process)
 
 
 @pytest.mark.property
