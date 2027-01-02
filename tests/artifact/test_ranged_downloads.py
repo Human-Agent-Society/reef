@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -196,6 +197,23 @@ def test_a_download_whose_processes_cannot_start_leaves_the_choice_to_its_caller
         download_files([server.remote("file", tmp_path)], check=Mock(side_effect=InterruptedError("stopped before")))
 
 
+def test_a_download_without_a_thread_for_a_file_leaves_the_choice_to_its_caller(
+    tmp_path: Path, server: RangeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.files = {"file": b"f"}
+    submitted = ranged_downloads.ThreadPoolExecutor.submit
+    first = iter([True])
+
+    def submit(pool: ranged_downloads.ThreadPoolExecutor, *call: Any) -> Any:
+        if not next(first, False):
+            raise RuntimeError("can't start new thread")
+        return submitted(pool, *call)
+
+    monkeypatch.setattr(ranged_downloads.ThreadPoolExecutor, "submit", submit)
+    with pytest.raises(RangedDownloadError):
+        download_files([server.remote("file", tmp_path)])
+
+
 @pytest.mark.parametrize("end", ["killed", "stopped"])
 def test_a_download_that_waits_for_a_silent_server_ends_at_once(
     tmp_path: Path, server: RangeServer, monkeypatch: pytest.MonkeyPatch, end: str
@@ -266,8 +284,8 @@ def test_a_new_host_gets_the_weights_of_a_remote_in_ranges_or_from_git_lfs(
     copy = Path(reader.materialize(version).local_path)
     assert {name: (copy / name).read_bytes() for name in contents} == contents
     # Git LFS before 3.7 does not list the addresses, and downloads the objects whole.
-    usage = subprocess.run(["git", "lfs", "fetch", "-h"], capture_output=True, text=True, check=True).stdout
-    listed = "--json" in usage
+    probe = ["git", "lfs", "fetch", "--dry-run", "--json"]
+    listed = "unknown flag" not in subprocess.run(probe, cwd=tmp_path, capture_output=True, text=True).stderr
     assert (git_lfs_server.range_requests > 0) is (listed and ranges != "ignored")
     assert bool(git_lfs_server.downloaded) is not (listed and ranges == "right")
     assert not list(tmp_path.rglob("ranges-*"))

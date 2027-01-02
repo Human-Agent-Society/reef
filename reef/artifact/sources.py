@@ -22,7 +22,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from functools import partial
+from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, Self, cast
 from urllib.parse import unquote
@@ -54,6 +54,12 @@ HASH_CHUNK_BYTES = 1 << 20
 #: Small S3 objects that one import downloads at the same time. Most of a small download is waiting for S3, so more
 #: threads are faster, but they delay the requests that the service answers in the same process.
 S3_DOWNLOAD_THREADS = 16
+#: An object from this size on is downloaded in parts, and the size of one part without ``download_files``.
+S3_PART_BYTES = 8 << 20
+#: How often one object is asked for while its data stops before the first byte.
+S3_READ_ATTEMPTS = 5
+#: The error codes of a request for an ETag that an object no longer has.
+S3_CHANGED_CODES = frozenset({"404", "412", "NoSuchKey", "PreconditionFailed"})
 #: How long the signed URLs of one download stay valid. A temporary credential can end earlier.
 PRESIGNED_SECONDS = 6 * 3600
 #: Files of the Hub that one import stages at the same time, as many as ``snapshot_download`` downloads.
@@ -66,7 +72,7 @@ class SourceChangedError(ResourceConflictError, ValueError):
     code = "source_conflict"
 
 
-def transfer_files(transfer: Callable[[str], None], paths: Sequence[str], threads: int) -> None:
+def transfer_files[Item](transfer: Callable[[Item], None], paths: Sequence[Item], threads: int) -> None:
     """Run ``transfer`` for each of ``paths``, in up to ``threads`` threads at once.
 
     Each transfer first checks that none failed. After a failure, a transfer starts only if another thread checked
@@ -79,7 +85,7 @@ def transfer_files(transfer: Callable[[str], None], paths: Sequence[str], thread
     # the failure still starts: the check and the request are not one step.
     failed = threading.Event()
 
-    def _transfer(path: str) -> None:
+    def _transfer(path: Item) -> None:
         if failed.is_set():
             return
         try:
@@ -243,6 +249,7 @@ class S3PrefixFiles(SourceFiles):
     ``paths()``.
     If the only key below ``model/`` is ``model/./weights``, callers use ``weights`` to read that raw key.
     ``version`` is the SHA-256 of sorted path and ETag pairs. ``sha256(path)`` streams the object body in chunks.
+    Each method that reads an object reads the listed version, or raises ``SourceChangedError``.
     ``copy_into(directory)`` downloads each mapped key to its normalized path under the directory, small objects in
     ``S3_DOWNLOAD_THREADS`` threads of the one ``client`` (``transfer_files``). It raises ``ArtifactSourceError`` with
     the key of a failed download.
@@ -310,80 +317,99 @@ class S3PrefixFiles(SourceFiles):
     def paths(self) -> tuple[str, ...]:
         return self.listed
 
+    def read(self, path: str, start: int = 0, end: int | None = None) -> Iterator[bytes]:
+        """The bytes ``start`` to ``end`` (exclusive; None for all) of the object of ``path`` in chunks, with a check
+        of ``checkpoint`` before each. Each request asks for the listed ETag: raise ``SourceChangedError`` for an
+        object that changed or disappeared since the listing. After lost data, ask for the bytes that are missing."""
+        from botocore.exceptions import ClientError, FlexibleChecksumError
+
+        key, size = self.key(path), self.size_bytes[path]
+        offset, end = start, size if end is None else end
+        attempts = 0
+        while True:
+            first = offset
+            # An empty object has no range.
+            ranged = {} if (offset, end) == (0, size) else {"Range": f"bytes={offset}-{end - 1}"}
+            self.checkpoint.check()
+            try:
+                answer = self.client.get_object(Bucket=self.bucket, Key=key, IfMatch=self.etags[path], **ranged)
+            except self.client_errors as exc:
+                if isinstance(exc, ClientError) and exc.response["Error"]["Code"] in S3_CHANGED_CODES:
+                    raise SourceChangedError("a listed object changed or disappeared") from None
+                raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+            with contextlib.closing(answer["Body"]) as body:
+                if ranged and answer.get("ContentRange") != f"bytes {offset}-{end - 1}/{size}":
+                    raise ArtifactSourceError(f"failed to read {key} of {self.uri}: S3 answered with another range")
+                try:
+                    while chunk := body.read(HASH_CHUNK_BYTES):
+                        offset += len(chunk)
+                        yield chunk
+                        self.checkpoint.check()
+                    if offset != end:
+                        raise ArtifactSourceError(f"failed to read {key} of {self.uri}: its size is another")
+                    return
+                except FlexibleChecksumError as exc:
+                    # Comes after the last chunk: the bytes are damaged, and not too few.
+                    raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+                except self.client_errors as exc:
+                    attempts = 0 if offset > first else attempts + 1
+                    if offset == end:
+                        return
+                    if attempts == S3_READ_ATTEMPTS:
+                        raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+
+    def read_answered(self, path: str) -> Iterator[bytes]:
+        """``read`` of a whole object whose first request S3 answered, so that a refused object makes no file."""
+        chunks = self.read(path)
+        return chain((next(chunks, b""),), chunks)
+
     def sha256(self, path: str) -> str:
-        key = self.key(path)
         digest = hashlib.sha256()
-        try:
-            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
-            with contextlib.closing(body):
-                while chunk := body.read(HASH_CHUNK_BYTES):
-                    digest.update(chunk)
-        except self.client_errors as exc:
-            raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+        for chunk in self.read(path):
+            digest.update(chunk)
         return digest.hexdigest()
 
     def read_bytes(self, path: str) -> bytes:
-        key = self.key(path)
-        try:
-            body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
-            with contextlib.closing(body):
-                return cast(bytes, body.read())
-        except self.client_errors as exc:
-            raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+        return b"".join(self.read(path))
 
     def stage_files(self, directory: Path, paths: Sequence[str]) -> dict[str, str]:
-        """Stream the listed objects conditional on their ETags, in ``S3_DOWNLOAD_THREADS`` threads. Each digest
-        covers exactly the staged bytes."""
-        from botocore.exceptions import ClientError
-
+        """Stream the listed objects in ``S3_DOWNLOAD_THREADS`` threads. Each digest covers exactly the staged
+        bytes."""
         digests: dict[str, str] = {}
 
         def _stage(path: str) -> None:
-            try:
-                response = self.client.get_object(Bucket=self.bucket, Key=self.key(path), IfMatch=self.etags[path])
-                with contextlib.closing(response["Body"]) as body:
-                    digests[path] = write_hashed(self.chunks(body.read), directory / path)
-            except self.client_errors as exc:
-                if isinstance(exc, ClientError) and exc.response["Error"]["Code"] in {
-                    "404",
-                    "412",
-                    "NoSuchKey",
-                    "PreconditionFailed",
-                }:
-                    raise SourceChangedError("a listed object changed or disappeared") from None
-                raise ArtifactSourceError("could not read the listed objects") from None
+            digests[path] = write_hashed(self.read_answered(path), directory / path)
 
         transfer_files(_stage, paths, S3_DOWNLOAD_THREADS)
         return digests
 
     def copy_into(self, directory: Path) -> None:
-        from boto3.s3.transfer import TransferConfig
+        def _copy(path: str) -> None:
+            chunks = self.read_answered(path)
+            with (directory / path).open("xb") as file:
+                file.writelines(chunks)
 
-        def _download(path: str, config: TransferConfig) -> None:
-            self.checkpoint.check()
-            key = self.keys[path]
-            try:
-                self.client.download_file(
-                    self.bucket, key, str(directory / path), Config=config, Callback=lambda _: self.checkpoint.check()
-                )
-            except self.client_errors as exc:
-                raise ArtifactSourceError(f"failed to read {key} of {self.uri}: {exc}") from exc
+        def _copy_part(part: tuple[str, int]) -> None:
+            path, start = part
+            with (directory / path).open("r+b") as file:
+                file.seek(start)
+                file.writelines(self.read(path, start, min(start + S3_PART_BYTES, self.size_bytes[path])))
 
         for path in self.listed:
             (directory / path).parent.mkdir(parents=True, exist_ok=True)
-        # boto3 downloads a large object in parts, in threads of its own, so large objects go one after the other.
-        # It reads the data of a small object with one request, so several small objects go at once.
-        in_parts, in_one_thread = TransferConfig(), TransferConfig(use_threads=False)
-        small = [path for path in self.listed if self.size_bytes[path] < in_parts.multipart_threshold]
-        large = [path for path in self.listed if self.size_bytes[path] >= in_parts.multipart_threshold]
-        transfer_files(partial(_download, config=in_one_thread), small, S3_DOWNLOAD_THREADS)
+        small = [path for path in self.listed if self.size_bytes[path] < S3_PART_BYTES]
+        large = [path for path in self.listed if self.size_bytes[path] >= S3_PART_BYTES]
+        transfer_files(_copy, small, S3_DOWNLOAD_THREADS)
         if not self.copy_ranges(directory, large):
             for path in large:
-                _download(path, in_parts)
+                with (directory / path).open("xb") as file:
+                    file.truncate(self.size_bytes[path])
+            parts = [(path, start) for path in large for start in range(0, self.size_bytes[path], S3_PART_BYTES)]
+            transfer_files(_copy_part, parts, S3_DOWNLOAD_THREADS)
 
     def copy_ranges(self, directory: Path, paths: Sequence[str]) -> bool:
         """Download the large objects ``paths`` below ``directory`` with ``download_files``, and return whether it
-        could. boto3 uses threads of this process, which decrypt one after the other. Each request asks for the listed
+        could. Threads of this process decrypt one after the other. Each request asks for the listed
         ETag: raise ``SourceChangedError`` for an object that changed or disappeared since the listing."""
         files = []
         for path in paths:
@@ -400,7 +426,7 @@ class S3PrefixFiles(SourceFiles):
         except RangedDownloadError as exc:
             if exc.status in (404, 412):
                 raise SourceChangedError("a listed object changed or disappeared") from None
-            logger.info("boto3 downloads the objects of %s: %s", self.uri, exc)
+            logger.info("threads download the large objects of %s: %s", self.uri, exc)
             for file in files:
                 file.target.unlink(missing_ok=True)
             return False
@@ -730,10 +756,8 @@ class S3Reader(ArtifactSourceReader):
     def open(self, uri: str) -> SourceFiles:
         try:
             import boto3
-            from boto3.exceptions import RetriesExceededError
             from botocore.config import Config
             from botocore.exceptions import BotoCoreError, ClientError
-            from s3transfer.exceptions import S3DownloadFailedError, S3ValidationError
         except ImportError as exc:
             error = ArtifactSourceError(
                 "reading s3:// sources needs boto3 1.40.27 or newer: uv pip install 'reef-infra[s3]'"
@@ -744,10 +768,7 @@ class S3Reader(ArtifactSourceReader):
         # A fresh session avoids calling the shared default session concurrently across data worker slots.
         config = Config(max_pool_connections=S3_DOWNLOAD_THREADS)
         client = boto3.Session().client("s3", endpoint_url=self.endpoint_url, config=config)
-        # download_file raises the last three when the data of an object stops early in each attempt, when an object
-        # changes between two of its parts, and when the server answers with another part than the one asked for.
-        client_errors = (BotoCoreError, ClientError, RetriesExceededError, S3DownloadFailedError, S3ValidationError)
-        return S3PrefixFiles(uri, client, client_errors)
+        return S3PrefixFiles(uri, client, (BotoCoreError, ClientError))
 
 
 @dataclass(frozen=True)
