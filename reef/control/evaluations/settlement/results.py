@@ -4,8 +4,8 @@ The evaluation service's workers run each ``evaluation_rollout`` item of the ``e
 ``ResultReader`` follows queue changes. ``EvaluationResults`` adds the next rollouts of an evaluation under
 ``max_concurrent_rollouts``, stops an evaluation whose rollouts fail too often (``max_failed_fraction``), and, when
 every rollout is final, stores the evaluation's ``PolicyEvaluation`` and gives it to the scenario's activation rule.
-``reef.control.evaluation_progress`` holds the pure rollout and progress helpers, and
-``reef.control.evaluations.artifact_evaluations`` starts evaluations and holds one ``EvaluationResults``.
+``reef.control.evaluations.progress`` holds the pure rollout and progress helpers, and
+``reef.control.evaluations.service`` starts evaluations and holds one ``EvaluationResults``.
 """
 
 from __future__ import annotations
@@ -17,21 +17,26 @@ import time
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.activation.activations import EvaluationActivations, StorageEvaluationSource
+from reef.control.evaluations.progress import (
     STOPPED_ERROR,
     planned_rollout,
     rollout_parked,
     rollout_work,
 )
-from reef.control.evaluation_work import EvaluationWork
-from reef.control.evaluations import polling
-from reef.control.evaluations.activations import EvaluationActivations, StorageEvaluationSource
-from reef.control.evaluations.cleanup import SERVER_FAILURE, EvaluationCleanup
-from reef.control.evaluations.polling import SettlementCursor, SettlementSchedule
-from reef.control.evaluations.recovery import reconcile_scenario
-from reef.control.evaluations.reruns import PENDING_RERUNS, AutomaticOwnership, RerunPlan
-from reef.control.evaluations.scheduling import queue_waiting_rollouts
-from reef.control.evaluations.settlement import EvaluationFailure, PendingRollouts, plan_prefix, plan_settlement
+from reef.control.evaluations.reruns.reruns import PENDING_RERUNS, AutomaticOwnership, RerunPlan
+from reef.control.evaluations.settlement import polling
+from reef.control.evaluations.settlement.cleanup import SERVER_FAILURE, EvaluationCleanup
+from reef.control.evaluations.settlement.polling import SettlementCursor, SettlementSchedule
+from reef.control.evaluations.settlement.recovery import reconcile_scenario
+from reef.control.evaluations.settlement.scheduling import queue_waiting_rollouts
+from reef.control.evaluations.settlement.settlement import (
+    EvaluationFailure,
+    PendingRollouts,
+    plan_prefix,
+    plan_settlement,
+)
+from reef.control.evaluations.work import EvaluationWork
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario

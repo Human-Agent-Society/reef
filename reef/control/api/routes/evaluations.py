@@ -9,8 +9,8 @@ from typing import cast
 
 from aiohttp import web
 
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.service import ArtifactEvaluations
 from reef.core.errors import MissingResourceError
 from reef.core.evaluation.calls import CALLERS, Caller
 from reef.core.http.payload import query_int, read_object
