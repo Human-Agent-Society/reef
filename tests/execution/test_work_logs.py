@@ -167,6 +167,25 @@ def test_work_ends_with_its_log_while_the_flusher_cannot_start(lines):
         assert [line.message for line in queue.logs.read("jobs", "a", 1)] == [f"line {n}" for n in range(lines)]
 
 
+@pytest.mark.property
+@settings(deadline=None)
+@example(1)
+@given(st.integers(1, 5))
+def test_a_failed_last_write_keeps_the_log_while_the_flusher_cannot_start(lines):
+    with logged_queue() as queue, pytest.MonkeyPatch.context() as patch:
+        flusher = work_logs.Flusher()
+        patch.setattr(work_logs, "FLUSHER", flusher)
+        patch.setattr(threads, "Thread", FailingThread)
+        patch.setattr(logging, "raiseExceptions", False)
+        patch.setattr(logger, "level", logging.INFO)
+        fail_first_append(patch, queue, OperationalError("INSERT INTO work_log ...", {}, Exception("locked")))
+        assert LoggingWorker(queue, lines=lines).run_once()
+        assert queue.logs.read("jobs", "a", 1) == ()
+        (log,) = flusher.held
+        log.flush(force=True)
+        assert [line.message for line in queue.logs.read("jobs", "a", 1)] == [f"line {n}" for n in range(lines)]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     "error",
