@@ -270,6 +270,7 @@ Holds one run, as a document of the Agent Trajectory Interchange Format (ATIF).
    * - ``policy_sampled``
      - ``False`` when a model did not sample the turns that train, as in a demonstration or a corrected reply; else
        ``True``. When it is ``False``, training renders the text and ignores recorded token IDs.
+       Training also ignores the recorded IDs of each call whose conversation was edited in the document.
    * - ``with_metadata(**fields)``, ``with_training(**fields)``
      - A new sample with these fields set. The old one does not change.
 

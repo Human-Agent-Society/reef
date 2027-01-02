@@ -320,7 +320,7 @@ def test_a_request_that_was_sent_often_reads_as_few_candidates_as_one_that_was_s
                 "over": [2**64] * 200,
                 "mixed": [True, 1] * 100,
                 "fractions": [1e16, 1] * 100,
-                1: "a key that is no string",
+                "numbers": {1: "a key that is no string"},
             },
         },
         {"messages": [{"role": "user", "content": "x"}], "response": {"é": {"prompt_token_ids": [1] * 200}, "a": {}}},
