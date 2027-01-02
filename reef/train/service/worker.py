@@ -84,8 +84,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
@@ -143,6 +141,8 @@ class TrainingStopWorker(IntervalWorker):
 
     Values: one backend and run scope with a durable dispatch store. Each poll claims at most eight
     attempts, one at a time. The store schedules retries even if this process dies during delivery.
+    ``counted`` is the last count of the stops and its time on the monotonic clock: the pending ones, and those of
+    them that were delivered more than once. It is None before the first count and after one that failed.
 
     Purpose: the training service keeps delivering cancelled jobs' stops after worker replacement.
     """
@@ -157,8 +157,30 @@ class TrainingStopWorker(IntervalWorker):
         self.stops = stops
         self.kind = job_kind(component.facts.name)
         self.scope = scope
+        self.counted: tuple[int, int, float] | None = None
+
+    def count(self) -> int:
+        """Count the stops for the health report and return how many are pending. The report reads no store, so a
+        store that hangs does not hang the liveness probe."""
+        counted_at = time.monotonic()
+        try:
+            pending, repeated = self.stops.counts(self.kind, self.scope)
+        except BaseException:
+            self.counted = None
+            raise
+        self.counted = (pending, repeated, counted_at)
+        return pending
 
     def run_round(self) -> None:
+        if self.count() == 0:
+            return
+        try:
+            self.deliver()
+        finally:
+            self.count()
+
+    def deliver(self) -> None:
+        """Deliver the stops that are due, at most eight."""
         for _ in range(8):
             if self.stopped.is_set():
                 return
@@ -262,14 +284,12 @@ class TrainingJobWorker(QueueWorker):
         snapshot = super().health_snapshot(max_poll_age_seconds=max_poll_age_seconds)
         worker = self.stop_worker
         if worker is not None:
-            pending: int | None = None
-            repeated: int | None = None
-            try:
-                pending, repeated = worker.stops.counts(worker.kind, worker.scope)
-            except (OSError, SQLAlchemyError):
-                # A restart of this process does not bring the store back, so the worker stays healthy.
-                logger.exception("worker %s could not count the pending training stops", self.worker_id)
-            snapshot.update(training_stops_pending=pending, training_stops_repeated=repeated)
+            pending, repeated, counted_at = worker.counted or (None, None, None)
+            snapshot.update(
+                training_stops_pending=pending,
+                training_stops_repeated=repeated,
+                training_stops_age_seconds=None if counted_at is None else round(time.monotonic() - counted_at, 3),
+            )
             if worker.thread is None or not worker.thread.is_alive():
                 snapshot["healthy"] = False
         return snapshot

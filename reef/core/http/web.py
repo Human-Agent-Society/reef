@@ -3,7 +3,6 @@ size, authenticates the same way, translates errors the same way, and answers ``
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable, Iterable
 
 from aiohttp import web
@@ -78,8 +77,7 @@ def service_application(
     async def health(request: web.Request) -> web.Response:
         if health_check is None:
             return web.json_response({"ok": True})
-        # A worker can read its store for a count, so the check runs off the event loop.
-        body = await asyncio.to_thread(health_check)
+        body = health_check()
         status = 200 if body.get("ok", True) else 503
         return web.json_response(body, status=status)
 
