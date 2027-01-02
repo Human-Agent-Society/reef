@@ -187,14 +187,17 @@ def clip_record_text(text: str, cap: int = RECORD_TEXT_CAP) -> str:
 
 def clip_record_value(value: Any) -> Any:
     """A copy of ``value`` that the stores can keep as JSON, with every string clipped by ``clip_record_text``. A half
-    of a surrogate pair in a key becomes its escape, so that two such keys stay apart."""
+    of a surrogate pair in a key becomes its escape, and a key that another entry has gets a ``_``, so that each entry stays."""
     if isinstance(value, str):
         return clip_record_text(value)
     if isinstance(value, Mapping):
-        return {
-            str(key).encode("utf-8", "backslashreplace").decode("utf-8"): clip_record_value(item)
-            for key, item in value.items()
-        }
+        kept: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key).encode("utf-8", "backslashreplace").decode("utf-8")
+            while name in kept or (name != key and name in value):
+                name += "_"
+            kept[name] = clip_record_value(item)
+        return kept
     if isinstance(value, Sequence) and not isinstance(value, bytes):
         return [clip_record_value(item) for item in value]
     if value is None or isinstance(value, (bool, int, float)):
