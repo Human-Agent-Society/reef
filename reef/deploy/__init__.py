@@ -15,6 +15,7 @@ Module responsibilities (the configuration itself, its settings, loading and lay
     server: Builds the selected service or the combined application from resolved settings.
     orchestrator: Launch coordination and supervision. ``service_process`` is the Reef server's entrypoint.
     recipe_cli: ``reef recipe run|status|stop``, which act on a running Reef over HTTP.
+    migrate_cli: ``reef migrate``, which converts the stored calls of an earlier Reef while no service runs.
     token_cli: ``reef token create``, which signs a client token locally and calls no Reef.
 
 Shared type conversion lives in ``reef.core.config``; native argument encoding

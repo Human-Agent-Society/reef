@@ -476,6 +476,15 @@ def _resolve_config(config: str | None) -> str | None:
     return config
 
 
+def with_provider(provider: str, overrides: dict[str, str]) -> dict[str, str]:
+    """``overrides`` after the settings that ``--provider`` fills in. An explicit ``--key`` beats them."""
+    filled = provider_overrides(provider, os.environ, overrides)
+    for key, value in overrides.items():
+        filled.pop(key, None)
+        filled[key] = value
+    return filled
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--help" in argv or "-h" in argv:
@@ -500,12 +509,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "the model of POST /reef/scenarios)"
             )
         if args.provider:
-            # An explicit --key beats what the provider fills in.
-            provider_defaults = provider_overrides(args.provider, os.environ, overrides)
-            for key, value in overrides.items():
-                provider_defaults.pop(key, None)
-                provider_defaults[key] = value
-            overrides = provider_defaults
+            overrides = with_provider(args.provider, overrides)
         config_path = _resolve_config(args.config)
         if args.service is not None and not args.print_config:
             exit_code = run_one_service(config_path, overrides, args.service)

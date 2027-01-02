@@ -44,6 +44,7 @@ from reef.storage.sql.data.tables import (
     item_is_inference,
     node_of_scenario_call,
 )
+from reef.storage.sql.data.token_id_step import SeparateTokenIds
 from reef.storage.sql.data.trajectory_nodes import trajectory_node_table
 from reef.storage.sql.schema_upgrades import SchemaStep
 
@@ -610,6 +611,7 @@ DATA_SCHEMA_STEPS: tuple[SchemaStep, ...] = (
     StoredSetRevisions(),
     DataPreconditions(),
     OrderedRequestLookup(),
+    SeparateTokenIds(),
 )
 
 
