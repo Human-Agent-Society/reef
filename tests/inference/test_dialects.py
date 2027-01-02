@@ -21,7 +21,6 @@ from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, anthropic_request
 from reef.inference.chat import response_json_schema
 from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import (
-    BATCH_SECONDS,
     MESSAGES_PATH,
     RESPONSES_PATH,
     DeltaBatch,
@@ -444,7 +443,8 @@ def test_a_client_that_leaves_closes_the_backends_stream(path):
 
 @BOTH
 def test_a_repeated_token_and_literal_end_markers_survive_the_stream(path, monkeypatch):
-    monkeypatch.setattr(dialects, "BATCH_SECONDS", 0.0)
+    monkeypatch.setattr(dialects, "LITELLM_BATCH_SECONDS", 0.0)
+    monkeypatch.setattr(dialects, "DIRECT_BATCH_SECONDS", 0.0)
     parts = [*(["ha"] * 300), 'print("', "[DONE]", '") data: ', "[DONE]", " end"]
     frames = [*[chunk({"content": part}) for part in parts], chunk({}, "stop"), b"data: [DONE]\n\n"]
     backend = ChatBackend(frames=frames)
@@ -546,18 +546,45 @@ def test_text_that_arrives_together_is_converted_together(path):
     assert (thinking, text) == ("".join(texts), "".join(texts))
 
 
+@pytest.mark.property
+@settings(max_examples=40, deadline=None)
+@given(
+    st.lists(
+        st.tuples(st.sampled_from(["content", "reasoning_content"]), st.integers(0, 120)), min_size=1, max_size=60
+    ),
+    st.sampled_from([dialects.DIRECT_BATCH_SECONDS, dialects.LITELLM_BATCH_SECONDS]),
+)
+def test_no_wait_loses_or_reorders_text_or_holds_it_past_the_next_part_after_the_wait(parts, seconds):
+    """Every text goes on in order, and one that waited ``seconds`` goes on with the next part at the latest."""
+    batch, now, sent, waiting = DeltaBatch(seconds), 100.0, [], []
+    for index, (name, gap_ms) in enumerate(parts):
+        now += gap_ms / 1000
+        waiting.append((name, now))
+        event = batch.add({}, (name, 0), f"{index},", now)
+        if event is not None:
+            ((kind, text),) = event["choices"][0]["delta"].items()
+            gone = text.count(",")
+            assert {name for name, _ in waiting[:gone]} == {kind}
+            sent.append(text)
+            del waiting[:gone]
+        assert all(now - since <= seconds or name != waiting[-1][0] for name, since in waiting)
+    if (event := batch.take()) is not None:
+        sent.extend(event["choices"][0]["delta"].values())
+    assert "".join(sent) == "".join(f"{index}," for index in range(len(parts)))
+
+
 def test_a_batch_sends_the_first_text_at_once_and_later_text_after_the_wait():
     def text(event: Any) -> str | None:
         return None if event is None else event["choices"][0]["delta"]["content"]
 
-    batch, key = DeltaBatch(), ("content", 0)
+    batch, key = DeltaBatch(0.2), ("content", 0)
     assert text(batch.add({}, key, "a", 10.0)) == "a"
     assert batch.add({}, key, "b", 10.01) is None
     assert batch.add({}, key, "c", 10.05) is None
-    assert text(batch.add({}, key, "d", 10.01 + BATCH_SECONDS)) == "bcd"
-    assert batch.add({}, key, "e", 10.02 + BATCH_SECONDS) is None
+    assert text(batch.add({}, key, "d", 10.01 + 0.2)) == "bcd"
+    assert batch.add({}, key, "e", 10.02 + 0.2) is None
     # Another text goes on in its own event, after the one that waits.
-    assert text(batch.add({}, ("reasoning_content", 0), "f", 10.03 + BATCH_SECONDS)) == "e"
+    assert text(batch.add({}, ("reasoning_content", 0), "f", 10.03 + 0.2)) == "e"
     last = batch.take()
     assert last is not None and last["choices"][0]["delta"] == {"reasoning_content": "f"}
     assert batch.take() is None

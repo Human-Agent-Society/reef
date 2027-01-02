@@ -116,8 +116,11 @@ RESPONSES_LOG_PROBS = "message.output_text.logprobs"
 UNLIMITED_REPEATED_CHUNKS = 2**62
 
 
-#: How long later text of a converted stream waits for more, in seconds (``DeltaBatch``).
-BATCH_SECONDS = 0.2
+#: How long later text of a stream that LiteLLM converts waits for more, in seconds (``DeltaBatch``). LiteLLM spends
+#: milliseconds on each event.
+LITELLM_BATCH_SECONDS = 0.2
+#: The same wait for a stream that Reef converts itself, where an event costs microseconds.
+DIRECT_BATCH_SECONDS = 0.05
 #: In place of a LiteLLM router, which only ``context_management`` uses, a field that Reef does not pass on. Without a
 #: value, LiteLLM tries to import its proxy server for one in each Messages call, which holds the event loop for 80 ms.
 NO_ROUTER = object()
@@ -470,17 +473,19 @@ class ChatExchange(httpx.AsyncBaseTransport):
 
     async def frames(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
         """``events`` as the frames that LiteLLM reads."""
-        async for event in self.events(chunks):
+        async for event in self.events(chunks, LITELLM_BATCH_SECONDS):
             yield b": \n\n" if event is None else sse_frame(event)
         yield f"data: {SSE_DONE}\n\n".encode()
 
-    async def events(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[Mapping[str, Any] | None]:
+    async def events(
+        self, chunks: AsyncIterator[bytes], batch_seconds: float
+    ) -> AsyncIterator[Mapping[str, Any] | None]:
         """The events of the backend's Chat Completions stream, up to its ``[DONE]``; None for a frame without one,
         such as a comment that keeps the connection open. Set ``failure`` and raise it for a frame that reports an
         error or an abort, for an error of the transport, and for a stream that ends without ``[DONE]``, which would
-        pass for a complete answer."""
+        pass for a complete answer. Text waits up to ``batch_seconds`` for more (``DeltaBatch``)."""
         decoder = SSEFrameDecoder()
-        batch = DeltaBatch()
+        batch = DeltaBatch(batch_seconds)
         try:
             async for chunk in chunks:
                 for frame in decoder.feed(chunk):
@@ -562,17 +567,18 @@ def text_delta(chunk: Mapping[str, Any]) -> tuple[tuple[str, int], str] | None:
 class DeltaBatch:
     """The text of a stream that waits to go on as one event.
 
-    LiteLLM spends about the same time on each event, whatever its length, and an engine sends one for each token. So
-    the first part of a stream goes on at once, and later parts of the same text wait until ``BATCH_SECONDS`` passed
+    A conversion spends about the same time on each event, whatever its length, and an engine sends one for each token.
+    So the first part of a stream goes on at once, and later parts of the same text wait until ``seconds`` passed
     since the last event went on. No timer sends them: the next event of the engine does, and any event that is not
     more of the same text.
 
-    Values: ``key`` names the text (``text_delta``), ``event`` is the event that began the batch and ``parts`` the
+    Values: ``seconds`` is that wait. ``key`` names the text (``text_delta``), ``event`` is the event that began the batch and ``parts`` the
     texts since. ``key`` is None and ``parts`` empty while nothing waits. ``sent_at`` is the ``time.monotonic()`` time
     at which the last event went on. Purpose: ``ChatExchange.events`` holds one for each stream.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
         self.key: tuple[str, int] | None = None
         self.event: Mapping[str, Any] = {}
         self.parts: list[str] = []
@@ -584,7 +590,7 @@ class DeltaBatch:
         if self.key is None:
             self.key, self.event = key, event
         self.parts.append(part)
-        if ready is not None or now - self.sent_at < BATCH_SECONDS:
+        if ready is not None or now - self.sent_at < self.seconds:
             return ready
         self.sent_at = now
         return self.take()
@@ -741,7 +747,7 @@ class MessagesCall(ConvertedCall):
             await exchange.open(self.text_request(self.text_prompt, stream=True))
             if exchange.stream is None:
                 raise unusable("it is no stream")
-            events = exchange.events(exchange.stream.chunks)
+            events = exchange.events(exchange.stream.chunks, DIRECT_BATCH_SECONDS)
             # Read here, so a backend that ends at once fails the call before the client's stream starts.
             first = await anext(events, None)
         except BaseException:
