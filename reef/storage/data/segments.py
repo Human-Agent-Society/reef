@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import tempfile
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -23,6 +22,7 @@ from urllib.parse import unquote, urlparse
 from reef.core.plugins import NoSettings, Plugin
 from reef.protocol.base import ReefError
 from reef.storage.durable_files import fsync_dir, mkdir_durable
+from reef.storage.staging import staging_directory, sweep_staging
 
 
 class SegmentNotFoundError(ReefError):
@@ -257,8 +257,8 @@ class LocalSegmentStore(SegmentStore):
 class LocalDirectoryStore(DirectoryStore):
     """Keeps each directory ``key`` in a local directory, as ``<root>/<key>``, with the URI ``file://<absolute path>``.
 
-    The store writes a directory under a temporary name and renames it into place. Only the processes of one host, or
-    of one shared volume, can share it.
+    The store writes a directory in ``staging_directory`` and renames it into place. Each write and delete removes the
+    copies of writers that were killed. Only the processes of one host, or of one shared volume, can share it.
 
     Purpose: the ``directories`` of a ``LocalSegmentStore``, and the job data directories of a data store without a
     segment store.
@@ -278,15 +278,13 @@ class LocalDirectoryStore(DirectoryStore):
         target = self.directory_path(key)
         if not target.is_dir():
             target.parent.mkdir(parents=True, exist_ok=True)
-            staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=target.parent))
-            try:
-                shutil.copytree(source, staging, dirs_exist_ok=True)
-                os.replace(staging, target)
-            except OSError:
-                shutil.rmtree(staging, ignore_errors=True)
-                # Another writer of the same key renamed its copy into place first.
-                if not target.is_dir():
-                    raise
+            with staging_directory(self.root) as staging:
+                try:
+                    os.replace(shutil.copytree(source, staging / target.name), target)
+                except OSError:
+                    # Another writer of the same key renamed its copy into place first.
+                    if not target.is_dir():
+                        raise
         return target.as_uri()
 
     def open_directory(self, uri: str) -> Path:
@@ -304,6 +302,7 @@ class LocalDirectoryStore(DirectoryStore):
         keeps the record, and a later cleanup tries again. Files that the removal leaves stay under ``.deleted``
         until the next delete removes them.
         """
+        sweep_staging(self.root)
         deleted = self.root / ".deleted"
         for leftover in deleted.iterdir() if deleted.is_dir() else ():
             shutil.rmtree(leftover, ignore_errors=True)

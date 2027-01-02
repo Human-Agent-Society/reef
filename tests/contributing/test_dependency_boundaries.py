@@ -354,7 +354,13 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
         "reef.storage.scenario.commits": ("reef.core", "reef.protocol.base"),
         "reef.storage.data.tasks": ("reef.core", "reef.protocol.base"),
         "reef.storage.durable_files": (),
-        "reef.storage.data.segments": ("reef.core", "reef.protocol.base", "reef.storage.durable_files"),
+        "reef.storage.staging": (),
+        "reef.storage.data.segments": (
+            "reef.core",
+            "reef.protocol.base",
+            "reef.storage.durable_files",
+            "reef.storage.staging",
+        ),
         "reef.storage.scenario.samples": (
             "reef.core",
             "reef.protocol.samples",
@@ -689,7 +695,12 @@ def test_storage_subpackages_import_in_one_direction() -> None:
     # ``coordination``.
     allowed = {
         "coordination": ("reef.storage.coordination",),
-        "data": ("reef.storage.coordination", "reef.storage.data", "reef.storage.durable_files"),
+        "data": (
+            "reef.storage.coordination",
+            "reef.storage.data",
+            "reef.storage.durable_files",
+            "reef.storage.staging",
+        ),
         "scenario": ("reef.storage.data", "reef.storage.scenario"),
         "sql": ("reef.storage",),
     }

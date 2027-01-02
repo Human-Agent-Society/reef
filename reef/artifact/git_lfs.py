@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 import time
 import uuid
 from collections.abc import Collection, Mapping, Sequence
@@ -52,6 +51,7 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef
 from reef.storage import durable_files
+from reef.storage.staging import staging_directory, sweep_staging
 
 #: The most seconds of one check of a scenario's registration in the Git repository. Requests wait for it, so a remote
 #: that does not answer gives an error and not an endless wait.
@@ -597,8 +597,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if destination.is_dir():
             return
         try:
-            with tempfile.TemporaryDirectory(prefix=f".{revision}-", dir=self._workspace.cache_dir) as temporary:
-                tree = Path(temporary) / "artifact"
+            with staging_directory(self._workspace.cache_dir) as temporary:
+                tree = temporary / "artifact"
                 tree.mkdir()
                 linked_unreadable: list[Path] = []
                 for path in paths:
@@ -846,7 +846,9 @@ class GitLFSArtifactBackend(ArtifactBackend):
                 entry.unlink(missing_ok=True)
 
     def reclaim_local_checkouts(self) -> None:
-        """Trim only this host's checkouts, without fetching refs or reclaiming shared content."""
+        """Trim only this host's checkouts, and the unfinished ones of killed processes, without fetching refs or
+        reclaiming shared content."""
+        sweep_staging(self._cache_dir)
         markers = self._cache_dir / ".checkouts"
         if os.name != "nt" and markers.is_dir():
             trim_checkouts(markers)
