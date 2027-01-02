@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 import math
 import secrets
-import shlex
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -100,18 +99,17 @@ def wait_process(sandbox: Sandbox, process: CommandHandle, deadline: float, retr
         reconnects += 1
 
 
-def recorded_command(command: str, record: str, max_output: int) -> str:
-    """The shell command that runs ``command`` in a session of its own and records it in files that start with
-    ``record``.
+def recorded_command(record: str, max_output: int) -> str:
+    """The shell command that runs the script ``.sh`` in a session of its own and records it. The names of its files
+    start with ``record``.
 
     ``.pid`` holds the session's process group while the command runs. At its end, ``.out`` and ``.err`` hold the last
     ``max_output`` bytes of its output streams, and then ``.status`` its exit status, which is also the shell's.
     """
-    session = shlex.quote(f"echo $$ >{record}.pid; exec /bin/sh -c {shlex.quote(command)}")
     return (
-        f"setsid /bin/sh -c {session} >{record}.log.out 2>{record}.log.err </dev/null; status=$?; "
+        f"setsid /bin/sh -c 'echo $$ >{record}.pid; exec /bin/sh {record}.sh' >{record}.log.out 2>{record}.log.err </dev/null; status=$?; "
         f"for stream in out err; do tail -c {max_output} {record}.log.$stream >{record}.$stream; done; "
-        f"rm -f {record}.log.out {record}.log.err {record}.pid; echo $status >{record}.status; exit $status"
+        f"rm -f {record}.sh {record}.log.out {record}.log.err {record}.pid; echo $status >{record}.status; exit $status"
     )
 
 
@@ -136,11 +134,14 @@ def run_recorded(
     ``timeout`` seconds does not count: nothing says that the command ended in time.
     """
     record = f"{directory}/reef-command-{secrets.token_hex(8)}"
-    deadline = time.monotonic() + timeout
     process: CommandHandle | None = None
+    deadline = math.inf
     try:
+        # Linux takes at most 128 KiB in one argument, and each shell that reads a command makes its quotes longer.
+        records.write_file(f"{record}.sh", command.encode("utf-8", "surrogateescape"), as_root=user == "root")
+        deadline = time.monotonic() + timeout
         process = sandbox.commands.run(
-            recorded_command(command, record, max_output),
+            recorded_command(record, max_output),
             envs=dict(env),
             user=user,
             cwd=cwd,

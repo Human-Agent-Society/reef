@@ -4,11 +4,15 @@ from abc import ABC, abstractmethod
 
 
 class RecordedCommandIO(ABC):
-    """Access the output and process group of a command running in a sandbox.
+    """Access the files and process group of a command running in a sandbox.
 
     Purpose: reconnecting to the SDK command and collecting its result require no executor,
     file transfer, session shutdown or network management operations.
     """
+
+    @abstractmethod
+    def write_file(self, path: str, data: bytes, *, as_root: bool = False) -> None:
+        """Write a file for the sandbox's own user, or for root."""
 
     @abstractmethod
     def read_start(self, path: str, max_bytes: int) -> bytes:

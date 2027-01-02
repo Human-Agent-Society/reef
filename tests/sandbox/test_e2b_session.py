@@ -130,10 +130,16 @@ class Commands:
 class Files:
     """The SDK's ``files``: ``read`` gives pieces of 4096 bytes. ``closed`` counts the readers that were closed."""
 
-    def __init__(self, home: Path) -> None:
+    def __init__(self, home: Path, commands: Commands) -> None:
         self.home = home
+        self.commands = commands
         self.closed = 0
         self.consumed = 0
+
+    def write(self, path: str, data: bytes, user: str | None = None) -> None:
+        if self.commands.unreachable:
+            raise e2b.SandboxUnreachableException("no route")
+        Path(in_home(path, self.home)).write_bytes(in_home(data.decode(), self.home).encode())
 
     def read(self, path: str, *, format: str, user: str) -> Reader:
         assert (format, user) == ("stream", "root")
@@ -160,7 +166,7 @@ class Reader:
 class Sandbox:
     def __init__(self, home: Path) -> None:
         self.commands = Commands(home)
-        self.files = Files(home)
+        self.files = Files(home, self.commands)
         self.networks: list[dict[str, object]] = []
 
     def update_network(self, network: dict[str, object]) -> None:
@@ -296,12 +302,13 @@ def test_stream_drops_reconnect_to_the_original_process_without_repeating_its_si
 @pytest.mark.property
 @settings(max_examples=8, deadline=None)
 @given(
-    st.lists(st.tuples(st.text("ab é", max_size=5), st.integers(0, 4)), min_size=1, max_size=4),
+    st.lists(st.tuples(st.text("ab é'", max_size=5), st.integers(0, 4)), min_size=1, max_size=4),
     st.integers(0, 3),
     st.booleans(),
 )
 @example([("before", 2), ("after", 4)], 3, False)
 @example([("lost", 0)], 0, True)
+@example([("'" * 20000, 1)], 0, False)
 def test_a_program_keeps_its_output_and_its_time_over_each_drop_of_its_stream(pieces, exit_code, after_exit) -> None:
     """The program prints one piece after another. The stream drops with a different error of the SDK for each."""
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
@@ -318,8 +325,14 @@ def test_a_program_keeps_its_output_and_its_time_over_each_drop_of_its_stream(pi
         with closing(E2BSession(provider)) as session:
             patch.setattr(session, "push", lambda root: None)
             patch.setattr(session, "pull", lambda root: None)
-            script = "".join(f"printf '%s\\n' '{text}'; sleep 0.01; " for text, _ in pieces) + f"exit {exit_code}"
-            outcome = session.launch(["/bin/sh", "-c", script], root=home, workspace=home, env={}, timeout=60)
+            script = 'for text; do printf "%s\\n" "$text"; sleep 0.01; done; ' + f"exit {exit_code}"
+            outcome = session.launch(
+                ["/bin/sh", "-c", script, "sh", *(text for text, _ in pieces)],
+                root=home,
+                workspace=home,
+                env={},
+                timeout=60,
+            )
         assert outcome == ProcessOutcome(exit_code, "".join(f"{text}\n" for text, _ in pieces), "")
         assert len(provider.commands.started) == 1 and provider.commands.started[0].wait(10) == exit_code
         assert provider.commands.options == [{"user": None, "cwd": f"/home/user/reef/{home.name}/.", "timeout": 60}]
@@ -395,7 +408,7 @@ def test_lost_exit_events_require_a_valid_status_strictly_before_the_deadline(
             with pytest.raises(ProgramTimeoutError, match="ran past its 1 s limit"):
                 session.execute("true", env={}, timeout=1)
     with monkeypatch.context() as patch:
-        patch.setattr(commands, "recorded_command", lambda command, record, max_output: "exit 0")
+        patch.setattr(commands, "recorded_command", lambda record, max_output: "exit 0")
         runner.failures = drops()[:1]
         with pytest.raises(ProgramLaunchError, match="lost the command"):
             session.execute("true", env={}, timeout=60)

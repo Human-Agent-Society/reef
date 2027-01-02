@@ -207,9 +207,7 @@ def test_session_preserves_script_command_and_deployment_environment(tmp_path, m
             env={"SETTING": "caller", "OTHER": "x"},
             timeout=10,
         )
-        # The shell of the record runs the shell of the session, which runs the jail.
-        session_script = shlex.split(sandbox.commands.run.call_args.args[0])[3]
-        jail = shlex.split(shlex.split(session_script.split("; ", 1)[1])[3])
+        jail = shlex.split(sandbox.files.write.call_args.args[1].decode())
         assert jail[-1] == "exec node trial.mjs"
         envs = sandbox.commands.run.call_args.kwargs["envs"]
         assert envs["SETTING"] == "deployment" and envs["OTHER"] == "x"
@@ -243,7 +241,7 @@ def test_ordinary_run_reads_remote_trajectory_and_residue_and_closes(monkeypatch
     )
     assert result.exit_code == 0 and result.residue == ("unexpected.txt",)
     assert result.trajectory and (tmp_path / "record/result.jsonl").exists()
-    assert "--ro-bind" in sandbox.commands.run.call_args.args[0]
+    assert b"--ro-bind" in sandbox.files.write.call_args.args[1]
     sandbox.kill.assert_called_once()
 
 
