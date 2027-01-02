@@ -506,11 +506,13 @@ def anthropic_content_left_out(message: Mapping[str, Any], separator: str) -> di
 
 def joined_text(output: JsonValue, separator: str) -> JsonValue:
     """The output of a tool as one string, when its parts hold text alone."""
-    if isinstance(output, list) and all(
-        isinstance(part, Mapping) and part.keys() == {"type", "text"} and isinstance(part["text"], str)
-        for part in output
-    ):
-        return separator.join(part["text"] for part in output)
+    texts = [
+        part["text"]
+        for part in (output if isinstance(output, list) else ())
+        if isinstance(part, Mapping) and part.keys() == {"type", "text"} and isinstance(part["text"], str)
+    ]
+    if isinstance(output, list) and len(texts) == len(output):
+        return separator.join(texts)
     return output
 
 
