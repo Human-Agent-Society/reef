@@ -203,6 +203,9 @@ class TrainingJobWorker(QueueWorker):
             raise TypeError("a training worker runs jobs on the component itself, not on a jobs-queue component")
         if not isinstance(checks, ComponentChecks):
             raise TypeError(f"checks must be ComponentChecks, got {type(checks).__name__}")
+        if queue.job_locks is None:
+            raise ValueError("a training worker needs a queue that can lock its jobs")
+        self.job_locks = queue.job_locks
         super().__init__(
             queue,
             JOBS_QUEUE,
@@ -324,7 +327,7 @@ class TrainingJobWorker(QueueWorker):
                 # Another slot of this worker has checked the run, or releases it now.
                 return None
             resources: object | None = None
-            with self.queue.locked_item(JOBS_QUEUE, job_id) as current:
+            with self.job_locks.hold(job_id) as current:
                 other_scope = (
                     self.run_scope is not None
                     and current is not None
@@ -428,7 +431,7 @@ class TrainingJobWorker(QueueWorker):
                             self.checks.validate(job.scenario, job.component, artifact_dir)
                         except (ValueError, ReefError) as exc:
                             if self.stop_worker is None:
-                                with self.queue.locked_item(JOBS_QUEUE, item.id) as current:
+                                with self.job_locks.hold(item.id) as current:
                                     self.check_job_claim(item, current)
                                     self.component.cancel(job.job_id)
                             elif status.state == "running" and not self.stop_refused_attempt(
@@ -706,7 +709,7 @@ def discard_ended_content(
             ]
             names = JobMetadata.of(item).stored_content
             if candidates:
-                retained = queue.retained_job_records(item.scenario, item.id)
+                retained = queue.job_records.retained(item.scenario, item.id)
                 names = tuple(content for content in (*candidates, *names) if content != retained)
             if not names:
                 # A job that stored nothing needs no artifact store: opening one can be a clone.

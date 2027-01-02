@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Mapping, Sequence
 
 import sqlalchemy
 from sqlalchemy import ColumnElement, Table, case, exists, func, select
@@ -39,7 +38,7 @@ class SQLWorkReads(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
     """The read operations of a SQL work queue.
 
     Values: the concrete queue binds ``database`` to its coordination database, ``rows`` to the rows of that database,
-    and ``table`` to its item table. ``locked_item`` holds the write transaction open across the caller's block.
+    and ``table`` to its item table.
 
     Purpose: ``SQLWorkQueue`` inherits it, and adds every change of an item.
     """
@@ -51,11 +50,6 @@ class SQLWorkReads(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         with self.database.read() as connection:
             return self.rows.row(connection, queue, item_id)
-
-    @contextmanager
-    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
-        with self.database.connection(write=True) as connection:
-            yield self.rows.row(connection, queue, item_id, lock=True)
 
     @queue_operation
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:

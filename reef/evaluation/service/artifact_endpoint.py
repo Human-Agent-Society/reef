@@ -84,6 +84,9 @@ LOG_PROB_FIELDS: dict[str, dict[str, Any]] = {
     "/v1/messages": {"logprobs": True, "return_token_ids": True},
 }
 RESPONSES_LOG_PROBS = "message.output_text.logprobs"
+#: What SGLang's OpenAI server says, with status 400, of ``return_token_ids`` and ``return_prompt_token_ids`` in a call
+#: that asks for a stream. It gives token IDs in a whole answer only.
+STREAM_REFUSAL = "is not supported with streaming"
 
 
 def log_prob_request(path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -95,6 +98,11 @@ def log_prob_request(path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
     include = payload.get("include")
     included = list(include) if isinstance(include, list) else []
     return {**payload, "include": included if RESPONSES_LOG_PROBS in included else [*included, RESPONSES_LOG_PROBS]}
+
+
+def refuses_stream(failure: object) -> bool:
+    """True when ``failure`` is an engine's refusal to stream a field of ``LOG_PROB_FIELDS`` (``STREAM_REFUSAL``)."""
+    return isinstance(failure, UpstreamStatusError) and failure.status == 400 and STREAM_REFUSAL in str(failure)
 
 
 def refusal_limit(status: int, body: Mapping[str, Any] | None) -> UpstreamLimit | None:
@@ -247,7 +255,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
     whose body asks for a stream (``"stream": true``) gets the engine's own stream as it comes, its bytes unchanged
     (``InferenceHandler.inference_stream``); a handler with no stream of its own gives its JSON answer as one piece.
     With ``log_probs``, each call asks the engine for log probabilities and token IDs (``log_prob_request``); the engine
-    must accept those fields, as Reef's token-native handlers and SGLang's and vLLM's OpenAI servers do.
+    must accept those fields, as Reef's token-native handlers and SGLang's and vLLM's OpenAI servers do. SGLang's
+    server refuses to stream them: the endpoint then asks for the whole answer and makes the agent's stream from it,
+    for that call and each later one (``asks_whole``).
     ``cooldowns`` holds the rate-limit waits that this endpoint shares with others, or its own when None.
     ``session_key`` is the session key of every call, which the handler reads (``REQUEST_SESSION_KEY``), or None.
     ``closed`` is set from the exit on, so that no call waits or is sent after its rollout ended. ``server`` is the
@@ -283,6 +293,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
             raise ValueError("an endpoint without an artifact needs the served model that it reaches")
         super().__init__(sampled, session_key)
         self.log_probs = log_probs
+        self.asks_whole = False
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
         self.server = ArtifactEndpointServer(self)
 
@@ -330,6 +341,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
             return exc.status, {"error": {"message": str(exc)}}
         except ValueError as exc:
             return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
+        call.asks_whole = self.asks_whole
         handler = call.handler
         model = str(call.addressed(call.recorded).get("model", ""))
         tries = CallTries.arriving(time.monotonic(), self.runtime.inference_timeout_s)
@@ -342,6 +354,11 @@ class ArtifactEndpoint(ArtifactCallResponder):
             outcome = await self.send_try(tries, call, bounds, streams=streams)
             if isinstance(outcome, tuple):
                 return outcome
+            if self.log_probs and streams and not call.asks_whole and refuses_stream(outcome):
+                # The engine read no prompt: the whole answer is asked for as if this try had not been sent.
+                self.asks_whole = call.asks_whole = True
+                tries.sent_tries -= 1
+                continue
             if outcome is None or not self.plan_next_try(tries, outcome, handler, model):
                 break
         if tries.refusal is None and tries.transport_error is None and self.closed.is_set():

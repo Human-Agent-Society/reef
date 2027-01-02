@@ -38,15 +38,15 @@ Keep the formats of HTTP and of the queues with `their services <../reference/se
 Optional capabilities
 ---------------------
 
-``DataStore`` and ``InferenceRuntime`` get no new methods. Put a new optional operation in an interface of its own, so
-that a caller can ask whether a plugin has it before anything changes:
+``DataStore``, ``InferenceRuntime`` and ``WorkQueue`` get no new methods. Put a new optional operation in an
+interface of its own, so that a caller can ask whether a plugin has it before anything changes:
 
 #. Check first that the existing calls do not already give the result. A keyword argument that only narrows an existing
    method, such as ``expected_revisions``, can go on that method.
 #. Write an abstract base class with only the operations that belong together. Its docstring gives their values, errors
    and guarantees.
-#. Expose it. A data store has it as an attribute, which is ``None`` by default. A runtime implements it as a second
-   base class, and the caller checks with ``isinstance``.
+#. Expose it. A data store or a work queue has it as an attribute, which is ``None`` by default. A runtime implements
+   it as a second base class, and the caller checks with ``isinstance``.
 #. In the caller, refuse before any change when the capability is missing. Do not use a weaker operation without
    saying so.
 
@@ -73,7 +73,7 @@ For example, suppose that some data stores could pin items:
        store.item_pins.pin(owner, item_id)
 
 ``KeyedEvaluationStore`` in Reef is an example of the check with ``isinstance``.
-``tests/contributing/test_narrow_interfaces.py`` fails when one of the two classes gets a new method or property.
+``tests/contributing/test_narrow_interfaces.py`` fails when one of these classes gets a new method or property.
 
 Where a recipe runs
 -------------------

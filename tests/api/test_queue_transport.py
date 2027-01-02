@@ -412,14 +412,14 @@ def test_training_record_selection_survives_remote_retention_and_restart(tmp_pat
             with closing(remote(server, "control")) as control, closing(remote(server, "training")) as training:
                 assert await asyncio.to_thread(control.read, "jobs", queued.id) is None
                 with pytest.raises(PermissionError):
-                    await asyncio.to_thread(training.retained_job_records, queued.scenario, queued.id)
+                    await asyncio.to_thread(training.job_records.retained, queued.scenario, queued.id)
                 with pytest.raises(PermissionError):
-                    await asyncio.to_thread(training.forget_job_records, queued.scenario)
-                selected = await asyncio.to_thread(control.retained_job_records, queued.scenario, queued.id)
+                    await asyncio.to_thread(training.job_records.forget, queued.scenario)
+                selected = await asyncio.to_thread(control.job_records.retained, queued.scenario, queued.id)
                 assert selected == job_records_content(queued.id, created_sequence=queued.created_sequence, attempt=1)
-                await asyncio.to_thread(control.forget_job_records, queued.scenario)
+                await asyncio.to_thread(control.job_records.forget, queued.scenario)
                 assert await asyncio.to_thread(
-                    control.retained_job_records, queued.scenario, queued.id
+                    control.job_records.retained, queued.scenario, queued.id
                 ) == job_records_content(queued.id)
 
     asyncio.run(run())

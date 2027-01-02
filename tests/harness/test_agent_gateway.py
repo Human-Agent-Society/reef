@@ -15,6 +15,8 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
 from reef_client.serve import CapturedTurn
 
 from reef.harness.capture import CaptureObserver
@@ -255,6 +257,27 @@ def test_a_binding_that_does_not_answer_is_a_502_and_no_captured_call():
     assert entry["status"] == 502
     assert calls.notes[0][2] is True and "answered 502" in calls.notes[0][1]
     assert turns.turns == []
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=12, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(st.lists(st.text("abé ", min_size=1, max_size=9), min_size=1, max_size=4), st.booleans())
+@example(["fix it"], True)
+def test_the_record_names_the_last_message_of_every_dialect(provider, texts, is_plain):
+    """A Responses call has its conversation in ``input``, as items or as one text."""
+    calls = Calls(cap=3)
+    gateway = AgentGateway(ModelBinding(provider, "bound", "provider-key", api="openai"), calls, ())
+    messages = [{"role": "user", "content": text} for text in texts]
+    given_input = texts[0] if is_plain else messages
+    gateway.start()
+    try:
+        post(f"{gateway.base_url}/v1/chat/completions", {"messages": messages})
+        post(f"{gateway.base_url}/v1/responses", {"input": given_input})
+    finally:
+        gateway.stop()
+    chat, responses = [(entry["messages"], entry["last_message"]) for entry in calls.entries]
+    assert chat == (len(texts), messages[-1])
+    assert responses == ((1, texts[0]) if is_plain else chat)
 
 
 class SlowCalls(Calls):

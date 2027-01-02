@@ -204,18 +204,18 @@ class HeldSteps(StepComponent):
 
 
 def noted_row_locks(monkeypatch: pytest.MonkeyPatch, queue: Any) -> list[str]:
-    """The IDs of the items that ``queue.locked_item`` holds locked at each moment."""
-    locked_item = queue.locked_item
+    """The IDs of the items that ``queue.job_locks`` holds locked at each moment."""
+    hold = queue.job_locks.hold
     locked: list[str] = []
 
     @contextmanager
-    def noted_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
-        with locked_item(queue_name, item_id) as current:
-            locked.append(item_id)
+    def noted_lock(job_id: str) -> Iterator[WorkItem | None]:
+        with hold(job_id) as current:
+            locked.append(job_id)
             yield current
-        locked.remove(item_id)
+        locked.remove(job_id)
 
-    monkeypatch.setattr(queue, "locked_item", noted_lock)
+    monkeypatch.setattr(queue.job_locks, "hold", noted_lock)
     return locked
 
 
