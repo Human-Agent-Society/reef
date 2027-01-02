@@ -3,17 +3,21 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
 from reef.train.slime_backend.reef_adapters.megatron.lora import (
     apply_megatron_lora,
     build_sglang_lora_config,
-    collect_lora_train_metrics,
+    count_lora_parameters,
     is_lora_weight_name,
+    lora_train_metrics,
     replace_adapter_task_weights_from_backup,
     sglang_lora_target_modules,
     validate_megatron_lora_args,
@@ -26,6 +30,10 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
     tensor_digests,
     tensor_sha256,
 )
+
+
+def whole_model_metrics(model) -> dict[str, float]:
+    return lora_train_metrics(count_lora_parameters(model, lambda _parameter: True, expert_parallel_rank=0))
 
 
 def _args(**overrides):
@@ -276,7 +284,7 @@ def test_apply_megatron_lora_freezes_base_and_reports_adapter_update() -> None:
     assert adapted.adapter.linear_out.weight.requires_grad
 
     adapted.adapter.linear_out.weight.data[0, 0] = 0.25
-    metrics = collect_lora_train_metrics([adapted])
+    metrics = whole_model_metrics([adapted])
     assert metrics["train/lora_trainable_parameters"] == 16
     assert metrics["train/lora_base_trainable_parameters"] == 0
     assert metrics["train/lora_b_nonzero"] == 1
@@ -410,7 +418,122 @@ def test_merge_adapter_payloads_verifies_replica_digests_including_bfloat16() ->
         merge_adapter_payloads([("tensors", canonical), ("digests", missing_digests)])
 
 
-def test_collect_lora_train_metrics_syncs_once(monkeypatch: pytest.MonkeyPatch) -> None:
+class SplitLinear(torch.nn.Module):
+    """One GPU's part of a linear layer, with the attributes that Megatron's parallel layers have."""
+
+    def __init__(self, weight: torch.Tensor, input_size: int, output_size: int, *, split: bool = True) -> None:
+        super().__init__()
+        self.input_size, self.output_size = input_size, output_size
+        self.weight = torch.nn.Parameter(weight)
+        self.weight.tensor_model_parallel = split
+
+
+def split_adapter(linear_in: torch.nn.Module, linear_out: torch.nn.Module) -> torch.nn.Module:
+    model = torch.nn.Module()
+    model.adapter = torch.nn.Module()
+    model.adapter.linear_in, model.adapter.linear_out = linear_in, linear_out
+    return model
+
+
+@settings(deadline=None)
+@given(
+    parts=st.sampled_from([1, 2, 4, 8]),
+    rank=st.sampled_from([8, 16, 64]),
+    features=st.sampled_from([64, 1024, 4096]),
+    split_inputs=st.booleans(),
+    cpu_initialization=st.booleans(),
+)
+def test_lora_a_starts_with_the_same_scale_for_each_tensor_parallel_size(
+    parts: int, rank: int, features: int, split_inputs: bool, cpu_initialization: bool
+) -> None:
+    def xavier_deviation(rows: int, columns: int) -> float:
+        return (2 / (rows + columns)) ** 0.5
+
+    shape = (rank, features // parts) if split_inputs else (rank // parts, features)
+    # Megatron draws the whole matrix on the CPU, but only its own part on a GPU.
+    drawn = (rank, features) if cpu_initialization else shape
+
+    class SplitLoRA:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __call__(self, model, training=True):
+            weight = torch.full(shape, xavier_deviation(*drawn), dtype=torch.float64)
+            out = SplitLinear(torch.zeros(features // parts, rank), rank, features)
+            model.adapter = split_adapter(SplitLinear(weight, features, rank), out).adapter
+            return model
+
+    args = _args(megatron_lora_alpha=rank, megatron_lora_rank=rank, use_cpu_initialization=cpu_initialization)
+    model = apply_megatron_lora(torch.nn.Module(), args, lora_cls=SplitLoRA)
+    whole = torch.full(shape, xavier_deviation(rank, features), dtype=torch.float64)
+    torch.testing.assert_close(model.adapter.linear_in.weight.detach(), whole)
+    assert torch.count_nonzero(model.adapter.linear_out.weight) == 0
+
+
+@settings(deadline=None)
+@given(
+    tensor_parts=st.sampled_from([1, 2, 4]),
+    pipeline_stages=st.integers(1, 3),
+    expert_parts=st.integers(2, 3),
+    place=st.sampled_from(["mlp", "mlp.shared_experts", "mlp.experts", "mlp.experts.local_experts"]),
+    seed=st.integers(0, 2**16),
+)
+def test_lora_metrics_describe_the_whole_model_for_each_layout(
+    tensor_parts: int, pipeline_stages: int, expert_parts: int, place: str, seed: int
+) -> None:
+    """Each adapter counts once: split ones, ones in full on each rank, shared experts and experts of one rank."""
+    is_expert, is_local_expert = ".experts" in place, place.endswith("local_experts")
+    generator = torch.Generator().manual_seed(seed)
+    weights = [
+        torch.randint(-2, 3, (8, 4), generator=generator).float() for _ in range(pipeline_stages * expert_parts)
+    ]
+    router = torch.randint(-2, 3, (3, 4), generator=generator).float()
+
+    def rank_model(stage: int, part: int, parts: int, expert_rank: int) -> torch.nn.Module:
+        linear_out = weights[stage * expert_parts + (expert_rank if is_local_expert else 0)]
+        layer = split_adapter(
+            SplitLinear(torch.ones(4, 8 // parts), 8, 4),
+            SplitLinear(linear_out.chunk(parts, dim=0)[part], 4, 8),
+        )
+        for parameter in layer.parameters():
+            parameter.allreduce = not is_expert
+        model = torch.nn.Module()
+        model.router = split_adapter(
+            SplitLinear(torch.ones(4, 8), 8, 4, split=False), SplitLinear(router, 4, 3, split=False)
+        )
+        owner = model
+        for name in place.split("."):
+            owner.add_module(name, torch.nn.Module())
+            owner = owner.get_submodule(name)
+        if is_local_expert:
+            owner.add_module("0", torch.nn.Module())
+            owner = owner.get_submodule("0")
+        owner.linear_fc1 = layer
+        return model
+
+    totals = torch.zeros(2, 4, dtype=torch.float64)
+    for stage, part, expert_rank in product(range(pipeline_stages), range(tensor_parts), range(expert_parts)):
+        counted = count_lora_parameters(
+            [rank_model(stage, part, tensor_parts, expert_rank)],
+            lambda parameter, part=part: parameter.tensor_model_parallel or part == 0,
+            expert_parallel_rank=expert_rank,
+        )
+        # The model-parallel group holds one expert-parallel rank, and the expert group holds all of them.
+        totals[0] += counted[0] if expert_rank == 0 else 0
+        totals[1] += counted[1]
+
+    copies = expert_parts if is_local_expert else 1
+    adapters = [weights[stage * expert_parts + copy] for stage, copy in product(range(pipeline_stages), range(copies))]
+    assert lora_train_metrics(totals) == {
+        "train/lora_trainable_parameters": 64 * len(adapters) + (32 + 12) * pipeline_stages,
+        "train/lora_base_trainable_parameters": 0,
+        "train/lora_b_nonzero": sum(int((w != 0).sum()) for w in adapters)
+        + int((router != 0).sum()) * pipeline_stages,
+        "train/lora_b_l1": sum(float(w.abs().sum()) for w in adapters) + float(router.abs().sum()) * pipeline_stages,
+    }
+
+
+def test_lora_metrics_sync_once(monkeypatch: pytest.MonkeyPatch) -> None:
     first = torch.nn.Module()
     first.adapter = _Adapter()
     first.adapter.linear_out.weight.data = torch.tensor([[0.5, 0.0], [-0.25, 0.0]], dtype=torch.bfloat16)
@@ -427,7 +550,7 @@ def test_collect_lora_train_metrics_syncs_once(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(torch.Tensor, "item", lambda _self: pytest.fail("unexpected .item() sync"))
     monkeypatch.setattr(torch.Tensor, "tolist", counting_tolist)
-    metrics = collect_lora_train_metrics([first, second])
+    metrics = whole_model_metrics([first, second])
     assert tolist_calls == 1
     assert metrics["train/lora_b_nonzero"] == 3.0
     assert metrics["train/lora_b_l1"] == pytest.approx(1.75)
