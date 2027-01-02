@@ -259,7 +259,10 @@ Replaces the files of a task. The task keeps its ID, metadata and splits.
 - an archive with exactly one directory, named ``{item_id}``;
 - JSON ``{"digest": "<files digest>"}`` of that directory in the task file store.
 
-**Response:** 200:
+Optional header ``If-Match`` with the ``ETag`` of `Read an item <http-api-data-items.rst#read-an-item>`__, which is
+``"<digest>"``. Reef then replaces the files only while the task has that digest.
+
+**Response:** 200. The response sets ``ETag`` to the new ``"<digest>"``:
 
 .. container:: config
 
@@ -277,10 +280,13 @@ Replaces the files of a task. The task keeps its ID, metadata and splits.
 .. container:: errors
 
    400
-       An invalid archive or reference, another directory name, a task that Harbor refuses, or an item that is not a
-       task.
+       An invalid archive or reference, another directory name, a task that Harbor refuses, an item that is not a
+       task, or a malformed or duplicate ``If-Match`` header (weak tags, wildcards and lists included).
    404
-       An unknown item, or a directory that is not in the task file store.
+       An unknown item without ``If-Match``, or a directory that is not in the task file store.
+   412
+       ``If-Match`` is supplied and the item is absent or has another digest (``precondition_failed``). Reef changes
+       nothing. Read the item again before you send another replace.
    413
        A body over its limit.
    415
@@ -302,6 +308,11 @@ Replaces the files of a task. The task keeps its ID, metadata and splits.
        "item": {"id": "sum-391", "sequence": 1,
                 "digest": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                 "metadata": {"kind": "task", "owner": "my-agent"}}}
+
+After a lost reply to a conditional replace, read the item. If it has the digest of your files, the replace landed. A
+digest names files, not a write: when the files went from A to B and back to A, a late replace with the digest of A
+still matches. An older service ignores ``If-Match``, so first check that `Read an item
+<http-api-data-items.rst#read-an-item>`__ returns an ``ETag``.
 
 New evaluation attempts and retries read the new files. Running attempts finish with the old ones. With
 ``evaluation.pin-task-files``, an evaluation keeps the files that it started with. A trainer reads the task again.

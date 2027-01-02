@@ -48,6 +48,25 @@ class ItemRevisionConflictError(RequestStatusError):
         super().__init__(message, code="precondition_failed", status=412, retryable=False)
 
 
+class ItemDigestConflictError(RequestStatusError):
+    """An item is absent or its content does not have the digest that the caller read (HTTP 412, RFCs #1557, #1559).
+
+    Its code is ``precondition_failed``, its status is 412, and it is not retryable: the caller reads the item again
+    before it sends another request.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="precondition_failed", status=412, retryable=False)
+
+
+def check_expected_digest(item: StoredItem, expected_digest: str | None) -> None:
+    """Raise ``ItemDigestConflictError`` unless ``expected_digest`` is None or the digest of ``item``."""
+    if expected_digest is not None and item.digest != expected_digest:
+        raise ItemDigestConflictError(
+            f"item {item.item_id!r} of {item.owner!r} has the digest {item.digest}, expected {expected_digest}"
+        )
+
+
 def check_expected_revisions(item_ids: Sequence[str], expected_revisions: object) -> dict[str, int]:
     """Return ``expected_revisions`` as a ``{item_id: revision}`` dict if it is a valid precondition for a metadata
     update of ``item_ids`` (RFC #3475): a non-empty mapping from item IDs present in ``item_ids`` to positive integer

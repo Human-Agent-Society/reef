@@ -298,9 +298,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def delete_scenario(self, owner: str, scenario: str) -> int:
         return self.deleted_items.delete_scenario(owner, scenario)
 
-    def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
+    def replace_task(
+        self, owner: str, item_id: str, files: Path | TaskFilesReference, *, expected_digest: str | None = None
+    ) -> StoredItem:
         with self.task_files.publication():
-            return self.item_writes.replace_task(owner, item_id, files)
+            return self.item_writes.replace_task(owner, item_id, files, expected_digest=expected_digest)
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         return self.item_writes.replace_trajectory(owner, item_id, content)

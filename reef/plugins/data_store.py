@@ -9,8 +9,10 @@ implement them for another object store.
 A store whose ``DataStore.create`` or ``ScenarioHolds.hold`` takes an expected set instance (RFC #2953) checks the
 argument with ``check_expected_instances`` or ``check_expected_instance_id``. A store whose ``ScenarioHolds.release``
 takes ``expected_generation`` or whose ``DataStore.update`` / ``DataStore.update_lists`` takes ``expected_revisions``
-(RFC #3475) checks the argument with ``check_expected_generation`` or ``check_expected_revisions``. Reef passes each
-optional precondition keyword only when a client sends one, so a store without the keyword serves unconditional writes.
+(RFC #3475) checks the argument with ``check_expected_generation`` or ``check_expected_revisions``. A store whose
+``DataStore.replace_task`` takes ``expected_digest`` (RFC #1557) calls ``check_expected_digest`` on the item that it
+holds locked, before it writes files. Reef passes each optional precondition keyword only when a client sends one, so
+a store without the keyword serves unconditional writes.
 
 ``DataStore.trajectory_writes`` is None unless the store implements ``TrajectoryWrites`` (RFC #1519), which changes
 trajectories and their sets in one transaction, and replaces content under a condition (RFC #3386). A caller checks it
@@ -39,6 +41,7 @@ from reef.storage.data.item_uses import ItemUses
 from reef.storage.data.items import (
     DeletedItem,
     ItemConflictError,
+    ItemDigestConflictError,
     ItemGroup,
     ItemNotFoundError,
     ItemRevisionConflictError,
@@ -47,6 +50,7 @@ from reef.storage.data.items import (
     ScenarioArchivedError,
     SetMembers,
     StoredItem,
+    check_expected_digest,
     check_expected_revisions,
 )
 from reef.storage.data.job_data import JobDataReader, JobDataRef, LocalJobData, SampleBatches
@@ -137,6 +141,7 @@ __all__ = [
     "FilesDigest",
     "HoldPreconditionError",
     "ItemConflictError",
+    "ItemDigestConflictError",
     "ItemFilter",
     "ItemGroup",
     "ItemLifecycle",
@@ -196,6 +201,7 @@ __all__ = [
     "TrajectoryPublisher",
     "TrajectoryReceipt",
     "TrajectoryWrites",
+    "check_expected_digest",
     "check_expected_generation",
     "check_expected_instance_id",
     "check_expected_instances",
