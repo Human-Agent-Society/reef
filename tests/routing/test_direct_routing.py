@@ -580,7 +580,12 @@ def test_policy_can_drain_a_cancelled_preview_while_an_error_response_is_still_s
             await write_eof(response, data)
 
         monkeypatch.setattr(web.Response, "write_eof", hold_error_response)
-        async with routed_service(tmp_path, managed=True) as service, asyncio.timeout(WAIT_SECONDS):
+        # The preview's own timeout must not close the connection in place of the cancellation.
+        preview_timeout = 2 * int(WAIT_SECONDS)
+        async with (
+            routed_service(tmp_path, managed=True, timeout_seconds=preview_timeout) as service,
+            asyncio.timeout(WAIT_SECONDS),
+        ):
             service.router.hold = asyncio.Event()
             request = asyncio.create_task(service.chat({"model": "auto", "messages": user_message("x")}))
             await asyncio.wait_for(service.router.arrived.wait(), WAIT_SECONDS)

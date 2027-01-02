@@ -93,8 +93,13 @@ def test_distributed_errors_do_not_replay_locally_and_both_paths_have_a_deadline
         events.append("waiting")
         await asyncio.Event().wait()
 
+    def timeout(seconds):
+        events.append(seconds)
+        return asyncio.timeout(seconds)
+
     async def run():
         http.POST_DEADLINE_SECONDS = 0.01
+        http.asyncio = SimpleNamespace(sleep=asyncio.sleep, timeout=timeout)
         http._distributed_post_enabled = True
         http._http_client = SimpleNamespace(post=stall)
         actor = SimpleNamespace(do_post=SimpleNamespace(remote=dispatch))
@@ -109,7 +114,7 @@ def test_distributed_errors_do_not_replay_locally_and_both_paths_have_a_deadline
             await http.post("https://engine/generate", {})
 
     asyncio.run(asyncio.wait_for(run(), timeout=WAIT_SECONDS))
-    assert events == ["remote", "waiting", "waiting"]
+    assert events == [0.01, "remote", 0.01, "waiting", 0.01, "waiting"]
 
 
 @pytest.fixture
