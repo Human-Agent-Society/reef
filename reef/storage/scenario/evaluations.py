@@ -85,9 +85,10 @@ class EvaluationStart:
 
 @dataclass(frozen=True)
 class AcceptedStart:
-    """The evaluation that a start ID names, and whether the work queue still lacks its first work item.
+    """The evaluation that a start ID names, and whether ``complete_start`` has yet to confirm its first work item.
 
-    ``pending`` stays true for an evaluation that a client cancelled before that write, until a resume makes the write.
+    A pending start can have its work in the queue already: control can stop between the append and the confirmation.
+    ``pending`` stays true for an evaluation that a client cancelled before the confirmation, until a resume.
     """
 
     start_id: str
