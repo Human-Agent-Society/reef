@@ -9,10 +9,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from harbor.models.trial.error_policy import ERROR_POLICIES
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
+from reef.core.evaluation.scores import CAUSE_ACTIONS, OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
 from reef.core.work.evaluation import (
     ATTEMPTS_METADATA,
     EVALUATION_ROLLOUT_KIND,
@@ -244,6 +245,19 @@ def test_a_terminal_failed_score_keeps_the_verifier_failure_reason(error, attemp
         assert RolloutResult.from_json(json.loads(json.dumps(outcome.to_json()))) == outcome
         assert outcome.extra_instructions == (f"attempt-{attempt}",) and outcome.truncated_calls == 0
     assert partial.trial_exception == "AgentTimeoutError" and partial.score.value == 0.25 and partial.error is None
+
+
+@pytest.mark.property
+@given(st.sampled_from(sorted(ERROR_POLICIES)))
+@example("RewardFileEmptyError")
+@example("VerifierOutputParseError")
+def test_a_reward_file_that_harbor_cannot_read_is_a_failed_verifier_and_not_run_again(name):
+    """Harbor's own table says which errors a verifier's output causes. The same output fails again."""
+    policy = ERROR_POLICIES[name]
+    from_verifier = name.startswith(("RewardFile", "Verifier"))
+    action = CAUSE_ACTIONS[TRIAL_EXCEPTION_CAUSES.get(name, OTHER_FAILURE_CAUSE)]
+    assert (TRIAL_EXCEPTION_CAUSES.get(name) == "verifier_failed") == from_verifier
+    assert not from_verifier or (action == "count" and not policy.should_retry and not policy.has_valid_reward)
 
 
 # Fixes: bbc001ffe, 23336d677, 0c2fef6d7
