@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, TCPConnector, web
 
 from reef.core.cancellation import wait_ended
 from reef.core.http import remote
@@ -117,6 +117,96 @@ class PinnedGeneration:
             await wait_ended(self.abort_task)
             if not self.abort_task.cancelled() and (error := self.abort_task.exception()) is not None:
                 logger.warning("Could not abort the disconnected generation", exc_info=error)
+
+
+def forwarded_response(upstream: ClientResponse) -> web.StreamResponse:
+    """A response with the status and the end-to-end headers of ``upstream``."""
+    headers = {name: value for name, value in upstream.headers.items() if name.lower() not in HOP_BY_HOP_HEADERS}
+    return web.StreamResponse(status=upstream.status, headers=headers)
+
+
+def abort_started_response(request: web.Request, response: web.StreamResponse | None) -> None:
+    """Cut the client's connection when ``response`` started. A second HTTP response or a clean EOF would turn an
+    upstream failure into apparent success."""
+    if response is not None and response.prepared and request.transport is not None:
+        request.transport.abort()
+
+
+async def relay_response(
+    request: web.Request, session: ClientSession, url: str, headers: Mapping[str, str], body: bytes
+) -> web.StreamResponse:
+    """Send ``request`` to ``url`` and stream the answer to the client."""
+    response: web.StreamResponse | None = None
+    try:
+        async with session.request(request.method, url, headers=headers, data=body) as upstream:
+            response = forwarded_response(upstream)
+            await response.prepare(request)
+            async for chunk in upstream.content.iter_any():
+                await response.write(chunk)
+            await response.write_eof()
+        return response
+    except BaseException:
+        abort_started_response(request, response)
+        raise
+
+
+async def relay_generation(
+    request: web.Request,
+    session: ClientSession,
+    upstream_url: str,
+    path_qs: str,
+    headers: Mapping[str, str],
+    generation: PinnedGeneration,
+) -> web.StreamResponse:
+    """Stream the answer of a pinned ``generation`` to the client, and read it to its end also after the client left.
+    Raise ``ValueError`` when the answer does not show that the engine stopped generating."""
+    if generation.disconnected:
+        return web.StreamResponse()
+    response: web.StreamResponse | None = None
+    captured: bytearray | None = None
+    verifier: StreamCompletionVerifier | None = None
+    try:
+        async with session.request(
+            request.method, upstream_url + path_qs, headers=headers, data=generation.body
+        ) as upstream:
+            response = forwarded_response(upstream)
+            if upstream.status < 400:
+                if "text/event-stream" in upstream.headers.get("Content-Type", ""):
+                    verifier = StreamCompletionVerifier(generation.engine)
+                else:
+                    captured = bytearray()
+            if not generation.disconnected:
+                try:
+                    await response.prepare(request)
+                except ConnectionResetError:
+                    generation.disconnect(session, upstream_url)
+            async for chunk in upstream.content.iter_any():
+                if verifier is not None:
+                    verifier.feed(chunk)
+                elif captured is not None:
+                    captured.extend(chunk)
+                if not generation.disconnected:
+                    try:
+                        await response.write(chunk)
+                    except ConnectionResetError:
+                        generation.disconnect(session, upstream_url)
+            if upstream.status >= 500:
+                raise ValueError("the upstream failed without establishing whether generation stopped")
+            stopped = (
+                verifier.finish()
+                if verifier is not None
+                else captured is None or generation_stopped(bytes(captured), generation.engine)
+            )
+            if not stopped:
+                raise ValueError("the upstream ended without a verified native generation")
+            if not generation.disconnected:
+                # Completion was verified above; losing the client now cannot invalidate the weights.
+                with suppress(ConnectionResetError):
+                    await response.write_eof()
+        return response
+    except BaseException:
+        abort_started_response(request, response)
+        raise
 
 
 class RemoteInferenceServer:
@@ -378,6 +468,19 @@ class RemoteInferenceServer:
 
     # -- Inference requests
 
+    def pinned_payload(self, method: str, path_qs: str, body: bytes) -> Mapping[str, object]:
+        """The JSON object of a generation request to pinned engines, which serve no other route."""
+        path = "/generate" if self.engine == "sglang" else "/inference/v1/generate"
+        if method != "POST" or path_qs != path:
+            raise web.HTTPNotFound(text="not a pinned generation route")
+        try:
+            payload = json.loads(body)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="generation needs a JSON object") from exc
+        if not isinstance(payload, Mapping):
+            raise web.HTTPBadRequest(text="generation needs a JSON object")
+        return payload
+
     async def forward(self, request: web.Request) -> web.StreamResponse:
         """Forward an inference request to the engines of the group that its path names, under the rest of the path."""
         authorize(request, self.inference_token)
@@ -390,15 +493,7 @@ class RemoteInferenceServer:
         body = await request.read()
         pin = None
         if pins.enabled:
-            path = "/generate" if self.engine == "sglang" else "/inference/v1/generate"
-            if request.method != "POST" or path_qs != path:
-                raise web.HTTPNotFound(text="not a pinned generation route")
-            try:
-                payload = json.loads(body)
-            except ValueError as exc:
-                raise web.HTTPBadRequest(text="generation needs a JSON object") from exc
-            if not isinstance(payload, Mapping):
-                raise web.HTTPBadRequest(text="generation needs a JSON object")
+            payload = self.pinned_payload(request.method, path_qs, body)
             generation = PinnedGeneration(self.engine, payload)
             pin = pins.admit(request.headers.get(SERVED_MODEL_HEADER, ""), payload)
         upstream_url = group.inference_url
@@ -411,29 +506,7 @@ class RemoteInferenceServer:
             name: value for name, value in request.headers.items() if name.lower() not in FORWARD_EXCLUDED_HEADERS
         }
         if pin is None:
-            response: web.StreamResponse | None = None
-            try:
-                async with session.request(
-                    request.method, upstream_url + path_qs, headers=headers, data=body
-                ) as upstream:
-                    response = web.StreamResponse(
-                        status=upstream.status,
-                        headers={
-                            name: value
-                            for name, value in upstream.headers.items()
-                            if name.lower() not in HOP_BY_HOP_HEADERS
-                        },
-                    )
-                    await response.prepare(request)
-                    async for chunk in upstream.content.iter_any():
-                        await response.write(chunk)
-                    await response.write_eof()
-                return response
-            except BaseException:
-                if response is not None and response.prepared and request.transport is not None:
-                    # A second HTTP response or a clean EOF would turn an upstream failure into apparent success.
-                    request.transport.abort()
-                raise
+            return await relay_response(request, session, upstream_url + path_qs, headers, body)
 
         # vLLM gives the X-Request-ID header precedence over its body. Use only the ID that we generated.
         headers = {
@@ -445,60 +518,10 @@ class RemoteInferenceServer:
         relay_pin = pin
 
         async def relay_pinned() -> web.StreamResponse:
-            response: web.StreamResponse | None = None
-            captured: bytearray | None = None
-            verifier: StreamCompletionVerifier | None = None
             try:
-                if generation.disconnected:
-                    return web.StreamResponse()
-                async with session.request(
-                    request.method, upstream_url + path_qs, headers=headers, data=generation.body
-                ) as upstream:
-                    response = web.StreamResponse(
-                        status=upstream.status,
-                        headers={
-                            name: value
-                            for name, value in upstream.headers.items()
-                            if name.lower() not in HOP_BY_HOP_HEADERS
-                        },
-                    )
-                    content_type = upstream.headers.get("Content-Type", "")
-                    if upstream.status < 400:
-                        if "text/event-stream" in content_type:
-                            verifier = StreamCompletionVerifier(self.engine)
-                        else:
-                            captured = bytearray()
-                    if not generation.disconnected:
-                        try:
-                            await response.prepare(request)
-                        except ConnectionResetError:
-                            generation.disconnect(session, upstream_url)
-                    async for chunk in upstream.content.iter_any():
-                        if verifier is not None:
-                            verifier.feed(chunk)
-                        elif captured is not None:
-                            captured.extend(chunk)
-                        if not generation.disconnected:
-                            try:
-                                await response.write(chunk)
-                            except ConnectionResetError:
-                                generation.disconnect(session, upstream_url)
-                    if upstream.status >= 500:
-                        raise ValueError("the upstream failed without establishing whether generation stopped")
-                    if verifier is not None:
-                        if not verifier.finish():
-                            raise ValueError("the upstream ended without a verified native generation")
-                    elif captured is not None and not generation_stopped(bytes(captured), self.engine):
-                        raise ValueError("the upstream ended without a verified native generation")
-                    if not generation.disconnected:
-                        # Completion was verified above; losing the client now cannot invalidate the weights.
-                        with suppress(ConnectionResetError):
-                            await response.write_eof()
-                return response
+                return await relay_generation(request, session, upstream_url, path_qs, headers, generation)
             except BaseException:
                 pins.quarantine()
-                if response is not None and response.prepared and request.transport is not None:
-                    request.transport.abort()
                 raise
             finally:
                 try:
