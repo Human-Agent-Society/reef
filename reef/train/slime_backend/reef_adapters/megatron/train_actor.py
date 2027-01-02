@@ -134,6 +134,8 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
         # Ray can give the worker variables that the service never saw, such as an external cluster's.
         validate_training_worker_environment(args, os.environ)
+        # torch.load never checks the CRC-32 of a saved tensor, and computing it took a third of a measured save.
+        torch.serialization.set_crc32_options(False)
         compute_capability = (
             torch.cuda.get_device_capability(current_rank_cuda_device(os.environ))
             if torch.cuda.is_available()

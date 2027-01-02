@@ -16,6 +16,7 @@ import pkgutil
 import shutil
 import sys
 import types
+import zipfile
 from argparse import Namespace
 from contextlib import contextmanager, nullcontext
 from enum import Enum
@@ -472,6 +473,34 @@ def test_worker_role_controls_scheduler_restore_and_response_logits_on_startup(m
         assert worker.init(args, role) == 1
         assert worker.opt_param_scheduler.num_steps == (samples if role == "actor" else 0)
         assert seen == ([(worker.model, args)] if role == "actor" else [])
+
+
+@pytest.mark.integration
+def test_worker_saves_tensors_without_a_checksum_that_torch_never_checks(monkeypatch, tmp_path):
+    module = _load_train_actor(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(module.ReefMegatronTrainRayActor.__mro__[1], "init", lambda *_, **__: None, raising=False)
+    tensor = torch.arange(4096, dtype=torch.float32)
+    checked, unchecked = tmp_path / "checked.pt", tmp_path / "unchecked.pt"
+    before = torch.serialization.get_crc32_options()
+    try:
+        torch.serialization.set_crc32_options(True)
+        torch.save(tensor, checked)
+        args = SlimeArguments(
+            offload_train=False, train_env_vars={}, finetune=True, no_load_optim=True, attention_backend="auto"
+        )
+        object.__new__(module.ReefMegatronTrainRayActor).init(args, "critic")
+        torch.save(tensor, unchecked)
+    finally:
+        torch.serialization.set_crc32_options(before)
+
+    assert torch.equal(torch.load(unchecked), tensor)
+    with zipfile.ZipFile(unchecked) as archive, pytest.raises(zipfile.BadZipFile, match="CRC"):
+        archive.read(next(name for name in archive.namelist() if name.endswith("data/0")))
+    # The checksum protects nothing: torch loads a file whose tensor no longer matches it.
+    damaged = checked.read_bytes().replace(tensor.numpy().tobytes(), (tensor + 1).numpy().tobytes())
+    checked.write_bytes(damaged)
+    assert torch.equal(torch.load(checked), tensor + 1)
 
 
 @pytest.mark.integration
