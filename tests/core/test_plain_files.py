@@ -254,14 +254,14 @@ def test_a_file_below_a_directory_is_read_through_no_link(depth: int, linked: in
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("failing", ["list", "install"])
+@pytest.mark.parametrize("failing", ["unlock", "list", "install"])
 def test_a_failure_leaves_the_directory_as_it_was(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
     directory = tmp_path / "directory"
     (directory / "below").mkdir(parents=True)
     (directory / "below" / "file").write_text("agent", encoding="utf-8")
-    rename, fwalk = Path.rename, os.fwalk
+    rename, fwalk, walks = Path.rename, os.fwalk, iter(["unlock", "list"])
 
     def failing_rename(path: Path, target: Path) -> Path:
         if path.name == "copied":
@@ -269,9 +269,10 @@ def test_a_failure_leaves_the_directory_as_it_was(
         return rename(path, target)
 
     def failing_walk(top, *args, onerror=None, **kwargs):
+        fails = next(walks) == failing
         for entry in fwalk(top, *args, onerror=onerror, **kwargs):
             yield entry
-            if onerror is not None:
+            if fails and onerror is not None:
                 onerror(OSError(errno.EMFILE, "too many files"))
 
     if failing == "install":

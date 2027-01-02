@@ -198,7 +198,7 @@ def unlock_entries(directory: Path) -> None:
     directory.chmod(stat.S_IRWXU)
     closed: dict[tuple[int, int], list[Path]] = {}
     status: dict[tuple[int, int], os.stat_result] = {}
-    for parent, below, names, dir_fd in os.fwalk(directory, follow_symlinks=False):
+    for parent, below, names, dir_fd in os.fwalk(directory, onerror=raise_unless_gone, follow_symlinks=False):
         if len(Path(parent).relative_to(directory).parts) >= MAX_TREE_DEPTH:
             below.clear()
         for name in [*below, *names]:
