@@ -68,13 +68,25 @@ def reads_bytes(node: ast.expr) -> bool:
     return isinstance(node, ast.Call) and ".read_bytes()" in ast.unparse(node.func)
 
 
+def reads_json_from(node: ast.AST, target: ast.expr) -> bool:
+    """Whether a ``json.loads()`` call below ``node`` reads a name that the loop ``target`` binds."""
+    names = {name.id for name in ast.walk(target) if isinstance(name, ast.Name)}
+    return any(
+        isinstance(name, ast.Name) and name.id in names
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "json.loads"
+        for argument in call.args
+        for name in ast.walk(argument)
+    )
+
+
 def splits_wire_text(node: ast.AST) -> ast.expr | None:
     """The ``splitlines()`` call below ``node`` that splits decoded bytes, or whose lines ``node`` reads as JSON."""
     if isinstance(node, ast.Call) and is_splitlines(node) and ".decode(" in ast.unparse(node.func):
         return node
     loops = [node] if isinstance(node, ast.For) else getattr(node, "generators", [])
     for loop in loops:
-        if is_splitlines(loop.iter) and not reads_bytes(loop.iter) and "json.loads(" in ast.unparse(node):
+        if is_splitlines(loop.iter) and not reads_bytes(loop.iter) and reads_json_from(node, loop.target):
             return loop.iter
     return None
 
@@ -136,8 +148,8 @@ def inspect_source(source: str, path: str) -> list[Finding]:
                     path,
                     split.lineno,
                     split.col_offset + 1,
-                    "str.splitlines() also splits at U+2028 and U+0085, which JSON strings can hold; split the bytes, or "
-                    'use split("\\n")',
+                    "str.splitlines() also splits at U+2028 and U+0085, which JSON strings can hold; use "
+                    'read_bytes().splitlines(), split(b"\\n") or split("\\n")',
                 )
             )
         if isinstance(node, ast.Call) and _unsafe_extractall(node):
