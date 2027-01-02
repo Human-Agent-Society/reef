@@ -274,7 +274,7 @@ def run_import(
                 if not name:
                     raise ValueError(f"{uri} holds one task, and its path names no directory to name it after")
                 directories = [root.rename(Path(work) / name)]
-            create_task_directories(data, owner, directories, metadata, set_instances=set_instances, wait=False)
+            create_task_directories(data, owner, directories, metadata, set_instances=set_instances)
             return ItemCount(len(directories))
         files = stage_trajectories(data, sources, request, root, claim)
         # Pass 1 checks every line and keeps no batch, so that a bad line fails the import before it stores an item.
@@ -286,12 +286,12 @@ def run_import(
         stored = 0
         for number, batch in enumerate(trajectory_batches(files)):
             if publisher is None or claim is None:
-                create_trajectory_items(data, owner, batch, metadata, set_instances=set_instances, wait=False)
+                create_trajectory_items(data, owner, batch, metadata, set_instances=set_instances)
             else:
                 items = [NewItem(item_id, document, metadata) for item_id, document in batch]
                 created, expected = check_items(data, owner, items, set_instances)
                 publisher.publish(owner, claim, number, items, expected_instance_ids=expected)
-                sync_touched(data, owner, using_scenarios(store, owner, created), wait=False)
+                sync_touched(data, owner, using_scenarios(store, owner, created))
             stored += len(batch)
             report_stored(stored)
         return ItemCount(stored)

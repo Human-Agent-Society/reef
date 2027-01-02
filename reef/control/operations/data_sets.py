@@ -9,7 +9,16 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from reef.control.data_access import DataAccess
-from reef.control.operations.data import KINDS, Use, check_uses, item_json, new_use, sync_touched, using_scenarios
+from reef.control.operations.data import (
+    KINDS,
+    DataWrite,
+    Use,
+    check_uses,
+    item_json,
+    new_use,
+    sync_touched,
+    using_scenarios,
+)
 from reef.core.work.data import ITEM_KINDS, MAX_QUERY_LIMIT, check_owner
 from reef.storage.data.deleted_items import ItemLifecycle
 from reef.storage.data.items import DeletedItem, ItemNotFoundError
@@ -160,7 +169,7 @@ def deleted_listing(
     }
 
 
-def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> DataWrite:
     """Restore the deleted items of ``{"ids": [...]}``, all or none; return them, without content.
 
     The scenarios that the items name in ``scenarios`` are checked as for an update, and each scenario that uses a
@@ -187,8 +196,8 @@ def restore_items(data: DataAccess, owner: str, body: Mapping[str, Any]) -> dict
             uses.setdefault(scenario, []).append(new_use(item.kind))
     check_uses(data, owner, uses)
     restored = store.deleted_items.restore(owner, item_ids)
-    synced = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata for item in restored]))
-    return {"owner": owner, "items": [item_json(item, content=False) for item in restored], "synced": synced}
+    syncs = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata for item in restored]))
+    return DataWrite({"owner": owner, "items": [item_json(item, content=False) for item in restored]}, syncs)
 
 
 def purge_item(data: DataAccess, owner: str, item_id: str) -> dict[str, Any]:
