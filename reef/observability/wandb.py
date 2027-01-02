@@ -10,9 +10,7 @@ import dataclasses
 import hashlib
 import json
 import logging
-import math
 import os
-import re
 import sys
 import time
 import weakref
@@ -20,7 +18,6 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from functools import partial
-from numbers import Real
 from pathlib import Path
 from threading import RLock
 from typing import Any, Literal
@@ -36,19 +33,13 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.observability.checkpoint_uploads import CheckpointRun, CheckpointUploads
+from reef.observability.wandb_metrics import OPTIMIZER_STEP_COUNTER, OPTIMIZER_STEPS_KEY, RunMetrics, namespace_metrics
 
 logger = logging.getLogger(__name__)
-
-#: ``event.metrics`` key carrying a training job's per-optimizer-step metric
-#: dicts (the Slime backend fills it; see ``worker_hooks.WORKER_STEP_METRICS_KEY``).
-OPTIMIZER_STEPS_KEY = "train_steps"
-#: Run-summary key of the run-wide optimizer-step counter behind ``step/*`` (``step/step``).
-OPTIMIZER_STEP_COUNTER = "reef/optimizer_steps"
 
 WandbMode = Literal["online", "offline", "disabled"]
 _SECRET_KEY_PARTS = ("api_key", "apikey", "credential", "password", "secret", "token")
 _UNSAFE_TRAINING_FIELDS = frozenset({"slime_flags", "wandb"})
-_METRIC_NAMESPACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
 #: The seconds after a failed ``wandb.init`` before the next event tries to open the run again.
 INIT_RETRY_BACKOFF_SECONDS = 300.0
 
@@ -148,61 +139,12 @@ class WandbSettings:
 class _WandbScenarioLogger(ExperimentLogger):
     """Stable scenario proxy whose underlying W&B run rotates when a trainer starts from another artifact."""
 
-    def __init__(
-        self,
-        tracker: WandbExperimentTracker,
-        *,
-        scenario: str,
-        recipe: str,
-        source_artifacts: ArtifactSelection,
-        run_segment: int,
-    ) -> None:
+    def __init__(self, tracker: WandbExperimentTracker, context: TrainingExperimentContext) -> None:
         self._tracker = tracker
-        self._scenario = scenario
-        self._recipe = recipe
-        self._source_artifacts = source_artifacts
-        self._run_segment = run_segment
-        self._event_counts: dict[str, int] = {}
-        self._defined_namespaces: set[str] = set()
+        self.context = context
 
     def log(self, metrics: Mapping[str, Any], *, namespace: str) -> None:
         self._tracker.record_namespace(self, metrics, namespace)
-
-    def _context(self) -> TrainingExperimentContext:
-        return TrainingExperimentContext(
-            scenario=self._scenario,
-            recipe=self._recipe,
-            commit_number=self._run_segment,
-            source_artifacts=self._source_artifacts,
-            run_segment=self._run_segment,
-        )
-
-    def _rebind(self, *, recipe: str, source_artifacts: ArtifactSelection, run_segment: int) -> None:
-        self._recipe = recipe
-        if run_segment != self._run_segment:
-            self._event_counts = {}
-            self._defined_namespaces = set()
-        self._source_artifacts = source_artifacts
-        self._run_segment = run_segment
-
-    def _rotate(self, *, source_artifacts: ArtifactSelection, run_segment: int) -> None:
-        self._source_artifacts = source_artifacts
-        self._run_segment = run_segment
-        self._event_counts = {}
-        self._defined_namespaces = set()
-
-    def _next_event(self, namespace: str, summary: Any) -> int:
-        current = self._event_counts.get(namespace)
-        if current is None:
-            recovered = None
-            if summary is not None:
-                try:
-                    recovered = summary.get(f"reef/{namespace}_events")
-                except Exception:
-                    recovered = None
-            current = recovered if isinstance(recovered, int) and recovered >= 0 else 0
-        self._event_counts[namespace] = current + 1
-        return current
 
 
 class ManagedLock:
@@ -244,6 +186,91 @@ class WandbCheckpointRun(CheckpointRun):
             logger.warning("W&B checkpoint upload failed (%s); training will continue", type(exc).__name__)
 
 
+class WandbRun:
+    """Write one run's metrics under the tracker's run lock. SDK failures stay local to the provider."""
+
+    def __init__(self, run: Any, metrics: RunMetrics) -> None:
+        self.run = run
+        self.metrics = metrics
+        self.define_axis("train", "train/step")
+        self.define_axis("step", "step/step")
+
+    def define_axis(self, namespace: str, axis: str) -> None:
+        self.run.define_metric(axis)
+        self.run.define_metric(f"{namespace}/*", step_metric=axis)
+
+    def record_namespace(self, namespace: str, numeric: Mapping[str, int | float]) -> None:
+        counter = f"reef/{namespace}_events"
+        recovered = None
+        if namespace not in self.metrics.event_counts:
+            try:
+                recovered = self.run.summary.get(counter)
+            except Exception:
+                recovered = None
+        try:
+            axis, values = self.metrics.namespace_row(namespace, numeric, recovered)
+            if namespace not in self.metrics.defined_namespaces:
+                self.define_axis(namespace, axis)
+                self.metrics.defined_namespaces.add(namespace)
+            self.run.log(values)
+            self.run.summary[counter] = self.metrics.event_counts[namespace]
+        except Exception as exc:
+            logger.warning("W&B %s logging failed (%s); execution will continue", namespace, type(exc).__name__)
+
+    def record_training(self, event: TrainingExperimentEvent) -> bool:
+        """Write optimizer rows before their job. Only a logged job can trigger a checkpoint upload."""
+        context = event.context
+        if self.metrics.register_component(context):
+            # A second optimizer glob would overlap the trainer's glob. Bind exact keys as they appear.
+            try:
+                self.run.define_metric(f"{context.component}/*", step_metric="train/step")
+                self.run.define_metric(f"{context.component}/step/step")
+            except Exception as exc:
+                logger.warning("W&B metric definition failed (%s); training will continue", type(exc).__name__)
+        config = self.metrics.config_values(context)
+        if self.metrics.config != config:
+            try:
+                self.run.config.update(config, allow_val_change=True)
+                self.metrics.config = config
+            except Exception as exc:
+                logger.warning("W&B run config update failed (%s); execution will continue", type(exc).__name__)
+        self.record_optimizer_steps(event)
+        values, summary = self.metrics.training_row(event)
+        try:
+            self.run.log(values)
+            self.run.summary.update(summary)
+        except Exception as exc:
+            logger.warning("W&B logging failed (%s); training will continue", type(exc).__name__)
+            return False
+        return True
+
+    def record_optimizer_steps(self, event: TrainingExperimentEvent) -> None:
+        steps = event.metrics.get(OPTIMIZER_STEPS_KEY)
+        if not isinstance(steps, Sequence) or isinstance(steps, str | bytes) or not steps:
+            return
+        component = event.context.component
+        counter = OPTIMIZER_STEP_COUNTER if component is None else f"reef/{component}/optimizer_steps"
+        try:
+            start = int(self.run.summary.get(counter) or 0)
+        except (TypeError, ValueError):
+            start = 0
+        try:
+            logged = 0
+            for keys, values in self.metrics.optimizer_rows(event, steps, start):
+                for key in keys:
+                    try:
+                        self.run.define_metric(key, step_metric=f"{component}/step/step")
+                    except Exception as exc:
+                        logger.warning(
+                            "W&B metric definition of %s failed (%s); training will continue", key, type(exc).__name__
+                        )
+                self.run.log(values)
+                logged += 1
+            self.run.summary[counter] = start + logged
+        except Exception as exc:
+            logger.warning("W&B optimizer-step logging failed (%s); training will continue", type(exc).__name__)
+
+
 class WandbExperimentTracker(ExperimentTracker):
     """W&B observer for Reef's provider-neutral training commit events."""
 
@@ -259,38 +286,31 @@ class WandbExperimentTracker(ExperimentTracker):
         self._model = model
         self._training_config = _safe_mapping(training_config, skip=_UNSAFE_TRAINING_FIELDS)
         self._client = client
-        self._runs: dict[str, Any] = {}
+        self._runs: dict[str, WandbRun] = {}
         self._scenario_loggers: dict[str, _WandbScenarioLogger] = {}
         self.retry_after: dict[str, float] = {}
         self._run_locks: weakref.WeakValueDictionary[str, ManagedLock] = weakref.WeakValueDictionary()
         # Per scenario, held while a run of it is picked, logged to, finished or rotated: a namespace write never
         # reopens a run that a rotation finished, and the logger of one scenario never waits on another's.
         self.scenario_locks: weakref.WeakValueDictionary[str, ManagedLock] = weakref.WeakValueDictionary()
-        self._run_configs: dict[str, dict[str, Any]] = {}
         self._client_lock = RLock()
-        # Per run, the trainers seen so far: each gets its metric axis once and its backend in the config.
-        self.run_components: dict[str, dict[str, dict[str, Any]]] = {}
-        # Per run, the optimizer step keys already bound to a component's counter.
-        self.step_keys: dict[str, set[str]] = {}
         self._lock = RLock()
         self.uploads = CheckpointUploads(self._lock)
 
-    def _run_lock(self, run_id: str) -> ManagedLock:
+    def named_lock(self, locks: weakref.WeakValueDictionary[str, ManagedLock], name: str) -> ManagedLock:
         with self._lock:
-            lock = self._run_locks.get(run_id)
+            lock = locks.get(name)
             if lock is None:
                 lock = ManagedLock()
-                self._run_locks[run_id] = lock
+                locks[name] = lock
             return lock
 
+    def _run_lock(self, run_id: str) -> ManagedLock:
+        return self.named_lock(self._run_locks, run_id)
+
     def scenario_lock(self, scenario: str) -> ManagedLock:
-        """The lock of ``scenario``'s run lifecycle; take it before any run lock."""
-        with self._lock:
-            lock = self.scenario_locks.get(scenario)
-            if lock is None:
-                lock = ManagedLock()
-                self.scenario_locks[scenario] = lock
-            return lock
+        """Take the scenario lock before any run lock when selecting or rotating a run."""
+        return self.named_lock(self.scenario_locks, scenario)
 
     def submit_checkpoint_upload(self, run_id: str, run: Any, event: TrainingExperimentEvent) -> None:
         """Queue file preparation and serialize publishing with other writes to this run."""
@@ -312,23 +332,20 @@ class WandbExperimentTracker(ExperimentTracker):
         run_segment: int,
     ) -> ExperimentLogger:
         # Binding is part of scenario load. The first event opens the provider run.
+        context = TrainingExperimentContext(
+            scenario=scenario,
+            recipe=recipe,
+            commit_number=run_segment,
+            source_artifacts=source_artifacts,
+            run_segment=run_segment,
+        )
         with self.scenario_lock(scenario), self._lock:
             logger = self._scenario_loggers.get(scenario)
             if logger is None:
-                logger = _WandbScenarioLogger(
-                    self,
-                    scenario=scenario,
-                    recipe=recipe,
-                    source_artifacts=source_artifacts,
-                    run_segment=run_segment,
-                )
+                logger = _WandbScenarioLogger(self, context)
                 self._scenario_loggers[scenario] = logger
             else:
-                logger._rebind(
-                    recipe=recipe,
-                    source_artifacts=source_artifacts,
-                    run_segment=run_segment,
-                )
+                logger.context = context
             return logger
 
     def correlation_metrics(self, context: TrainingExperimentContext) -> Mapping[str, Any]:
@@ -356,11 +373,11 @@ class WandbExperimentTracker(ExperimentTracker):
             return None
         run_id = self._run_id(context)
         with self._lock:
-            run = self._runs.get(run_id)
-        if run is None:
+            writer = self._runs.get(run_id)
+        if writer is None:
             return None
         try:
-            run_url = run.url
+            run_url = writer.run.url
         except Exception as exc:
             logger.warning("W&B run URL lookup failed (%s)", type(exc).__name__)
             run_url = None
@@ -378,33 +395,26 @@ class WandbExperimentTracker(ExperimentTracker):
             return
         run_id = self._run_id(event.context)
         with self._run_lock(run_id):
-            upload_run = self._record(event)
-            if upload_run is not None:
-                self.submit_checkpoint_upload(run_id, upload_run, event)
+            writer = self._get_run(run_id, event.context)
+            if writer is None:
+                return
+            logged = writer.record_training(event)
+            if logged and event.checkpoint is not None and self.config.upload_checkpoints:
+                self.submit_checkpoint_upload(run_id, writer.run, event)
 
     def record_train_from(self, event: TrainFromExperimentEvent) -> None:
         """Finish the current curve and immediately open its next run segment."""
         if not self.config.active:
             return
         with self.scenario_lock(event.scenario):
-            run_id = stable_run_id(
-                project=self.config.project,
-                entity=self.config.entity,
-                group=_scenario_group(self.config.group_prefix, event.scenario),
-                name_prefix=self.config.name_prefix,
-                scenario=event.scenario,
-                recipe=event.recipe,
-                run_segment=event.run_segment,
-            )
+            run_id = self._run_id(event)
             with self._run_lock(run_id), self._lock:
-                run = self._runs.pop(run_id, None)
-                self._run_configs.pop(run_id, None)
+                writer = self._runs.pop(run_id, None)
                 self.retry_after.pop(run_id, None)
-                self.run_components.pop(run_id, None)
-                self.step_keys.pop(run_id, None)
             # Drain after removing run_id from _runs (no new uploads can start) and before run.finish().
             self.wait_for_uploads(run_id)
-            if run is not None:
+            if writer is not None:
+                run = writer.run
                 with self._run_lock(run_id):
                     try:
                         run.summary.update(
@@ -417,86 +427,27 @@ class WandbExperimentTracker(ExperimentTracker):
                         run.finish()
                     except Exception as exc:
                         logger.warning("W&B run finalization failed (%s)", type(exc).__name__)
-            next_run_id: str | None = None
-            next_context: TrainingExperimentContext | None = None
             with self._lock:
                 scenario_logger = self._scenario_loggers.get(event.scenario)
-                if scenario_logger is not None:
-                    scenario_logger._rotate(
-                        source_artifacts=event.start_artifacts,
-                        run_segment=event.commit_number,
-                    )
-                    next_context = scenario_logger._context()
-                    next_run_id = self._run_id(next_context)
-            if next_run_id is not None and next_context is not None:
-                with self._run_lock(next_run_id):
-                    with self._lock:
-                        existing = self._runs.get(next_run_id)
-                    if existing is None:
-                        self._initialize_run(next_run_id, next_context)
-
-    def _record(self, event: TrainingExperimentEvent) -> Any | None:
-        if not self.config.active:
-            return None
-        run_id = self._run_id(event.context)
-        component = event.context.component
-        # Decided before the run opens: opening it records the component in the config.
-        with self._lock:
-            first_step = component is not None and component not in self.run_components.get(run_id, {})
-            run = self._runs.get(run_id)
-        if run is None:
-            run = self._initialize_run(run_id, event.context)
-        if run is None:
-            return None
-        if first_step:
-            # A trainer's first step puts its metrics on the run's train/step axis, as train/* is. Its
-            # optimizer step rows get exact definitions as they appear (_record_optimizer_steps): a
-            # second glob under the same prefix would overlap this one, and W&B picks between
-            # overlapping globs in no fixed order.
-            try:
-                run.define_metric(f"{component}/*", step_metric="train/step")
-                run.define_metric(f"{component}/step/step")
-            except Exception as exc:
-                logger.warning("W&B metric definition failed (%s); training will continue", type(exc).__name__)
-        self._update_run_config(run, run_id, event.context)
-        metadata = self._event_metadata(event, run_id)
-        self._record_optimizer_steps(run, event)
-        # The backend's drained metrics may themselves carry a "train/step"
-        # (Slime's accumulated_step_id, which is not monotonic across jobs of
-        # varying length); list the authoritative context counters last so
-        # they win the dict merge and the train/* step axis stays monotonic.
-        numeric = _numeric_metrics(event.metrics)
-        component = event.context.component
-        if component is not None:
-            # Two trainers of one scenario log into one run; each one's metrics keep their own names.
-            numeric = {f"{component}/{key}": value for key, value in numeric.items()}
-            metadata = {**metadata, "component": component}
-        values: dict[str, Any] = {
-            **numeric,
-            **{
-                f"reef/{key}": value for key, value in metadata.items() if value is not None and key != "commit_number"
-            },
-            "train/step": event.context.run_step,
-            "reef/commit_number": event.context.commit_number,
-        }
-        try:
-            run.log(values)
-            run.summary.update({f"reef/{key}": value for key, value in metadata.items() if value is not None})
-            if event.checkpoint is not None and self.config.upload_checkpoints:
-                return run
-        except Exception as exc:
-            logger.warning("W&B logging failed (%s); training will continue", type(exc).__name__)
-        return None
+                if scenario_logger is None:
+                    return
+                next_context = dataclasses.replace(
+                    scenario_logger.context,
+                    source_artifacts=event.start_artifacts,
+                    commit_number=event.commit_number,
+                    run_segment=event.commit_number,
+                )
+                scenario_logger.context = next_context
+            next_run_id = self._run_id(next_context)
+            with self._run_lock(next_run_id):
+                self._get_run(next_run_id, next_context)
 
     def close(self) -> None:
         with self._lock:
             executor = self.uploads.stop()
-            runs, self._runs = tuple(self._runs.values()), {}
+            runs, self._runs = tuple(writer.run for writer in self._runs.values()), {}
             self._scenario_loggers = {}
-            self._run_configs = {}
             self.retry_after = {}
-            self.run_components = {}
-            self.step_keys = {}
         self.wait_for_uploads()
         if executor is not None:
             executor.shutdown(wait=True)
@@ -505,62 +456,6 @@ class WandbExperimentTracker(ExperimentTracker):
             self.scenario_locks.clear()
         for run in runs:
             completes(run.finish, "W&B shutdown")
-
-    def _record_optimizer_steps(self, run: Any, event: TrainingExperimentEvent) -> None:
-        """Log every optimizer step of the job as its own row under ``step/*``.
-
-        A backend that trains several optimizer steps per job (Slime cuts a
-        batch into ``--global-batch-size`` steps, times epochs) hands them
-        over as ``metrics["train_steps"]``, a list of per-step metric dicts.
-        Each becomes one row keyed by ``step/step``, a run-wide optimizer-step
-        counter kept in the run summary, so the curve survives restarts and
-        resumed segments (it replaces the backend's own per-step counter,
-        which need not be monotonic across jobs of varying length); the
-        job-level row that follows keeps its ``train/*`` keys unchanged.
-        """
-        steps = event.metrics.get(OPTIMIZER_STEPS_KEY)
-        if not isinstance(steps, Sequence) or isinstance(steps, str | bytes) or not steps:
-            return
-        # A trainer of several keeps its own step rows and counter, as its job level row keeps its own name.
-        component = event.context.component
-        prefix = "step" if component is None else f"{component}/step"
-        counter = OPTIMIZER_STEP_COUNTER if component is None else f"reef/{component}/optimizer_steps"
-        try:
-            start = int(run.summary.get(counter) or 0)
-        except (TypeError, ValueError):
-            start = 0
-        logged = 0
-        with self._lock:
-            defined = self.step_keys.setdefault(self._run_id(event.context), set())
-        try:
-            for step in steps:
-                if not isinstance(step, Mapping):
-                    continue
-                values = {
-                    f"{prefix}/{key.removeprefix('train/')}": value for key, value in _numeric_metrics(step).items()
-                }
-                if component is not None:
-                    # An exact definition binds the key to the component's counter ahead of any glob; a
-                    # definition the client refuses is not tried again, and the rows are logged anyway.
-                    for key in values:
-                        if key in defined:
-                            continue
-                        defined.add(key)
-                        try:
-                            run.define_metric(key, step_metric=f"{prefix}/step")
-                        except Exception as exc:
-                            logger.warning(
-                                "W&B metric definition of %s failed (%s); training will continue",
-                                key,
-                                type(exc).__name__,
-                            )
-                values[f"{prefix}/step"] = start + logged
-                values["reef/commit_number"] = event.context.commit_number
-                run.log(values)
-                logged += 1
-            run.summary[counter] = start + logged
-        except Exception as exc:
-            logger.warning("W&B optimizer-step logging failed (%s); training will continue", type(exc).__name__)
 
     def _load_client(self) -> Any:
         with self._client_lock:
@@ -571,15 +466,15 @@ class WandbExperimentTracker(ExperimentTracker):
                 self._client = wandb
             return self._client
 
-    def _initialize_run(self, run_id: str, context: TrainingExperimentContext) -> Any | None:
+    def _get_run(self, run_id: str, context: TrainingExperimentContext) -> WandbRun | None:
         with self._lock:
-            retry_at = self.retry_after.get(run_id)
-            if retry_at is not None and time.monotonic() < retry_at:
-                return None
             existing = self._runs.get(run_id)
             if existing is not None:
                 return existing
-            initial_config = self.config_values(run_id, context)
+            retry_at = self.retry_after.get(run_id)
+            if retry_at is not None and time.monotonic() < retry_at:
+                return None
+        metrics = RunMetrics(run_id, self._model, context)
         run = None
         try:
             client = self._load_client()
@@ -600,25 +495,19 @@ class WandbExperimentTracker(ExperimentTracker):
                 reinit="create_new",
                 settings={"console": "off"},
                 config={
-                    **initial_config,
+                    **metrics.config,
                     "training": dict(self._training_config),
                 },
             )
-            run.define_metric("train/step")
-            run.define_metric("train/*", step_metric="train/step")
-            run.define_metric("step/step")
-            run.define_metric("step/*", step_metric="step/step")
+            writer = WandbRun(run, metrics)
             with self._lock:
-                self._runs[run_id] = run
-                self._run_configs[run_id] = initial_config
+                self._runs[run_id] = writer
                 self.retry_after.pop(run_id, None)
-            return run
+            return writer
         except Exception as exc:
             if run is None or not completes(run.finish, "W&B run finalization"):
                 completes(partial(release_failed_run_id, run_id), "W&B run ID release")
             with self._lock:
-                self.run_components.pop(run_id, None)
-                self.step_keys.pop(run_id, None)
                 self.retry_after[run_id] = time.monotonic() + INIT_RETRY_BACKOFF_SECONDS
             logger.warning("W&B initialization failed (%s); training will continue", type(exc).__name__)
             return None
@@ -631,72 +520,18 @@ class WandbExperimentTracker(ExperimentTracker):
     ) -> None:
         if not self.config.active:
             return
-        namespace = _metric_namespace(namespace)
-        numeric_metrics = _numeric_metrics(metrics)
-        if not numeric_metrics:
+        numeric = namespace_metrics(namespace, metrics)
+        if not numeric:
             return
-        with self.scenario_lock(scenario_logger._scenario):
-            with self._lock:
-                context = scenario_logger._context()
-                run_id = self._run_id(context)
+        with self.scenario_lock(scenario_logger.context.scenario):
+            context = scenario_logger.context
+            run_id = self._run_id(context)
             with self._run_lock(run_id):
-                with self._lock:
-                    run = self._runs.get(run_id)
-                if run is None:
-                    run = self._initialize_run(run_id, context)
-                if run is None:
-                    return
-                try:
-                    event_step = scenario_logger._next_event(namespace, run.summary)
-                    values = {
-                        f"{namespace}/event": event_step,
-                        **{f"{namespace}/{key}": value for key, value in numeric_metrics.items()},
-                    }
-                    if namespace == "operations":
-                        values["operations/time_seconds"] = time.time()
-                    if namespace not in scenario_logger._defined_namespaces:
-                        axis = "operations/time_seconds" if namespace == "operations" else f"{namespace}/event"
-                        run.define_metric(axis)
-                        run.define_metric(f"{namespace}/*", step_metric=axis)
-                        scenario_logger._defined_namespaces.add(namespace)
-                    run.log(values)
-                    run.summary[f"reef/{namespace}_events"] = event_step + 1
-                except Exception as exc:
-                    logger.warning(
-                        "W&B %s logging failed (%s); execution will continue", namespace, type(exc).__name__
-                    )
+                writer = self._get_run(run_id, context)
+                if writer is not None:
+                    writer.record_namespace(namespace, numeric)
 
-    def config_values(self, run_id: str, context: TrainingExperimentContext) -> dict[str, Any]:
-        """The run config: one backend for a flat scenario, one per component when several trainers share the run."""
-        reef: dict[str, Any] = {
-            "scenario": context.scenario,
-            "recipe": context.recipe,
-            "backend": context.backend,
-            "model": self._model,
-            "run_segment": context.run_segment,
-            "source_artifact_ids": context.source_artifacts.artifact_ids,
-        }
-        if context.component is not None:
-            with self._lock:
-                components = self.run_components.setdefault(run_id, {})
-                components[context.component] = {"backend": context.backend}
-                reef["backend"] = None
-                reef["components"] = {name: dict(entry) for name, entry in components.items()}
-        return {"reef": reef}
-
-    def _update_run_config(self, run: Any, run_id: str, context: TrainingExperimentContext) -> None:
-        values = self.config_values(run_id, context)
-        with self._lock:
-            if self._run_configs.get(run_id) == values:
-                return
-        try:
-            run.config.update(values, allow_val_change=True)
-            with self._lock:
-                self._run_configs[run_id] = values
-        except Exception as exc:
-            logger.warning("W&B run config update failed (%s); execution will continue", type(exc).__name__)
-
-    def _run_id(self, context: TrainingExperimentContext) -> str:
+    def _run_id(self, context: TrainingExperimentContext | TrainFromExperimentEvent) -> str:
         return stable_run_id(
             project=self.config.project,
             entity=self.config.entity,
@@ -706,23 +541,6 @@ class WandbExperimentTracker(ExperimentTracker):
             recipe=context.recipe,
             run_segment=context.run_segment,
         )
-
-    def _event_metadata(self, event: TrainingExperimentEvent, run_id: str) -> dict[str, Any]:
-        source = event.context.source_artifacts
-        produced = event.produced_artifacts
-        return {
-            "commit_number": event.context.commit_number,
-            "run_segment": event.context.run_segment,
-            "run_step": event.context.run_step,
-            "run_id": run_id,
-            "scenario": event.context.scenario,
-            "recipe": event.context.recipe,
-            "backend": event.context.backend,
-            "training_job_id": event.training_job_id,
-            "outcome": event.outcome,
-            "source_artifact_ids": source.artifact_ids,
-            "produced_artifact_ids": produced.artifact_ids,
-        }
 
     def prepare_checkpoint(self, event: TrainingExperimentEvent) -> object | None:
         """The W&B artifact of the checkpoint files of ``event``, read from the artifact store, or None without a
@@ -827,19 +645,6 @@ def stable_run_id(
     return hashlib.sha256(b"reef-wandb-v2\0" + identity).hexdigest()[:32]
 
 
-def _numeric_metrics(value: Mapping[str, Any], prefix: str = "") -> dict[str, int | float]:
-    metrics: dict[str, int | float] = {}
-    for raw_key, item in value.items():
-        key = f"{prefix}/{raw_key}" if prefix else str(raw_key)
-        if isinstance(item, Mapping):
-            metrics.update(_numeric_metrics(item, key))
-        elif isinstance(item, Real) and not isinstance(item, bool):
-            number = float(item)
-            if math.isfinite(number):
-                metrics[key] = int(item) if isinstance(item, int) else number
-    return metrics
-
-
 def _safe_mapping(value: Mapping[str, Any], *, skip: frozenset[str] = frozenset()) -> dict[str, Any]:
     safe: dict[str, Any] = {}
     for raw_key, item in value.items():
@@ -899,12 +704,6 @@ def _run_name(base: str, run_segment: int) -> str:
 
 def _scenario_group(prefix: str | None, scenario: str) -> str:
     return scenario if prefix is None else f"{prefix}/{scenario}"
-
-
-def _metric_namespace(value: str) -> str:
-    if not isinstance(value, str) or _METRIC_NAMESPACE_RE.fullmatch(value) is None:
-        raise ValueError("experiment metric namespace must start with a letter and contain only letters, numbers, ._-")
-    return value
 
 
 __all__ = ["WandbExperimentTracker", "WandbSettings", "stable_run_id"]

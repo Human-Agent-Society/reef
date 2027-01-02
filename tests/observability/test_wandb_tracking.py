@@ -394,6 +394,29 @@ def test_bindings_are_lazy_and_namespace_counters_reset_only_at_rotation(binding
 
 
 @pytest.mark.property
+@settings(max_examples=16, deadline=None)
+@given(st.lists(st.sampled_from(["first", "second", "third"]), min_size=1, max_size=10))
+@example(["first", "second", "first"])
+def test_rebinding_a_recipe_restores_the_event_axis_of_each_run(recipes: list[str]) -> None:
+    client = _StubClient()
+    tracker = _tracker(client)
+    context = _context()
+    for recipe in recipes:
+        logger = tracker.bind_scenario(
+            scenario=context.scenario, recipe=recipe, source_artifacts=context.source_artifacts, run_segment=0
+        )
+        logger.log({"value": 1}, namespace="stage")
+    tracker.close()
+    assert len(client.runs) == len(set(recipes))
+    for recipe, run in zip(dict.fromkeys(recipes), client.runs, strict=True):
+        assert run.config["reef"]["recipe"] == recipe
+        assert [row["stage/event"] for row, _ in run.logged] == list(range(recipes.count(recipe)))
+        assert run.defined.count((("stage/*",), {"step_metric": "stage/event"})) == 1
+        assert run.summary["reef/stage_events"] == recipes.count(recipe)
+        assert run.finished
+
+
+@pytest.mark.property
 def test_config_surface_is_generic_and_rejects_credentials() -> None:
     assert WandbSettings.from_mapping(None).active is False
     assert WandbSettings.from_mapping({}).active is False
@@ -970,9 +993,10 @@ def test_recovering_after_partial_initialization_preserves_run_and_component_axe
         patch.setattr(wandb_module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
         patch.setattr(wandb_module, "release_failed_run_id", released.append)
         for index, stage in enumerate(failures):
-            event = dataclasses.replace(
-                _event(), context=dataclasses.replace(context, commit_number=index + 1, run_step=index)
+            attempt = dataclasses.replace(
+                context, commit_number=index + 1, run_step=index, component=f"failed_{index}" if component else None
             )
+            event = dataclasses.replace(_event(), context=attempt)
             if component is None and stage == "init":
                 logger.log({"training/queue": 0}, namespace="operations")
             else:
@@ -980,7 +1004,7 @@ def test_recovering_after_partial_initialization_preserves_run_and_component_axe
             now += wandb_module.INIT_RETRY_BACKOFF_SECONDS - 1
             tracker.record(event)
             logger.log({"training/queue": 1}, namespace="operations")
-            assert len(client.init_calls) == index + 1 and not tracker.run_components
+            assert len(client.init_calls) == index + 1
             assert tracker.experiment_run(context) is None
             assert len(client.runs) == failures[: index + 1].count("define")
             assert all(run.calls == ["finish"] and not run.logged for run in client.runs)
@@ -998,6 +1022,8 @@ def test_recovering_after_partial_initialization_preserves_run_and_component_axe
         (training, _), (operations, _) = run.logged
         assert training["train/step"] == step and operations["operations/training/queue"] == 2
         if component:
+            # The failed components were never part of the recovered run.
+            assert run.config["reef"]["components"] == {component: {"backend": context.backend}}
             assert (("harness/*",), {"step_metric": "train/step"}) in run.defined
             assert (("harness/step/step",), {}) in run.defined
             assert training["harness/train/loss"] == pytest.approx(0.25)
