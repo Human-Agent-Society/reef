@@ -1,4 +1,5 @@
-"""Reclamation after a scenario is deleted, including files recreated by a late writer, and checkouts of named files."""
+"""Reclamation after a scenario is deleted, including files recreated by a late writer, and checkouts of named files, and
+file names with whitespace."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -62,3 +63,24 @@ def test_a_checkout_of_named_files_holds_those_files_alone(names_and_named):
         assert {name: files.read_bytes(name) for name in files.paths()} == {
             name: f"bytes of {name}".encode() for name in named
         }
+
+
+@settings(max_examples=15, deadline=None)
+@given(st.sets(st.text("a \t\n\u00a0", min_size=1, max_size=3), min_size=1, max_size=5), st.booleans())
+@example({" "}, False)
+@example({" a", "a"}, True)
+def test_a_snapshot_holds_each_file_under_its_own_name_whatever_whitespace_it_has(names, in_lfs):
+    with TemporaryDirectory() as temporary:
+        path = Path(temporary)
+        (path / "root").mkdir()
+        contents = {name: f"bytes of {name}".encode() for name in names}
+        contents[".gitattributes"] = b"* filter=lfs\n.gitattributes -filter\n" if in_lfs else b""
+        for name, content in contents.items():
+            (path / "root" / name).write_bytes(content)
+        backend = GitLFSRepositoryBackend("s", path / "origin", work_dir=path / "work", cache_dir=path / "cache")
+        read = backend.materialize(backend.register(Artifact.local(path / "root"), metadata={}))
+        assert read.local_path is not None
+        files = DirectoryFiles(read.local_path)
+        assert {name: files.read_bytes(name) for name in names} == {name: contents[name] for name in names}
+        stored = list((path / "origin" / "lfs" / "objects").glob("??/??/*"))
+        assert len(stored) == (len(names) if in_lfs else 0)

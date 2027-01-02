@@ -300,11 +300,13 @@ class ItemDeferredError(InternalError):
 class ItemPendingError(ItemDeferredError):
     """The work of an item runs outside this worker, and a later attempt reads its end: the item goes back to the queue
     with this message, and no worker takes it before ``available_at``, a finite time of the queue's clock
-    (``WorkQueue.current_time``). The attempt does not count (``QueueWorker``)."""
+    (``WorkQueue.current_time``). The attempt does not count (``QueueWorker``). ``metadata`` holds the item's metadata
+    keys that the give-back sets in the same change."""
 
-    def __init__(self, message: str, available_at: float) -> None:
+    def __init__(self, message: str, available_at: float, metadata: Mapping[str, JsonValue] | None = None) -> None:
         super().__init__(message)
         self.available_at = available_at
+        self.metadata = dict(metadata or {})
 
 
 class ItemHandedBackError(InternalError):
@@ -685,7 +687,7 @@ class QueueWorker(ServiceWorker):
             self.fail_attempt(item, exc.error, exc.metadata)
             return
         except ItemPendingError as exc:
-            self.defer_until(item, str(exc), exc.available_at, now=self.queue.current_time())
+            self.defer_until(item, str(exc), exc.available_at, now=self.queue.current_time(), metadata=exc.metadata)
             return
         except ItemDeferredError as exc:
             self.defer(item, str(exc))
@@ -734,9 +736,17 @@ class QueueWorker(ServiceWorker):
         now = self.queue.current_time()
         self.defer_until(item, reason, self.deferral_time(item, now), now=now)
 
-    def defer_until(self, item: WorkItem, reason: str, available_at: float, *, now: float) -> None:
+    def defer_until(
+        self,
+        item: WorkItem,
+        reason: str,
+        available_at: float,
+        *,
+        now: float,
+        metadata: Mapping[str, JsonValue] | None = None,
+    ) -> None:
         """Give ``item`` back with ``reason``, as a deferral that ends at ``available_at``. ``now`` is the time of the
-        queue's clock. ``failure_text`` cleans ``reason`` first so log and queue match."""
+        queue's clock, and the same change sets the keys of ``metadata``. ``failure_text`` cleans ``reason`` first so log and queue match."""
         reason = failure_text(reason, default="waiting for capacity")
         logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, available_at - now, reason)
         try:
@@ -748,6 +758,7 @@ class QueueWorker(ServiceWorker):
                 error=reason,
                 deferred=True,
                 claim=item,
+                metadata=metadata,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)

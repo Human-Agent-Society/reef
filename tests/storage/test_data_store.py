@@ -6,9 +6,10 @@ import itertools
 import sqlite3
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 import pytest
 import sqlalchemy
 import sqlalchemy.event
-from hypothesis import example, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import func, select
 
@@ -1206,7 +1207,10 @@ def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(op
         one = len(statements)
         # Each call continues the one before it, in this create too.
         created = counted(store, calls(*range(3, 13)))
-        assert len(statements) == one
+        # PostgreSQL reserves the sequences of all the items in one statement when their IDs are not in order.
+        reserving = [statement for statement in statements if "generate_series" in statement]
+        assert len(reserving) == (0 if isinstance(store, SQLiteDataStore) else 1)
+        assert len(statements) == one + len(reserving)
         assert [item.sequence for item in created] == sorted(item.sequence for item in created)
         links = store.record_links("acme", [item.item_id for item in created])
         assert [links[item.item_id].parent for item in created] == [f"coding/call-{turn}" for turn in range(2, 12)]
@@ -1740,3 +1744,63 @@ def test_postgres_finds_listed_items_and_their_uses_by_the_code_point_index(post
         assert "data_item_by_item_id" in read
         assert "data_item_by_item_id" in splits
         assert "data_item_use_owner_item_id" not in splits
+
+
+@settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(st.permutations("abcd"), st.sets(st.sampled_from("abcd")))
+@example(["d", "c", "b", "a"], {"b"})
+def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_config, names, stored):
+    """Two creates that insert the same new IDs in different orders deadlock, and the sequences are the order in which
+    readers page the items and the uses."""
+    url, schema = postgres_config
+    with (
+        closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        owner = uuid.uuid4().hex
+        if stored:
+            store.create(owner, [trajectory(name) for name in sorted(stored)])
+        orders = []
+        in_lock_order = store.in_lock_order
+
+        def record_order(connection, values):
+            rows = in_lock_order(connection, values)
+            orders.append([row["item_id"] for row in rows])
+            return rows
+
+        patch.setattr(store, "in_lock_order", record_order)
+        created = store.create(owner, [trajectory(name, scenarios={"coding": "train"}) for name in names])
+        assert orders == [sorted(names)]
+        assert [item.item_id for item in created] == list(names)
+        new = [name for name in names if name not in stored]
+        assert [item.item_id for item in store.query(owner, ItemFilter())] == [*sorted(stored), *new]
+        # A scenario reads its new items in the order given too.
+        assert [use.item.item_id for use in store.uses.page(owner, "coding", kinds=("trajectory",))] == new
+
+
+def test_creates_of_the_same_new_ids_in_opposite_orders_do_not_deadlock(postgres_config, tmp_path, monkeypatch):
+    monkeypatch.setattr(sql_data, "ITEM_INSERT_ROWS", 1)
+    url, schema = postgres_config
+    first_rows = threading.Barrier(2)
+    with (
+        closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
+        closing(PostgresDataStore(url, files, schema=schema)) as one,
+        closing(PostgresDataStore(url, files, schema=schema)) as two,
+        ThreadPoolExecutor(2) as pool,
+    ):
+
+        def meet_after_first_row(connection, cursor, statement, *args):
+            # Without a common order each create holds the row that the other one inserts next.
+            if "INSERT INTO" in statement and "data_item " in statement.replace('"', ""):
+                with suppress(threading.BrokenBarrierError):
+                    first_rows.wait(1)
+
+        for store in (one, two):
+            sqlalchemy.event.listen(store.engine, "after_cursor_execute", meet_after_first_row)
+        jobs = [
+            pool.submit(store.create, "acme", [trajectory(name) for name in names])
+            for store, names in ((one, "ab"), (two, "ba"))
+        ]
+        results = [job.result(timeout=60) for job in jobs]
+        assert [[item.item_id for item in result] for result in results] == [["a", "b"], ["b", "a"]]
+        assert sum(item.inserted for result in results for item in result) == 2

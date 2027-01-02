@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -281,6 +281,39 @@ class StoredEvaluation:
         }
 
 
+@dataclass(frozen=True)
+class EvaluationPosition:
+    """The place of an evaluation in the lists, which are newest first: by ``created_at``, then by ``evaluation_id`` in
+    code point order. Both never change, and Reef makes each ID as a random UUID, so no two evaluations share a place.
+
+    Values: ``created_at`` is a finite time in seconds, and ``evaluation_id`` a non-empty string.
+    Purpose: a list reads the next page with the position of its last evaluation.
+    """
+
+    created_at: float
+    evaluation_id: str
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.created_at) or not self.evaluation_id:
+            raise ValueError("the position of an evaluation is a finite time and a non-empty ID")
+
+
+@dataclass(frozen=True)
+class EvaluationKey:
+    """What a list reads of an evaluation before it reads the request and the result, which can be large.
+
+    Values: ``position`` is its place in the lists, and ``finished_at`` as in ``StoredEvaluation``.
+    Purpose: ``EvaluationStore.newest_keys`` gives it. A reader that kept the summary of this end reads no more.
+    """
+
+    position: EvaluationPosition
+    finished_at: float | None
+
+    @property
+    def evaluation_id(self) -> str:
+        return self.position.evaluation_id
+
+
 class EvaluationStore(ABC):
     """The artifact evaluations of one scenario.
 
@@ -365,10 +398,32 @@ class EvaluationStore(ABC):
         """At most ``limit`` evaluations for a list. Stores may leave task digests out of these requests."""
         return self.newest(limit=limit)
 
-    def newest_ends(self, *, limit: int = 50) -> tuple[tuple[str, float | None], ...]:
-        """The ``(evaluation_id, finished_at)`` of at most ``limit`` evaluations, newest ``created_at`` first. A
-        store may read them without the requests and the results, which can be large."""
-        return tuple((stored.evaluation_id, stored.finished_at) for stored in self.newest_for_list(limit=limit))
+    def newest_keys(
+        self, *, limit: int = 50, state: EvaluationState | None = None, before: EvaluationPosition | None = None
+    ) -> tuple[EvaluationKey, ...]:
+        """The keys of at most ``limit`` evaluations in the order of ``EvaluationPosition``, newest first: those in
+        ``state`` and after ``before`` in the list, when they are given. ``ValueError`` unless ``limit`` is positive.
+
+        SQL stores override this to read the keys alone; the default reads the evaluations, more of them until the page
+        is complete.
+        """
+        if limit < 1:
+            raise ValueError("limit must be a positive integer")
+        window = limit
+        while True:
+            read = self.newest_for_list(limit=window)
+            keys = newest_first(
+                EvaluationKey(EvaluationPosition(stored.created_at, stored.evaluation_id), stored.finished_at)
+                for stored in read
+                if state is None or stored.state == state
+            )
+            keys = tuple(key for key in keys if before is None or list_order(key.position) < list_order(before))[
+                :limit
+            ]
+            # An evaluation as old as the last one that was read can be missing: ``newest_for_list`` orders by time alone.
+            if len(read) < window or (len(keys) == limit and keys[-1].position.created_at > read[-1].created_at):
+                return keys
+            window *= 2
 
     def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
         """Map each requested ID with saved progress to its current finish time and progress.
@@ -475,6 +530,16 @@ class KeyedEvaluationStore(EvaluationStore):
         """Clear the pending first work item after the work queue stores it."""
 
 
+def list_order(position: EvaluationPosition) -> tuple[float, str]:
+    """The sort key of ``position``: a later place in a list has a lower one."""
+    return position.created_at, position.evaluation_id
+
+
+def newest_first(keys: Iterable[EvaluationKey]) -> tuple[EvaluationKey, ...]:
+    """``keys`` in the order of the lists."""
+    return tuple(sorted(keys, key=lambda key: list_order(key.position), reverse=True))
+
+
 class EvaluationSource(ABC):
     """Read evaluation records and resolve the owner of their stored calls in one deployment.
 
@@ -496,6 +561,8 @@ __all__ = [
     "EVALUATION_STATES",
     "EVALUATION_STOP_REASONS",
     "AcceptedStart",
+    "EvaluationKey",
+    "EvaluationPosition",
     "EvaluationSource",
     "EvaluationState",
     "EvaluationStateConflictError",

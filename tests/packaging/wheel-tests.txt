@@ -169,6 +169,10 @@ tests/control/test_scenario_snapshot_concurrency.py
 tests/control/test_scenario_store_integration.py
 tests/control/test_training_status.py
 tests/slime_backend/test_checkpoint_storage.py
+tests/slime_backend/test_checkpoint_storage_exports.py
+tests/slime_backend/test_checkpoint_storage_preflight.py
+tests/slime_backend/test_checkpoint_storage_publication.py
+tests/slime_backend/test_checkpoint_storage_receipts.py
 tests/slime_backend/test_distill_algorithm.py
 tests/slime_backend/test_distill_parity.py
 tests/slime_backend/test_distill_score_centering.py
@@ -184,6 +188,12 @@ tests/slime_backend/test_sdpo_parity.py
 tests/slime_backend/test_sdpo_pipeline.py
 tests/slime_backend/test_slime_algorithm_contract.py
 tests/slime_backend/test_slime_component.py
+tests/slime_backend/test_slime_component_arguments.py
+tests/slime_backend/test_slime_component_objectives.py
+tests/slime_backend/test_slime_component_recovery.py
+tests/slime_backend/test_slime_component_resume.py
+tests/slime_backend/test_slime_component_serving.py
+tests/slime_backend/test_slime_component_startup.py
 tests/slime_backend/test_slime_job_preparation.py
 tests/slime_backend/test_slime_objectives.py
 tests/slime_backend/test_slime_schedule.py
