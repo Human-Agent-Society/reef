@@ -30,7 +30,7 @@ from reef.storage.scenario.record_items import (
     used_record,
     used_records_named,
 )
-from reef.storage.scenario.records import AppendResult, RecordConflictError
+from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.data import reads
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -193,6 +193,14 @@ def test_a_read_of_many_records_gives_what_a_read_of_each_gives(item_records):
         record_id: item_records.read("math", record_id) for record_id in ("call-3", "call-1", "report")
     }
     assert item_records.read_many("code", wanted) == {}
+    served = replace(conversation("call-4", 4), artifact_id="artifact-1")
+    item_records.append(served)
+    wanted.append("call-4")
+    artifacts = {"call-3": None, "call-1": None, "report": None, "call-4": "artifact-1"}
+    assert item_records.artifact_ids("math", wanted) == artifacts
+    # The metadata gives what the records give, which a store without metadata reads.
+    assert RecordStore.artifact_ids(item_records, "math", wanted) == artifacts
+    assert item_records.artifact_ids("code", wanted) == {}
     # Scenario code uses a call and the report: it reads them with the IDs and the references of their origin.
     data.scenario_generation("acme", "code")
     data.update("acme", ["math/call-1", "math/report"], {"scenarios": {"code": "train"}})
