@@ -34,7 +34,6 @@ import logging
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import nullcontext
 from dataclasses import replace
 from typing import Literal, cast
 
@@ -177,18 +176,15 @@ class ArtifactEvaluations:
             body = {key: value for key, value in body.items() if key != "labels"}
         if not isinstance(body, Mapping) or "start_id" not in body:
             artifact_id, settings = request_settings(body)
-            # The digests of a benchmark's tasks belong to the scenario's owner, which must not change before the
-            # evaluation is stored: from then on, ``set_scenario_owner`` refuses a change.
-            with self.access.locked(scenario) if self.admission.pins(settings) else nullcontext():
-                return self.admission.accept(
-                    scenario,
-                    artifact_id,
-                    settings,
-                    state="running",
-                    recipe_call=recipe_call,
-                    override=override,
-                    labels=labels,
-                )
+            return self.admission.accept(
+                scenario,
+                artifact_id,
+                settings,
+                state="running",
+                recipe_call=recipe_call,
+                override=override,
+                labels=labels,
+            )
 
         start_id = check_evaluation_start_id(body["start_id"])
         payload = {key: value for key, value in body.items() if key != "start_id"}
@@ -208,33 +204,6 @@ class ArtifactEvaluations:
                 if previous is None or previous[0].recipe_call != recipe_call:
                     raise ValueError("no evaluation matches this recipe call")
                 return previous[0]
-            if previous is None:
-                if start_id.startswith(AUTOMATIC_START_PREFIX):
-                    raise ValueError(
-                        f"automatic evaluations reserve start IDs beginning with {AUTOMATIC_START_PREFIX!r}"
-                    )
-                if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
-                    # A client that took the start ID of a recipe's call would block the call. An evaluation that a
-                    # client started so before this check still answers its repeat.
-                    raise ValueError(
-                        f"a new start_id does not start with {RECIPE_CALL_PREFIX!r}: recipes use these IDs"
-                    )
-                artifact_id, settings = request_settings(payload)
-                try:
-                    stored = self.admission.accept(
-                        scenario,
-                        artifact_id,
-                        settings,
-                        state="running",
-                        recipe_call=recipe_call,
-                        start=(start_id, fingerprint),
-                        override=override,
-                        labels=labels,
-                    )
-                except EvaluationStartConflictError:
-                    previous = evaluations.read_started(start_id, fingerprint)
-                    if previous is None:
-                        raise
             if previous is not None:
                 stored, first_work_json = previous
                 if stored.recipe_call != recipe_call:
@@ -244,6 +213,24 @@ class ArtifactEvaluations:
                 if first_work_json is None or stored.state not in ("queued", "running"):
                     return stored
                 stored = self.results.publish_start(evaluations, stored, first_work_json)
+        if previous is None:
+            if start_id.startswith(AUTOMATIC_START_PREFIX):
+                raise ValueError(f"automatic evaluations reserve start IDs beginning with {AUTOMATIC_START_PREFIX!r}")
+            if recipe_call is None and start_id.startswith(RECIPE_CALL_PREFIX):
+                # A client that took the start ID of a recipe's call would block the call. An evaluation that a
+                # client started so before this check still answers its repeat.
+                raise ValueError(f"a new start_id does not start with {RECIPE_CALL_PREFIX!r}: recipes use these IDs")
+            artifact_id, settings = request_settings(payload)
+            stored = self.admission.accept(
+                scenario,
+                artifact_id,
+                settings,
+                state="running",
+                recipe_call=recipe_call,
+                start=(start_id, fingerprint),
+                override=override,
+                labels=labels,
+            )
         self.results.settle(scenario, stored.evaluation_id)
         return stored
 
@@ -465,8 +452,8 @@ class ArtifactEvaluations:
             raise ValueError("an automatic evaluation runs the eval split, so it names no benchmark")
         self.admission.check_policy_inputs(settings)
         if settings.expected_inputs_digest is not None or settings.expected_collection_revision is not None:
-            self.admission.evaluated_tasks(
-                current.name, settings.task_names, settings, self.admission.eval_split(current)
+            self.admission.tasks.evaluated_tasks(
+                current.name, settings.task_names, settings, self.admission.tasks.eval_split(current)
             )
         self.admission.checked(current, None, settings)
         return settings.to_json()

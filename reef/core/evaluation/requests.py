@@ -427,6 +427,10 @@ class ArtifactEvaluationSettings:
         places by rank. Raise ValueError if the coverage selection exceeds the budget.
         """
         count = len(task_names) if self.num_samples is None else min(self.num_samples, len(task_names))
+        if self.sample_seed is None and count == len(task_names):
+            # No sampling or seeded reordering. Ranking would hash and sort every name twice
+            # across capture and revalidation, then retain them all in the original order.
+            return tuple(task_names)
         prefix = "" if self.sample_seed is None else f"{self.sample_seed}:"
         ranked = sorted(task_names, key=lambda name: hashlib.sha256(f"{prefix}{name}".encode()).digest())
         if collection is not None and collection.average == "benchmark" and count < len(task_names):

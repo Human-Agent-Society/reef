@@ -133,7 +133,7 @@ def prepare_attempt(
     endpoints: CandidateEndpoints,
     preparer: RolloutPreparer | None,
 ) -> Iterator[PreparedAttempt]:
-    """Hold resources in acquisition order, unwinding them after all trial evidence has been read."""
+    """Release resources in reverse order after reading the trial outputs."""
     with contextlib.ExitStack() as resources:
         if preparer is None:
             prepared = PreparedRollout(rollout)

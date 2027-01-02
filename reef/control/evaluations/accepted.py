@@ -19,6 +19,7 @@ from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import (
     EvaluationRecipeCall,
     EvaluationStart,
+    EvaluationStartConflictError,
     EvaluationStore,
     KeyedEvaluationStore,
     StoredEvaluation,
@@ -77,6 +78,22 @@ class AcceptedEvaluations:
         self.queue = queue
         self.results = results
 
+    def replay(
+        self, evaluations: EvaluationStore, start: tuple[str, str], recipe_call: EvaluationRecipeCall | None
+    ) -> StoredEvaluation | None:
+        """Resolve a concurrent start under the current lock, including interrupted publication."""
+        if not isinstance(evaluations, KeyedEvaluationStore):
+            raise NotImplementedError("the scenario store does not support evaluation start IDs")
+        previous = evaluations.read_started(*start)
+        if previous is None:
+            return None
+        stored, work = previous
+        if stored.recipe_call != recipe_call:
+            raise EvaluationStartConflictError(f"the start ID {start[0]!r} names an evaluation of another caller")
+        if work is not None and stored.state in ("queued", "running"):
+            return self.results.publish_start(evaluations, stored, work)
+        return stored
+
     def store_before_first_work(self, plan: EvaluationPlan, start: tuple[str, str] | None) -> StoredEvaluation:
         """A dedicated server must see the evaluation before its preparation.
 
@@ -103,17 +120,23 @@ class AcceptedEvaluations:
             else:
                 if not isinstance(evaluations, KeyedEvaluationStore):
                     raise NotImplementedError("the scenario store does not support evaluation start IDs")
-                stored = evaluations.create(
-                    evaluation_id=evaluation_id,
-                    owner=QUEUE_OWNER,
-                    request=plan.request,
-                    created_at=time.time(),
-                    state=plan.state,
-                    recipe_call=plan.recipe_call,
-                    served_artifact_id=plan.served_artifact_id,
-                    labels=plan.labels,
-                    start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
-                )
+                try:
+                    stored = evaluations.create(
+                        evaluation_id=evaluation_id,
+                        owner=QUEUE_OWNER,
+                        request=plan.request,
+                        created_at=time.time(),
+                        state=plan.state,
+                        recipe_call=plan.recipe_call,
+                        served_artifact_id=plan.served_artifact_id,
+                        labels=plan.labels,
+                        start=EvaluationStart(*start, json.dumps(asdict(first_work), ensure_ascii=True)),
+                    )
+                except EvaluationStartConflictError:
+                    replay = self.replay(evaluations, start, plan.recipe_call)
+                    if replay is None:
+                        raise
+                    return replay
                 self.queue.append(first_work)
                 evaluations.complete_start(evaluation_id)
             if first.dedicated:

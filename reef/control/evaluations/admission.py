@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
@@ -14,13 +14,12 @@ from reef.artifact.artifact import Artifact
 from reef.artifact.components import ScenarioComponents, TextFileTree
 from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
-from reef.control.collection_reads import benchmark_task_items, collection_revision, collection_tasks
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
 from reef.control.evaluations.accepted import AcceptedEvaluations, EvaluationPlan
 from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.tasks import EvaluationTasks, MissingEvaluationTasksError, inputs_changed
 from reef.control.scenario.scenario import Scenario
-from reef.core.errors import RequestStatusError
-from reef.core.evaluation.collection import EvaluationCollection
+from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import (
     ArtifactEvaluationRequest,
@@ -50,46 +49,12 @@ from reef.inference.contracts import InferenceRuntime
 from reef.inference.startup import startup_error
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.served_models import ServedModels, ServingStatus
-from reef.storage.data.task_collections import CollectionNotFoundError
-from reef.storage.scenario.evaluations import EvaluationRecipeCall, StoredEvaluation
+from reef.storage.scenario.evaluations import (
+    EvaluationRecipeCall,
+    StoredEvaluation,
+)
 
 logger = logging.getLogger(__name__)
-
-
-class MissingEvaluationTasksError(ReefError, ValueError):
-    """An import can supply the missing tasks. A manual request still gets a validation error."""
-
-
-def inputs_changed(scenario: str) -> RequestStatusError:
-    """A previously selected task set no longer matches the caller's precondition."""
-    return RequestStatusError(
-        f"The tasks or collection of {scenario!r} differ from expected_inputs_digest.",
-        status=409,
-        code="evaluation_inputs_changed",
-        retryable=False,
-    )
-
-
-def collection_changed(name: str) -> RequestStatusError:
-    """A removed collection and a changed expansion both require a new preparation."""
-    return RequestStatusError(
-        f"Collection {name!r} no longer matches expected_collection_revision.",
-        status=409,
-        code="evaluation_collection_changed",
-        retryable=False,
-    )
-
-
-def inputs_digest(tasks: Mapping[str, str], collection: EvaluationCollection | None) -> str:
-    """Fingerprint all eligible tasks before sampling. Preserve benchmark order and overlaps.
-
-    A task's position in a store listing is local to the store. Task names and their digests are portable.
-    """
-    groups = None
-    if collection is not None:
-        groups = [collection.name, collection.average, [(key, sorted(names)) for key, names in collection.benchmarks]]
-    manifest = json.dumps([sorted(tasks.items()), groups], ensure_ascii=True, separators=(",", ":"))
-    return hashlib.sha256(manifest.encode()).hexdigest()
 
 
 class ModelNotReadyError(RequestStatusError):
@@ -125,6 +90,37 @@ class CheckedEvaluation:
     def api(self) -> str:
         """The primary API dialect of this evaluation."""
         return self.apis[0]
+
+
+@dataclass(frozen=True)
+class PendingWeights:
+    """The snapshot belongs to the repository, independently of the loaded scenario's storage session."""
+
+    components: ScenarioComponents
+    snapshot: Artifact
+    component: str
+    runtime: InferenceRuntime
+    fields: dict[str, JsonValue]
+
+    def materialize(self) -> Artifact:
+        return self.components.component_artifact(self.snapshot, self.component).materialize()
+
+    def bind(self, checked: CheckedEvaluation, local: Artifact) -> CheckedEvaluation:
+        serving_config = dict(self.runtime.evaluation_serving_config(local, self.fields))
+        model = self.runtime.evaluation_model(local, serving_config=serving_config)
+        return replace(checked, model=model, serving_config=serving_config)
+
+
+@dataclass(frozen=True)
+class AdmissionInputs:
+    """Selected inputs before the evaluator is allowed to publish any work."""
+
+    checked: CheckedEvaluation
+    selection: dict[str, JsonValue]
+    owner: str | None
+    served_artifact_id: str | None
+    weights: PendingWeights | None
+    task_digests: tuple[str, ...] | None
 
 
 def select_adapter_api(descriptor: AdapterDescriptor, apis: str | Sequence[str]) -> str:
@@ -213,6 +209,7 @@ class EvaluationAdmission:
         self.candidates = candidates
         self.access = results.access
         self.data = data
+        self.tasks = EvaluationTasks(self.access, data)
         self.queue = results.reads.queue
         self.results = results
         self.accepted = AcceptedEvaluations(self.access, self.queue, results)
@@ -225,7 +222,7 @@ class EvaluationAdmission:
         self.require_pinned_inputs = require_pinned_inputs
 
     def pins(self, settings: ArtifactEvaluationSettings) -> bool:
-        """Keep the task owner fixed through admission whenever the request stores file digests."""
+        """Whether the stored request must pin the digest of each selected task."""
         return self.pin_task_files or settings.benchmark is not None or settings.expected_inputs_digest is not None
 
     def check_policy_inputs(self, settings: ArtifactEvaluationSettings) -> None:
@@ -237,17 +234,6 @@ class EvaluationAdmission:
                 status=409,
                 retryable=False,
             )
-
-    def eval_split(self, current: Scenario) -> dict[str, str]:
-        """Read the eligible files once under the scenario lock. The first use of a task determines its position."""
-        samples = self.access.registry.storage.sample_store(current.name, current.store)
-        if samples is None:
-            return {}
-        held: dict[str, str] = {}
-        for listed in samples.listed_imported_tasks():
-            if listed.split == "eval":
-                held.setdefault(listed.sample_id, listed.digest)
-        return held
 
     def checked(
         self,
@@ -261,7 +247,7 @@ class EvaluationAdmission:
         prepared, pending = self.prepare_checked(current, artifact_id, settings, override)
         if pending is None:
             return prepared
-        return self.materialize_checked(prepared, *pending)
+        return pending.bind(prepared, pending.materialize())
 
     def prepare_checked(
         self,
@@ -269,9 +255,7 @@ class EvaluationAdmission:
         artifact_id: str | None,
         settings: ArtifactEvaluationSettings,
         override: Mapping[str, JsonValue] | None = None,
-    ) -> tuple[
-        CheckedEvaluation, tuple[ScenarioComponents, Artifact, str, InferenceRuntime, dict[str, JsonValue]] | None
-    ]:
+    ) -> tuple[CheckedEvaluation, PendingWeights | None]:
         """Validate ``settings`` under the scenario lock, deferring weight materialization when possible."""
         kinds = {name: component.kind for name, component in current.components.components.items()}
         component = settings.component
@@ -315,28 +299,13 @@ class EvaluationAdmission:
         if override:
             fields.update(ServingConfig({component: override}).component(component))
             runtime.serving_config(fields)
-        return CheckedEvaluation(request, None, runtime.client_apis, {}), (
+        return CheckedEvaluation(request, None, runtime.client_apis, {}), PendingWeights(
             current.components,
             snapshot,
             selected.component,
             runtime,
             fields,
         )
-
-    def materialize_checked(
-        self,
-        checked: CheckedEvaluation,
-        components: ScenarioComponents,
-        snapshot: Artifact,
-        component: str,
-        runtime: InferenceRuntime,
-        fields: dict[str, JsonValue],
-    ) -> CheckedEvaluation:
-        """Resolve and materialize the evaluated component and compute its serving config outside the scenario lock."""
-        local = components.component_artifact(snapshot, component).materialize()
-        serving_config = dict(runtime.evaluation_serving_config(local, fields))
-        model = runtime.evaluation_model(local, serving_config=serving_config)
-        return replace(checked, model=model, serving_config=serving_config)
 
     def checked_harness(
         self,
@@ -423,64 +392,6 @@ class EvaluationAdmission:
         if request is not None and request.state == "failed":
             message += f": its last start failed, and Reef tries it again: {startup_error(request.error)}"
         return ModelNotReadyError(message)
-
-    def benchmark_digests(self, scenario: str, benchmark: str) -> dict[str, str]:
-        """The files digest of each task of ``benchmark`` of the owner of ``scenario``, by task name, in the order
-        stored. Raise ``ValueError`` when the scenario has no owner, or when the owner stores no task of the
-        benchmark."""
-        owner = self.data.scenarios.scenario_owner(scenario)
-        if owner is None:
-            raise ValueError(f"scenario {scenario!r} has no owner, so it can use no benchmark")
-        try:
-            store = self.data.require_store()
-        except DataStoreUnavailableError as exc:
-            raise ValueError(str(exc)) from exc
-        digests = {item.item_id: item.digest for item in benchmark_task_items(store, owner, benchmark)}
-        if not digests:
-            raise MissingEvaluationTasksError(f"{owner!r} stores no task of the benchmark {benchmark!r}")
-        return digests
-
-    def held_collection(
-        self, scenario: str, name: str, held: frozenset[str], expected_revision: str | None
-    ) -> EvaluationCollection:
-        """The collection ``name`` of the owner of ``scenario``, with the tasks of each benchmark that are in
-        ``held``: the item IDs of the tasks of the scenario's eval split. A benchmark with no such task is left out.
-
-        Raise ``ValueError`` when the owner stores no such collection, or when no task of it is in ``held``.
-        """
-        owner = self.data.scenarios.scenario_owner(scenario)
-        if owner is None:
-            raise ValueError(f"scenario {scenario!r} has no owner, so it can use no collection")
-        try:
-            stored, tasks = collection_tasks(
-                self.data.require_store(), owner, name, require_snapshot=expected_revision is not None
-            )
-        except CollectionNotFoundError as exc:
-            if expected_revision is not None:
-                raise collection_changed(name) from exc
-            raise MissingEvaluationTasksError(str(exc)) from exc
-        except DataStoreUnavailableError as exc:
-            raise MissingEvaluationTasksError(str(exc)) from exc
-        if expected_revision is not None:
-            if collection_revision(owner, stored, tasks) != expected_revision:
-                raise collection_changed(name)
-            if any(item_id not in held for ids in tasks.values() for item_id in ids):
-                raise RequestStatusError(
-                    f"The eval split does not hold every task of collection {name!r}.",
-                    status=409,
-                    code="evaluation_collection_not_held",
-                    retryable=False,
-                )
-        benchmarks = tuple(
-            (benchmark, in_split)
-            for benchmark, item_ids in tasks.items()
-            if (in_split := tuple(item_id for item_id in item_ids if item_id in held))
-        )
-        if not benchmarks:
-            raise MissingEvaluationTasksError(
-                f"the eval split of the imported tasks holds no task of the collection {name!r}"
-            )
-        return EvaluationCollection(name, stored.average, benchmarks)
 
     def item_harness(
         self,
@@ -570,18 +481,69 @@ class EvaluationAdmission:
         rollouts. On e2b, the template worker gets the owner that the scenario's record stores. ``labels`` go to the
         store as they are (``EvaluationStore.create``).
         """
-        if state == "queued":
-            self.check_policy_inputs(settings)
+        guarded = start is not None or self.pins(settings)
+        with self.access.locked(scenario) if guarded else nullcontext() as current:
+            if start is not None and current is not None:
+                replay = self.accepted.replay(current.store.evaluations, start, recipe_call)
+                if replay is not None:
+                    return replay
+            if state == "queued":
+                self.check_policy_inputs(settings)
+            inputs = self.capture(scenario, artifact_id, settings, override, guarded=guarded)
+            weights = inputs.weights
+            if not guarded or weights is None or not weights.snapshot.ref.durable:
+                # Keep process-local views and served-model transitions under their original lock.
+                return self.publish(scenario, inputs, state, recipe_call, start, labels)
+
+        # Only durable repository I/O can cross the gap. No scenario, evaluation store or
+        # database session is used outside its lock. The returned artifact holds its checkout lease.
+        local = weights.materialize()
+        with self.access.locked(scenario) as current:
+            if start is not None:
+                replay = self.accepted.replay(current.store.evaluations, start, recipe_call)
+                if replay is not None:
+                    return replay
+            if (
+                current.repository is not weights.snapshot.repository
+                or self.candidates.task_owner(scenario) != inputs.owner
+            ):
+                raise ServiceUnavailableError("evaluation owner or repository changed during weight retrieval")
+            # Re-read the selection, task digests and serving configuration before any queue write.
+            fresh = self.capture(scenario, artifact_id, settings, override, guarded=True)
+            pending = fresh.weights
+            if (
+                pending is None
+                or pending.snapshot.ref != weights.snapshot.ref
+                or pending.snapshot.repository is not weights.snapshot.repository
+                or pending.component != weights.component
+                or pending.components.single != weights.components.single
+                or pending.runtime is not weights.runtime
+                or pending.fields != weights.fields
+                or fresh.selection != inputs.selection
+                or fresh.checked.request != inputs.checked.request
+                or fresh.task_digests != inputs.task_digests
+            ):
+                raise ServiceUnavailableError("evaluation inputs changed during weight retrieval")
+            return self.publish(scenario, fresh, state, recipe_call, start, labels, local=local)
+
+    def capture(
+        self,
+        scenario: str,
+        artifact_id: str | None,
+        settings: ArtifactEvaluationSettings,
+        override: Mapping[str, JsonValue] | None,
+        *,
+        guarded: bool,
+    ) -> AdmissionInputs:
+        """Select tasks and the model without fetching model files or creating work."""
         # The tasks that the evaluation can run: those of the named benchmark, else those of the eval split.
         try:
-            held = {} if settings.benchmark is None else self.benchmark_digests(scenario, settings.benchmark)
+            held = {} if settings.benchmark is None else self.tasks.benchmark_digests(scenario, settings.benchmark)
         except MissingEvaluationTasksError as exc:
             if settings.expected_inputs_digest is not None:
                 raise inputs_changed(scenario) from exc
             raise
-        pending_materialization: (
-            tuple[ScenarioComponents, Artifact, str, InferenceRuntime, dict[str, JsonValue]] | None
-        ) = None
+        pending_materialization: PendingWeights | None = None
         # Read the request, the serving settings and the eval split's tasks under the scenario's lock.
         with self.access.locked(scenario) as current:
             selection: dict[str, JsonValue] = {}
@@ -606,21 +568,50 @@ class EvaluationAdmission:
                 # Without a weight component, the artifact of the route is no model.
                 served_artifact_id = checked.served.artifact_id
             request = checked.request
-            owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" else None
+            owner = self.candidates.task_owner(scenario) if request.sandbox == "e2b" or guarded else None
             if settings.benchmark is None:
-                held = self.eval_split(current)
-        names, collection = self.evaluated_tasks(scenario, request.task_names, settings, held)
-        if pending_materialization is not None:
-            checked = self.materialize_checked(checked, *pending_materialization)
-            request = checked.request
+                held = self.tasks.eval_split(current)
+        names, collection = self.tasks.evaluated_tasks(scenario, request.task_names, settings, held)
+        # Deferred rollouts use the task names and, when pinned, the digests recorded here.
+        digests = tuple(held[name] for name in names) if guarded else None
+        request = replace(
+            request,
+            task_names=names,
+            collection=collection,
+            task_digests=digests if self.pins(settings) else None,
+        )
 
+        return AdmissionInputs(
+            replace(checked, request=request), selection, owner, served_artifact_id, pending_materialization, digests
+        )
+
+    def publish(
+        self,
+        scenario: str,
+        inputs: AdmissionInputs,
+        state: Literal["queued", "running"],
+        recipe_call: EvaluationRecipeCall | None,
+        start: tuple[str, str] | None,
+        labels: Mapping[str, str] | None,
+        *,
+        local: Artifact | None = None,
+    ) -> StoredEvaluation:
+        """Bind a model to the selected inputs and publish the initial work once."""
+        checked = inputs.checked
+        weights = inputs.weights
+        if weights is not None:
+            checked = weights.bind(checked, local if local is not None else weights.materialize())
+        request = checked.request
+        selection = inputs.selection
+        served_artifact_id = inputs.served_artifact_id
+        owner = inputs.owner if request.sandbox == "e2b" else None
         # Plan the rollouts in task and repeat order.
         evaluation_id = uuid.uuid4().hex
         item = harness_item(request.harness)
         harness: TreeHarness | Mapping[str, object]
         if checked.adapter is not None and checked.harness_artifact is not None:
             files = TextFileTree().read_files(checked.harness_artifact) or {}
-            harness = tree_harness(checked.adapter, checked.api, files, f"artifact {artifact_id!r}", {}, {})
+            harness = tree_harness(checked.adapter, checked.api, files, f"artifact {request.artifact_id!r}", {}, {})
         elif item is None:
             harness = harbor_agent(request.harness)
         else:
@@ -640,14 +631,6 @@ class EvaluationAdmission:
         agent = None if isinstance(harness, TreeHarness) else harness
         if agent is not None and agent.get("name") == PACKAGE and owner is None:
             owner = self.candidates.task_owner(scenario)
-        # Deferred rollouts use the task names and, when pinned, the digests recorded here.
-        request = replace(
-            request,
-            task_names=names,
-            collection=collection,
-            task_digests=(tuple(held[name] for name in names) if self.pins(settings) else None),
-        )
-
         # A single seed carries the checked model, serving fields, owner and harness.
         # Initial and later work derive the per-task fields from the same accepted request.
         first = EvaluationRollout(
@@ -656,7 +639,7 @@ class EvaluationAdmission:
             request.artifact_id,
             request.component,
             0,
-            names[0],
+            request.task_names[0],
             0,
             checked.model,
             agent,
@@ -674,63 +657,3 @@ class EvaluationAdmission:
         if start is not None or first.dedicated:
             return self.accepted.store_before_first_work(plan, start)
         return self.accepted.store_after_initial_work(plan)
-
-    def evaluated_tasks(
-        self,
-        scenario: str,
-        requested: tuple[str, ...],
-        settings: ArtifactEvaluationSettings,
-        held: Mapping[str, str],
-    ) -> tuple[tuple[str, ...], EvaluationCollection | None]:
-        """The names of the tasks that an evaluation of ``scenario`` runs, in run order, and its collection.
-
-        ``requested`` are the task names of the request (empty: all), ``held`` maps the name of each task of the
-        eval split, or of ``settings.benchmark``, to its digest, in listing order. With ``settings.collection``, the tasks are those of the
-        collection in ``held`` (``held_collection``). Else they are ``requested``, or all of ``held``. Then
-        ``settings.sampled_task_names`` samples them, and the returned collection keeps only the sampled tasks.
-
-        Raise ``ValueError`` when ``held`` lacks a requested task, when the collection fails, or when no task is
-        left to evaluate on.
-        """
-        expected_inputs_digest = settings.expected_inputs_digest
-        source = (
-            "the eval split of the imported tasks"
-            if settings.benchmark is None
-            else f"the benchmark {settings.benchmark!r}"
-        )
-        try:
-            unknown = sorted(set(requested) - held.keys())
-            if unknown:
-                raise MissingEvaluationTasksError(f"{source} holds no tasks {unknown}")
-            if settings.collection is None:
-                collection = None
-                names = requested or tuple(held)
-            else:
-                collection = self.held_collection(
-                    scenario, settings.collection, frozenset(held), settings.expected_collection_revision
-                )
-                collection_names = collection.task_names()
-                names = tuple(name for name in held if name in collection_names)
-            if not names:
-                raise MissingEvaluationTasksError(f"{source} holds no task to evaluate on")
-        except MissingEvaluationTasksError as exc:
-            if expected_inputs_digest is not None and not isinstance(exc.__cause__, DataStoreUnavailableError):
-                raise inputs_changed(scenario) from exc
-            raise
-        if expected_inputs_digest is not None:
-            actual = inputs_digest({name: held[name] for name in names}, collection)
-            if actual != expected_inputs_digest:
-                raise inputs_changed(scenario)
-        sampled = settings.sampled_task_names(names, collection)
-        if collection is not None and len(sampled) < len(names):
-            # A stored benchmark contains only the tasks that run.
-            sampled_names = frozenset(sampled)
-            collection = replace(
-                collection,
-                benchmarks=tuple(
-                    (benchmark, kept)
-                    for benchmark, task_names in collection.benchmarks
-                    if (kept := tuple(name for name in task_names if name in sampled_names))
-                ),
-            )
-        return sampled, collection

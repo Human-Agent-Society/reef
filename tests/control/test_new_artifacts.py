@@ -641,7 +641,7 @@ def test_a_missing_eval_task_keeps_later_candidates_of_the_component_waiting(idl
         if new.scenario == "import":
             tasks["add"] = "digest"
             return
-        evaluations.admission.evaluated_tasks("s", requested, settings, tasks)
+        evaluations.admission.tasks.evaluated_tasks("s", requested, settings, tasks)
         delivered.append(new.artifact_id)
 
     monkeypatch.setattr(evaluations.automatic, "deliver", deliver)
