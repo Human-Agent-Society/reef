@@ -8,7 +8,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.execution.executor.arguments import native_arguments
-from reef.inference.local_engine import command_without_values
+from reef.inference.local_engine import option_names
 
 WRITE_LINES = """
 import logging
@@ -32,10 +32,11 @@ logging.getLogger("httpx").warning("a warning")
 @example(options={"hf-token": "<SECRET>"})
 @example(options={"api": "<SECRET=--x>"})
 def test_the_logged_engine_command_names_each_option_and_holds_no_value(options: dict[str, str]) -> None:
-    command = ["python", "-m", "sglang.launch_server", "--host", "127.0.0.1", *native_arguments(options)]
-    logged = command_without_values(command)
-    assert logged == " ".join(["python -m sglang.launch_server --host", *(f"--{name}" for name in options)])
-    assert not any(value in logged for value in options.values())
+    program = ["env", "HF_TOKEN=<SECRET>", "python", "-m", "sglang.launch_server", "-k", "<SECRET>"]
+    command = [*program, "--host", "127.0.0.1", *native_arguments(options)]
+    logged = option_names(command)
+    assert logged == " ".join(["--host", *(f"--{name}" for name in options)])
+    assert not any(value in logged for value in ("<SECRET>", *options.values()))
 
 
 def test_a_server_process_logs_its_info_lines_and_no_request_url_of_a_library() -> None:
