@@ -69,7 +69,7 @@ ALLOWED = {
     "reef/control/artifacts.py:ArtifactOperations.serving_artifacts": (
         "a service that embeds the control application reads it (#2617); no route of Reef does"
     ),
-    "reef/control/evaluation_reads_calls.py:EvaluationCallReads.rollout_calls_kept": (
+    "reef/control/evaluations/reads/calls.py:EvaluationCallReads.rollout_calls_kept": (
         "a service that embeds the control application reads it (#2617); no route of Reef does"
     ),
     "reef/control/serving.py:ScenarioServing.published_routes": (

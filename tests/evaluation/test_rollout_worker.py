@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 from sqlalchemy.exc import OperationalError
 
 from reef.control.candidates import ScenarioCandidates
-from reef.control.evaluation_progress import rollout_failure_cause
+from reef.control.evaluations.progress import rollout_failure_cause
 from reef.core.model_calls import reply_summary
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (

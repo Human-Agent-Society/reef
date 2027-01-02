@@ -14,7 +14,7 @@ keep the same limit. With
 evaluation is final, ``EvaluationResults`` (``results``) reads the scores, stores their ``PolicyEvaluation``, and gives it to the
 scenario's activation rule (``Scenario.evaluation_refusal`` says which components Reef evaluates). No aiohttp types
 appear here.
-``reef.control.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``evaluation_reads``) reads the evaluations,
+``reef.control.api.routes.evaluations`` adapts it to HTTP. ``EvaluationReads`` (``reads``) reads the evaluations,
 their rollouts and the calls of their rollouts; settlement uses the same reader as the routes.
 
 This version evaluates a model artifact (a ``model`` or ``model_adapter`` component) on a runtime that serves an
@@ -38,13 +38,13 @@ from dataclasses import replace
 from typing import Literal, cast
 
 from reef.control.dispatcher_settings import DispatcherSettings
-from reef.control.evaluation_progress import evaluation_stop_reason
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
-from reef.control.evaluations.reruns import COMPLETED_RERUNS, PENDING_RERUNS, RerunPlan, operation_key
-from reef.control.evaluations.results import EvaluationResults
-from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
+from reef.control.evaluations.activation.automatic import AutomaticEvaluations, NewArtifacts
+from reef.control.evaluations.admission.admission import EvaluationAdmission
+from reef.control.evaluations.progress import evaluation_stop_reason
+from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.reruns.reruns import COMPLETED_RERUNS, PENDING_RERUNS, RerunPlan, operation_key
+from reef.control.evaluations.reruns.retries import RolloutAdmission, plan_rerun
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.requests import (
     ArtifactEvaluationSettings,
