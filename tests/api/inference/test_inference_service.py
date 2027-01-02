@@ -45,6 +45,7 @@ from tests.support.call_policy_plugin import CallLimit
 from tests.support.coordination import memory_coordination
 from tests.support.delegating_handlers import DelegatingHandler, LazyStreamHandler
 from tests.support.inference_app import build_inference_app
+from tests.support.polling import WAIT_SECONDS
 from tests.support.serving import serve_payload, take_inference_owner
 from tests.support.tokenizers import FakeTokenizer
 
@@ -747,7 +748,7 @@ def test_a_disconnect_releases_only_the_cancelled_request_and_leaves_the_next_an
                     call.cancel()
                     await asyncio.wait({call})
                 await asyncio.wait_for(engine_cancelled.wait(), timeout=30)
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(WAIT_SECONDS):
                     while coordination.served_models.has_requests(served):
                         await asyncio.sleep(0.01)
                 assert inference_records(store.records) == ()
@@ -1127,7 +1128,7 @@ def test_an_inflight_attempt_keeps_its_target_until_completion_and_a_new_binding
                     control_lease_number=lease,
                 )
                 finish.set()
-                response = await asyncio.wait_for(request, 5)
+                response = await asyncio.wait_for(request, WAIT_SECONDS)
                 assert response.status == 200
                 assert response.headers[ARTIFACT_HEADER] == "artifact-1"
                 assert len(calls) == 1 and calls[0]["model"] == "load-1"

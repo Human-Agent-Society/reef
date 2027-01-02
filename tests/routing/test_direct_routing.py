@@ -51,6 +51,7 @@ from tests.routing.routing_fakes import (
     routing_headers,
     running_router,
 )
+from tests.support.polling import WAIT_SECONDS
 
 NEW_ROUTER_HASH = "2" * 64
 CONTROL_HEADERS = {"Authorization": "Bearer control"}
@@ -579,10 +580,15 @@ def test_policy_can_drain_a_cancelled_preview_while_an_error_response_is_still_s
             await write_eof(response, data)
 
         monkeypatch.setattr(web.Response, "write_eof", hold_error_response)
-        async with routed_service(tmp_path, managed=True) as service, asyncio.timeout(5):
+        # The preview's own timeout must not close the connection in place of the cancellation.
+        preview_timeout = 2 * int(WAIT_SECONDS)
+        async with (
+            routed_service(tmp_path, managed=True, timeout_seconds=preview_timeout) as service,
+            asyncio.timeout(WAIT_SECONDS),
+        ):
             service.router.hold = asyncio.Event()
             request = asyncio.create_task(service.chat({"model": "auto", "messages": user_message("x")}))
-            await asyncio.wait_for(service.router.arrived.wait(), 5)
+            await asyncio.wait_for(service.router.arrived.wait(), WAIT_SECONDS)
             invalid = asyncio.create_task(service.chat({"model": "unknown", "messages": user_message("hello")}))
             try:
                 await sending.wait()
@@ -637,7 +643,7 @@ async def start_slow_chat(
         )
     )
     acceptance = service.client.app[REQUEST_ACCEPTANCE]
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(WAIT_SECONDS):
         await started.wait()
         while not acceptance.active:
             await asyncio.sleep(0.01)
@@ -694,7 +700,7 @@ def test_upload_keeps_its_admitted_policy_across_publication_at_any_body_split(a
             assert not service.router.selections
             service.router.hold = asyncio.Event()
             finish.set()
-            await asyncio.wait_for(service.router.arrived.wait(), 5)
+            await asyncio.wait_for(service.router.arrived.wait(), WAIT_SECONDS)
             refused = await service.lifecycle(command("activate", 2, **activation, **scope))
             assert refused.status == 409
             service.router.hold.set()
@@ -798,7 +804,7 @@ def test_policy_switch_keeps_both_the_live_stream_and_json_retry_on_the_original
         async with (
             TestServer(new_app) as new_server,
             routed_service(tmp_path, managed=True, default="teacher", provider_chat=old_provider) as service,
-            asyncio.timeout(5),
+            asyncio.timeout(WAIT_SECONDS),
         ):
             old_body = {"model": "auto", "messages": user_message("old request")}
 

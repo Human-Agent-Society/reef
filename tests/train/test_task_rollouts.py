@@ -36,6 +36,7 @@ from reef.train.task_rollouts import (
     run_task_batches,
     training_rollout,
 )
+from tests.support.polling import WAIT_SECONDS
 
 
 def rollout(statuses: tuple[int, ...], answered: tuple[bool, ...]) -> TaskRollout:
@@ -431,7 +432,7 @@ def test_out_of_order_rollouts_fill_free_slots_and_return_in_submission_order(
             index = len(started)
             started.append(task_path)
             if len(started) == 1:
-                await asyncio.wait_for(next_started.wait(), timeout=3)
+                await asyncio.wait_for(next_started.wait(), timeout=WAIT_SECONDS)
             if task_path == second:
                 next_started.set()
             completed.append(index)

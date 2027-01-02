@@ -27,6 +27,7 @@ from reef.train.slime_backend.preparation import prepare_slime_job, to_slime_rol
 from reef.train.step_scheduling import StepScheduling
 from reef.train.task_rollouts import CHAT_COMPLETIONS_PATH, HarborSettings
 from tests.support.chat_templates import CharTemplate
+from tests.support.polling import WAIT_SECONDS
 from tests.support.request_training import atif
 
 limit = st.one_of(st.none(), st.integers(1, 40))
@@ -261,7 +262,7 @@ def test_failed_builds_are_shared_within_a_group_and_retried_between_groups(outc
             on_own_loop=lambda work: work,
         )
         cancelled = asyncio.create_task(HarborRolloutSession.built(session, task, 0))
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=WAIT_SECONDS)
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):
             await cancelled

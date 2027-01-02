@@ -40,6 +40,7 @@ from reef.harness.harbor.rollouts import (
 )
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import TaskRollout
+from tests.support.polling import WAIT_SECONDS
 from tests.support.provider_streams import STREAMS, events, folded
 from tests.support.stand_in_reef import StandInReef
 from tests.support.task_split import write_split_manifest
@@ -1265,7 +1266,7 @@ def test_a_failed_batch_waits_until_its_other_rollouts_stopped_also_when_it_is_c
         lab = CleaningLab()
         run = runner(reef, work_dir, lab)
         batch = asyncio.ensure_future(run.run_rollouts_async(batch_of(run, work_dir, 2), asyncio.Semaphore(2)))
-        await asyncio.wait_for(lab.stopping.wait(), timeout=5)
+        await asyncio.wait_for(lab.stopping.wait(), timeout=WAIT_SECONDS)
         if is_cancelled:
             # Deliver two distinct cancellations while the sibling is still in its cleanup.
             batch.cancel()

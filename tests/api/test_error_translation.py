@@ -72,6 +72,7 @@ from reef.storage.scenario.records import RecordConflictError
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
+from tests.support.polling import WAIT_SECONDS
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 
@@ -779,7 +780,7 @@ def test_each_failure_aborts_both_response_formats_and_leaves_the_next_request_u
                 try:
                     writer.write(b"GET /stream HTTP/1.1\r\nHost: reef\r\nAuthorization: Bearer secret\r\n\r\n")
                     await writer.drain()
-                    async with asyncio.timeout(5):
+                    async with asyncio.timeout(WAIT_SECONDS):
                         try:
                             while data := await reader.read(65536):
                                 raw.extend(data)
@@ -811,7 +812,10 @@ def test_each_failure_aborts_both_response_formats_and_leaves_the_next_request_u
                 assert payload in messages[0]
                 assert any(payload in entry for entry in server_logs)
 
-            async with asyncio.timeout(5), client.get("/stream", headers={"Authorization": "Bearer secret"}) as answer:
+            async with (
+                asyncio.timeout(WAIT_SECONDS),
+                client.get("/stream", headers={"Authorization": "Bearer secret"}) as answer,
+            ):
                 assert answer.status == 200
                 with pytest.raises(aiohttp.ClientError):
                     await answer.read()
@@ -859,7 +863,7 @@ def test_only_failures_before_prepare_can_replace_the_response_even_before_any_f
                     b"GET /stream HTTP/1.1\r\nHost: reef\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n"
                 )
                 await writer.drain()
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(WAIT_SECONDS):
                     try:
                         while chunk := await reader.read(1024):
                             raw.extend(chunk)

@@ -33,6 +33,7 @@ from reef.inference.remote.service import (
 from reef.inference.residency import AdapterCapacityExhaustedError, adapter_name
 from reef.inference.types import full_weight_name
 from reef.protocol.base import ReefError
+from tests.support.polling import WAIT_SECONDS
 from tests.support.remote_inference import (
     ADAPTER,
     CONTROL_TOKEN,
@@ -669,11 +670,11 @@ def test_cancelled_pinned_forward_keeps_draining_and_preserves_binding(component
             assert await asyncio.to_thread(engine.generation_started.wait, 5)
             assert len(pins.active) == 1
             task.cancel()
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), WAIT_SECONDS)
             task.cancel()
             await asyncio.sleep(0)
             release.set()
-            await asyncio.wait_for(completed.wait(), 5)
+            await asyncio.wait_for(completed.wait(), WAIT_SECONDS)
             assert not task.done()
             assert len(pins.active) == 1 and not pins.uncertain
             engine.release_generation.set()
@@ -940,7 +941,7 @@ def test_router_abort_reaches_each_worker_with_the_same_generated_id(count, late
         session = SimpleNamespace(get=get, post=post)
         generation.disconnect(session, "http://router")
         try:
-            await asyncio.wait_for(reached.wait(), 5)
+            await asyncio.wait_for(reached.wait(), WAIT_SECONDS)
         finally:
             await generation.finish()
         return targets, generation.abort_body, calls
