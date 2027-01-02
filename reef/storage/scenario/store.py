@@ -31,6 +31,27 @@ class ScenarioStoreConflictError(ReefError):
     """A commit's expected commit number or content conflicts with the stored history."""
 
 
+class CommitWriterError(ScenarioStoreConflictError):
+    """Another control instance writes the commits of the scenario now, so this one commits nothing more to it."""
+
+
+class ControlWriter(ABC):
+    """The control instance of this process, as the writer of the commits of the scenarios that it loads.
+
+    Purpose: the publisher, which takes the control lease, implements it, and ``ScenarioStore.take_commits`` reads it.
+    """
+
+    @property
+    @abstractmethod
+    def writer_id(self) -> str | None:
+        """The non-empty ID of the instance, which no other instance has, also after it lost the lease. None before it
+        took the lease."""
+
+    @abstractmethod
+    def holds_lease(self) -> bool:
+        """Read from the coordination store whether the lease is still this instance's: no other one took it."""
+
+
 class StoredRecipeError(ReefError):
     """Scenarios of the database store a recipe that an earlier Reef ran for them, and this Reef runs none.
 
@@ -166,6 +187,16 @@ class ScenarioStore(ABC):
         """Give ``observer`` each commit that this session lands from now on (``append_commit``), after the observers
         that the session has. The session does not close it: its owner does."""
 
+    def take_commits(self, control: ControlWriter) -> None:
+        """Make ``control`` the one writer of the scenario's commits, before the session reads them.
+
+        From then on, no session of another writer appends a commit, so the history that this session reads stays
+        complete until it appends one itself. Raise ``CommitWriterError`` when another control instance has the
+        lease. A session that never took the commits appends without this check, and so does a store that does not
+        implement it, such as this default.
+        """
+        return
+
     @abstractmethod
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
         """Persist the commit numbered ``expected_commit_number + 1`` with its consumption progress.
@@ -174,7 +205,8 @@ class ScenarioStore(ABC):
         (ignoring only ``recorded_at``) returns the original record, even after
         later commits. Different content or
         a stale expected commit number raises ``ScenarioStoreConflictError``.
-        This check is not a lease: the caller still runs one training writer of a scenario at a time.
+        After ``take_commits``, a session whose writer is no longer the stored one raises ``CommitWriterError``. The
+        caller still runs one training writer of a scenario at a time.
 
         An exception can occur after the commit becomes durable. Callers
         inspect history or retry the same commit before repeating training.

@@ -72,15 +72,15 @@ What you can rely on
 - Training runs outside the transaction. A retried job reuses its result or reconciles its progress. Unsaved
   optimizer work can run again (`checkpoint cadence <../user-guide/operate.rst#set-the-checkpoint-cadence>`__).
 - Prepare-and-commit cycles run one at a time. External effects must still be idempotent or recoverable.
-- One control process at a time may write a scenario's commits. The expected commit number finds a conflict, but it
-  is no lease.
+- One control process at a time writes a scenario's commits: the one that loaded the scenario while it held the
+  control lease (``take_commits``). The store refuses a commit of any earlier one.
 
 Where the contracts are
 -----------------------
 
 The docstrings state each contract:
 
-- ``append_commit`` and ``recover`` in `ScenarioStore <../../reef/storage/scenario/store.py>`__.
+- ``take_commits``, ``append_commit`` and ``recover`` in `ScenarioStore <../../reef/storage/scenario/store.py>`__.
 - Artifact binding and publication in `Repository <../../reef/artifact/repository.py>`__.
 - Training commits in `TrainingCommits <../../reef/control/scenario/training_commits.py>`__.
 - Activation and restore in `ArtifactChanges <../../reef/control/scenario/artifact_changes.py>`__.

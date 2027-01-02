@@ -346,6 +346,7 @@ def assemble_dispatcher(
         control_instance=lifecycle,
     )
     lifecycle.publisher = publisher
+    factory.control_writer = publisher
     serving = ScenarioServing(registry, coordination.served_models, publisher)
     records = DispatcherRecords(work, record_access, refuses_images=refuses_images(trainer_live))
     artifacts = ArtifactOperations(work)

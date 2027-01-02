@@ -21,39 +21,15 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_re
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
-from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
-from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects
+from tests.support.runtime_stubs import harness_live_objects
 from tests.support.serving import publish_loaded
-
-
-class StepJobs(StubTrainingComponent):
-    """A harness training component whose ``n``-th job saves one checkpoint holding ``model.txt`` = ``step <n>``. With
-    ``block``, a job waits in ``submit``, on the thread of the training worker, so the job keeps running."""
-
-    def __init__(self, artifact_dir: Path) -> None:
-        super().__init__(artifact_dir, name="steps", shares_scenarios=True)
-        self.block = False
-        self.started = Event()
-        self.resume = Event()
-
-    def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        if self.block:
-            self.started.set()
-            assert self.resume.wait(10), "the test did not release the cycle"
-        step = len(self.submitted)
-        assert self.checkpoint_root is not None
-        path = self.checkpoint_root / f"{job.data.data_id.replace(':', '-')}-{step}"
-        path.mkdir(parents=True)
-        (path / "model.txt").write_text(f"step {step}", encoding="utf-8")
-        return (SavedCheckpoint(0, str(path), str(path)),)
+from tests.support.step_jobs import StepJobs, train_body
 
 
 def make_dispatcher(
@@ -93,11 +69,6 @@ def scored_pair(scenario: str, index: int) -> tuple[AgentRecord, AgentRecord]:
         references=(f"i{index}",),
     )
     return inference, report
-
-
-def train_body() -> dict[str, object]:
-    """A training request, which the harness trainer of a scenario without a recipe answers with one job."""
-    return {"text": "train", "session": "", "artifact_id": "", "parameters": {"objective": TEST_METHOD}}
 
 
 def loaded_names(dispatcher: Dispatcher) -> list[str]:

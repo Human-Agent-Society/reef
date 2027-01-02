@@ -64,7 +64,7 @@ from reef.observability.commits import CommitExperimentObserver, ExperimentRepor
 from reef.protocol.base import ReefError
 from reef.storage.coordination.served_models import ServedModels
 from reef.storage.scenario.commits import CommitRecord, parse_scenario_metadata, served_snapshot
-from reef.storage.scenario.store import ScenarioSettings, ScenarioStorage, ScenarioStore
+from reef.storage.scenario.store import ControlWriter, ScenarioSettings, ScenarioStorage, ScenarioStore
 from reef.train.component import ScenarioRoot
 from reef.train.harness_backend.facts import HARNESS_COMPONENT
 
@@ -191,6 +191,8 @@ class ScenarioFactory:
         self.local_artifact_dir = local_artifact_dir
         self.experiment_tracker = experiment_tracker
         self.storage = scenario_storage
+        #: This process as the writer of commits, which control assembly sets. None appends without the check.
+        self.control_writer: ControlWriter | None = None
         self.experiment_reports = (
             experiment_reports if experiment_reports is not None else ExperimentReportQueue(experiment_tracker)
         )
@@ -330,6 +332,9 @@ class ScenarioFactory:
         try:
             self.storage.prepare_scenario(name)
             store.use_snapshots(RepositoryCommitSnapshots(backend, start_artifact))
+            if self.control_writer is not None:
+                # Before the history is read: no commit of an earlier control instance lands after it.
+                store.take_commits(self.control_writer)
             head_record = store.recover(checkpoint=checkpoint)
             commit_number = 0 if head_record is None else head_record.commit_number
             records = committed_records(store, head_record)
