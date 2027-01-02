@@ -307,6 +307,11 @@ def test_a_file_in_a_trace_reaches_the_prompt_as_its_type_and_size(
     shown = reefine_formatting.media_in_short(payload)
     assert "AAAA" not in json.dumps(shown) and len(json.dumps(shown)) < 1000
     assert abs(int(json.dumps(shown).split(" bytes, not shown]")[0].rsplit(" ", 1)[1]) - size) <= 2
+    # The words around a file in a text stay.
+    assert reefine_formatting.media_in_short(f"see data:image/png;base64,{data}\nIs the label left?").split("]") == [
+        f"see [image/png, {len(data) * 3 // 4} bytes, not shown",
+        "\nIs the label left?",
+    ]
     # The arguments of a tool call are no file, whatever their names are.
     call = {"type": "tool_use", "input": {"format": "csv", "data": "1,2"}, "name": text}
     assert reefine_formatting.media_in_short(call) == call
