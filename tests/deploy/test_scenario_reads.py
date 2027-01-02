@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock
@@ -354,10 +355,10 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         reader = EvaluationReads(reads, queue, reads.data)
         kind = EVALUATION_ROLLOUT_KIND_CONTRACT
 
-        def add(i, j, score):
+        def add(i, j, score, evaluation_id="e1"):
             rollout = EvaluationRollout(
                 "math",
-                "e1",
+                evaluation_id,
                 "artifact-1",
                 "weights",
                 i,
@@ -400,6 +401,31 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         monkeypatch.setattr(queue, "read_items", read_page)
         assert page(True)["total"] == 2
         assert fetched == [first]
+        # Remote reads advance a queue-wide cursor even for changes to another evaluation.
+        other = add(0, 0, 0.5, "e2")
+        scanned = []
+        prefix_changes = queue.prefix_changes
+
+        def remote_changes(name, sequence, **kwargs):
+            changes = queue.read_changes(name, sequence, payload=False)
+            scanned.extend(item.id for item in changes)
+            result = prefix_changes(name, sequence, **kwargs)
+            return replace(result, sequence=changes[-1].changed_sequence) if changes else result
+
+        with monkeypatch.context() as feed:
+            feed.setattr(queue, "prefix_changes", remote_changes)
+            assert page(True)["total"] == page(True)["total"] == 2
+            assert scanned == [other]
+
+            # A busy feed can return every row. Do not fetch the entire evaluation a second time.
+            def whole(name, sequence, **kwargs):
+                return replace(prefix_changes(name, 0, **kwargs), sequence=sequence)
+
+            feed.setattr(queue, "prefix_changes", whole)
+            full_reads = Mock(wraps=queue.items)
+            feed.setattr(queue, "items", full_reads)
+            assert page(True)["total"] == 2
+            full_reads.assert_not_called()
         # Same count, new sequence. A waiting rollout no longer counts as a failure.
         queue.write_metadata(EVALUATIONS_QUEUE, first, RETRY_WAIT_METADATA, True)
         assert page(True)["total"] == 1
@@ -407,7 +433,7 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
 
         def expire(name, ids, *, payload):
             found = read_items(name, ids, payload=payload)
-            assert queue.maintenance.delete_final(finished_before=float("inf")) == 4
+            assert queue.maintenance.delete_final(finished_before=float("inf")) == 5
             return found
 
         monkeypatch.setattr(queue, "read_items", expire)

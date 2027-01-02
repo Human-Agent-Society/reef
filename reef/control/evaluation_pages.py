@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from reef.control.evaluation_progress import (
     rollout_cancelled,
@@ -214,6 +214,11 @@ class EndedRollouts:
             kind=EVALUATION_ROLLOUT_KIND,
             id_prefix=prefix,
         )
+        if previous is not None and (changes.items or changes.count != previous.count):
+            # Busy remote queues can return the complete prefix instead of a delta.
+            # Rebuild directly from that response when complete, avoiding another full read.
+            self.forget(previous)
+            previous = None
         if previous is None:
             if changes.count != len(changes.items) or changes.count > n * width:
                 return None
@@ -246,9 +251,6 @@ class EndedRollouts:
             with self.lock:
                 self.last = entry
         else:
-            if changes.items or changes.count != previous.count:
-                self.forget(previous)
-                return None
             entry = previous
         if lowest_first:
             positions = page_positions(entry.order, width, offset, limit)
@@ -259,11 +261,17 @@ class EndedRollouts:
         if previous is not None:
             items = work.rollout_items_by_id([rollout_item_id(evaluation_id, i, j) for i, j in positions])
             after = work.queue.prefix_changes(
-                EVALUATIONS_QUEUE, entry.sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+                EVALUATIONS_QUEUE, changes.sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
             )
             if after.items or after.count != entry.count:
                 self.forget(entry)
                 return None
+            # The feed includes other evaluations. Retain the cursor only after both
+            # checks pass, without overwriting a newer entry from a concurrent request.
+            if after.sequence > entry.sequence:
+                with self.lock:
+                    if self.last is entry:
+                        self.last = replace(entry, sequence=after.sequence)
         return selected_page(scenario, evaluation_id, positions, items, total, entry.means)
 
     def forget(self, entry: EndedOrder) -> None:
