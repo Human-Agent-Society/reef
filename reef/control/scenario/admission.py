@@ -52,8 +52,9 @@ class ScenarioAdmission(ConfiguredPlugin, ABC):
     def check_creation(self, scenario: str, *, registered_count: int) -> None:
         """Check whether the new ``scenario`` may be created.
 
-        ``registered_count`` is the number of registered scenarios, without
-        ``scenario``. To refuse the scenario, raise ``ScenarioLimitReachedError``.
+        ``registered_count`` is the number of registered scenarios and of
+        creations in progress, without ``scenario``. To refuse the scenario,
+        raise ``ScenarioLimitReachedError``.
         """
 
     def needs_registered_count(self) -> bool:
