@@ -371,16 +371,22 @@ def call_key(
         previous = sha256_text(previous + value.sha256)
         prefixes.append(previous)
     response = payload.get("response")
-    if isinstance(response, Mapping):
-        # Reef keeps some streams as the bytes that it sent. Their reply is what these bytes add up to.
-        response = recorded_response(response)
-    replies = [atif_form(message, provider) for message in reply_messages(response) or []]
+    # Reef keeps some streams as the bytes that it sent. Their reply is what these bytes add up to.
+    sent = recorded_response(response) if isinstance(response, Mapping) else None
+    replies = [atif_form(message, provider) for message in reply_messages(sent) or []]
+    try:
+        reply = reply_sha256(replies) if replies else None
+    except ValueError:
+        if sent is response:
+            raise
+        # The bytes of a stream can spell what a record cannot hold, such as half of a surrogate pair or NaN.
+        replies, reply = [], None
     return CallKey(
         trajectory,
         tuple(request),
         tuple(prefixes),
         len(replies),
-        reply_sha256(replies) if replies else None,
+        reply,
         require_unique_reply="scope" in identity and "session" not in identity,
     )
 

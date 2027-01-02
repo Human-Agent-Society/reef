@@ -240,8 +240,11 @@ def is_anthropic_response(response: object) -> bool:
     """Whether ``response`` is an Anthropic message, or the record of a stream of one (``recorded_response``)."""
     if not isinstance(response, Mapping):
         return False
-    first = next(recorded_events(response), None) if response.get("stream") is True else response
-    return first is not None and first.get("type") in ("message", "message_start")
+    if response.get("stream") is not True:
+        return response.get("type") == "message"
+    # A server can send a ping before the message starts.
+    first = next((event for event in recorded_events(response) if event.get("type") != "ping"), {})
+    return first.get("type") == "message_start"
 
 
 def payload_provider(payload: Mapping[str, Any]) -> str | None:

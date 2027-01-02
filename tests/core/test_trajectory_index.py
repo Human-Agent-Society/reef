@@ -523,6 +523,7 @@ def raw_stream(field: str, text: str, size: int) -> dict[str, JsonValue]:
     else:
         block: dict[str, JsonValue] = {"type": "content_block_delta", "index": 0}
         events = [
+            *([{"type": "ping"}] if size == 2 else []),
             {"type": "message_start", "message": {"type": "message", "role": "assistant", "content": []}},
             {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
             *({**block, "delta": {"type": "text_delta", "text": part}} for part in parts),
@@ -559,6 +560,14 @@ def test_a_call_continues_the_kept_stream_whose_reply_it_resends(
     assert [record.agent_record_id for record in linked] == [f"r{answered}", records[-1].agent_record_id]
 
 
-def test_a_damaged_kept_stream_has_no_reply() -> None:
-    key = call_key({"messages": [USER], "response": {"stream": True, "body_base64": "a"}})
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"stream": True, "body_base64": "a"},
+        {"stream": True, "body": 'data: {"choices": [{"index": 0, "delta": {"content": "\\ud800"}}]}\n\n'},
+    ],
+    ids=["no base64", "half a surrogate pair"],
+)
+def test_a_kept_stream_that_cannot_be_read_has_no_reply(response: JsonValue) -> None:
+    key = call_key({"messages": [USER], "response": response})
     assert key is not None and key.reply_count == 0
