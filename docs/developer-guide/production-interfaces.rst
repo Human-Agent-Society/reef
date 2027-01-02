@@ -1855,6 +1855,11 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - After the scenario commits a version that was published without moving the head
      - Nothing
+   * - ``RepositoryBackend.head``, ``RepositoryBackend.metadata``
+     - No: the default reads ``current`` once, and then ``snapshot_metadata`` of that version
+     - A service loads a scenario, or asks whether it has a registration
+     - ``head``: the head and its metadata without the artifact ID, both of one version; ``metadata``: the metadata
+       alone. ``None`` when the scenario has no head.
    * - ``RepositoryBackend.file_downloads``
      - No: the default is ``None``, and Reef serves the files itself
      - The default ``component_downloads`` calls it
@@ -1876,7 +1881,6 @@ its base class ``ArtifactRepository``:
 
    register(root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef
    current() -> SnapshotRef
-   metadata() -> Mapping[str, object] | None
    publish(artifact: Artifact, *, expected_parent: SnapshotRef, advance_head: bool = True) -> SnapshotRef
    publish_parts(parts: Mapping[str | None, StoredFiles], *, metadata: Mapping[str, object],
                  expected_parent: SnapshotRef, advance_head: bool) -> SnapshotRef
