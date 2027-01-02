@@ -10,7 +10,8 @@ provider that answers `READY`. It needs no GPU, Docker or key. Run everything fr
 
 ## Launch
 
-```sh
+```bash
+set -o pipefail
 verify=.agents/skills/verify-reef/instance.py
 D=$(mktemp -d)/reef
 $verify start "$D"

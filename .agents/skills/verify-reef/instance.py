@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -32,12 +33,15 @@ READY_SECONDS = 90
 
 
 def checkout() -> str:
-    """The commit of this repository, with a digest of the edits to tracked files when there are any."""
+    """The commit of this repository, with a digest of the edits and the new files when there are any."""
 
     def git(*arguments: str) -> bytes:
         return subprocess.run(["git", "-C", str(ROOT), *arguments], check=True, capture_output=True).stdout
 
     commit, edits = git("rev-parse", "HEAD").decode().strip(), git("diff", "HEAD")
+    for name in filter(None, git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0")):
+        path = ROOT / os.fsdecode(name)
+        edits += name + b"\0" + (hashlib.sha256(path.read_bytes()).digest() if path.is_file() else b"")
     return f"{commit}+{hashlib.sha256(edits).hexdigest()[:12]}" if edits else commit
 
 
@@ -59,7 +63,7 @@ def running(process: dict) -> psutil.Process | None:
 
 
 def call(instance: dict, method: str, path: str, body: str | None = None, headers: dict | None = None) -> dict:
-    """The request without its token, and the status, headers and body text of the answer."""
+    """The request without its token, and the answer. Without a whole answer the status is None and the body says why."""
     shown = {"content-type": "application/json"} if body is not None else {}
     shown.update(headers or {})
     sent = {"authorization": f"Bearer {instance['token']}", **shown}
@@ -67,10 +71,14 @@ def call(instance: dict, method: str, path: str, body: str | None = None, header
         instance["url"] + path, None if body is None else body.encode(), sent, method=method
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        try:
+            response = urllib.request.urlopen(request, timeout=60)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
             status, answer, text = response.status, dict(response.headers), response.read()
-    except urllib.error.HTTPError as error:
-        status, answer, text = error.code, dict(error.headers), error.read()
+    except (OSError, http.client.HTTPException) as error:
+        status, answer, text = None, {}, repr(error).encode()
     return {
         "request": {"method": method, "path": path, "headers": shown, "body": body},
         "status": status,
@@ -190,8 +198,12 @@ def request(arguments: argparse.Namespace) -> int:
         time.sleep(0.2)
     path.write_text(json.dumps({"passed": passed, "checkout": instance["checkout"], **exchange}, indent=2))
     receipt = {name.lower(): value for name, value in exchange["headers"].items()}.get("x-reef-agent-record-id")
-    print(f"{'ok  ' if passed else 'FAIL'} HTTP {exchange['status']}" + (f" receipt {receipt}" if receipt else ""))
-    print(exchange["body"])
+    output = sys.stdout if passed else sys.stderr
+    print(
+        f"{'ok  ' if passed else 'FAIL'} HTTP {exchange['status']}" + (f" receipt {receipt}" if receipt else ""),
+        file=output,
+    )
+    print(exchange["body"], file=output)
     return 0 if passed else 1
 
 
