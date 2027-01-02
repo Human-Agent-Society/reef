@@ -268,7 +268,8 @@ Holds one run, as a document of the Agent Trajectory Interchange Format (ATIF).
    * - ``artifact_id``
      - The version that produced the run, or ``None`` when the document names none
    * - ``policy_sampled``
-     - ``False`` when a model did not sample the turns that train, as in a demonstration; else ``True``
+     - ``False`` when a model did not sample the turns that train, as in a demonstration or a corrected reply; else
+       ``True``. When it is ``False``, training renders the text and ignores recorded token IDs.
    * - ``with_metadata(**fields)``, ``with_training(**fields)``
      - A new sample with these fields set. The old one does not change.
 
