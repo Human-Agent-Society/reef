@@ -39,15 +39,17 @@ class ScoredSolution:
 
 @dataclass
 class Candidate:
+    """A state of the archive. ``ancestors`` are the IDs of its parent, the parent of that one and so on to its seed,
+    also those that the archive no longer keeps."""
+
     candidate_id: str
     solution: str
     reward: float
     value: float
-    parent_id: str | None = None
+    ancestors: tuple[str, ...] = ()
     seed: bool = False
     visits: int = 0
     best_child_reward: float | None = None
-    children: set[str] = field(default_factory=set)
     output: str = ""
 
     @property
@@ -90,7 +92,6 @@ class PUCTArchive:
             solution,
             reward,
             reward if value is None else value,
-            parent_id=None,
             seed=True,
             output=output,
         )
@@ -166,18 +167,16 @@ class PUCTArchive:
         for solution, reward, value, output in normalized:
             if solution in existing_solutions:
                 continue
-            child = self._new_candidate(solution, reward, value, parent_id=parent_id, output=output)
+            child = self._new_candidate(solution, reward, value, parent=parent, output=output)
             self._items[child.candidate_id] = child
-            parent.children.add(child.candidate_id)
             child_candidates.append(child)
             existing_solutions.add(solution)
 
-        for _ in range(len(normalized) + failed_rollouts):
-            current: Candidate | None = parent
-            while current is not None:
-                current.visits += 1
-                current = self._items.get(current.parent_id) if current.parent_id else None
-            self.total_expansions += 1
+        rollouts = len(normalized) + failed_rollouts
+        for candidate_id in (parent_id, *parent.ancestors):
+            if candidate_id in self._items:
+                self._items[candidate_id].visits += rollouts
+        self.total_expansions += rollouts
 
         self._prune_top_children()
         self._prune()
@@ -202,11 +201,10 @@ class PUCTArchive:
                     "solution": candidate.solution,
                     "reward": candidate.reward,
                     "value": candidate.value,
-                    "parent_id": candidate.parent_id,
+                    "ancestors": list(candidate.ancestors),
                     "seed": candidate.seed,
                     "visits": candidate.visits,
                     "best_child_reward": candidate.best_child_reward,
-                    "children": sorted(candidate.children),
                     "output": candidate.output,
                 }
                 for candidate in self._items.values()
@@ -236,6 +234,8 @@ class PUCTArchive:
         ):
             raise ValueError("invalid PUCT archive snapshot metadata")
 
+        # An older snapshot names only the parent of each state, and none once the archive had dropped it.
+        parents = {row.get("candidate_id"): row.get("parent_id") for row in rows if isinstance(row, Mapping)}
         restored: dict[str, Candidate] = {}
         for row in rows:
             if not isinstance(row, Mapping):
@@ -245,11 +245,10 @@ class PUCTArchive:
                 solution = row["solution"]
                 reward = float(row["reward"])
                 value = float(row["value"])
-                parent_id = row["parent_id"]
+                ancestors = row["ancestors"] if "ancestors" in row else ancestor_chain(candidate_id, parents)
                 seed = row["seed"]
                 visits = int(row["visits"])
                 best_child_reward = row["best_child_reward"]
-                children = row["children"]
                 output = row.get("output", "")
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError("invalid PUCT archive candidate snapshot") from exc
@@ -258,7 +257,10 @@ class PUCTArchive:
                 or not candidate_id
                 or candidate_id in restored
                 or not isinstance(solution, str)
-                or (parent_id is not None and not isinstance(parent_id, str))
+                or not isinstance(ancestors, Sequence)
+                or isinstance(ancestors, (str, bytes))
+                or any(not isinstance(ancestor, str) for ancestor in ancestors)
+                or len({candidate_id, *ancestors}) != 1 + len(ancestors)
                 or not isinstance(seed, bool)
                 or visits < 0
                 or not math.isfinite(reward)
@@ -269,9 +271,6 @@ class PUCTArchive:
                         not isinstance(best_child_reward, (int, float)) or not math.isfinite(float(best_child_reward))
                     )
                 )
-                or not isinstance(children, Sequence)
-                or isinstance(children, (str, bytes))
-                or any(not isinstance(child, str) for child in children)
             ):
                 raise ValueError("invalid PUCT archive candidate snapshot")
             restored[candidate_id] = Candidate(
@@ -279,24 +278,15 @@ class PUCTArchive:
                 solution=solution,
                 reward=reward,
                 value=value,
-                parent_id=parent_id,
+                ancestors=tuple(ancestors),
                 seed=seed,
                 visits=visits,
                 best_child_reward=(None if best_child_reward is None else float(best_child_reward)),
-                children=set(children),
                 output=output,
             )
 
-        known_ids = set(restored)
         if not restored:
             raise ValueError("PUCT archive snapshot contains no candidates")
-        for candidate in restored.values():
-            if candidate.parent_id is not None and candidate.parent_id not in known_ids:
-                raise ValueError("PUCT archive snapshot references a missing parent")
-            if not candidate.children.issubset(known_ids):
-                raise ValueError("PUCT archive snapshot references missing children")
-            if any(restored[child].parent_id != candidate.candidate_id for child in candidate.children):
-                raise ValueError("PUCT archive snapshot has inconsistent parent/child links")
 
         self.exploration = exploration
         self.max_size = max_size
@@ -311,7 +301,7 @@ class PUCTArchive:
         reward: float,
         value: float,
         *,
-        parent_id: str | None,
+        parent: Candidate | None = None,
         seed: bool = False,
         output: str = "",
     ) -> Candidate:
@@ -322,7 +312,7 @@ class PUCTArchive:
             solution,
             float(reward),
             float(value),
-            parent_id=parent_id,
+            ancestors=() if parent is None else (parent.candidate_id, *parent.ancestors),
             seed=seed,
             output=output,
         )
@@ -330,19 +320,8 @@ class PUCTArchive:
         return candidate
 
     def _lineage(self, candidate_id: str) -> set[str]:
-        lineage: set[str] = set()
-        current = self._items.get(candidate_id)
-        while current is not None:
-            lineage.add(current.candidate_id)
-            current = self._items.get(current.parent_id) if current.parent_id else None
-        stack = [candidate_id]
-        while stack:
-            item = self._items.get(stack.pop())
-            if item is None:
-                continue
-            lineage.add(item.candidate_id)
-            stack.extend(item.children)
-        return lineage
+        descendants = (item.candidate_id for item in self._items.values() if candidate_id in item.ancestors)
+        return {candidate_id, *self._items[candidate_id].ancestors, *descendants}
 
     def _prune(self) -> None:
         seeds = [item for item in self._items.values() if item.seed]
@@ -355,24 +334,30 @@ class PUCTArchive:
         for candidate_id in tuple(self._items):
             if candidate_id not in keep:
                 del self._items[candidate_id]
-        for item in self._items.values():
-            item.children.intersection_update(keep)
-            if item.parent_id not in keep:
-                item.parent_id = None
 
     def _prune_top_children(self) -> None:
         children_by_parent: dict[str, list[Candidate]] = {}
         for item in self._items.values():
-            if item.parent_id is not None:
-                children_by_parent.setdefault(item.parent_id, []).append(item)
+            if item.ancestors:
+                children_by_parent.setdefault(item.ancestors[0], []).append(item)
         remove: set[str] = set()
         for children in children_by_parent.values():
             children.sort(key=lambda item: item.value, reverse=True)
             remove.update(item.candidate_id for item in children[self.top_children :])
         for candidate_id in remove:
             del self._items[candidate_id]
-        for item in self._items.values():
-            item.children.difference_update(remove)
+
+
+def ancestor_chain(candidate_id: str, parents: Mapping[Any, Any]) -> list[str]:
+    """The ancestors of ``candidate_id``, nearest first, by the parent of each state."""
+    chain: list[str] = []
+    parent = parents.get(candidate_id)
+    while parent is not None:
+        if parent not in parents or parent in chain:
+            raise ValueError("PUCT archive snapshot has inconsistent parents")
+        chain.append(parent)
+        parent = parents[parent]
+    return chain
 
 
 # ---------------------------------------------------------------------------

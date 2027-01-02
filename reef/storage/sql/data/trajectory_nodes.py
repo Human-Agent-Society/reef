@@ -10,7 +10,7 @@ import json
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import product
+from itertools import chain, product
 from math import prod
 from typing import Any, NamedTuple
 
@@ -21,8 +21,16 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.trajectory.atif_calls import AtifCall, CallShape, atif_entries, atif_reply, call_shape
 from reef.core.trajectory.index import CallKey, ParentCandidate, best_parent, reply_sha256
 from reef.core.trajectory.payloads import atif_agent
-from reef.protocol.base import ReefError
+from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.segments import SegmentLine, SegmentPartition
+from reef.storage.sql.data.token_ids import (
+    CallTokenIds,
+    StoredTokenIds,
+    attach_token_ids,
+    detach_token_ids,
+    read_marks,
+    stored_token_ids,
+)
 from reef.storage.sql.tables import IN_LIST_SIZE, ScopedTable, batches
 
 #: The columns that place a row's content in a segment, NULL for content in the row itself.
@@ -45,7 +53,7 @@ def trajectory_node_table(metadata: MetaData, name: str, *scope_columns: Column[
     ``scope_columns`` are the columns of a store's namespace: none in a database of one store, ``storage_id`` in the
     PostgreSQL record database, ``owner`` in the data store. Each node is unique by them and ``node_sequence``, and
     an index finds the nodes of a scenario by ``list_sha256``. With ``segments``, the table also has the
-    ``SEGMENT_COLUMNS``, and ``entries_json`` and ``call_json`` are NULL in a node that a segment holds.
+    ``SEGMENT_COLUMNS``, and ``entries_json``, ``call_json`` and ``tokens_json`` are NULL in a node that a segment holds.
     """
     scope_names = [column.name for column in scope_columns]
     segment_columns = (
@@ -73,6 +81,8 @@ def trajectory_node_table(metadata: MetaData, name: str, *scope_columns: Column[
         Column("entries_json", Text, nullable=segments),
         Column("shape_json", Text),
         Column("call_json", Text, nullable=segments),
+        Column("tokens_json", Text),
+        Column("token_marks", Text),
         Column("body_bytes", BigInteger, nullable=False),
         Column("record_count", BigInteger, nullable=False),
         *segment_columns,
@@ -83,18 +93,21 @@ def trajectory_node_table(metadata: MetaData, name: str, *scope_columns: Column[
 
 
 class NodeContent(NamedTuple):
-    """What the trajectory nodes hold for one record's payload, as JSON: the ``entries_json`` of the nodes on its
-    path, root first, the ``shape_json`` of its root and the ``call_json`` of its own node."""
+    """What the trajectory nodes hold for one record's payload: the ``entries_json`` of the nodes on its path, root
+    first, the ``shape_json`` of its root, and the ``call_json`` and the token IDs of its own node."""
 
     entry_parts: tuple[str, ...]
     shape_json: str
     call_json: str
+    token_ids: CallTokenIds | None = None
 
     def atif_call(self) -> AtifCall:
         """The record's ATIF call, parsed anew, so that no two records share an object."""
         entries = tuple(entry for part in self.entry_parts for entry in json.loads(part))
         shape = json.loads(self.shape_json)
         call = json.loads(self.call_json)
+        if self.token_ids is not None:
+            call = attach_token_ids(call, self.token_ids)
         return AtifCall(
             CallShape(**shape["shape"]),
             entries,
@@ -110,25 +123,40 @@ def trajectory_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def node_line(entries_json: str, shape_json: str | None, call_json: str) -> str:
-    """The segment line of a trajectory node: one JSON object of its entries, its root shape or null, and its call."""
-    return f'{{"call":{call_json},"entries":{entries_json},"shape":{shape_json or "null"}}}'
+class NodeTexts(NamedTuple):
+    """The content of one trajectory node, as its columns or its segment line hold it. ``shape_json`` is None for a
+    node with a parent, and ``tokens_json`` for a call without token IDs."""
 
+    entries_json: str
+    shape_json: str | None
+    call_json: str
+    tokens_json: str | None
 
-def node_texts(line: str) -> tuple[str, str | None, str]:
-    """The ``entries_json``, ``shape_json`` and ``call_json`` of a node from its segment line (``node_line``)."""
-    node = json.loads(line)
-    return (
-        trajectory_json(node["entries"]),
-        None if node["shape"] is None else trajectory_json(node["shape"]),
-        trajectory_json(node["call"]),
-    )
+    def size(self) -> int:
+        """The UTF-8 length of these values, the ``body_bytes`` of the node."""
+        return sum(len(text.encode("utf-8")) for text in self if text is not None)
+
+    def line(self) -> str:
+        """The segment line of the node: one JSON object of these values. It has no ``tokens`` without token IDs."""
+        tokens = "" if self.tokens_json is None else f',"tokens":{self.tokens_json}'
+        return f'{{"call":{self.call_json},"entries":{self.entries_json},"shape":{self.shape_json or "null"}{tokens}}}'
+
+    @classmethod
+    def of_line(cls, line: str) -> NodeTexts:
+        """The content of the node whose segment line is ``line``."""
+        node = json.loads(line)
+        return cls(
+            trajectory_json(node["entries"]),
+            None if node["shape"] is None else trajectory_json(node["shape"]),
+            trajectory_json(node["call"]),
+            trajectory_json(node["tokens"]) if "tokens" in node else None,
+        )
 
 
 @dataclass(frozen=True)
 class NewNode:
     """The node of one record to add: its sequence, scenario and record ID, and its payload with that payload's key,
-    shape and ``call_json`` (``node_call_json``).
+    shape, ``call_json`` and token IDs (``node_call``).
 
     Purpose: a store gives these to ``TrajectoryNodes.append_many`` when it writes records. All but the sequence
     depend on the record alone, so a store can make them before it takes a lock.
@@ -141,6 +169,7 @@ class NewNode:
     key: CallKey
     shape: CallShape
     call_json: str
+    token_ids: CallTokenIds | None = None
     #: The ``agent_record_id`` of the node that the record says it follows (``declared_parent``), or None.
     declared_parent: str | None = None
 
@@ -150,10 +179,13 @@ def hashes_of(wanted: Iterable[tuple[NewNode, Sequence[str]]]) -> list[str]:
     return sorted({value for _, values in wanted for value in values})
 
 
-def node_call_json(payload: Mapping[str, Any], shape: CallShape) -> str:
-    """The ``call_json`` of the node of ``payload``: its reply entries and call fields."""
+def node_call(payload: Mapping[str, Any], shape: CallShape) -> tuple[str, CallTokenIds | None]:
+    """The ``call_json`` of the node of ``payload``, which is its reply entries and call fields without token IDs, and
+    the token IDs."""
     reply, call = atif_reply(payload, shape)
-    return trajectory_json({"reply": reply, "call": call})
+    values: dict[str, JsonValue] = {"reply": [[*entries] for entries in reply], "call": call}
+    detached = detach_token_ids(values)
+    return (trajectory_json(values), None) if detached is None else (trajectory_json(detached[0]), detached[1])
 
 
 @dataclass(frozen=True)
@@ -173,15 +205,15 @@ class TrajectoryNodes:
     * The shape and the tools of a node are those of its root: ``shape_json`` of a root is the JSON of the call's
       ``shape`` and ``agent``, and ``shape_json`` of any other node is ``NULL``.
     * ``call_json`` is the JSON of the call's ``reply`` and ``call``: its reply and its other request and response
-      fields.
+      fields. Its token IDs are not in it (``reef.storage.sql.data.token_ids``).
+    * ``tokens_json`` and ``token_marks`` are NULL, or the ``StoredTokenIds`` of the call's token IDs.
     * ``reply_count`` and ``reply_sha256`` are those of the call's ``CallKey``.
-    * ``body_bytes`` is the UTF-8 length of ``entries_json``, ``shape_json`` and ``call_json``.
+    * ``body_bytes`` is the UTF-8 length of ``entries_json``, ``shape_json``, ``call_json`` and ``tokens_json``.
     * ``record_count`` is 1 while the node's record is stored, plus the number of child nodes. A node whose count
       reaches 0 is deleted, so a node stays while a stored record needs its entries.
 
     ``segments`` is None, or the segment partition of a table with the ``SEGMENT_COLUMNS``. There, a node whose
-    ``entries_json`` is NULL keeps its ``entries_json``, ``shape_json`` and ``call_json`` in a segment line
-    (``node_line``).
+    ``entries_json`` is NULL keeps its ``NodeTexts`` in a segment line.
 
     Purpose: a SQL store makes it for its scope. The store adds a node when it writes a record (``append``), reads the
     ATIF calls of records back (``contents``) and releases the nodes of records that it deletes (``release``), in
@@ -213,7 +245,7 @@ class TrajectoryNodes:
             raise ValueError(f"record {agent_record_id!r} has no message list, so it has no trajectory node")
         self.append_many(
             connection,
-            [NewNode(node_sequence, scenario, agent_record_id, payload, key, shape, node_call_json(payload, shape))],
+            [NewNode(node_sequence, scenario, agent_record_id, payload, key, shape, *node_call(payload, shape))],
         )
 
     def candidates(
@@ -484,6 +516,7 @@ class TrajectoryNodes:
             found_list.sort(key=lambda found: found.sequence)
         values: list[dict[str, Any]] = []
         children: dict[int, int] = {}
+        token_ids: dict[int, tuple[int | None, CallTokenIds]] = {}
         for node in new_nodes:
             shape = node.shape
             # A reader goes over the nodes in sequence order, so a parent comes before its child. A writer that took
@@ -514,6 +547,8 @@ class TrajectoryNodes:
             if parent is None:
                 agent = atif_agent(node.payload["tools"], shape.provider) if shape.has_tools else None
                 shape_json = trajectory_json({"shape": shape.as_json(), "agent": agent})
+            if node.token_ids is not None:
+                token_ids[node.node_sequence] = (None if parent is None else parent.sequence, node.token_ids)
             values.append(
                 {
                     **self.nodes.scope,
@@ -528,7 +563,6 @@ class TrajectoryNodes:
                     "entries_json": entries_json,
                     "shape_json": shape_json,
                     "call_json": node.call_json,
-                    "body_bytes": len((entries_json + (shape_json or "") + node.call_json).encode("utf-8")),
                     "record_count": 1,
                 }
             )
@@ -543,6 +577,11 @@ class TrajectoryNodes:
                     node.agent_record_id,
                 )
             )
+        stored_ids = self.stored_token_ids(connection, token_ids)
+        for row in values:
+            texts = NodeTexts(row["entries_json"], row["shape_json"], row["call_json"], None)
+            sequence = row["node_sequence"]
+            row.update(token_columns(texts, stored_ids[sequence] if sequence in token_ids else None))
         connection.execute(table.insert(), values)
         # A parent that is new in this call gets its children here too. Most parents have one child, so this is
         # usually one statement.
@@ -586,17 +625,14 @@ class TrajectoryNodes:
             found.update((int(row["node_sequence"]), row) for row in rows)
         return sorted(found.values(), key=lambda row: int(row["node_sequence"]))
 
-    def contents(self, connection: Connection, node_sequences: Iterable[int]) -> dict[int, NodeContent]:
-        """The content of each node of ``node_sequences``: the entries of its path, its root's shape and its call."""
-        wanted = set(node_sequences)
-        columns = ("entries_json", "shape_json", "call_json")
-        rows = self.paths(connection, wanted, *columns, *(SEGMENT_COLUMNS if self.segments is not None else ()))
-        texts: dict[int, tuple[str, str | None, str]] = {}
+    def texts(self, connection: Connection, rows: Sequence[RowMapping]) -> dict[int, NodeTexts]:
+        """The content of the nodes of ``rows``, which ``paths`` read with ``content_columns``, by sequence."""
+        texts: dict[int, NodeTexts] = {}
         packed: dict[int, SegmentLine] = {}
         for row in rows:
             sequence = int(row["node_sequence"])
             if row["entries_json"] is not None:
-                texts[sequence] = (row["entries_json"], row["shape_json"], row["call_json"])
+                texts[sequence] = NodeTexts(*(row[name] for name in NodeTexts._fields))
                 continue
             line = None if self.segments is None else row_line(row)
             if line is None:
@@ -604,14 +640,26 @@ class TrajectoryNodes:
             packed[sequence] = line
         if packed and self.segments is not None:
             for sequence, text in zip(packed, self.segments.read_text(list(packed.values())), strict=True):
-                texts[sequence] = node_texts(text)
+                texts[sequence] = NodeTexts.of_line(text)
+        return texts
+
+    def content_columns(self) -> tuple[str, ...]:
+        """The columns that ``texts`` and ``token_ids`` read."""
+        return (*NodeTexts._fields, "token_marks", *(SEGMENT_COLUMNS if self.segments is not None else ()))
+
+    def contents(self, connection: Connection, node_sequences: Iterable[int]) -> dict[int, NodeContent]:
+        """The content of each node of ``node_sequences``: the entries of its path, its root's shape and its call."""
+        wanted = set(node_sequences)
+        rows = self.paths(connection, wanted, *self.content_columns())
+        texts = self.texts(connection, rows)
+        token_ids = resolved_token_ids(rows, texts, wanted)
         paths: dict[int, tuple[tuple[str, ...], str]] = {}
         contents: dict[int, NodeContent] = {}
         # A parent has a smaller sequence than its children, so it comes first.
         for row in rows:
             sequence = int(row["node_sequence"])
             parent = row["parent_sequence"]
-            entries_json, shape_json, call_json = texts[sequence]
+            entries_json, shape_json, call_json, _ = texts[sequence]
             if parent is None:
                 if shape_json is None:
                     raise ValueError(f"the root node {sequence} has no shape")
@@ -621,8 +669,47 @@ class TrajectoryNodes:
                 # A retry adds no entry. This also keeps old stores with chains of retries cheap to read.
                 paths[sequence] = (above if entries_json == "[]" else (*above, entries_json), root_shape_json)
             if sequence in wanted:
-                contents[sequence] = NodeContent(*paths[sequence], call_json)
+                contents[sequence] = NodeContent(*paths[sequence], call_json, token_ids.get(sequence))
         return contents
+
+    def stored_token_ids(
+        self, connection: Connection, calls: Mapping[int, tuple[int | None, CallTokenIds]]
+    ) -> dict[int, StoredTokenIds]:
+        """What each node of ``calls`` stores of its token IDs, by sequence. ``calls`` maps the sequence of a node that
+        the caller writes to its parent or None, and to its token IDs. A parent is stored, or is in ``calls`` too.
+
+        Only a prompt that does not continue its parent's IDs (``token_ids.stored_token_ids``) needs a read of them."""
+        table = self.nodes.table
+        parents = {parent for parent, _ in calls.values() if parent is not None and parent not in calls}
+        marks: dict[int, tuple[tuple[int, str], ...]] = {}
+        for batch in batches(sorted(parents)):
+            rows = connection.execute(
+                select(table.c.node_sequence, table.c.token_marks).where(
+                    self.nodes.condition(), table.c.node_sequence.in_(batch), table.c.token_marks.is_not(None)
+                )
+            )
+            marks.update((int(sequence), read_marks(marks_json)) for sequence, marks_json in rows)
+        stored: dict[int, StoredTokenIds] = {}
+        unlike: dict[int, int] = {}
+        for sequence, (parent, token_ids) in calls.items():
+            if parent is None:
+                found = stored_token_ids(token_ids)
+            elif parent in calls:
+                found = stored_token_ids(token_ids, parent_sequence=calls[parent][1].sequence)
+            else:
+                found = stored_token_ids(token_ids, marks.get(parent, ()))
+            if found is not None:
+                stored[sequence] = found
+            elif parent is not None:
+                unlike[sequence] = parent
+        if unlike:
+            path_rows = self.paths(connection, set(unlike.values()), *self.content_columns())
+            above = resolved_token_ids(path_rows, self.texts(connection, path_rows), set(unlike.values()))
+            for sequence, parent in unlike.items():
+                found = stored_token_ids(calls[sequence][1], parent_sequence=above[parent].sequence)
+                if found is not None:
+                    stored[sequence] = found
+        return stored
 
     def release(self, connection: Connection, node_sequences: Iterable[int]) -> None:
         """Release the nodes of deleted records: each loses its record, and each node whose count reaches 0 is
@@ -651,6 +738,48 @@ class TrajectoryNodes:
             for batch in batches([sequence for sequence, _ in released]):
                 connection.execute(table.delete().where(self.nodes.condition(), table.c.node_sequence.in_(batch)))
             pending = Counter(int(parent) for _, parent in released if parent is not None)
+
+
+def token_columns(texts: NodeTexts, token_ids: StoredTokenIds | None) -> dict[str, object]:
+    """The columns of a node with the content ``texts`` and the token IDs ``token_ids``, which are not in ``texts``."""
+    tokens_json = None if token_ids is None else token_ids.to_json()
+    return {
+        "tokens_json": tokens_json,
+        "token_marks": None if token_ids is None else token_ids.marks_json(),
+        "body_bytes": texts._replace(tokens_json=tokens_json).size(),
+    }
+
+
+def resolved_token_ids(
+    rows: Sequence[RowMapping], texts: Mapping[int, NodeTexts], wanted: Iterable[int]
+) -> dict[int, CallTokenIds]:
+    """The token IDs of each node of ``wanted`` that has some, from the ``rows`` of all nodes on their paths and the
+    content ``texts`` of those."""
+    stored: dict[int, StoredTokenIds] = {}
+    parents: dict[int, int | None] = {}
+    for row in rows:
+        sequence = int(row["node_sequence"])
+        parents[sequence] = None if row["parent_sequence"] is None else int(row["parent_sequence"])
+        tokens_json, marks_json = texts[sequence].tokens_json, row["token_marks"]
+        if (tokens_json is None) != (marks_json is None):
+            raise ReefError(f"the token IDs of trajectory node {sequence} are damaged")
+        if tokens_json is not None:
+            stored[sequence] = StoredTokenIds.from_json(tokens_json, marks_json)
+    found: dict[int, CallTokenIds] = {}
+    for sequence in wanted:
+        if sequence not in stored:
+            continue
+        # Each node up the path gives the part of the shared IDs that it does not share with its own parent.
+        parts: list[list[int]] = []
+        needed, above = stored[sequence].shared, parents[sequence]
+        while needed and above is not None and above in stored:
+            node = stored[above]
+            if needed > node.shared:
+                parts.append([*node.prompt, *node.completion][: needed - node.shared])
+                needed = node.shared
+            above = parents[above]
+        found[sequence] = stored[sequence].resolved(list(chain.from_iterable(reversed(parts))))
+    return found
 
 
 class EvictionSizes:

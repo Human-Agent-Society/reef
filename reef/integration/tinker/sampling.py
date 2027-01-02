@@ -504,6 +504,21 @@ def chat_request(payload: dict[str, Any]) -> tuple[list[dict[str, str]], dict[st
     return messages, params
 
 
+def text_before_stop(text: str, stop: object) -> str:
+    """Return ``text`` up to the first stop string that it completes, or all of it when it holds none.
+
+    ``stop`` is a request's ``stop``: a string, or a list whose strings are the stop strings. Other entries, such as
+    token IDs, and empty strings cut nothing.
+    """
+    stops = [stop] if isinstance(stop, str) else stop if isinstance(stop, list) else []
+    matches = [
+        (index + len(value), index)
+        for value in stops
+        if isinstance(value, str) and value and (index := text.find(value)) >= 0
+    ]
+    return text[: min(matches)[1]] if matches else text
+
+
 def sample_chat(
     sampler: TinkerSampler,
     sampler_path: str | None,
@@ -518,8 +533,9 @@ def sample_chat(
 
     The reply starts in reasoning when ``is_reasoning_pre_opened`` says so for the rendered prompt's tail and, for a
     request that ends with an assistant message, that message's content: the prefill that the reply continues.
-    ``split_reasoning`` then splits it, and ``closing_tag_warning`` reads it. The training capture keeps every sampled
-    token, whatever the split.
+    ``split_reasoning`` then splits it, and ``closing_tag_warning`` reads it. Tinker's tokens can include the stop
+    string that ended the reply, which an OpenAI answer leaves out, so the reply ends before it
+    (``text_before_stop``). The training capture keeps every sampled token, whatever the split and the stop.
 
     A positive ``topk_logprobs`` records the sampler's top ``topk_logprobs`` log probabilities at each sampled
     token in the capture (``topk_indices``, ``topk_log_probs``). Those must be the log probabilities that the
@@ -559,7 +575,7 @@ def sample_chat(
         sampler.decode(prompt[-PROMPT_TAIL_TOKEN_COUNT:], skip_special_tokens=False),
         prefill=messages[-1]["content"] if messages[-1]["role"] == "assistant" else "",
     )
-    text = sampler.decode(result.tokens)
+    text = text_before_stop(sampler.decode(result.tokens), params.get("stop"))
     reasoning, content = split_reasoning(text, pre_opened=pre_opened)
     response = chat_completion(
         model if payload.get("model") is None else payload["model"],

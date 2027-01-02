@@ -49,9 +49,14 @@ def read_records(
     }
 
 
+def record_detail(stored: StoredRecord) -> dict[str, Any]:
+    """The summary of a stored record with its ``payload``, as the record detail gives it."""
+    return {**record_metadata(stored), "payload": stored.item.payload}
+
+
 def read_record(scenario: Scenario, record_id: str) -> dict[str, Any] | None:
     stored = scenario.records.read_for_audit(scenario.name, record_id)
-    return None if stored is None else {**record_metadata(stored), "payload": stored.item.payload}
+    return None if stored is None else record_detail(stored)
 
 
 def read_commits(

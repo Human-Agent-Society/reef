@@ -23,7 +23,12 @@ from reef.storage.scenario.observer import CommitObserver, notify_committed, not
 from reef.storage.scenario.records import RecordStore
 from reef.storage.scenario.samples import TrainingState
 from reef.storage.scenario.state_documents import StateStorage
-from reef.storage.scenario.store import ScenarioStore, ScenarioStoreConflictError
+from reef.storage.scenario.store import (
+    CommitWriterError,
+    ControlWriter,
+    ScenarioStore,
+    ScenarioStoreConflictError,
+)
 
 
 def commit_at(records: tuple[CommitRecord, ...], number: int) -> CommitRecord | None:
@@ -58,6 +63,8 @@ class CommitHistory(ABC):
       nothing when ``same_commit(e, r)`` and raises ``CommitHistoryError``
       otherwise. If ``r.commit_number`` is below the last commit number of ``H``, it raises
       ``CommitHistoryError``. Otherwise ``records()`` is ``(*H, r)`` afterwards.
+    - ``writer()`` is the last writer ID that ``replace_writer`` stored, or None. ``replace_writer(old, new)``
+      stores ``new`` and returns True when ``writer()`` is ``old``; otherwise it changes nothing and returns False.
     - ``locked()``: no other session or process appends while the block runs.
     - ``training_run_position()`` is ``(s, n)``: ``s`` is the commit number of the last
       ``"train_from"`` record in ``H``, or 0 when there is none, and ``n`` is
@@ -82,6 +89,14 @@ class CommitHistory(ABC):
     @abstractmethod
     def append(self, record: CommitRecord) -> None:
         """Persist one commit before returning."""
+
+    @abstractmethod
+    def writer(self) -> str | None:
+        """The ID of the control instance that writes the commits, or None when none took them."""
+
+    @abstractmethod
+    def replace_writer(self, old: str | None, new: str) -> bool:
+        """Store ``new`` as the writer when it is still ``old``, in one transaction; return whether it did."""
 
     @abstractmethod
     def locked(self) -> AbstractContextManager[None]:
@@ -159,6 +174,8 @@ class CommitHistoryScenarioStore(ScenarioStore):
         self._read_history: tuple[CommitRecord, ...] = ()
         self._cached_history: tuple[CommitRecord, ...] = ()
         self._snapshots: CommitSnapshots | None = None
+        #: The writer that this session appends as, or None when it did not take the commits.
+        self.writer: str | None = None
         self._lock = RLock()
         self._closed = False
 
@@ -215,6 +232,39 @@ class CommitHistoryScenarioStore(ScenarioStore):
             self._ensure_open()
             return self._commit_history.training_run_position()
 
+    def take_commits(self, control: ControlWriter) -> None:
+        writer = control.writer_id
+        if writer is None:
+            return
+        while True:
+            with self._lock:
+                self._ensure_open()
+                stored = self._commit_history.writer()
+                self.writer = writer
+            if stored == writer:
+                return
+            # In this order: when this instance has the lease after ``stored`` was read, no later holder wrote
+            # ``stored``, and one that takes the commits from now on makes the replacement fail.
+            if not control.holds_lease():
+                raise CommitWriterError(
+                    f"control instance {writer} lost the control lease, so it does not load scenario {self._scenario!r}"
+                )
+            with self._lock:
+                self._ensure_open()
+                if self._commit_history.replace_writer(stored, writer):
+                    return
+
+    def check_writer(self) -> None:
+        """Raise ``CommitWriterError`` when another writer took the commits from this session. Call it in the
+        transaction that appends."""
+        if self.writer is not None:
+            stored = self._commit_history.writer()
+            if stored != self.writer:
+                raise CommitWriterError(
+                    f"control instance {stored} writes the commits of scenario {self._scenario!r} now, "
+                    f"not {self.writer}"
+                )
+
     def append_commit(self, *, expected_commit_number: int, commit: CommitRecord) -> CommitRecord:
         recorded = self.append_checked_commit(expected_commit_number, commit)
         # Outside the lock, as the commit landed: an identical retry is reported again, so observers tolerate repeats.
@@ -251,6 +301,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
                 raise ScenarioStoreConflictError(
                     f"expected commit number {expected_commit_number}, current commit number is {current_commit_number}"
                 )
+            self.check_writer()
             self._commit_history.append(commit)
             return commit
 
@@ -286,6 +337,7 @@ class CommitHistoryScenarioStore(ScenarioStore):
             adopted = checkpoint if checkpoint_commit_number > last_commit_number else None
             if adopted is not None:
                 head = adopted
+                self.check_writer()
                 self._commit_history.append(head)
             elif applicable:
                 head = applicable[-1]

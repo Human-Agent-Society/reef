@@ -91,7 +91,8 @@ SERVICES: tuple[ServiceContract, ...] = (
             "The manifest ``recipe.yml``: what the scripts may do, the schema of the reports, and the component that "
             "the recipe trains. The round's scripts choose the training data and the version that serves."
         ),
-        lease="Needs the control lease. Standbys wait for it; an instance that loses it stops.",
+        lease="Needs the control lease. Standbys wait for it; an instance that loses it stops. Only the "
+        "instance that loaded a scenario last commits to it: from that load on, a new commit of another is refused.",
         scaling=(
             "One active instance and any number of standbys. A standby takes over within 10 seconds after a normal "
             "stop, and after a crash when the 30-second control lease runs out."

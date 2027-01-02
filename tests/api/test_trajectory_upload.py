@@ -200,7 +200,7 @@ def test_non_finite_numbers_and_nul_are_refused_at_the_data_routes(tmp_path):
             f"{DATA}/metadata", headers=HEADERS, json={"ids": ["plain"], "patch": {"note": "a\0b"}}
         )
         assert response.status == 400, await response.text()
-        assert (await client.get(f"{DATA}/a%00b", headers=HEADERS)).status == 404
+        assert (await client.get(f"{DATA}/a%00b", headers=HEADERS)).status == 400
         listing = await (await client.get(f"{DATA}?content=1", headers=HEADERS)).text()
         assert "\0" not in listing
         assert json.loads(listing, parse_constant=lambda name: (_ for _ in ()).throw(ValueError(name)))
