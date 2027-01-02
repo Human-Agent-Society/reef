@@ -17,6 +17,7 @@ from reef.core.work.data import MAX_ITEMS_PER_CREATE
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
+from reef.storage.data.segments import LocalSegmentStore
 from reef.storage.data.sets import SetRevisionConflictError
 from reef.storage.data.store import DataStore
 from reef.storage.sql.data import writes
@@ -37,13 +38,14 @@ def trajectory(item_id: str, text: str = "hi", **metadata) -> NewItem:
 def open_store(request, tmp_path):
     """Open the store again over the same data, except in memory, where each call gives the one store."""
     with closing(LocalTaskFileStore(tmp_path / "task-files")) as task_files:
+        segments = LocalSegmentStore(tmp_path / "segments")
         if request.param == "postgres":
             url, schema = request.getfixturevalue("postgres_config")
-            yield lambda: PostgresDataStore(url, task_files, schema=schema)
+            yield lambda: PostgresDataStore(url, task_files, schema=schema, segments=segments)
         elif request.param == "sqlite":
-            yield lambda: SQLiteDataStore(tmp_path / "data", task_files)
+            yield lambda: SQLiteDataStore(tmp_path / "data", task_files, segments=segments)
         else:
-            memory = SQLiteDataStore(None, task_files)
+            memory = SQLiteDataStore(None, task_files, segments=segments)
             yield lambda: memory
 
 
@@ -641,12 +643,18 @@ def test_a_new_set_has_all_its_items_or_does_not_exist(store):
     with pytest.raises(ValueError, match="not a trajectory"):
         store.trajectory_writes.create_set("acme", "t", "other", {}, [NewItem("x", {}, {"kind": "task"})])
     assert state(store) == before and store.stored_sets.read("acme", "trajectory_set") == (made,)
+    # A stored trajectory keeps its metadata, so it would not join the set.
+    with pytest.raises(ItemConflictError, match="stored already"):
+        store.trajectory_writes.create_set("acme", "t", "other", {}, [trajectory("c"), trajectory("a")])
+    assert state(store) == before and store.stored_sets.read("acme", "trajectory_set") == (made,)
     empty, created = store.trajectory_writes.create_set("acme", "t", "other", {}, [])
     assert created and members(store, empty.name) == set()
 
 
 @pytest.mark.parametrize("bytes_for_segment", [1, 1 << 30])
-def test_of_several_writers_of_one_source_one_writes_its_whole_set(open_store, monkeypatch, bytes_for_segment):
+def test_of_several_writers_of_one_source_one_writes_its_whole_set(
+    open_store, monkeypatch, tmp_path, bytes_for_segment
+):
     """Each writer has a store of its own, as the control instances of two processes do."""
     monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", bytes_for_segment)
     stores = [open_store() for _ in range(4)]
@@ -666,7 +674,12 @@ def test_of_several_writers_of_one_source_one_writes_its_whole_set(open_store, m
         number = int(winner.removeprefix("set-"))
         expected = {f"{number}/{index}" for index in range(number + 1)}
         assert members(stores[0], winner) == expected
-        assert {item.item_id for item in stores[0].query("acme", ItemFilter(kind="trajectory"))} == expected
+        stored = stores[0].query("acme", ItemFilter(kind="trajectory"))
+        assert {item.item_id: item.content["steps"][0]["message"] for item in stored} == dict.fromkeys(
+            expected, str(number)
+        )
+        in_segments = any(path.is_file() for path in (tmp_path / "segments").rglob("*"))
+        assert in_segments == (bytes_for_segment == 1)
     finally:
         for opened in {id(opened): opened for opened in stores}.values():
             opened.close()

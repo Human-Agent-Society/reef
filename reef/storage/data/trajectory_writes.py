@@ -73,15 +73,16 @@ class TrajectoryWrites(ABC):
     ) -> tuple[StoredSet, bool]:
         """Make the stored trajectory set ``name`` with ``items``, in one transaction, and return it with True.
 
-        ``items`` are at most ``MAX_ITEMS_PER_CREATE`` trajectories, which the store stores as ``DataStore.create``
-        does, and each joins the set. When the owner has a trajectory set with ``source_key`` or ``name`` already, the
+        ``items`` are at most ``MAX_ITEMS_PER_CREATE`` new trajectories, which the store stores as ``DataStore.create``
+        does, and each joins the set (``publish`` adds stored trajectories to a set). When the owner has a trajectory set with ``source_key`` or ``name`` already, the
         store writes nothing and returns that set with False, as ``StoredSets.create`` does. So of several writers of
         one source, also in several processes, one writes its whole set, and the others read which one.
 
         Raises:
             ValueError: an argument breaks the rules of ``StoredSets.create`` or ``DataStore.create``, or an item is
                 not a trajectory.
-            ItemConflictError: the owner stores an ID of ``items`` with another digest. Nothing is stored.
+            ItemConflictError: the owner stores an ID of ``items`` already, also with the same content, which may be in
+                other sets. Nothing is stored.
         """
 
     @abstractmethod

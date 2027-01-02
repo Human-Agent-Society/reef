@@ -111,6 +111,7 @@ from reef.storage.data.trajectory_writes import (
     TrajectoryWrites,
     check_publication,
     check_replacement_condition,
+    joining_items,
 )
 from reef.storage.scenario.record_items import (
     RunCallStore,
@@ -217,6 +218,7 @@ __all__ = [
     "evaluation_call_item",
     "files_digest",
     "held_sets",
+    "joining_items",
     "patched_metadata",
     "record_item",
     "run_call_summary",

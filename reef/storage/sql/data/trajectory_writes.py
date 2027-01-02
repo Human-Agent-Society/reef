@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from reef.storage.data.item_writes import replaced_trajectory_digest
-from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
+from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import ListChange, changed_lists
 from reef.storage.data.sets import StoredSet
 from reef.storage.data.trajectory_writes import (
@@ -134,7 +134,10 @@ class SQLTrajectoryWrites(TrajectoryWrites):
         with self.database.transaction(segment_access="read" if has_segments else None) as connection:
             stored, made = self.stored_sets.create_within(connection, owner, TRAJECTORY_SET, name, source_key, checked)
             if made and pending.prepared:
-                self.item_writes.write_creates_within(connection, owner, pending)
+                for item in self.item_writes.write_creates_within(connection, owner, pending):
+                    if not item.inserted:
+                        # It would keep its metadata, which does not name the set.
+                        raise ItemConflictError(f"item {item.item_id!r} of {owner!r} is stored already")
             return stored, made
 
     def replace_content(

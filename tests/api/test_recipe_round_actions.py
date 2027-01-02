@@ -305,6 +305,32 @@ def test_a_set_registration_is_whole_or_absent_and_its_key_keeps_its_request(tmp
         assert finished.status == 200 and await finished.json() == plan.result()
         assert store.stored_sets.read("s", "trajectory_set", names=["earlier"])
 
+        # A plan of a release that kept no title takes the one of its request, and not the one of another request.
+        request = {"key": "k5", "records": ["i3"], "title": "mine"}
+        plan = SetPlan(fingerprint_of(request), "untitled", 1, 0, ("i3",))
+        rounds.store.write_state_document(key=f"{rounds.prefix}set/k5", document=json.dumps(plan.document()))
+        finished = await client.post(f"{ROUND}/sets", headers=src, json=request)
+        assert finished.status == 200 and await finished.json() == plan.result()
+        (made,) = store.stored_sets.read("s", "trajectory_set", names=["untitled"])
+        assert made.attributes["title"] == "mine"
+
+        # Another call makes the set of the key while this one finds the items of an earlier plan: its plan holds.
+        request = {"key": "k6", "records": ["i3"], "title": "k6"}
+        earlier = SetPlan(fingerprint_of(request), "restored", 1, 0, ("i3",), "k6")
+        held = SetPlan(fingerprint_of(request), "held", 2, 0, ("i3", "i4"), "k6")
+        rounds.store.write_state_document(key=f"{rounds.prefix}set/k6", document=json.dumps(earlier.document()))
+
+        def written(data, owner, _plan) -> bool:
+            rounds.write_set_plan("k6", held)
+            source = f"recipe-round:s:{rounds.run_id}:k6"
+            data.stored_sets.create(owner, "trajectory_set", name="held", source_key=source, attributes={})
+            return True
+
+        with monkeypatch.context() as patch:
+            patch.setattr(recipe_sets, "earlier_items_written", written)
+            answer = await client.post(f"{ROUND}/sets", headers=src, json=request)
+        assert answer.status == 200 and await answer.json() == held.result()
+
         # A title that the set refuses writes neither a plan nor an item.
         refused = await client.post(
             f"{ROUND}/sets", headers=src, json={"key": "k3", "records": ["i1"], "title": "t" * 17000}

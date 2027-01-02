@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import batched
+from types import MappingProxyType
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
@@ -114,7 +115,7 @@ def register_set(
         raise ValueError("this deployment has no data store to write a trajectory set to")
     if data.trajectory_writes is None:
         raise ValueError("this deployment's data store cannot write a trajectory set in one transaction")
-    plan = registered_plan(dispatcher, data, owner, credential, key)
+    plan = registered_plan(dispatcher, data, owner, credential, key, titles={fingerprint: title})
     if plan is None:
         trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, chosen)
         made = SetPlan(fingerprint, uuid.uuid4().hex, len(record_ids), len(trajectories), tuple(skipped), title)
@@ -147,9 +148,15 @@ def set_source_key(credential: RoundCredential, key: str) -> str:
 
 
 def registered_plan(
-    dispatcher: Dispatcher, data: DataStore, owner: str, credential: RoundCredential, key: str
+    dispatcher: Dispatcher,
+    data: DataStore,
+    owner: str,
+    credential: RoundCredential,
+    key: str,
+    titles: Mapping[str, str] = MappingProxyType({}),
 ) -> SetPlan | None:
-    """The plan of the set that the run of ``credential`` registered with ``key``, or None when it registered none."""
+    """The plan of the set that the run of ``credential`` registered with ``key``, or None when it registered none.
+    ``titles`` gives the title of a request by its fingerprint, for a plan of a release that kept none."""
     found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=set_source_key(credential, key))
     with dispatcher.lifecycle.access.locked(credential.scenario) as current:
         rounds = scenario_recipe_rounds(current, credential.run_id)
@@ -159,17 +166,21 @@ def registered_plan(
     if plan is None or not earlier_items_written(data, owner, plan):
         return None
     # An earlier release wrote the items before the set, and stopped in between.
-    data.stored_sets.create(
+    made, _ = data.stored_sets.create(
         owner,
         TRAJECTORY_SET,
         name=plan.set_name,
         source_key=set_source_key(credential, key),
         attributes={
-            "title": plan.title or key,
+            "title": plan.title or titles.get(plan.request, key),
             "source": set_source(plan, credential.scenario, credential.run_id, key),
         },
     )
-    return plan
+    if made.name == plan.set_name:
+        return plan
+    # Another call found no items of the earlier plan, and made a set of its own before they came back.
+    with dispatcher.lifecycle.access.locked(credential.scenario) as current:
+        return scenario_recipe_rounds(current, credential.run_id).set_plan(key, made.name)
 
 
 def earlier_items_written(data: DataStore, owner: str, plan: SetPlan) -> bool:
