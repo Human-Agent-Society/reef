@@ -38,7 +38,7 @@ from reef.storage.sql.coordination.database import (
     QueueCounters,
     TransactionCoordinationDatabase,
 )
-from reef.storage.sql.postgres_engine import NO_ANSWER
+from reef.storage.sql.postgres_engine import FLUSH_AFTER, NO_ANSWER
 
 #: The columns of a changed item that a ``WorkItem`` stores as parsed JSON, with the value of an empty column.
 STORED_JSON: Mapping[str, object] = {"progress_json": (), "result_json": None, "metadata_json": {}}
@@ -363,7 +363,7 @@ class SQLWorkRows(SQLWorkPart):
         written = self.database.statement(
             ("write unchanged item", names, numbered), lambda: build().returning(*self.returned)
         )
-        saved = connection.execute(written, bound).mappings().first()
+        saved = connection.execute(written, bound, execution_options=FLUSH_AFTER).mappings().first()
         return None if saved is None else self.saved_item(item, values, saved)
 
     @property
@@ -373,14 +373,7 @@ class SQLWorkRows(SQLWorkPart):
 
     def next_number(self) -> CTE:
         """The part of a statement that locks the counter of ``step_queue`` and takes its next number, ``value``."""
-        counter = self.database.tables.queue_sequence
-        return (
-            update(counter)
-            .where(counter.c.queue == bindparam("step_queue"))
-            .values(value=counter.c.value + 1)
-            .returning(counter.c.value)
-            .cte("step")
-        )
+        return self.database.step_counter().cte("step")
 
     def append_item(
         self,
@@ -419,7 +412,7 @@ class SQLWorkRows(SQLWorkPart):
 
         statement = self.database.statement(("append new item",), build)
         bound = {"step_queue": work.queue, **{f"new_{name}": value for name, value in values.items()}}
-        sequence = connection.execute(statement, bound).scalar()
+        sequence = connection.execute(statement, bound, execution_options=FLUSH_AFTER).scalar()
         return None if sequence is None else new_item(dict(work.payload), values, int(sequence))
 
     def finish_item(
