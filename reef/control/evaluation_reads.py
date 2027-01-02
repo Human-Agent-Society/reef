@@ -14,17 +14,15 @@ import json
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
+from reef.control.evaluation_pages import EndedRollouts, rollout_page
 from reef.control.evaluation_progress import (
     current_rollout_attempt,
-    rollout_cancelled,
     rollout_ended,
-    rollout_failed,
     rollout_outcome,
-    rollout_result,
     rollout_waits,
 )
 from reef.control.evaluation_reads_calls import EvaluationCallReads
@@ -32,15 +30,13 @@ from reef.core.errors import InternalError, ServiceUnavailableError
 from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND_CONTRACT,
-    EVALUATIONS_QUEUE,
     agent_calls_kept,
     item_position,
     rollout_attempts,
-    rollout_item_id,
 )
-from reef.core.work.queue import FINAL_STATES, WorkItem
+from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue
-from reef.protocol.evaluation.scores import RolloutScore, mean_benchmark_score, mean_score
+from reef.protocol.evaluation.scores import mean_benchmark_score
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.items import StoredItem
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
@@ -249,6 +245,7 @@ class EvaluationReads(EvaluationCallReads):
     def __init__(self, source: EvaluationSource, queue: WorkQueue, store: DataStore | None) -> None:
         super().__init__(source, queue, store)
         self.ended_progress = EndedProgress()
+        self.ended_rollouts = EndedRollouts()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
 
@@ -268,101 +265,22 @@ class EvaluationReads(EvaluationCallReads):
         stored = self.get(scenario, evaluation_id)
         if stored is None:
             return None
-        request = stored.request
-        per_task = request.rollouts_per_task
-        task_indexes: Sequence[int] = range(len(request.task_names))
-        if benchmark is not None:
-            benchmarks = request.collection.benchmarks if request.collection is not None else ()
-            names = next((set(names) for key, names in benchmarks if key == benchmark), set())
-            task_indexes = [index for index, name in enumerate(request.task_names) if name in names]
-        items: tuple[WorkItem, ...] | None = None
-        means: dict[int, float | None] = {}
-        needs_all_items = state != "all" or lowest_first
-        include_task_means = needs_all_items or benchmark is not None
-        filtered_states: Collection[str] | None = None
-        if needs_all_items:
-            if not lowest_first:
-                if state == "running":
-                    filtered_states = ("assigned", "running")
-                elif state == "failed":
-                    filtered_states = FINAL_STATES
-            if filtered_states is None and stored.finished_at is None:
-                items = self.running_rollouts(evaluation_id, scenario)
-            else:
-                items = self.rollouts(evaluation_id, scenario, payload=False, states=filtered_states)
-        elif include_task_means:
-            page_tasks = task_indexes[offset // per_task : (offset + limit - 1) // per_task + 1]
-            item_ids = [
-                rollout_item_id(evaluation_id, index, repeat) for index in page_tasks for repeat in range(per_task)
-            ]
-            items = self.rollout_items_by_id(item_ids)
-        if include_task_means and filtered_states is None:
-            scores: dict[int, list[RolloutScore]] = {}
-            for item in items or ():
-                if item.scenario == scenario and item.state == "finished" and not rollout_waits(item):
-                    scores.setdefault(item_position(item.id)[1], []).append(rollout_result(item).score)
-            means = {index: mean_score(values) for index, values in scores.items()}
-        if lowest_first:
-            task_indexes = sorted(task_indexes, key=lambda index: (means.get(index) is None, means.get(index) or 0))
-        if state == "all":
-            total = len(task_indexes) * per_task
-            positions = [
-                (task_indexes[position // per_task], position % per_task)
-                for position in range(offset, min(offset + limit, total))
-            ]
-            if items is None:
-                item_ids = [rollout_item_id(evaluation_id, index, repeat) for index, repeat in positions]
-                items = self.rollout_items_by_id(item_ids)
-        else:
-            selected_tasks = set(task_indexes)
-            matching: dict[int, list[int]] = {}
-            for item in items or ():
-                _, index, repeat = item_position(item.id)
-                if index not in selected_tasks or rollout_waits(item):
-                    continue
-                if (state == "running" and item.state in ("assigned", "running")) or (
-                    state == "failed" and rollout_ended(item) and not rollout_cancelled(item) and rollout_failed(item)
-                ):
-                    matching.setdefault(index, []).append(repeat)
-            matching_positions = [(index, repeat) for index in task_indexes for repeat in matching.get(index, ())]
-            total = len(matching_positions)
-            positions = matching_positions[offset : offset + limit]
-            if filtered_states is not None and positions:
-                page_task_set = {index for index, _ in positions}
-                if "finished" in filtered_states:
-                    mean_source: list[WorkItem] | tuple[WorkItem, ...] = items or ()
-                else:
-                    # Query existing finished items per page task instead of loading the whole evaluation history
-                    # or synthesizing rollouts_per_task absent IDs.
-                    mean_source = [
-                        found
-                        for index in sorted(page_task_set)
-                        for found in self.queue.items(
-                            EVALUATIONS_QUEUE,
-                            id_prefix=rollout_item_id(evaluation_id, index, 0).rsplit(":", 1)[0] + ":",
-                            payload=False,
-                            states=("finished",),
-                        )
-                    ]
-                scores = {}
-                for item in mean_source:
-                    if item.scenario == scenario and item.state == "finished" and not rollout_waits(item):
-                        index = item_position(item.id)[1]
-                        if index in page_task_set:
-                            scores.setdefault(index, []).append(rollout_result(item).score)
-                means = {index: mean_score(values) for index, values in scores.items()}
-        page_ids = {rollout_item_id(evaluation_id, index, repeat) for index, repeat in positions}
-        views = self.rollout_views(
+        page = rollout_page(
+            self,
+            self.ended_rollouts,
             scenario,
             stored,
-            [item for item in items or () if item.id in page_ids and item.scenario == scenario],
-            positions=positions,
-            calls=calls,
+            offset=offset,
+            limit=limit,
+            state=state,
+            benchmark=benchmark,
+            lowest_first=lowest_first,
         )
-        page: dict[str, object] = {"rollouts": views, "total": total, "offset": offset}
-        if include_task_means:
-            page["task_means"] = {index: means.get(index) for index, _ in positions}
-        return page
+        views = self.rollout_views(scenario, stored, page.items, positions=page.positions, calls=calls)
+        result: dict[str, object] = {"rollouts": views, "total": page.total, "offset": offset}
+        if page.means is not None:
+            result["task_means"] = page.means
+        return result
 
     def rollouts_json(self, scenario: str, evaluation_id: str, *, calls: bool = True) -> list[dict[str, Any]] | None:
         """The rollouts of one evaluation, in task and repeat order, each as ``{task, task_index, repeat, state,
