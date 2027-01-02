@@ -631,7 +631,7 @@ class TaskRolloutRunner(RolloutRunner[TaskRollout]):
         try:
             return await self.build_task_environment(task_path, asyncio.Semaphore(1))
         except SandboxCapacityError as exc:
-            return str(exc)
+            return str(exc) or type(exc).__name__
 
     async def build_task_environment(self, task_path: Path, slots: asyncio.Semaphore) -> str:
         """Start and stop the task's environment, holding one of ``slots``: "", or the error of the second failed try.

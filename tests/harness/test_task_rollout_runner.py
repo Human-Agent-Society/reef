@@ -500,6 +500,19 @@ def test_a_build_refused_for_want_of_capacity_names_itself_and_fails_only_its_ow
     assert [rollout.error for rollout in rollouts] == [error, error, "", ""]
 
 
+def test_a_refusal_without_a_text_still_fails_the_rollouts_of_its_task(reef: StandInReef, tmp_path: Path) -> None:
+    class RefusingLab(StandInLab):
+        async def build_environment(self, task_path, *, overrides) -> str:
+            raise SandboxCapacityError
+
+    task = written_task(tmp_path / "tasks", "t1")
+    lab = RefusingLab({"reward": 1.0})
+    running = runner(reef, tmp_path, lab, environment="e2b")
+    rollouts = running.run_rollouts([RolloutRequest(running.harness, running.policy_model, str(task))] * 2)
+    assert [rollout.error for rollout in rollouts] == ["the environment of t1 did not start: SandboxCapacityError"] * 2
+    assert lab.calls == []
+
+
 def test_a_build_that_fails_once_is_tried_again_and_the_rollouts_run(reef: StandInReef, tmp_path: Path) -> None:
     task = written_task(tmp_path / "tasks", "t1")
     lab = TemplateLab({"t1": "429: rate limit"}, failing_builds=1)
