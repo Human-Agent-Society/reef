@@ -584,3 +584,17 @@ def test_a_failed_messages_call_stays_in_its_conversation(streamed: bool) -> Non
         AgentRecord("failed", "s", RequestType.INFERENCE, {"messages": resent, "response": failed}, 1.0),
     ]
     assert conversations(records) == [records]
+
+
+def test_the_items_of_a_stream_that_broke_off_keep_their_order() -> None:
+    call: JsonValue = {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"}
+    events: list[JsonValue] = [
+        {"type": "response.output_text.delta", "output_index": 0, "delta": "one"},
+        {"type": "response.output_item.done", "output_index": 1, "item": call},
+    ]
+    response = {"stream": True, "body": "".join(f"data: {json.dumps(event)}\n\n" for event in events)}
+    response["complete"] = False
+    first = call_key({"input": [USER], "response": response})
+    again = call_key({"input": [USER, {"role": "assistant", "content": "one"}, call]})
+    assert first is not None and again is not None and first.reply_count == 2
+    assert again.continues(1, first.reply_count, first.reply_sha256)

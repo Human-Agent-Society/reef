@@ -62,7 +62,7 @@ def folded_response(response: Mapping[str, Any], *, unfinished: bool) -> Mapping
         # A terminal event that holds output items holds the whole reply.
         is_whole = fold.terminal_response is not None and bool(fold.terminal_response.get("output"))
         if unfinished and not is_whole and folded is not None and isinstance(folded.get("output"), list):
-            folded = {**folded, "output": [*finished_items(events), *open_text_items(events)]}
+            folded = {**folded, "output": sent_items(events)}
     except (AttributeError, KeyError, TypeError):
         # Reef relays any bytes that an engine sends. A malformed event must not stop the reader of the records.
         return None
@@ -90,29 +90,25 @@ def open_tool_blocks(events: list[dict[str, Any]]) -> frozenset[int]:
     )
 
 
-def finished_items(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The output items of a Responses stream that ``events`` finish, in output order."""
-    items = {
+def sent_items(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The output items of a Responses stream that broke off, in output order: each finished item, and an assistant
+    message with the text so far for each item that got text and did not finish. The fold keeps such text only when no
+    message finished before it."""
+    finished = {
         event.get("output_index", 0): event["item"]
         for event in events
         if event.get("type") == "response.output_item.done" and isinstance(event.get("item"), dict)
     }
-    return [items[index] for index in sorted(items)]
-
-
-def open_text_items(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """An assistant message for each output item of a Responses stream that got text in ``events`` and did not finish,
-    in output order. The fold keeps such text only when no message finished before it."""
-    finished = {event.get("output_index", 0) for event in events if event.get("type") == "response.output_item.done"}
     texts: dict[int, str] = {}
     for event in events:
         index = event.get("output_index", 0)
         if event.get("type") == "response.output_text.delta" and index not in finished:
             texts[index] = texts.get(index, "") + event["delta"]
-    return [
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": texts[index]}]}
-        for index in sorted(texts)
-    ]
+    open_items = {
+        index: {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+        for index, text in texts.items()
+    }
+    return [item for _, item in sorted({**finished, **open_items}.items())]
 
 
 def without_partial_tool_calls(response: Mapping[str, Any]) -> Mapping[str, Any]:
