@@ -99,7 +99,7 @@ def test_vision_forward_partitions_every_pixel_and_rejects_mismatched_grids(imag
 
     vision = Vision()
     with pytest.MonkeyPatch.context() as patch:
-        patch.setitem(sys.modules, "transformers", SimpleNamespace(__version__="5.12.1"))
+        patch.setitem(sys.modules, "transformers", SimpleNamespace(__version__="5.19.0"))
         patch.setitem(
             sys.modules, "transformers.modeling_outputs", SimpleNamespace(BaseModelOutputWithPooling=SimpleNamespace)
         )

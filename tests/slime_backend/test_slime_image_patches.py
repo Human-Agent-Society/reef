@@ -33,7 +33,9 @@ def installed_slime(tmp_path) -> Path:
 @pytest.mark.integration
 def test_docker_patch_sequence_can_be_rebuilt_and_rejects_duplicate_context(installed_slime):
     patches = image_patches()
-    assert sorted(patch.name for patch in patches) == sorted(path.name for path in (DOCKER / "patch").glob("*.patch"))
+    assert sorted(patch.name for patch in patches) == sorted(
+        path.name for path in (DOCKER / "patch").glob("slime_*.patch")
+    )
 
     def contents():
         return {

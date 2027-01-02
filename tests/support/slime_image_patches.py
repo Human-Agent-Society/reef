@@ -1,6 +1,6 @@
 """Apply the Slime patches of the training image to a copy of the installed Slime source.
 
-``docker/Dockerfile.reef`` applies each patch in ``docker/patch/`` to the pinned Slime with ``git apply``. Several
+``docker/Dockerfile.reef`` applies each ``docker/patch/slime_*.patch`` to the pinned Slime with ``git apply``. Several
 patches change the same file, so each patch must apply after the patches before it. This module reads the patch
 order from the Dockerfile and applies the patches in that order, without fuzz, as the image build does.
 """
@@ -19,7 +19,7 @@ DOCKER = Path(__file__).resolve().parents[2] / "docker"
 DIRECTORY_OF_VARIABLE = {"SLIME_SITE": Path("."), "SLIME_MODELS": Path("slime_plugins/models")}
 
 APPLY_COMMAND = re.compile(
-    r'git -C "\$(?P<variable>\w+)" apply (?:-p(?P<strip>\d+) )?"\$PWD/docker/patch/(?P<name>[\w.]+)"'
+    r'git -C "\$(?P<variable>\w+)" apply (?:-p(?P<strip>\d+) )?"\$PWD/docker/patch/(?P<name>slime_[\w.]+)"'
 )
 
 

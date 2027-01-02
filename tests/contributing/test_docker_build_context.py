@@ -141,6 +141,15 @@ def test_the_checkout_sends_every_required_source_and_patch_before_the_editable_
     assert patches | {"pyproject.toml", "reef/__init__.py", "docker/Dockerfile.reef"} <= sent
 
 
+@pytest.mark.integration
+def test_ci_checks_the_vision_tower_with_the_versions_of_the_training_image() -> None:
+    recipe = (REPO_ROOT / "docker/Dockerfile.reef").read_text()
+    workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    for package in ("transformers", "tokenizers"):
+        (version,) = re.findall(rf"^ARG {package.upper()}_VERSION=(\S+)$", recipe, re.MULTILINE)
+        assert re.findall(rf"\b{package}==(\S+)", workflow) == [version]
+
+
 # Fixes: a3fabe02d
 @given(st.lists(st.from_regex("[a-z][a-z0-9_]{0,9}", fullmatch=True), max_size=8))
 def test_nested_runtime_files_are_excluded_without_hiding_source(parts):
