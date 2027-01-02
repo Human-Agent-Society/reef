@@ -156,6 +156,11 @@ Tokenizers 0.23 or later to encode only the new text of each turn
 adds SGLang's own changes for these versions to the base's SGLang 0.5.21. It
 does not cover SGLang's diffusion models.
 
+Qwen3.5 gets other token IDs than in earlier images for text with combining
+marks, such as Hindi, Thai or Arabic with vowel signs. Transformers 5.12.1 split
+such text with Qwen2's rules; 5.19.0 follows the model's `tokenizer.json`. Token
+IDs that an earlier image recorded for such text differ from a new encoding.
+
 ### FlashInfer
 
 The image replaces the base's FlashInfer with 0.7.2.post1. Versions before 0.7.0
