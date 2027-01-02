@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 from reef.core.closing import CloseErrors
+from reef.execution.executor.placement import OPTIONAL_HOST_CACHE_ENV
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import read_json, write_json
 from reef.train.slime_backend.arguments import job_slime_arguments
@@ -103,6 +104,7 @@ class SlimeWorkers:
         runtime_env = job_runtime_env()
         if with_engines:
             runtime_env["env_vars"][SGLANG_PLUGIN_ENV] = "1"
+            runtime_env["env_vars"][OPTIONAL_HOST_CACHE_ENV] = str(int(args.reef_optional_host_cache))
         resources = SlimeDeploymentResources(
             args,
             ray_address=settings.ray_address,

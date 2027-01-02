@@ -9,10 +9,12 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.request import Request, urlopen
 
 import pytest
@@ -72,7 +74,6 @@ def test_provider_settings_use_shared_types_and_reach_the_child(tmp_path, monkey
     assert config["processes"][0]["ready"][-1] == "http://127.0.0.1:9001/healthz"
     assert captured_stack["run_dir"] == tmp_path / ".reef/run"
     assert captured_stack["started"] and captured_stack["stopped"]
-    assert not captured_stack["path"].exists()
     assert not (tmp_path / "reef.yaml").exists()
 
 
@@ -141,20 +142,12 @@ def test_provider_defaults_preserve_the_last_explicit_spelling(captured_stack, f
 
 
 @pytest.mark.usefixtures("provider_environment")
-def test_provider_temp_config_is_removed_if_stack_preparation_fails(tmp_path, monkeypatch):
-    written = []
-    original_write = orchestrator._write_resolved_config
-
-    def write(config):
-        path = original_write(config)
-        written.append(path)
-        return path
-
-    monkeypatch.setattr(orchestrator, "_write_resolved_config", write)
+def test_a_start_writes_no_configuration_outside_the_run_directory(tmp_path, monkeypatch):
+    """The configuration holds the tokens, and a killed process cleans up nothing."""
+    monkeypatch.setattr(tempfile, "mkstemp", Mock(side_effect=AssertionError("a temporary file")))
     (tmp_path / ".reef").write_text("not a directory")
     with pytest.raises(OSError):
         orchestrator._run_orchestrator(None, {"inference.upstream-url": "http://localhost:8000"})
-    assert len(written) == 1 and not written[0].exists()
 
 
 @pytest.mark.parametrize("ready", [[], [1], [""], 42, {}])

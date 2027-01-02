@@ -108,7 +108,8 @@ class SQLDataStore(DataStore, RolloutTrajectoryReads):
                 job_directories = database.segments.directories
             if job_directories is None:
                 self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
-                job_directories = LocalDirectoryStore(self.private_job_directory)
+                # A directory below it: the store flushes the one above its root, and the system's may not be readable.
+                job_directories = LocalDirectoryStore(self.private_job_directory / "directories")
             self.job_directories = JobDirectories(
                 job_directories,
                 database.task_files,

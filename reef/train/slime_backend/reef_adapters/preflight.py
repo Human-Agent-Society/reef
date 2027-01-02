@@ -11,7 +11,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reef.execution.executor.placement import HOST_CACHE_SIZES, host_cache_fraction, host_gpu_count
+from reef.execution.executor.placement import (
+    DEFAULT_HOST_CACHE_FRACTION,
+    HOST_CACHE_FRACTION,
+    HOST_CACHE_SIZES,
+    host_cache_by_default,
+    host_cache_fraction,
+    host_gpu_count,
+)
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, resolve_loss_family
@@ -167,23 +174,58 @@ def configure_rollout_runtime(args: SlimeArguments) -> None:
     args.custom_rollout_data_keys = tuple(dict.fromkeys((*configured, *REEF_ROLLOUT_DATA_KEYS)))
 
 
+def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -> set[str]:
+    """The options of the KV cache in host memory that the deployment writes, as SGLang ``ServerArgs`` names.
+
+    They are in ``arguments`` or in Slime's ``--custom-config-path`` file. The parsed values do not show them: Slime
+    gives each option a value, which can equal a written one. ``null`` in the file is a written value too.
+    """
+    in_file: set[str] = set()
+    if args.custom_config_path:
+        import yaml
+
+        in_file = set(yaml.safe_load(Path(args.custom_config_path).read_text(encoding="utf-8")) or {})
+    return {
+        name
+        for name in ("enable_hierarchical_cache", *HOST_CACHE_SIZES)
+        if f"sglang_{name}" in in_file or option_values(arguments, f"--sglang-{name.replace('_', '-')}") is not None
+    }
+
+
 def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> None:
     """Divide a node's memory among the rollout engines that keep KV there, when the deployment gives no size.
 
     Each group of ``sglang_config`` can turn that cache on for itself, and the share does nothing for engines without it.
 
-    A size comes from ``arguments``, or from Slime's ``--custom-config-path`` file, which only the parsed value shows.
+    The deployment writes a size in ``arguments`` or in Slime's ``--custom-config-path`` file.
+    With ``reef_optional_host_cache`` the engines keep KV there by default. ``reef_optional_host_cache`` then stays true
+    only where this default applies: not with an option that excludes it, nor for engines or trainers that move their
+    own state to host memory, nor with ``sglang_config``, whose groups can hold any option.
     """
-    flags = (f"--sglang-{name.replace('_', '-')}" for name in HOST_CACHE_SIZES)
-    if (
-        args.rollout_num_gpus
-        and all(option_values(arguments, flag) is None for flag in flags)
-        and all(getattr(args, f"sglang_{name}") == unset for name, unset in HOST_CACHE_SIZES.items())
+    written = written_host_cache_options(args, arguments)
+    if args.reef_optional_host_cache:
+        options = {
+            name.removeprefix("sglang_"): value for name, value in vars(args).items() if name.startswith("sglang_")
+        }
+        for name in {"enable_hierarchical_cache", *HOST_CACHE_SIZES} - written:
+            options.pop(name, None)
+        args.reef_optional_host_cache = (
+            bool(args.rollout_num_gpus)
+            and not (args.colocate or args.offload_rollout or args.offload_train)
+            and args.sglang_config is None
+            and not args.rollout_external
+            and host_cache_by_default(options)
+        )
+        if args.reef_optional_host_cache:
+            args.sglang_enable_hierarchical_cache = True
+    total = DEFAULT_HOST_CACHE_FRACTION if args.reef_optional_host_cache else HOST_CACHE_FRACTION
+    if args.rollout_num_gpus and all(
+        getattr(args, f"sglang_{name}") is None for name in written & {*HOST_CACHE_SIZES}
     ):
         # The groups of ``sglang_config`` can have engines of any size, and one fraction holds for all of them.
         smallest = args.rollout_num_gpus_per_engine if args.sglang_config is None else 1
         args.sglang_hicache_host_memory_fraction = host_cache_fraction(
-            smallest, host_gpu_count(args.num_gpus_per_node)
+            smallest, host_gpu_count(args.num_gpus_per_node), total
         )
 
 

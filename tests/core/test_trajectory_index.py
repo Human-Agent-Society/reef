@@ -598,3 +598,108 @@ def test_the_items_of_a_stream_that_broke_off_keep_their_order() -> None:
     again = call_key({"input": [USER, {"role": "assistant", "content": "one"}, call]})
     assert first is not None and again is not None and first.reply_count == 2
     assert again.continues(1, first.reply_count, first.reply_sha256)
+
+
+def read_differently(marker: str) -> list[tuple[str, JsonValue]]:
+    """Messages, each with the field of its conversation, that a model reads as different ones for each ``marker``."""
+    text = {"type": "text", "text": "a"}
+    result = {"type": "tool_result", "tool_use_id": "t", "content": "x"}
+    custom = {"id": "c", "type": "custom", "custom": {"name": "apply_patch", "input": marker}}
+    blocks: list[JsonValue] = [text, result] if marker == "b" else [result, text]
+    return [
+        ("input", {"type": "custom_tool_call", "call_id": "c", "name": "apply_patch", "input": marker}),
+        ("input", {"type": "custom_tool_call_output", "call_id": "c", "output": marker}),
+        ("input", {"type": "local_shell_call_output", "id": "c", "output": marker}),
+        ("input", {"type": "web_search_call", "action": {"type": "search", "query": marker}}),
+        ("input", {"type": "item_reference", "id": marker}),
+        ("input", {"id": marker}),
+        ("input", {"type": "compaction", "encrypted_content": marker}),
+        ("input", {"type": "reasoning", "summary": [], "encrypted_content": marker}),
+        ("input", {"type": "reasoning", "content": [{"type": "reasoning_text", "text": marker}]}),
+        ("input", {"type": "additional_tools", "role": "developer", "tools": [{"name": marker}]}),
+        ("messages", {"role": "user", "name": marker, "content": "hi"}),
+        ("messages", {"role": f"role {marker}", "content": "hi"}),
+        ("messages", {"role": "assistant", "content": None, "function_call": {"name": marker}}),
+        ("messages", {"role": "assistant", "content": None, "refusal": marker}),
+        ("system", {"role": "user", "content": [{**result, "is_error": marker == "b"}]}),
+        ("system", {"role": "user", "content": blocks}),
+        ("system", {"role": "assistant", "content": [{"type": "redacted_thinking", "data": marker}]}),
+        ("messages", {"role": "assistant", "content": None, "tool_calls": [custom]}),
+    ]
+
+
+#: Fields that do not change what a model reads, by the field of the conversation: a client can add or drop them.
+SPELLINGS: dict[str, dict[str, JsonValue]] = {
+    "input": {"status": "completed"},
+    "messages": {"annotations": [], "audio": None},
+    "system": {"id": "msg_1"},
+}
+
+
+def call_with(field: str, item: JsonValue) -> dict[str, JsonValue]:
+    """A call whose conversation holds ``item``: in the Messages form with a system prompt for ``system``, else in
+    the list ``field``."""
+    items: list[JsonValue] = [{"role": "user", "content": "go"}, item, {"role": "user", "content": "on"}]
+    return {"system": "Be brief.", "messages": items} if field == "system" else {field: items}
+
+
+def test_the_place_of_a_tool_block_between_texts_counts_and_the_split_of_a_text_does_not() -> None:
+    def key(*texts: str) -> str:
+        """The key of a message with these texts, where ``|`` is a tool block."""
+        tool: JsonValue = {"type": "tool_use", "id": "t", "name": "f", "input": {}}
+        content = [tool if text == "|" else {"type": "text", "text": text} for text in texts]
+        found = call_key(call_with("system", {"role": "assistant", "content": content}))
+        assert found is not None
+        return found.list_sha256
+
+    assert key("|", "ab") == key("|", "a", "b") == key("|", "a", "", "b") == key("", "|", "ab")
+    assert key("ab", "|") == key("a", "b", "|")
+    assert len({key("|", "abc"), key("a", "|", "bc"), key("ab", "|", "c"), key("abc", "|")}) == 4
+
+
+def test_a_cache_mark_in_a_block_of_any_type_does_not_split_a_conversation() -> None:
+    source = {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}
+    block: dict[str, JsonValue] = {"type": "document", "source": source}
+    marked = {**block, "cache_control": {"type": "ephemeral"}}
+    nested, nested_marked = (
+        {"type": "tool_result", "tool_use_id": "t", "content": [part]} for part in (block, marked)
+    )
+    plain, other = (
+        call_key(call_with("system", {"role": "user", "content": content}))
+        for content in ([nested, block], [nested_marked, marked])
+    )
+    assert plain is not None and plain == other
+
+
+@settings(deadline=None, max_examples=60)
+@given(
+    kind=st.integers(0, len(read_differently("")) - 1),
+    other=st.text(st.characters(exclude_categories=["Cs"]), min_size=1, max_size=5).filter(lambda text: text != "b"),
+)
+@example(kind=1, other="tests failed")
+@example(kind=14, other="a")
+@example(kind=17, other="a")
+def test_requests_link_as_one_exactly_when_a_model_reads_the_same(kind: int, other: str) -> None:
+    """Codex sends ``apply_patch`` calls and results as items that have no ATIF form. Two attempts that differed in them
+    alone counted as one request sent twice, and the second one was read back with the content of the first."""
+    field, first = read_differently("b")[kind]
+    _, second = read_differently(other)[kind]
+    assert isinstance(first, dict)
+    payloads = [call_with(field, item) for item in (first, {**SPELLINGS[field], **first}, second)]
+    records = [
+        AgentRecord(f"r{i}", "s", RequestType.INFERENCE, payload, i, artifact_id="a")
+        for i, payload in enumerate(payloads)
+    ]
+
+    original, respelled, different = (call_key(payload) for payload in payloads)
+    assert original is not None and respelled is not None and different is not None
+    assert respelled == original
+    assert different.list_sha256 != original.list_sha256
+    with TemporaryDirectory() as directory:
+        tasks = LocalTaskFileStore(Path(directory) / "tasks")
+        with closing(SQLiteDataStore(None, tasks)) as store:
+            items = [record_item(record) for record in (records[0], records[2])]
+            for item in items:
+                store.create("o", [item])
+            contents = [store.read("o", item.item_id).content for item in items]
+    assert [content["payload"] for content in contents if isinstance(content, dict)] == [payloads[0], payloads[2]]
