@@ -86,9 +86,15 @@ class GroupGuard:
             self.tell(f"-{group}\n")
 
     def stop(self, group: int, grace_seconds: float) -> None:
-        """Stop what is left of ``group``, with SIGKILL after ``grace_seconds``, and forget it."""
+        """Stop what is left of ``group``, with SIGKILL after ``grace_seconds``, and forget it. The caller has reaped
+        the leader."""
         if os.name == "posix":
-            stop_groups({group}, grace_seconds)
+            try:
+                os.getpgid(group)
+            except ProcessLookupError:
+                stop_groups({group}, grace_seconds)
+            # Else a new process has the number of the leader. The system gives it only after the last one of the
+            # group has ended, so nothing is left.
         self.remove(group)
 
     def tell(self, line: str) -> None:

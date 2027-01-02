@@ -58,7 +58,7 @@ PI_FAKE = """\
 import json, os, sys
 from pathlib import Path
 
-prompt = sys.argv[-1]
+prompt = sys.stdin.read()
 package = Path(sys.argv[sys.argv.index("-e") + 1])
 session_dir = Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
 session_dir.mkdir(parents=True, exist_ok=True)

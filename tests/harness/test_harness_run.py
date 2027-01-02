@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.run import TaskRunError, read_session, remove_run_root, run_task
@@ -39,7 +41,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 assert args[:3] == ["--mode", "json", "-p"], args
-prompt = args[-1]
+prompt = sys.stdin.buffer.read().decode()
 agent_dir = Path(os.environ["PI_CODING_AGENT_DIR"])
 session_dir = Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
 session_dir.mkdir(parents=True, exist_ok=True)
@@ -86,7 +88,7 @@ import json, os, sqlite3, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-assert args[:3] == ["run", "--format", "json"] and "--auto" in args and args[-2] == "--", args
+assert args[:3] == ["run", "--format", "json"] and args[3:] == ["--auto", "--"], args
 config_dir = Path(os.environ["OPENCODE_CONFIG_DIR"])
 config = json.loads((config_dir / "opencode.json").read_text())
 assert config["autoupdate"] is False and config["share"] == "disabled", config
@@ -99,7 +101,7 @@ database.execute("PRAGMA journal_mode=WAL")
 database.executescript(OPENCODE_TABLES)
 shell = {"status": "completed", "input": {"command": "echo reef-ok"}, "output": "reef-ok\\n"}
 turns = [
-    ("msg_01", {"role": "user", "agent": "build"}, [{"type": "text", "text": args[-1]}]),
+    ("msg_01", {"role": "user", "agent": "build"}, [{"type": "text", "text": sys.stdin.read()}]),
     (
         "msg_02",
         {"parentID": "msg_01", "role": "assistant", "agent": "build", "finish": "tool-calls"},
@@ -320,6 +322,21 @@ def test_claude_run_passes_the_instruction_after_end_of_options(tmp_path: Path, 
     result = run_task(get_adapter("claude"), files, instruction, binary=fake_binary(tmp_path, CLAUDE_FAKE))
     assert result.exit_code == 0
     assert [event["prompt"] for event in result.trajectory] == [instruction]
+
+
+@settings(max_examples=20, deadline=None)
+@given(st.text(st.characters(codec="utf-8"), min_size=1))
+@example("- Fix the failing test.\n- Keep the API.")
+@example("--help")
+@example("@alice reported a crash in app.py.")
+@example("x" * 200_000)
+def test_pi_run_gives_any_instruction_unchanged(instruction: str) -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        binary = fake_binary(Path(directory), PI_FAKE)
+        result = run_task(get_adapter("pi"), pi_files(), instruction, binary=binary)
+
+    assert [event["prompt"] for event in result.trajectory[1:]] == [instruction]
+    assert result.residue == ()
 
 
 def test_missing_binary_raises_run_error(tmp_path: Path) -> None:
@@ -828,3 +845,19 @@ def test_deepseek_reads_the_highest_log_generation_per_session(tmp_path: Path) -
     expected = ["current", "other session"]
     assert [event["message"]["content"][0]["text"] for event in reader(tmp_path)] == expected
     assert [document["steps"][0]["message"] for document in reader.to_atif(tmp_path)] == expected
+
+
+@settings(max_examples=12, deadline=None)
+@given(st.sampled_from([0, 1, 2, 125, 126, 127]), st.sampled_from(["", "tool: not found", "/tmp/reef-stdin.txt: x"]))
+@example(127, "")
+def test_an_agent_that_ran_keeps_its_exit_code_and_only_a_missing_one_cannot_start(code: int, stderr: str) -> None:
+    body = f"#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.stderr.write({stderr!r})\nsys.exit({code})\n"
+    with tempfile.TemporaryDirectory() as directory:
+        binary = fake_binary(Path(directory), body)
+        assert run_task(get_adapter("pi"), pi_files(), "task", binary=binary).exit_code == code
+        broken = Path(directory) / "broken"
+        broken.write_text("#!/missing/interpreter\n", encoding="utf-8")
+        broken.chmod(0o755)
+        for missing in (Path(directory) / "missing", broken):
+            with pytest.raises(TaskRunError, match="could not run harness binary"):
+                run_task(get_adapter("pi"), pi_files(), "task", binary=str(missing))

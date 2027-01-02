@@ -10,7 +10,7 @@ from tests.support.chat_templates import CharTemplate
 MODEL = "Qwen/Qwen3-8B"
 
 #: The untrained adapter that ``RemoteClient.initialize`` saves: what a root of an older Reef holds, and what a
-#: component without a seed pins in ``base/``.
+#: component without a seed pins in ``untrained/``.
 UNTRAINED = TinkerCheckpoint(MODEL, 32, "tinker://base/state", "tinker://base/sampler")
 
 

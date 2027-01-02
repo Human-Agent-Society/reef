@@ -22,6 +22,7 @@ from sqlalchemy import (
     Column,
     ColumnElement,
     Float,
+    FromClause,
     Index,
     Integer,
     MetaData,
@@ -79,6 +80,8 @@ ADDED_INDEXES = frozenset(
         "work_item_by_ended",
         "work_item_by_queue_changed",
         "work_item_by_queue_created",
+        "work_item_fair_by_id_prefix",
+        "work_item_fair_by_scenario",
     }
 )
 
@@ -132,6 +135,27 @@ def first_of_key(item: Table, moment: ColumnElement[float]) -> ColumnElement[boo
         item.c.state == "queued",
         item.c.available_at <= moment,
         not_(and_(item.c.serial_key.is_not(None), blocked)),
+    )
+
+
+def queue_order(item: FromClause) -> ColumnElement[int]:
+    """The place of a row of ``item``, the ``work_item`` table or an alias of it, in the order of its queue."""
+    return func.coalesce(item.c.queue_sequence, item.c.created_sequence)
+
+
+def id_prefix(item_id: ColumnElement[str], *, sqlite: bool) -> ColumnElement[str]:
+    """The ``"id_prefix"`` group of an item ID (``WorkQueue.take``), for SQLite when ``sqlite``, else for PostgreSQL.
+
+    The numbers and texts are literals, so the database finds the index of this expression also for a prepared
+    statement."""
+    position = func.instr if sqlite else func.strpos
+    zero, one, colon = literal_column("0", Integer), literal_column("1", Integer), literal_column("':'", Text)
+    first = position(item_id, colon, type_=Integer)
+    second = position(func.substr(item_id, first + one), colon, type_=Integer)
+    return case(
+        (first == zero, item_id),
+        (second == zero, func.substr(item_id, one, first - one)),
+        else_=func.substr(item_id, one, first + second - one),
     )
 
 
@@ -302,6 +326,24 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         sqlite_where=held_serial,
         postgresql_where=held_serial,
     )
+    # The queued items of each fair group in their order, so a fair claim reads the first ones of a group only.
+    queued = work_item.c.state == literal_column("'queued'")
+    fair_groups = (
+        ("work_item_fair_by_id_prefix", id_prefix(work_item.c.item_id, sqlite=sqlite)),
+        ("work_item_fair_by_scenario", work_item.c.scenario),
+    )
+    for name, group in fair_groups:
+        # Each entry has the same state. With it, SQLite does not prefer ``work_item_by_queue_order``, which has the
+        # items of all groups. PostgreSQL drops a condition on the state, and then cannot use the columns after it.
+        keys = (work_item.c.state, group) if sqlite else (group.collate("C"),)
+        Index(
+            name,
+            work_item.c.queue,
+            *keys,
+            queue_order(work_item),
+            sqlite_where=queued,
+            postgresql_where=queued,
+        )
     if not sqlite:
         # The items of an ID prefix are a range of IDs in code point order (``WorkQueue.items``). The primary key has
         # the database's collation, whose order is another one; SQLite's is that order already.

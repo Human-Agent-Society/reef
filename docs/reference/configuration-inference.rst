@@ -49,7 +49,9 @@ the section.
      - string
      - ``engines`` when an engine key is set, else the training backend's own
      - How a weight-training deployment serves: ``engines``, ``trainer`` (the training backend serves), ``none``
-       (nothing serves) or a ``module:Factory`` runtime.
+       (nothing serves) or a ``module:Factory`` runtime. Without ``training.backend``, ``reef serve`` refuses this
+       key, ``inference.serving-config``, ``inference.prefix-sharing`` and an ``inference.max-loaded-adapters``
+       above 1, because no engine reads them.
    * - ``inference.backend``
      - string
      - ``sglang``

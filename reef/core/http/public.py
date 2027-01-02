@@ -67,17 +67,17 @@ ROUTES = MappingProxyType(
         "data.get_groups": PublicRoute("GET", DATA + "/groups/{key}", access="read"),
         "data.get_sets": PublicRoute("GET", DATA + "/sets/{kind}", access="read"),
         "data.post_sets": PublicRoute("POST", DATA + "/sets/{kind}", access="manage"),
-        "data.get_stored_set": PublicRoute("GET", DATA + "/sets/{kind}/{name:.+}", access="read"),
-        "data.put_stored_set": PublicRoute("PUT", DATA + "/sets/{kind}/{name:.+}", access="manage"),
-        "data.delete_stored_set": PublicRoute("DELETE", DATA + "/sets/{kind}/{name:.+}", access="manage"),
+        "data.get_stored_set": PublicRoute("GET", DATA + r"/sets/{kind}/{name:[\s\S]+}", access="read"),
+        "data.put_stored_set": PublicRoute("PUT", DATA + r"/sets/{kind}/{name:[\s\S]+}", access="manage"),
+        "data.delete_stored_set": PublicRoute("DELETE", DATA + r"/sets/{kind}/{name:[\s\S]+}", access="manage"),
         "data.get_archive": PublicRoute(
-            "GET", DATA + "/{item_id:.+}/archive", access="read", credentials=DOWNLOAD_LINK
+            "GET", DATA + r"/{item_id:[\s\S]+}/archive", access="read", credentials=DOWNLOAD_LINK
         ),
-        "data.get_item": PublicRoute("GET", DATA + "/{item_id:.+}", access="read"),
-        "data.delete_item": PublicRoute("DELETE", DATA + "/{item_id:.+}", access="manage"),
+        "data.get_item": PublicRoute("GET", DATA + r"/{item_id:[\s\S]+}", access="read"),
+        "data.delete_item": PublicRoute("DELETE", DATA + r"/{item_id:[\s\S]+}", access="manage"),
         "data.get_deleted": PublicRoute("GET", DELETED, access="read"),
         "data.post_restore": PublicRoute("POST", DELETED + "/restore", access="manage"),
-        "data.delete_purge": PublicRoute("DELETE", DELETED + "/{item_id:.+}", access="manage"),
+        "data.delete_purge": PublicRoute("DELETE", DELETED + r"/{item_id:[\s\S]+}", access="manage"),
         "data.get_collections": PublicRoute("GET", COLLECTIONS, access="read"),
         "data.put_collection": PublicRoute("PUT", COLLECTIONS + "/{name}", access="manage"),
         "data.get_collection": PublicRoute("GET", COLLECTIONS + "/{name}", access="read"),
@@ -162,7 +162,7 @@ ROUTES = MappingProxyType(
         "recipe_rounds.post_tasks": PublicRoute("POST", ROUND + "/tasks", access="manage", credentials=ROUND_SCRIPT),
         "recipe_rounds.get_tasks": PublicRoute("GET", ROUND + "/tasks", access="read", credentials=ROUND_SCRIPT),
         "recipe_rounds.get_task_archive": PublicRoute(
-            "GET", ROUND + "/tasks/{item_id:.+}/archive", access="read", credentials=ROUND_SCRIPT
+            "GET", ROUND + r"/tasks/{item_id:[\s\S]+}/archive", access="read", credentials=ROUND_SCRIPT
         ),
         "recipe_rounds.post_train": PublicRoute("POST", ROUND + "/train", access="manage", credentials=ROUND_SCRIPT),
         "recipe_rounds.get_training": PublicRoute(

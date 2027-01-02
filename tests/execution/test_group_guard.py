@@ -143,3 +143,13 @@ def test_a_stop_ends_what_is_left_of_a_group_whose_leader_is_gone() -> None:
             wait_until(lambda: not is_running(leader.pid))
     finally:
         guard.close()
+
+
+def test_a_stop_spares_a_new_process_with_the_number_of_a_group_that_is_gone() -> None:
+    guard = GroupGuard()
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True) as stranger:
+        try:
+            guard.stop(stranger.pid, 0.2)
+            assert stranger.poll() is None
+        finally:
+            stranger.kill()
