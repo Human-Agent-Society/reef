@@ -308,6 +308,11 @@ class AgentGateway:
                 if value:
                     headers[name] = value
 
+        # A Responses call holds its conversation in ``input``, where a text is one user message.
+        conversation = payload.get("messages") or payload.get("input") or []
+        if not isinstance(conversation, list):
+            conversation = [conversation]
+
         def record(exchange: Exchange) -> None:
             status = exchange.status
             # The answer as the upstream wrote it: the body of a buffered answer, or, for a stream, the JSON
@@ -331,8 +336,8 @@ class AgentGateway:
                 "model": self.binding.model,
                 "path": route,
                 "status": status,
-                "messages": len(payload.get("messages") or payload.get("input") or []),
-                "last_message": (payload.get("messages") or [None])[-1],
+                "messages": len(conversation),
+                "last_message": conversation[-1] if conversation else None,
                 "reply": reply_text(text),
                 "seconds": round(exchange.duration_s, 3),
             }
