@@ -11,7 +11,14 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from reef.core.plain_files import copy_plain_tree, keep_plain_files, open_plain, read_plain_text, write_new_text
+from reef.core.plain_files import (
+    copy_plain_tree,
+    keep_plain_files,
+    open_plain,
+    read_plain_bytes_below,
+    read_plain_text,
+    write_new_text,
+)
 
 
 @pytest.mark.integration
@@ -152,7 +159,7 @@ def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[
         outside, directory = Path(temporary) / "outside", Path(temporary) / "directory"
         outside.mkdir()
         directory.mkdir()
-        (outside / "file").write_text("operator", encoding="utf-8")
+        (outside / "file").write_text("outside", encoding="utf-8")
         files, closed = {}, []
         for parts, kind in entries:
             path = directory.joinpath(*parts)
@@ -166,7 +173,7 @@ def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[
                 files[path] = "agent"
             elif kind == "hard link":
                 os.link(outside / "file", path)
-                files[path] = "operator"
+                files[path] = "outside"
             elif kind == "pipe":
                 os.mkfifo(path)
             else:
@@ -182,7 +189,7 @@ def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[
         for name in "abc":
             if not (directory / name).is_dir():
                 (directory / name).write_text("reef", encoding="utf-8")
-        assert [path.read_text(encoding="utf-8") for path in outside.iterdir()] == ["operator"]
+        assert [path.read_text(encoding="utf-8") for path in outside.iterdir()] == ["outside"]
         assert sorted(path.name for path in Path(temporary).iterdir()) == ["directory", "outside"]
 
 
@@ -190,11 +197,30 @@ def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[
 def test_a_link_in_place_of_a_kept_directory_becomes_an_empty_directory(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "file").write_text("operator", encoding="utf-8")
+    (outside / "file").write_text("outside", encoding="utf-8")
     directory = tmp_path / "directory"
     for _ in range(2):
         keep_plain_files(directory)
         assert directory.is_dir() and not directory.is_symlink() and not list(directory.iterdir())
         directory.rmdir()
         directory.symlink_to(outside)
-    assert (outside / "file").read_text(encoding="utf-8") == "operator"
+    assert (outside / "file").read_text(encoding="utf-8") == "outside"
+
+
+@pytest.mark.property
+@given(depth=st.integers(1, 4), linked=st.one_of(st.none(), st.integers(0, 3)))
+@example(depth=3, linked=1)
+def test_a_file_below_a_directory_is_read_through_no_link(depth: int, linked: int | None) -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        root, outside = Path(temporary) / "root", Path(temporary) / "outside"
+        names = [f"d{i}" for i in range(depth - 1)] + ["file"]
+        for base, text in ((root, "agent"), (outside, "outside")):
+            base.joinpath(*names[:-1]).mkdir(parents=True)
+            base.joinpath(*names).write_text(text, encoding="utf-8")
+        is_linked = linked is not None and linked < depth
+        if linked is not None and is_linked:
+            entry = root.joinpath(*names[: linked + 1])
+            entry.rename(Path(temporary) / "moved")
+            entry.symlink_to(outside.joinpath(*names[: linked + 1]))
+        assert read_plain_bytes_below(root, "/".join(names)) == (None if is_linked else b"agent")
+        assert read_plain_bytes_below(root, "/".join([*names[:-1], "missing"])) is None

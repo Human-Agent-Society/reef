@@ -26,7 +26,7 @@ from tests.support.harness_service import (
     wait_for_rows,
 )
 
-SECRET = '{"password": "operator-only"}\n'
+OUTSIDE = '{"text": "kept apart"}\n'
 
 #: A stand-in for pi: it changes the rules, then replaces each path of ``links`` in the workspace by a link.
 AGENT = textwrap.dedent(
@@ -113,15 +113,15 @@ LINKS = [
 def test_a_link_that_the_agent_leaves_neither_reads_nor_changes_a_host_file(
     tmp_path: Path, reefine: bool, exists: bool, extra: str
 ) -> None:
-    target = tmp_path / "operator" / "credentials.json"
+    target = tmp_path / "outside" / "other.json"
     target.parent.mkdir()
     if exists:
-        target.write_text(SECRET)
+        target.write_text(OUTSIDE)
     method = ReefineMethod() if reefine else agent_method(tmp_path)
     metrics, served = run_job(tmp_path, method, [*LINKS, extra], target)
-    assert "operator-only" not in json.dumps([metrics, served])
+    assert "kept apart" not in json.dumps([metrics, served])
     assert [path.name for path in target.parent.iterdir()] == ([target.name] if exists else [])
-    assert not exists or target.read_text() == SECRET
+    assert not exists or target.read_text() == OUTSIDE
     # The job keeps the record of what the agent did.
     assert "calls.json" in json.dumps(served[""])
     record = Path(metrics["step_record"])

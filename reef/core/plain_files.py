@@ -45,6 +45,30 @@ def read_plain_text(path: Path, *, errors: str = "strict") -> str | None:
         return file.read()
 
 
+def read_plain_bytes_below(directory: Path, relative: str) -> bytes | None:
+    """The bytes of the regular file at ``relative`` below ``directory``, or None when it is missing or is no regular
+    file. A link at any part of ``relative`` is not followed, also one that takes the place of a directory meanwhile."""
+    *parents, name = PurePosixPath(relative).parts
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parents:
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno in NO_PLAIN_FILE:
+                    return None
+                raise
+            os.close(parent)
+            parent = child
+        descriptor = open_plain(name, parent)
+    finally:
+        os.close(parent)
+    if descriptor is None:
+        return None
+    with os.fdopen(descriptor, "rb") as file:
+        return file.read()
+
+
 def write_new_text(path: Path, text: str) -> None:
     """Write ``text`` to a new file ``path``, in place of the entry that has this name."""
     path.unlink(missing_ok=True)
@@ -125,4 +149,11 @@ def keep_plain_files(directory: Path) -> None:
         copied.rename(directory)
 
 
-__all__ = ["copy_plain_tree", "keep_plain_files", "open_plain", "read_plain_text", "write_new_text"]
+__all__ = [
+    "copy_plain_tree",
+    "keep_plain_files",
+    "open_plain",
+    "read_plain_bytes_below",
+    "read_plain_text",
+    "write_new_text",
+]

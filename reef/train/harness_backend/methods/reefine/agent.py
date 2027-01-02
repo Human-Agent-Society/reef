@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from reef.core.plain_files import copy_plain_tree, keep_plain_files, read_plain_text
+from reef.core.plain_files import copy_plain_tree, keep_plain_files, read_plain_bytes_below, read_plain_text
 from reef.core.prompts import untrusted_text
 from reef.core.training_request import TrainingRequest
 from reef.execution.processes import CURRENT_PROCESS_SCOPE
@@ -414,8 +414,12 @@ class AgentRun:
                 if path.is_symlink() or not path.is_file():
                     shape = "a symbolic link" if path.is_symlink() else "not a regular file"
                     raise ValueError(f"harness/{relative} is {shape}")
+                # The agent can be at work during a check or a trial, so the entry can have changed since.
+                content = read_plain_bytes_below(root, relative)
+                if content is None:
+                    raise ValueError(f"harness/{relative} is not a regular file")
                 try:
-                    text = path.read_bytes().decode("utf-8")
+                    text = content.decode("utf-8")
                 except UnicodeDecodeError as error:
                     raise ValueError(f"harness/{relative} is not UTF-8 text: {error}") from error
                 if text != head_text:
@@ -427,7 +431,7 @@ class AgentRun:
             elif location is None:
                 # The head tree is valid, so it holds no path that no part takes: every such path is the agent's.
                 left_out[relative] = "is not a path of the harness tree"
-            elif path is None or head_text is None or path.read_bytes() != head_text.encode("utf-8"):
+            elif path is None or head_text is None or read_plain_bytes_below(root, relative) != head_text.encode():
                 left_out[relative] = "is a file a request may not change"
         return self.head.apply(TreePatch(kept)), unread_lines(left_out, (*found, *self.head.files), layout)
 
