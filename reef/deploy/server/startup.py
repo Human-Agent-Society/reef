@@ -14,6 +14,7 @@ import hashlib
 import ipaddress
 import os
 import signal
+import stat
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -459,6 +460,8 @@ def build_dispatcher(
         )
         data_work_dir = Path(settings.artifact_work_dir) / "data"
         data_work_dir.mkdir(parents=True, exist_ok=True)
+        # The copies are of private data, and the directories below have the usual modes.
+        data_work_dir.chmod(stat.S_IRWXU)
         # What a killed process left would otherwise stay until the next upload, download, import or export.
         sweep_staging(data_work_dir)
         dispatcher = assemble_dispatcher(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ from tests.support.trajectory_uploads import trajectory_lines
 
 TRANSFER = """
 import json, sys
+from contextlib import contextmanager
 from pathlib import Path
 from reef.artifact.sources import ArtifactSources, Checkpoint
 from reef.control.data_access import DataAccess
@@ -27,13 +29,19 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.deploy.server.startup import StagedDirectories
+class Named(StagedDirectories):
+    @contextmanager
+    def directory(self):
+        with super().directory() as directory:
+            print(directory, flush=True)
+            yield directory
 class Held(Checkpoint):
     def check(self):
         print("held", flush=True)
         sys.stdin.read()
 kind, work_dir, source = sys.argv[1:]
 store = SQLiteDataStore(None, LocalTaskFileStore())
-data = DataAccess(store, None, None, temporary=StagedDirectories(Path(work_dir)))
+data = DataAccess(store, None, None, temporary=Named(Path(work_dir)))
 if kind == "import":
     request = DataImportRequest.of_body("acme", {"uri": Path(source).as_uri(), "metadata": {"kind": "trajectory"}})
     run_import(data, ArtifactSources.from_setting(()), request, print, checkpoint=Held())
@@ -60,22 +68,24 @@ def test_the_next_transfer_removes_the_copies_of_killed_ones_and_no_other(kinds,
             for kind in [*kinds, *(["import"] if one_lives else [])]
         ]
         try:
+            copies = []
             for process in processes:
+                copies.append(Path(process.stdout.readline().decode().strip()))
                 assert process.stdout.readline() == b"held\n"
-            copies = {path for path in (work_dir / STAGING_DIRECTORY).iterdir() if path.is_dir()}
-            assert len(copies) == len(processes)
+            assert all(copy.is_dir() for copy in copies)
             for process in processes[: len(kinds)]:
                 process.kill()
                 process.wait()
             with staging_directory(work_dir) as directory:
                 left = {path for path in (work_dir / STAGING_DIRECTORY).iterdir() if path.is_dir()} - {directory}
-            assert left <= copies and len(left) == one_lives
+            assert left == set(copies[len(kinds) :])
         finally:
             for process in processes:
                 process.kill()
                 process.communicate()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no flock, so a sweep removes nothing")
 def test_a_data_service_removes_the_copies_of_killed_transfers_when_it_starts(tmp_path: Path) -> None:
     config = ServiceSettings(
         agent_record_dir=str(tmp_path / "records"),
@@ -87,9 +97,10 @@ def test_a_data_service_removes_the_copies_of_killed_transfers_when_it_starts(tm
     work_dir = Path(config.artifact_work_dir) / "data"
     copy = work_dir / STAGING_DIRECTORY / "killed"
     copy.mkdir(parents=True)
+    work_dir.chmod(0o755)
     dispatcher = startup.build_dispatcher(config, environ={}, components=frozenset({"data"}))
     try:
-        assert not copy.exists()
+        assert not copy.exists() and stat.S_IMODE(work_dir.stat().st_mode) == 0o700
         with dispatcher.data.temporary.directory() as directory:
             assert directory.parent == copy.parent
     finally:
