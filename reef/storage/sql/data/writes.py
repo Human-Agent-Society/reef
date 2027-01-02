@@ -437,13 +437,18 @@ class ItemWrites:
                     if row["segment_id"] and row["segment_id"] not in held_segments
                 ),
             )
-            sequences = self.database.write_new_items(connection, list(values.values()))
+            # Other writes lock their stored items before they insert, so this one does too.
+            locked = (
+                self.database.rows(connection, owner, list(values), lock=True, content=False) if lock_existing else {}
+            )
+            new = [value for item_id, value in values.items() if item_id not in locked]
+            sequences = self.database.write_new_items(connection, new) if new else {}
             # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.
             # Retry only the vanished IDs, before deriving uses, sets, totals or nodes from the inserted rows.
-            skipped = [item_id for item_id in values if item_id not in sequences]
-            stored_rows = (
-                self.database.rows(connection, owner, skipped, lock=lock_existing, content=False) if skipped else {}
-            )
+            skipped = [value["item_id"] for value in new if value["item_id"] not in sequences]
+            stored_rows = dict(locked)
+            if skipped:
+                stored_rows.update(self.database.rows(connection, owner, skipped, lock=lock_existing, content=False))
             while missing := [item_id for item_id in skipped if item_id not in stored_rows]:
                 sequences.update(self.database.write_new_items(connection, [values[item_id] for item_id in missing]))
                 skipped = [item_id for item_id in missing if item_id not in sequences]

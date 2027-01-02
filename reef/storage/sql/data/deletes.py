@@ -358,9 +358,10 @@ class ItemDeletes(DeletedItems):
             keys = sorted((item_id, int(locked_rows[item_id]["sequence"])) for item_id in wanted)
             for batch in batches(keys, IN_LIST_SIZE // 2):
                 chosen = (deleted.c.owner == owner, tuple_(deleted.c.item_id, deleted.c.sequence).in_(batch))
-                connection.execute(
-                    insert(items).from_select(names, select(*(deleted.c[name] for name in names)).where(*chosen))
-                )
+                # A create inserts in ID order too, so the two do not deadlock.
+                item_id = deleted.c.item_id if connection.dialect.name == "sqlite" else deleted.c.item_id.collate("C")
+                returning = select(*(deleted.c[name] for name in names)).where(*chosen).order_by(item_id)
+                connection.execute(insert(items).from_select(names, returning))
                 removed = connection.execute(delete(deleted).where(*chosen).returning(deleted.c.item_id)).all()
                 if len(removed) != len(batch):
                     raise ItemConflictError("a deleted item changed while it was being restored; try again")

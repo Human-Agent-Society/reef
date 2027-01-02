@@ -1,6 +1,8 @@
 """A PostgreSQL work item and its trajectory groups commit on one connection (RFC #1525)."""
 
-from contextlib import ExitStack, closing
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, suppress
 from dataclasses import replace
 
 import pytest
@@ -16,6 +18,7 @@ from reef.data.worker import DataImport
 from reef.plugins.data_store import (
     ItemConflictError,
     ItemFilter,
+    ItemNotFoundError,
     LocalTaskFileStore,
     NewItem,
     PostgresDataStore,
@@ -287,6 +290,46 @@ def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers
     # A replacement takes the locks for all its batches first, and each batch then asks for them again.
     assert set(checked) == {"acme"}
     assert other.store.read("acme", "a").content == atif("replaced" if operation == "replace" else "a")
+
+
+@pytest.mark.parametrize("operation", ["replace_many", "publish"])
+def test_a_publication_locks_its_stored_items_before_it_inserts(publishers, monkeypatch, operation):
+    """Another write locks the stored item and then inserts the new one. Both writes meet after their first step."""
+    first, other = publishers
+    # Without sets and scenarios no other lock keeps the two writes apart.
+    new, old = (NewItem(name, atif(name), {"kind": "trajectory"}) for name in ("new", "old"))
+    first.store.create("acme", [old])
+    claim = take(first.queue)
+    first_steps = threading.Barrier(2)
+
+    def meet():
+        with suppress(threading.BrokenBarrierError):
+            first_steps.wait(1)
+
+    insert, rows = first.store.write_new_items, other.store.rows
+
+    def meet_after_insert(connection, values):
+        written = insert(connection, values)
+        meet()
+        return written
+
+    def meet_after_lock(connection, owner, item_ids, *, lock=False, content=True):
+        found = rows(connection, owner, item_ids, lock=lock, content=content)
+        if lock:
+            meet()
+        return found
+
+    monkeypatch.setattr(first.store, "write_new_items", meet_after_insert)
+    monkeypatch.setattr(other.store, "rows", meet_after_lock)
+    with ThreadPoolExecutor(2) as pool:
+        published = pool.submit(first.publish, "acme", claim, 0, [new, old])
+        if operation == "publish":
+            write = pool.submit(other.store.trajectory_writes.publish, "acme", ["s"], [new], ["old"], [])
+        else:
+            write = pool.submit(other.store.replace_trajectories, "acme", [new], ["old"])
+        assert [item[0] for item in published.result(timeout=60).items] == ["new", "old"]
+        with suppress(ItemNotFoundError):
+            write.result(timeout=60)
 
 
 @pytest.mark.parametrize("takeover", [False, True])

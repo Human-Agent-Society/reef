@@ -1858,6 +1858,22 @@ def test_replacements_in_several_batches_do_not_deadlock(postgres_config, tmp_pa
                 job.result(timeout=60)
 
 
+def test_a_restore_inserts_in_id_order(postgres_config):
+    """A create can insert the same IDs at the same time, so both writes need one order."""
+    url, schema = postgres_config
+    names = ["b", "a", "B"]
+    with closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store:
+        store.create("acme", [trajectory(name) for name in names])
+        for name in names:
+            store.delete("acme", name)
+        store.deleted_items.restore("acme", names)
+        with store.transaction(read_only=True) as connection:
+            rows = connection.scalars(
+                sqlalchemy.select(store.items_table.c.item_id).order_by(sqlalchemy.literal_column("ctid"))
+            )
+            assert list(rows) == sorted(names)
+
+
 @settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(st.permutations("abcd"), st.integers(1, 4))
 @example(["d", "c", "b", "a"], 1)
