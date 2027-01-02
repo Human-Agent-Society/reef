@@ -54,7 +54,7 @@ def test_staging_s3_files_requires_the_etag_listed_for_each_key(first, second, r
     client = Mock()
     listed = {"a.jsonl": ("set/./a.jsonl", '"old"', first), "b.jsonl": ("set/b.jsonl", '"new"', second)}
     client.get_paginator.return_value.paginate.return_value = [
-        {"Contents": [{"Key": key, "ETag": tag}]} for key, tag, _ in listed.values()
+        {"Contents": [{"Key": key, "ETag": tag, "Size": len(data)}]} for key, tag, data in listed.values()
     ]
     source = S3PrefixFiles("s3://bucket/set", client, (ClientError,))
     paths = list(reversed(listed)) if reverse else list(listed)
@@ -136,7 +136,7 @@ def test_staging_s3_files_reads_as_many_objects_at_once_as_it_has_threads():
     client = Mock()
     names = [f"{number}.jsonl" for number in range(2 * S3_DOWNLOAD_THREADS)]
     client.get_paginator.return_value.paginate.return_value = [
-        {"Contents": [{"Key": f"set/{name}", "ETag": name} for name in names]}
+        {"Contents": [{"Key": f"set/{name}", "ETag": name, "Size": len(f"set/{name}")} for name in names]}
     ]
 
     def get_object(**request):

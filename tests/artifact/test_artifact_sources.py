@@ -21,7 +21,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import boto3
 import pytest
-from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from hypothesis import example, given, settings
@@ -228,14 +227,10 @@ class FakeS3Client:
 
     def get_object(self, **request: str) -> dict[str, Any]:
         # boto3 names the request's fields Bucket and Key.
-        self.downloads.append(request["Key"])
-        return {"Body": io.BytesIO(self.objects[request["Key"]])}
-
-    def download_file(self, bucket: str, key: str, filename: str, **options: TransferConfig) -> None:
         if self.fail:
             self.refuse("GetObject")
-        self.downloads.append(key)
-        Path(filename).write_bytes(self.objects[key])
+        self.downloads.append(request["Key"])
+        return {"Body": io.BytesIO(self.objects[request["Key"]])}
 
 
 @pytest.fixture
@@ -302,11 +297,12 @@ def test_aborted_parallel_download_drains_active_writers_and_allows_a_complete_r
 ):
     client, _ = s3
     client.objects = {f"set/{i:03d}": b"x" for i in range(1000)}
-    original = client.download_file
+    original = client.get_object
     running = set()
     entered, release = threading.Event(), threading.Event()
 
-    def download(bucket, key, filename, **options):
+    def download(**request):
+        key = request["Key"]
         if key == "set/000" and not interrupt:
             assert entered.wait(10)
             release.set()
@@ -315,8 +311,8 @@ def test_aborted_parallel_download_drains_active_writers_and_allows_a_complete_r
         entered.set()
         assert release.wait(10)
         time.sleep(0.01)
-        original(bucket, key, filename, **options)
         running.remove(key)
+        return original(**request)
 
     def interrupt_wait(*args, **kwargs):
         assert entered.wait(10)
@@ -325,7 +321,7 @@ def test_aborted_parallel_download_drains_active_writers_and_allows_a_complete_r
 
     files = S3Reader.from_config({}).open("s3://bucket/set")
     with monkeypatch.context() as patch:
-        patch.setattr(client, "download_file", download)
+        patch.setattr(client, "get_object", download)
         if interrupt:
             patch.setattr("reef.artifact.sources.wait", interrupt_wait)
             with pytest.raises(KeyboardInterrupt):
@@ -350,18 +346,19 @@ def test_aborted_parallel_download_drains_active_writers_and_allows_a_complete_r
 def test_first_failure_stops_the_queue_even_when_the_consumer_waits_for_every_future(before, after):
     keys = [f"set/{i:03}" for i in range(before + after + 1)]
     client = FakeS3Client(dict.fromkeys(keys, b"x"))
-    original = client.download_file
+    original = client.get_object
     started = []
 
-    def download(bucket, key, filename, **options):
+    def download(**request):
+        key = request["Key"]
         started.append(key)
         if key == keys[before]:
             client.refuse("GetObject")
-        original(bucket, key, filename, **options)
+        return original(**request)
 
     files = S3PrefixFiles("s3://bucket/set", client, (ClientError,))
     with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
-        patch.setattr(client, "download_file", download)
+        patch.setattr(client, "get_object", download)
         patch.setattr("reef.artifact.sources.S3_DOWNLOAD_THREADS", 1)
         # Drain the executor before shutdown can cancel a queued transfer.
         patch.setattr("reef.artifact.sources.wait", lambda jobs, **kwargs: wait(jobs, timeout=10))
@@ -418,7 +415,8 @@ class S3Handler(BaseHTTPRequestHandler):
             start, last = self.headers["Range"].removeprefix("bytes=").split("-")
             first = int(start) + (key in self.server.shifted)
             part = data[first : int(last or len(data)) + 1]
-            self.answer(206, part, {"Content-Range": f"bytes {first}-{first + len(part) - 1}/{len(data)}"})
+            named = {"Content-Range": f"bytes {first}-{first + len(part) - 1}/{len(data)}"}
+            self.answer(206, part, named, cut=key in self.server.cut)
         else:
             self.answer(200, data, cut=key in self.server.cut)
 
@@ -450,7 +448,7 @@ def s3_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[S3Server]:
 
 @pytest.mark.integration
 def test_multipart_and_single_part_retries_restore_the_original_tree(tmp_path: Path, s3_server: S3Server) -> None:
-    # boto3 downloads an object from 8 MiB on in parts.
+    # An object from 8 MiB on arrives in parts.
     small = {f"task-{number}/task.toml": str(number).encode() for number in range(40)}
     contents = {**small, "empty": b"", "weights.bin": bytes(range(256)) * (36 << 10)}
     s3_server.objects = {f"set/{path}": data for path, data in contents.items()}
@@ -458,7 +456,6 @@ def test_multipart_and_single_part_retries_restore_the_original_tree(tmp_path: P
     copy = copied(reader.open("s3://bucket/set"), tmp_path / "copy")
     assert {path: (copy / path).read_bytes() for path in tree(copy)} == contents
 
-    # The errors of boto3 for another part and for data that ends early are no BotoCoreError and no ClientError.
     s3_server.shifted = {"set/weights.bin"}
     with pytest.raises(ArtifactSourceError, match=r"failed to read set/weights\.bin of s3://bucket/set"):
         copied(reader.open("s3://bucket/set"), tmp_path / "shifted")
@@ -520,29 +517,97 @@ def test_streaming_digest_restarts_from_zero_after_a_short_read_failure(payload,
     bodies = []
 
     class ChunkedBody(io.BytesIO):
-        reads = 0
-
         def read(self, size=-1):
             assert size == 1 << 20
-            if len(bodies) == 1 and (not payload or self.tell() > 0):
+            # The first request and each request that it causes lose the data after one chunk.
+            if refusing and (not payload or self.tell() > 0):
                 client.refuse("GetObject")
-            self.reads += 1
             return super().read(min(size, chunk))
 
     class StreamingClient(FakeS3Client):
         def get_object(self, **request):
-            assert request == {"Bucket": "bucket", "Key": key}
-            bodies.append(ChunkedBody(payload))
-            return {"Body": bodies[-1]}
+            # Each request names the listed version, and the bytes that are still missing.
+            assert request.pop("IfMatch") == f'"{key}-etag"'
+            start, last = request.pop("Range", f"bytes=0-{len(payload) - 1}").removeprefix("bytes=").split("-", 1)
+            assert request == {"Bucket": "bucket", "Key": key} and last == str(len(payload) - 1)
+            bodies.append(ChunkedBody(payload[int(start) :]))
+            return {"Body": bodies[-1], "ContentRange": f"bytes {start}-{last}/{len(payload)}"}
 
     client = StreamingClient({key: payload})
     files = S3PrefixFiles("s3://bucket/models/a", client, (ClientError,))
-    with pytest.raises(ArtifactSourceError, match="access denied"):
-        files.sha256("weights.safetensors")
-    assert len(bodies) == 1 and bodies[0].closed
+    refusing = True
     assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
-    assert len(bodies) == 2 and bodies[1].closed
-    assert bodies[1].reads == (len(payload) + chunk - 1) // chunk + 1
+    assert len(bodies) == max(1, (len(payload) + chunk - 1) // chunk)
+    assert all(body.closed for body in bodies)
+    refusing = False
+    assert files.sha256("weights.safetensors") == hashlib.sha256(payload).hexdigest()
+    assert bodies[-1].closed
+
+
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    versions=st.lists(st.binary(max_size=40), min_size=1, max_size=3),
+    replaced=st.lists(st.booleans(), max_size=12),
+    lengths=st.lists(st.integers(0, 9), max_size=12),
+    part=st.integers(1, 20),
+    method=st.sampled_from(["copy_into", "stage_files", "sha256", "read_bytes"]),
+)
+def test_an_import_reads_the_listed_version_of_an_s3_object_or_fails(versions, replaced, lengths, part, method):
+    """Writers replace the object before any request, and each answer can lose its data after any byte."""
+    replacements, kept = iter(replaced), iter(lengths)
+
+    class Body(io.BytesIO):
+        def read(self, size=-1):
+            if self.tell() == 0 and (length := next(kept, None)) is not None:
+                self.cut = True
+                return super().read(length) or client.refuse("GetObject")
+            if getattr(self, "cut", False):
+                client.refuse("GetObject")
+            return super().read(size)
+
+    class ReplacedClient(FakeS3Client):
+        version = 0
+
+        def generate_presigned_url(self, *args, **options):
+            # Only boto3 can read this object, so the import does not download it over HTTP.
+            return "s3:object"
+
+        def get_object(self, **request):
+            if next(replacements, False) and self.version + 1 < len(versions):
+                self.version += 1
+            if request.get("IfMatch", f'"{self.version}"') != f'"{self.version}"':
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "GetObject")
+            data = versions[self.version]
+            start, _, last = request.get("Range", f"bytes=0-{len(data) - 1}").removeprefix("bytes=").partition("-")
+            held = data[int(start) : int(last) + 1]
+            return {"Body": Body(held), "ContentRange": f"bytes {start}-{last}/{len(data)}"}
+
+    client = ReplacedClient({"set/file": versions[0]})
+    files = S3PrefixFiles("s3://bucket/set", client, (ClientError,))
+    files.etags["file"] = '"0"'
+    with TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+        patch.setattr("reef.artifact.sources.S3_PART_BYTES", part)
+        target = Path(folder)
+        digest = hashlib.sha256(versions[0]).hexdigest()
+        try:
+            if method == "copy_into":
+                files.copy_into(target)
+                read = (target / "file").read_bytes()
+            elif method == "stage_files":
+                assert files.stage_files(target, ["file"]) == {"file": digest}
+                read = (target / "file").read_bytes()
+            elif method == "sha256":
+                read = versions[0] if files.sha256("file") == digest else b"another version"
+            else:
+                read = files.read_bytes("file")
+        except SourceChangedError:
+            assert client.version > 0
+        except ArtifactSourceError:
+            # The data stopped before the first byte in each attempt.
+            assert lengths.count(0) >= 5
+        else:
+            assert read == versions[0]
 
 
 @st.composite
