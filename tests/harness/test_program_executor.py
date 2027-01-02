@@ -335,6 +335,7 @@ def test_the_command_line_of_a_jail_shows_no_environment_and_bwrap_reads_all_of_
     assert given_to_jail[ISOLATION_ENV] == given_to_jail["REEF_NATIVE_ENFORCE"] == "bwrap"
 
 
+@pytest.mark.sandbox
 @pytest.mark.parametrize("network", ["default", "isolated"])
 def test_a_program_in_a_real_jail_gets_its_environment_and_an_empty_stdin(tmp_path: Path, network: str) -> None:
     require_nested_jail()
