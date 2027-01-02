@@ -1094,7 +1094,9 @@ A rollout that ended with no score has one cause from a closed list. A client ca
 not need to read ``error``. The cause also decides whether the failed attempt runs again:
 
 - ``retry``: the failure is not the candidate's. The rollout runs again while it has attempts left (the setting
-  ``storage.work-max-attempts``, 3 by default).
+  ``storage.work-max-attempts``, 3 by default). The first retry waits 30 seconds, and
+  each later one twice as long, up to 10 minutes. It goes behind the rollouts that wait already. Evaluations share the
+  rollout slots: a free slot goes to the evaluation with the fewest running rollouts.
 - ``count``: another attempt would fail the same way. The rollout ends with no score.
 - ``stop_run``: the deployment's provider refused it, so each rollout would meet the same refusal. The rollout ends
   with no score, and does not run again. The evaluation stops: it fails with an ``error`` that names the cause, and its
