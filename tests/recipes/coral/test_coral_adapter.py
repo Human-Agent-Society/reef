@@ -241,7 +241,9 @@ def test_duplicate_reports_share_a_deterministic_id():
 
 def test_a_report_carries_the_attempts_parent_and_the_references_that_it_has():
     kwargs = {"scenario": "s", "agent_id": "a", "commit_hash": "c", "score": 0.0, "status": "crashed"}
-    linked = AttemptReport(**kwargs, parent_hash="p", run_id="run-7", references=("rec-1",)).payload()
+    linked = AttemptReport(
+        **kwargs, parent_hash="p", run_id="run-7", references=("rec-1",), calls=("rec-0", "rec-1")
+    ).payload()
     assert linked["references"] == ["rec-1"] and linked["score"] == 0.0
     assert linked["metadata"]["coral"] == {
         "agent_id": "a",
@@ -249,9 +251,12 @@ def test_a_report_carries_the_attempts_parent_and_the_references_that_it_has():
         "status": "crashed",
         "parent_hash": "p",
         "run_id": "run-7",
+        "calls": ["rec-0", "rec-1"],
     }
     # Without a receipt the report names no reference.
     assert "references" not in AttemptReport(**kwargs).payload()
+    # Without a list of its own calls, every call of its conversations trains; an empty list would train none.
+    assert "calls" not in AttemptReport(**kwargs).payload()["metadata"]["coral"]
 
 
 def test_torn_journal_line_is_skipped_not_fatal(tmp_path):
