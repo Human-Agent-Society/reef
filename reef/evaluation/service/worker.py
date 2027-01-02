@@ -123,8 +123,9 @@ class EvaluationRolloutWorker(QueueWorker):
     that requires prepared templates when its task's template item did not finish, one whose sandbox request the
     sandbox service refused as invalid, and one that a provider's limit left with no score (``score``). A rollout
     whose sandbox found no capacity waits outside the queue (``ItemDeferredError``, ``defer``), and the worker goes on
-    with other rollouts. With ``sandbox_handoff``, a rollout whose sandboxes the service asks to move goes back to the
-    queue once they are shown gone, and that attempt does not count (``run_item``, ``run_while_held``).
+    with other rollouts, in fewer slots until capacity is back (``SlotLimit``). With ``sandbox_handoff``, a rollout
+    whose sandboxes the service asks to move goes back to the queue once they are shown gone, and that attempt does
+    not count (``run_item``, ``run_while_held``).
 
     Purpose: the evaluation service starts one (``start``), lets it begin to stop as soon as the process begins to
     stop (``begin_stop``), and stops it (``stop``).
@@ -135,6 +136,8 @@ class EvaluationRolloutWorker(QueueWorker):
     requeue_failed_at_back = True
     #: The ID of a rollout item starts with its evaluation, so each evaluation is one group.
     fair_group = "id_prefix"
+    #: A provider that refuses one sandbox refuses the next one too, and each refusal delays its rollout.
+    slots_follow_capacity = True
 
     def __init__(
         self,

@@ -1051,7 +1051,8 @@ Waits and failed calls
 
 **No sandbox capacity.** The rollout waits 30 seconds, then twice as long each time, up to 10 minutes. This uses no
 attempt. It shows as ``waiting`` and takes no place of ``max_concurrent_rollouts``, so another ready rollout runs
-meanwhile. A cancel ends it as cancelled.
+meanwhile. The process that met the refusal runs fewer rollouts at once until the provider accepts more. A cancel ends
+the waiting rollout as cancelled.
 
 **A refused call runs again:**
 
