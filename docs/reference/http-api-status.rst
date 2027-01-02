@@ -120,7 +120,8 @@ wait and jobs run, and why they do not.
        Failures of background work, one per line.
 
    ``preload_errors`` : object
-       The scenarios that failed to load when the service started, each with its error.
+       The scenarios that have not loaded since the service started, each with its last error. Reef loads them again
+       every 30 seconds, and a scenario leaves the object when it loads.
 
 Each value of ``scenarios``:
 

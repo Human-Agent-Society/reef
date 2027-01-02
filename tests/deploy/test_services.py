@@ -19,7 +19,7 @@ import hypothesis
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
@@ -45,6 +45,8 @@ from reef.control.workers.store_changes import ROUNDS_PER_READ, StoreChanges, St
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import DeployConfigError
+from reef.core.http.auth import create_authentication_middleware, evaluation_token_for
+from reef.core.http.web import add_public_route
 from reef.core.serving import ServedArtifact
 from reef.core.snapshot import RootSource
 from reef.core.training_request import TrainingRequest
@@ -312,12 +314,22 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
         coordination.work_queue.items(JOBS_QUEUE)
 
 
-def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_endpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@hypothesis.settings(max_examples=12, deadline=None)
+@given(tokens=st.lists(st.text("abcxyz019-", min_size=1, max_size=12), max_size=3, unique=True))
+@example(tokens=[])
+@example(tokens=["secret"])
+def test_harness_jobs_of_the_training_service_call_inference_with_the_evaluation_token(tokens: list[str]) -> None:
+    """The key that a harness job gets opens the evaluation routes of the inference service, for any token list."""
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        assert harness_call_status(Path(directory), monkeypatch, tuple(tokens)) == 200
+
+
+def harness_call_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokens: tuple[str, ...]) -> int:
+    """The status of an evaluation call with the key that the training service gives its harness jobs."""
     # The deployment declares weights (a training backend) and a harness (a harness section).
     config = replace(
         settings(tmp_path),
+        tokens=tokens,
         served_url="http://reef-inference:8000",
         training_backend="tests.support.training_deployment:LocalDeployment",
         harness_settings={},
@@ -345,7 +357,22 @@ def test_the_training_service_keeps_composite_harness_evaluation_on_the_served_e
     asyncio.run(run())
     assert len(bindings) == 1
     assert bindings[0].base_url == "http://reef-inference:8000/reef/scenarios/math/components/harness/evaluation"
-    assert bindings[0].api_key is None
+    evaluation_token = evaluation_token_for(tokens)
+    assert bindings[0].api_key == evaluation_token
+    middleware = create_authentication_middleware(tokens, evaluation_tokens=evaluation_token)
+    path = bindings[0].base_url.removeprefix("http://reef-inference:8000") + "/v1/chat/completions"
+
+    async def call_status() -> int:
+        async def answer(request: web.Request) -> web.Response:
+            return web.Response()
+
+        app = web.Application(middlewares=[middleware])
+        add_public_route(app, "inference.post_component_evaluation", answer)
+        headers = {} if bindings[0].api_key is None else {"Authorization": f"Bearer {bindings[0].api_key}"}
+        async with TestClient(TestServer(app)) as client:
+            return (await client.post(path, headers=headers)).status
+
+    return asyncio.run(call_status())
 
 
 def test_the_process_that_trains_reads_the_key_of_the_multimodal_gateway(

@@ -53,6 +53,7 @@ from reef.artifact.git_lfs_tree import (
     tree_change,
 )
 from reef.storage import durable_files
+from reef.storage.staging import staging_directory
 
 #: How many uploads to a remote repository keep their LFS objects in the clone: the version that serves and the next.
 KEPT_UPLOADS = 2
@@ -459,23 +460,23 @@ class GitWorkspace:
                 selection = None if component is None else (prefix,)
             else:
                 selection = tuple(f"{prefix}{path}" for path in paths)
-            temporary = Path(tempfile.mkdtemp(prefix=f".{revision}-", dir=destination.parent))
-            checkout = temporary / "artifact"
             try:
-                if selection != ():
-                    self.check_out(checkout, revision, selection)
-                tree = checkout / prefix
-                # Git omits empty directories and selections with no matching files.
-                if selection is not None:
-                    tree.mkdir(parents=True, exist_ok=True)
-                fsync_tree(tree)
-                try:
-                    tree.rename(destination)
-                except OSError:
-                    if not destination.is_dir():
-                        raise
-                else:
-                    durable_files.fsync_dir(destination.parent)
+                with staging_directory(destination.parent) as temporary:
+                    checkout = temporary / "artifact"
+                    if selection != ():
+                        self.check_out(checkout, revision, selection)
+                    tree = checkout / prefix
+                    # Git omits empty directories and selections with no matching files.
+                    if selection is not None:
+                        tree.mkdir(parents=True, exist_ok=True)
+                    fsync_tree(tree)
+                    try:
+                        tree.rename(destination)
+                    except OSError:
+                        if not destination.is_dir():
+                            raise
+                    else:
+                        durable_files.fsync_dir(destination.parent)
             except (ArtifactPublicationError, OSError) as exc:
                 if paths is not None:
                     source = f"files {list(paths)} of {revision}"
@@ -484,8 +485,6 @@ class GitWorkspace:
                 else:
                     source = f"artifact {revision}"
                 raise ArtifactMaterializationError(f"failed to materialize {source}: {exc}") from exc
-            finally:
-                shutil.rmtree(temporary, ignore_errors=True)
 
     def check_out(self, destination: Path, commit: str, paths: tuple[str, ...] | None = None) -> None:
         """Write the files of ``commit`` to the new directory ``destination``, with the bytes of its LFS files; with

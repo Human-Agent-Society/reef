@@ -131,10 +131,13 @@ class _Stack:
                     print(decoder.decode(b"", final=True), end="", flush=True)
 
     def _wait_ready(self, process: Mapping[str, Any], executor: Executor, deadline: float) -> None:
+        """Wait until the process is ready. A process that had to wait as a standby gets its whole timeout again from
+        the end of that wait, because the length of the wait says nothing about its own start."""
+        timeout = process.get("ready_timeout", self.ready_timeout_default)
+        standby_reported = False
         while not self._stopping.is_set() and not self.stop_requested:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                timeout = process.get("ready_timeout", self.ready_timeout_default)
                 raise TimeoutError(f"process {process['name']!r} did not become ready within {timeout}s")
             try:
                 ready = executor.rpc(
@@ -148,6 +151,12 @@ class _Stack:
             self._drain_log(process["name"])
             if ready:
                 return
+            since_standby = executor.rpc(0, "seconds_since_standby", args=(process["name"],), timeout=10)
+            if since_standby is not None:
+                deadline = max(deadline, time.monotonic() - since_standby + float(timeout))
+                if not standby_reported:
+                    log_status(f"{process['name']}: standby, until no other instance holds the control lease")
+                    standby_reported = True
             self._stopping.wait(min(0.25, max(0, deadline - time.monotonic())))
         raise InterruptedError("stack stopped during startup")
 
