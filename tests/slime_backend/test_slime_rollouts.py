@@ -47,6 +47,7 @@ from reef.storage.durable_files import write_json
 from reef.train.slime_backend import rollouts as slime_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
+from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
@@ -786,6 +787,8 @@ class Args(SlimeArguments):
             "data_source_path": "reef.train.slime_backend.dataset_source.ReefDatasetSource",
             "rollout_function_path": "slime.rollout.sglang_rollout.generate_rollout",
             "partial_rollout": False,
+            "colocate": False,
+            "offload_rollout": False,
             "dynamic_sampling_filter_path": None,
             "rollout_top_p": 1.0,
             "use_rollout_routing_replay": False,
@@ -818,6 +821,9 @@ def test_only_a_normalized_group_baseline_needs_multiple_samples_per_task() -> N
         ({"custom_generate_function_path": "my.generate"}, "--custom-generate-function-path"),
         ({"data_source_path": "my.Source"}, "--data-source-path"),
         ({"rollout_function_path": "my.rollout"}, "--rollout-function-path"),
+        ({"rollout_function_path": TASK_ASYNC_ROLLOUT_PATH, "colocate": True}, "--colocate"),
+        ({"rollout_function_path": TASK_ASYNC_ROLLOUT_PATH, "offload_rollout": True}, "--offload-rollout"),
+        ({"rollout_function_path": TASK_ASYNC_ROLLOUT_PATH, "flush_cache_interval": 0}, "--flush-cache-interval"),
         ({"partial_rollout": True}, "--partial-rollout"),
         ({"over_sampling_batch_size": 8}, "--over-sampling-batch-size"),
         ({"dynamic_sampling_filter_path": "my.filter"}, "--dynamic-sampling-filter-path"),
@@ -829,7 +835,8 @@ def test_only_a_normalized_group_baseline_needs_multiple_samples_per_task() -> N
 )
 def test_an_option_that_cannot_work_is_refused(overrides: dict[str, Any], message: str) -> None:
     # One bad option blocks both a normal group and a single-sample run without group normalization.
-    for base in (Args(), Args(n_samples_per_prompt=1, rewards_normalization=False)):
+    overlapping = Args(rollout_function_path=TASK_ASYNC_ROLLOUT_PATH)
+    for base in (Args(), Args(n_samples_per_prompt=1, rewards_normalization=False), overlapping):
         check_task_job_options(base)
         with pytest.raises(ValueError, match=message):
             check_task_job_options(Args(**{**vars(base), **overrides}))
@@ -1379,6 +1386,7 @@ def test_a_driver_handoff_replaces_the_session_and_rejects_late_rollouts_without
         apply_chat_template_kwargs={"enable_thinking": False},
         use_score_centering=False,
         score_centering_top_k=2,
+        rollout_function_path=SLIME_SYNC_ROLLOUT_PATH,
         advantage_estimator="grpo",
     )
 

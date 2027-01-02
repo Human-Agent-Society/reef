@@ -289,7 +289,7 @@ jobs:
       - name: Install Reef and the test dependencies
         run: |
           if [ "$SUITE" = source ]; then
-            uv pip install --system --python python peft pillow safetensors transformers \
+            uv pip install --system --python python peft pillow pylatexenc safetensors transformers \
               --editable ".[e2b,modal,opentelemetry,postgres,tinker,wandb]"
           else
             uv pip install --system --python python --editable ".[e2b,opentelemetry,postgres]"
@@ -303,7 +303,7 @@ jobs:
         if: matrix.suite == 'source'
         run: |
           python - <<'PY'
-          import modal, peft, PIL, reef_eval, safetensors.torch, slime.data.data_source
+          import modal, peft, PIL, reef_eval, safetensors.torch, slime.data.data_source, slime.rollout.sglang_rollout
           import tinker, tinker_cookbook, torch, transformers, wandb.sdk.lib.console_capture
           if torch.version.cuda is not None:
               raise RuntimeError("the source suite requires CPU Torch")

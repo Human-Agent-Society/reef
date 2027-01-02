@@ -7,7 +7,6 @@ advances this runner's loaded rollout and can be replayed after a driver restart
 from __future__ import annotations
 
 import logging
-import math
 import os
 import uuid
 from collections.abc import Mapping
@@ -38,7 +37,7 @@ from reef.train.slime_backend.checkpoints import (
     write_rollout_start,
 )
 from reef.train.slime_backend.dataset import DATASET_FILE, DatasetSettings
-from reef.train.slime_backend.generated_results import GeneratedResults
+from reef.train.slime_backend.generated_results import GeneratedResults, drop_untrained_groups
 from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE, ROLLOUT_FILE, SlimeJobs
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import resolve_loss_family
@@ -66,7 +65,8 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import Checkpoi
 from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
 from reef.train.slime_backend.resources import SlimeDeploymentResources
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
-from reef.train.slime_backend.rollout_state import TaskJobSource
+from reef.train.slime_backend.rollout_state import RolloutCursorState, TaskBatch, TaskJobSource, task_batch_count
+from reef.train.slime_backend.rollouts import overlaps_training
 from reef.train.slime_backend.trajectory_plan import confirmed_updates, recovered_schedule, trajectory_batches
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError, task_name
 
@@ -327,7 +327,9 @@ class SlimeJobRunner(SlimeJobs):
                 job, directory, parameters.dataset, parameters.save_interval, parameters.resume_step
             )
         if parameters.harbor is not None:
-            return self.run_task_job(job, directory, parameters.harbor, parameters.save_interval)
+            return self.run_task_job(
+                job, directory, parameters.harbor, parameters.save_interval, parameters.resume_step
+            )
         start = SlimeStart.read(Path(job.start))
         started = read_json(directory / ROLLOUT_FILE)
         # The workers hold the job's last saved rollout, or its start before it saved one. After a restart that
@@ -546,13 +548,20 @@ class SlimeJobRunner(SlimeJobs):
                 or not isinstance(publication["metrics"], Mapping)
                 or publication["objective"] != rollout.objective
                 or not same_checkpoint_state(publication["algorithm_state"], rollout.algorithm_state)
+                or not same_checkpoint_state(publication.get("rollout_cursor"), rollout.rollout_cursor)
             ):
                 raise ValueError("the recovered rollout disagrees with the checkpoint publication")
             # Keep a conflicting saved start or link intact for a transfer retry.
             check_publication_start(
                 self.starts_root / f"rollout_{rollout.rollout_id}",
                 self.storage.pair_paths(rollout.rollout_id)[0],
-                SlimeStart(rollout.rollout_id, rollout.objective, rollout.algorithm_state, schedule_state),
+                SlimeStart(
+                    rollout.rollout_id,
+                    rollout.objective,
+                    rollout.algorithm_state,
+                    schedule_state,
+                    rollout_cursor=rollout.rollout_cursor,
+                ),
                 allow_missing=True,
             )
             metrics = publication["metrics"]
@@ -637,6 +646,7 @@ class SlimeJobRunner(SlimeJobs):
                     "metrics": dict(metrics),
                     "objective": rollout.objective,
                     "algorithm_state": dict(rollout.algorithm_state),
+                    **({} if rollout.rollout_cursor is None else {"rollout_cursor": dict(rollout.rollout_cursor)}),
                 }
                 if self.publish_checkpoint is not None
                 else None
@@ -688,27 +698,65 @@ class SlimeJobRunner(SlimeJobs):
         return {"dataset_rollouts": total, **self.run_slime_loop(job, directory, done, total, save_interval)}
 
     def run_task_job(
-        self, job: TrainingJob, directory: Path, settings: HarborSettings, save_interval: int | None
+        self,
+        job: TrainingJob,
+        directory: Path,
+        settings: HarborSettings,
+        save_interval: int | None,
+        resume_step: int = 0,
     ) -> Mapping[str, Any]:
         """Train a task job with Slime's own loop, whose generate step runs one Harbor rollout of each sample's task.
 
         The job trains every task at least once: the last rollout's batch wraps to the first tasks when the tasks do
-        not fill it, as Slime's data source wraps to its next epoch.
+        not fill it, as Slime's data source wraps to its next epoch. When the rollouts overlap training
+        (``overlaps_training``), the job continues from the cursor of its last checkpoint (``task_cursor``).
         """
-        done = self.resume_slime_loop(job, directory)
+        done = self.resume_slime_loop(job, directory) or resume_step
         tasks = tuple(
             # The task's path keeps its links: prepared task images name each task by its os.path.abspath.
             (task_name(item), os.path.abspath(item.task_path))
             for item in job.data.read().samples
             if isinstance(item, TaskSample)
         )
+        total = task_batch_count(len(tasks), self.args.rollout_batch_size)
+        if done > total:
+            raise ValueError(f"resume_step {done} exceeds the plan of {total} rollouts")
+        drop_untrained_groups(directory, done)
         source = TaskJobSource(
-            job.job_id, uuid.uuid4().hex, tasks, settings, str(directory.resolve()), self.train_timeout_s, done
+            job.job_id,
+            uuid.uuid4().hex,
+            tasks,
+            settings,
+            str(directory.resolve()),
+            self.train_timeout_s,
+            done,
+            self.task_cursor(job, directory, done, len(tasks)) if overlaps_training(self.args) else None,
         )
         write_json(self.root / DATASET_FILE, source.to_record())
-        total = math.ceil(len(tasks) / self.args.rollout_batch_size)
         metrics = self.run_slime_loop(job, directory, done, total, save_interval, source)
         return {"task_rollouts": total, **metrics}
+
+    def task_cursor(self, job: TrainingJob, directory: Path, done: int, task_count: int) -> RolloutCursorState:
+        """Where an overlapping task job goes on after ``done`` steps: the cursor that its last checkpoint recorded.
+
+        ``ValueError``: the checkpoint records no cursor, or one that did not finish exactly the groups of ``done``
+        steps, so the job would drop or repeat a group.
+        """
+        if not done:
+            return RolloutCursorState()
+        saved = self.saved(directory)
+        start = saved[-1].path if saved else job.start
+        record = SlimeStart.read(Path(start)).rollout_cursor
+        if record is None:
+            raise ValueError(f"{start} records no rollout cursor, so an overlapping task job cannot continue from it")
+        cursor = RolloutCursorState.from_record(record)
+        finished = cursor.finished(task_count)
+        if finished != done * self.args.rollout_batch_size:
+            raise ValueError(
+                f"{start} records {finished} finished task groups, not the {done * self.args.rollout_batch_size} of "
+                f"{done} steps"
+            )
+        return cursor
 
     def resume_slime_loop(self, job: TrainingJob, directory: Path) -> int:
         """The job's rollouts of Slime's own loop that trained before this driver.
@@ -721,7 +769,9 @@ class SlimeJobRunner(SlimeJobs):
         recorded = saved[-1].step if saved else 0
         if started is not None and started["rollout_id"] == self.loaded_rollout_id and started["step"] > recorded:
             # A restart stopped the job after Megatron saved this rollout, which the workers loaded again.
-            rollout = SlimeRound(started["rollout_id"], started["step"], None, None, None, {})
+            rollout = SlimeRound(
+                started["rollout_id"], started["step"], None, None, None, {}, started.get("rollout_cursor")
+            )
             reward = started.get("reward")
             metrics: dict[str, Any] = {"resumed": 1}
             if "reward_metrics" in started:
@@ -802,9 +852,17 @@ class SlimeJobRunner(SlimeJobs):
                     self.rollout_group.mark_generation_interrupted()
                     raise
                 self.rollout_group.release()
-                task_reward = None if progress is None else progress.record(rollout_id, step, self.args)
+                batch = None
+                group_ages: dict[str, float] = {}
+                if tasks is not None and overlaps_training(self.args):
+                    batch = TaskBatch.read(directory, token=tasks.token, rollout_id=rollout_id)
+                cursor = None if batch is None else batch.cursor
+                task_reward = None if progress is None else progress.record(rollout_id, step, self.args, batch)
+                weight_version = None if batch is None else self.rollout_group.weight_version()
                 self.resolve(self.group.async_train(rollout_id, data))
                 trained_steps = step
+                if progress is not None and batch is not None:
+                    group_ages = progress.record_groups(batch, step, weight_version)
                 if self.optimizer_restarted:
                     metrics["optimizer_restarted"] = 1
                     self.optimizer_restarted = False
@@ -813,11 +871,12 @@ class SlimeJobRunner(SlimeJobs):
                 rollout_metrics.pop(OPTIMIZER_UPDATES_METRIC, None)
                 if task_reward is not None:
                     rollout_metrics["rollout/raw_reward"] = task_reward
+                rollout_metrics.update(group_ages)
                 metrics.update(rollout_metrics)
                 if step % interval and step != total:
                     self.next_rollout_id = rollout_id + 1
                     continue
-                rollout = SlimeRound(rollout_id, step, None, None, None, {})
+                rollout = SlimeRound(rollout_id, step, None, None, None, {}, cursor)
                 # Workers that report no reward give the checkpoint none: a reward of 0 would rank it among the scored
                 # checkpoints under the ``best_reward`` retention policy.
                 raw_reward = rollout_metrics.get("rollout/raw_reward")
@@ -840,6 +899,7 @@ class SlimeJobRunner(SlimeJobs):
                             "step": step,
                             "reward": reward,
                             "reward_metrics": rollout_reward_metrics(rollout_metrics),
+                            **({} if cursor is None else {"rollout_cursor": cursor}),
                         },
                     )
                     self.save_rollout(job, directory, rollout, None, rollout_metrics, reward)
