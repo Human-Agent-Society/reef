@@ -206,6 +206,40 @@ class Pending:
         self.sequence = 0
 
 
+def forward_frames(reader: ReplyReader, pending: Pending) -> bool:
+    """Give the frames of a stream reply to the process that waits on ``pending``. Return whether the stream reached
+    its end frame; a stream that breaks off or has a wrong frame did not."""
+    try:
+        while (record := reader.read_frame()) is not None:
+            tag, payload = record
+            if tag == b"H":
+                head = json.loads(payload.decode("utf-8"))
+                if not isinstance(head, dict):
+                    raise ValueError("reply head must be a JSON object")
+                pending.pieces.put(
+                    {
+                        "status": int(head.get("status") or 502),
+                        "headers": head.get("headers") or {},
+                        "data": b"",
+                        "end": False,
+                    }
+                )
+            elif tag == b"D":
+                if payload:
+                    pending.pieces.put({"data": payload, "end": False})
+            elif tag == b"E":
+                pending.pieces.put({"data": b"", "end": True})
+                return True
+            elif tag == b"X":
+                pending.pieces.put({"data": b"", "end": True, "error": True})
+                return True
+            else:
+                raise ValueError(f"unknown reply frame tag: {tag!r}")
+    except (EOFError, OSError, ValueError):
+        return False
+    return False
+
+
 class Relay:
     """The requests of the sandbox's processes, from their arrival until their answer ends.
 
@@ -262,6 +296,36 @@ class Relay:
                     return None
                 # Wake at least each second, so a given request goes out again on time.
                 self.request_ready.wait(min(deadline - now, 1.0))
+
+    def accept_stream(self, request_id: str) -> Pending | None:
+        """Take a request that Reef answers with one stream, so that it does not go out again. None when no process
+        waits on it."""
+        with self.lock:
+            pending = self.open.get(request_id)
+            if pending is not None:
+                self.given.pop(request_id, None)
+                self.waiting.pop(request_id, None)
+            return pending
+
+    def accept_piece(self, request_id: str, sequence: int, piece: dict) -> int:
+        """Add the reply piece with the number ``sequence`` to its request, once. Return the HTTP status for Reef: 410
+        when no process waits on the request, and 409 when a piece before this one is missing."""
+        with self.lock:
+            pending = self.open.get(request_id)
+            if pending is None:
+                return 410
+            # An abort must arrive even if the last data piece's acknowledgements were all lost.
+            if piece.get("error"):
+                pending.pieces.put(piece)
+            elif sequence > pending.sequence:
+                return 409
+            elif sequence == pending.sequence:
+                pending.pieces.put(piece)
+                pending.sequence += 1
+            # Reef answers the request, so it does not go out again.
+            self.given.pop(request_id, None)
+            self.waiting.pop(request_id, None)
+            return 200
 
     def local_handler(self) -> type[BaseHTTPRequestHandler]:
         relay = self
@@ -398,49 +462,12 @@ class Relay:
                     self.answer(404)
                     return
                 request_id = self.path[len("/reply/") :]
-                with relay.lock:
-                    pending = relay.open.get(request_id)
-                    if pending is None:
-                        self.close_connection = True
-                        status = 410
-                    else:
-                        relay.given.pop(request_id, None)
-                        relay.waiting.pop(request_id, None)
-                        status = 200
-                if status != 200 or pending is None:
-                    self.answer(status)
+                pending = relay.accept_stream(request_id)
+                if pending is None:
+                    self.close_connection = True
+                    self.answer(410)
                     return
-                finished = False
-                try:
-                    while (record := reader.read_frame()) is not None:
-                        tag, payload = record
-                        if tag == b"H":
-                            head = json.loads(payload.decode("utf-8"))
-                            if not isinstance(head, dict):
-                                raise ValueError("reply head must be a JSON object")
-                            pending.pieces.put(
-                                {
-                                    "status": int(head.get("status") or 502),
-                                    "headers": head.get("headers") or {},
-                                    "data": b"",
-                                    "end": False,
-                                }
-                            )
-                        elif tag == b"D":
-                            if payload:
-                                pending.pieces.put({"data": payload, "end": False})
-                        elif tag == b"E":
-                            pending.pieces.put({"data": b"", "end": True})
-                            finished = True
-                            break
-                        elif tag == b"X":
-                            pending.pieces.put({"data": b"", "end": True, "error": True})
-                            finished = True
-                            break
-                        else:
-                            raise ValueError(f"unknown reply frame tag: {tag!r}")
-                except (EOFError, OSError, ValueError):
-                    finished = False
+                finished = forward_frames(reader, pending)
                 if finished:
                     try:
                         reader.finish()
@@ -484,28 +511,7 @@ class Relay:
                 if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0:
                     self.answer(400)
                     return
-                with relay.lock:
-                    request_id = self.path[len("/reply/") :]
-                    pending = relay.open.get(request_id)
-                    if pending is None:
-                        status = 410
-                    elif piece.get("error"):
-                        # An abort must arrive even if the last data piece's acknowledgements were all lost.
-                        pending.pieces.put(piece)
-                        relay.given.pop(request_id, None)
-                        relay.waiting.pop(request_id, None)
-                        status = 200
-                    elif sequence > pending.sequence:
-                        status = 409
-                    else:
-                        if sequence == pending.sequence:
-                            pending.pieces.put(piece)
-                            pending.sequence += 1
-                        # Reef answers the request, so it does not go out again.
-                        relay.given.pop(request_id, None)
-                        relay.waiting.pop(request_id, None)
-                        status = 200
-                self.answer(status)
+                self.answer(relay.accept_piece(self.path[len("/reply/") :], sequence, piece))
 
             def log_message(self, format: str, *args: object) -> None:
                 pass

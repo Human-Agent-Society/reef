@@ -216,6 +216,23 @@ def test_failed_uploads_exhaust_only_their_own_retry_budget_then_resume_on_the_s
 
 
 @pytest.mark.integration
+def test_a_replaced_task_drops_the_batch_without_a_retry(queue, item, flusher, caplog, monkeypatch):
+    def refuse_read(*args, **kwargs):
+        raise WorkConflictError("task incarnation changed")
+
+    log = work_logs.AttemptLog(queue, item)
+    log.add(make_log_record("hello"))
+    fail_first_append(monkeypatch, queue, WorkConflictError("log batch skips a line"))
+    monkeypatch.setattr(queue.logs, "read", refuse_read)
+    with caplog.at_level(logging.WARNING, logger="reef.execution.work_logs"):
+        flusher.flush()
+
+    assert flusher.held == set()
+    assert (log.pending, log.retry_count) == ([], 0)
+    assert ["permanent error" in record.message for record in caplog.records] == [True]
+
+
+@pytest.mark.integration
 def test_flush_serializes_uploads_then_final_capture_bypasses_backoff(queue, item, flusher, caplog, monkeypatch):
     real_append = queue.logs.append
     entered = threading.Event()
