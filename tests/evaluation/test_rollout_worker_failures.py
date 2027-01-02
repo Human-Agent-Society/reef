@@ -654,6 +654,41 @@ def test_lease_loss_wins_over_shutdown_and_only_unfinished_work_is_cancelled(mon
     asyncio.run(all_schedules())
 
 
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(st.integers(1, 4))
+@example(1)
+def test_a_cancel_during_the_stop_of_a_trial_neither_cuts_its_cleanup_nor_gets_lost(cancels):
+    async def run():
+        stopped, cleaning, release = threading.Event(), asyncio.Event(), asyncio.Event()
+        cleaned = []
+
+        async def trial():
+            stopped.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                cleaning.set()
+                await release.wait()
+                cleaned.append(True)
+
+        caller = asyncio.create_task(run_while_held(trial(), threading.Event(), stopped))
+        async with asyncio.timeout(10):
+            await cleaning.wait()
+            for _ in range(cancels):
+                caller.cancel()
+                await asyncio.sleep(0)
+            release.set()
+            (outcome,) = await asyncio.gather(caller, return_exceptions=True)
+        return outcome, cleaned
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
+        outcome, cleaned = asyncio.run(run())
+    assert isinstance(outcome, asyncio.CancelledError)
+    assert cleaned == [True]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("initial", ["ready", "busy", "timeout", "failure"])
 def test_template_retry_reuses_stored_files_until_the_queue_commits_one_success(monkeypatch, tmp_path, initial):
