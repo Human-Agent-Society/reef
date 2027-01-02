@@ -203,6 +203,11 @@ class BesideCodec(FieldCodec[dict[str, ServedBesideArtifact]]):
             for artifact_id, served in value.items()
         }
 
+    def unknown_keys(self, value: object) -> tuple[str, ...]:
+        entries = value.values() if isinstance(value, Mapping) else ()
+        known = {"selection", "component"}
+        return tuple(sorted({key for entry in entries if isinstance(entry, Mapping) for key in entry.keys() - known}))
+
     def check(self, value: object, key: str) -> None:
         if not isinstance(value, Mapping) or not all(
             isinstance(served, ServedBesideArtifact) and served.artifact_id == artifact_id
@@ -299,6 +304,10 @@ class ServePayload(Message):
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
         return cls(ServeRequest.from_json(value) if value else None)
+
+    @classmethod
+    def unknown_keys(cls, value: Mapping[str, JsonValue]) -> tuple[str, ...]:
+        return ServeRequest.unknown_keys(value)
 
     @classmethod
     def reference_keys(cls) -> tuple[ReferenceKey, ...]:

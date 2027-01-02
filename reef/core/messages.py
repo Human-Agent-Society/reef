@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from functools import cache
@@ -52,6 +52,12 @@ class Message(ABC):
         Raises:
             MessageError: ``value`` is not the JSON of a message of this type.
         """
+
+    @classmethod
+    def unknown_keys(cls, value: Mapping[str, JsonValue]) -> tuple[str, ...]:
+        """The paths of the keys of ``value`` that ``from_json`` would drop: a newer Reef wrote them. The default names
+        none, for a type that takes any key."""
+        return ()
 
     @classmethod
     def reference_keys(cls) -> tuple[ReferenceKey, ...]:
@@ -325,19 +331,24 @@ class DeclarativeMessage(Message):
 
     Each subclass is a frozen dataclass without a decorator, and each of its fields is a ``message_field``; the class
     statement fails otherwise. ``constants`` are the keys whose value is the same in each message of the type, such as
-    ``{"check": "job"}``: the JSON starts with them, and ``from_json`` refuses another value. A type with a rule about
-    several fields overrides ``check_values``.
+    ``{"check": "job"}``: the JSON starts with them, and ``from_json`` refuses another value. ``retired`` are keys that
+    an earlier Reef wrote and that this one drops on purpose, so ``unknown_keys`` leaves them out. A type with a rule
+    about several fields overrides ``check_values``.
     """
 
     constants: ClassVar[Mapping[str, str | bool]] = MappingProxyType({})
+    retired: ClassVar[frozenset[str]] = frozenset()
 
-    def __init_subclass__(cls, constants: Mapping[str, str | bool] | None = None, **kwargs: object) -> None:
+    def __init_subclass__(
+        cls, constants: Mapping[str, str | bool] | None = None, retired: Iterable[str] = (), **kwargs: object
+    ) -> None:
         super().__init_subclass__(**kwargs)
         if "__post_init__" in cls.__dict__:
             raise TypeError(f"{cls.__name__} overrides check_values, not __post_init__, which checks its fields")
         dataclass(frozen=True)(cls)
         if constants is not None:
             cls.constants = MappingProxyType(dict(constants))
+        cls.retired = cls.retired | frozenset(retired)
         # Refuse a wrong declaration in the class statement, not at the first message.
         declared_fields(cls)
 
@@ -371,6 +382,15 @@ class DeclarativeMessage(Message):
         return cls(**{field.name: field.declaration.read(stored) for field in declared_fields(cls)})
 
     @classmethod
+    def unknown_keys(cls, value: Mapping[str, JsonValue]) -> tuple[str, ...]:
+        codecs = {field.declaration.json_key: field.declaration.codec for field in declared_fields(cls)}
+        unknown = sorted(value.keys() - codecs.keys() - cls.constants.keys() - cls.retired)
+        nested_keys = (
+            f"{key}.{path}" for key, codec in codecs.items() if key in value for path in codec.unknown_keys(value[key])
+        )
+        return (*unknown, *nested_keys)
+
+    @classmethod
     def reference_keys(cls) -> tuple[ReferenceKey, ...]:
         constants = (
             (key, "boolean" if isinstance(value, bool) else "string", f"always ``{json.dumps(value)}``.")
@@ -390,6 +410,9 @@ class NestedMessageCodec(TypeCodec[MessageT]):
         if not isinstance(value, Mapping):
             raise MessageError("it must be a JSON object")
         return self.value_type.from_json(value)
+
+    def unknown_keys(self, value: object) -> tuple[str, ...]:
+        return self.value_type.unknown_keys(value) if isinstance(value, Mapping) else ()
 
     def write(self, value: MessageT) -> JsonValue:
         return value.to_json()

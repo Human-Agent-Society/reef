@@ -201,7 +201,7 @@ class RolloutScoreCodec(TypeCodec[RolloutScore]):
 SCORE = RolloutScoreCodec(RolloutScore, "number or string")
 
 
-class EvaluationRollout(DeclarativeMessage):
+class EvaluationRollout(DeclarativeMessage, retired=(LEGACY_SANDBOX_KEY,)):
     """The payload of an ``evaluation_rollout`` item, and of the ``evaluation_task_template`` item of its task: one
     rollout of an evaluation.
 
