@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -32,24 +33,36 @@ FORWARD_EXCLUDED_HEADERS = HOP_BY_HOP_HEADERS | {"host", "authorization"}
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 
+def with_request_id(body: bytes, payload: Mapping[str, object], field: str, request_id: str) -> bytes:
+    """The JSON object ``body``, which holds ``payload``, with ``request_id`` as its only ``field``.
+
+    Every other byte of the client stays, so a number of any size reaches the engine as it came, and the prompt is not
+    encoded again. Only a body with a ``field`` of its own is: a duplicate name is an error for SGLang's router.
+    """
+    if field in payload:
+        return json.dumps({**json.loads(body), field: request_id}).encode()
+    separator = b", " if payload else b""
+    return body.rstrip()[:-1] + separator + orjson.dumps({field: request_id})[1:]
+
+
 class PinnedGeneration:
     """One native request and the matching engine abort. A peer cannot select another request's ID.
 
-    Values: the engine-specific ID in ``body`` also determines ``abort_body`` and ``abort_path``.
+    Values: the client sent ``payload`` as the bytes ``body``. The engine-specific ID in the attribute ``body`` also determines ``abort_body`` and ``abort_path``.
     Purpose: a write failure and a cancelled handler may observe the same disconnect. One task retries
     the abort until the relay ends. An acknowledgement alone cannot establish that the engine has stopped.
     """
 
-    def __init__(self, engine: str, payload: Mapping[str, object]) -> None:
+    def __init__(self, engine: str, payload: Mapping[str, object], body: bytes) -> None:
         request_id = uuid4().hex
         self.engine = engine
         self.abort_body: dict[str, object]
         if engine == "sglang":
-            self.body = orjson.dumps({**payload, "rid": request_id})
+            self.body = with_request_id(body, payload, "rid", request_id)
             self.abort_path = "/abort_request"
             self.abort_body = {"rid": request_id, "abort_all": False}
         else:
-            self.body = orjson.dumps({**payload, "request_id": request_id})
+            self.body = with_request_id(body, payload, "request_id", request_id)
             self.abort_path = "/inference/v1/abort_requests"
             self.abort_body = {"request_ids": ["generate-tokens-" + request_id]}
         self.abort_task: asyncio.Task[None] | None = None
@@ -494,7 +507,7 @@ class RemoteInferenceServer:
         pin = None
         if pins.enabled:
             payload = self.pinned_payload(request.method, path_qs, body)
-            generation = PinnedGeneration(self.engine, payload)
+            generation = PinnedGeneration(self.engine, payload, body)
             pin = pins.admit(request.headers.get(SERVED_MODEL_HEADER, ""), payload)
         upstream_url = group.inference_url
         session = self.pinned_session if pin is not None else self.session

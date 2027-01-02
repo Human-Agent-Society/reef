@@ -28,9 +28,33 @@ def test_an_engine_gets_the_values_of_the_request(engine, field, token_ids, samp
     payload = {field: token_ids, "sampling_params": sampling, "stream": stream}
     sent = encode_native_request(payload)
     assert json.loads(sent) == payload == orjson.loads(sent)
-    relayed = json.loads(PinnedGeneration(engine, orjson.loads(sent)).body)
+    relayed = json.loads(PinnedGeneration(engine, orjson.loads(sent), sent).body)
     del relayed["rid" if engine == "sglang" else "request_id"]
     assert relayed == {name: value for name, value in payload.items() if name not in {"rid", "request_id"}}
+
+
+JSON = st.recursive(
+    st.integers() | st.floats(allow_nan=False, allow_infinity=False) | st.booleans() | st.none() | TEXT,
+    lambda values: st.lists(values, max_size=3) | st.dictionaries(TEXT, values, max_size=3),
+    max_leaves=8,
+)
+
+
+@pytest.mark.parametrize("engine", ["sglang", "vllm"])
+@given(st.dictionaries(TEXT | st.sampled_from(["rid", "request_id"]), JSON, max_size=4), st.sampled_from([None, 1]))
+@example({"schema": {"const": 2**64 + 1}}, None)
+@example({"rid": "own", "seed": 2**70}, 1)
+@example({}, None)
+def test_a_relayed_body_changes_only_the_request_id(engine, payload, indent):
+    """A number above 64 bits, which ``orjson`` reads as a float, stays as the client wrote it."""
+    field = "rid" if engine == "sglang" else "request_id"
+    body = json.dumps(payload, indent=indent).encode() + b"\n"
+    pairs = json.loads(PinnedGeneration(engine, orjson.loads(body), body).body, object_pairs_hook=list)
+    names = [name for name, _ in pairs]
+    assert len(set(names)) == len(names)
+    relayed = json.loads(PinnedGeneration(engine, orjson.loads(body), body).body)
+    assert len(relayed.pop(field)) == 32
+    assert repr(relayed) == repr({name: value for name, value in payload.items() if name != field})
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), 2**70, "\ud800"])
