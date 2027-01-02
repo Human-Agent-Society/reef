@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from reef.core.work.data import MAX_ITEMS_PER_CREATE, check_owner
 from reef.storage.data.items import NewItem, StoredItem
@@ -15,10 +16,13 @@ from reef.storage.data.task_collections import check_names
 #: The metadata key that lists the sets of a trajectory.
 TRAJECTORY_SETS_KEY = SET_KEYS["trajectory_set"]
 
+#: What ``TrajectoryWrites.replace_content`` did. Only ``replaced`` wrote.
+ContentReplacement = Literal["replaced", "unchanged", "conflict", "protected"]
+
 
 class TrajectoryWrites(ABC):
     """The writes of a data store that change trajectories and their sets in one transaction
-    (``DataStore.trajectory_writes``, RFC #1519).
+    (``DataStore.trajectory_writes``, RFC #1519), or replace content under a condition (RFC #3386).
 
     Every operation names one owner, and reads and writes only the items of that owner. A store that lacks the
     interface has None there, so a caller checks for it before it changes anything, and never falls back to several
@@ -61,6 +65,37 @@ class TrajectoryWrites(ABC):
             ItemConflictError: the owner stores an ID of ``items`` with another digest.
             ItemNotFoundError: the owner stores no item for an ID of ``add_ids``.
             SetRevisionConflictError: a set of ``expected_instance_ids`` does not have that instance.
+        """
+
+    @abstractmethod
+    def replace_content(
+        self,
+        owner: str,
+        item_id: str,
+        content: Mapping[str, Any],
+        *,
+        expected_digest: str,
+        unused_by: Sequence[str],
+    ) -> ContentReplacement:
+        """Give the trajectory ``item_id`` the content ``content``, as ``DataStore.replace_trajectory`` does, only while
+        it has the content that the caller read and no scenario of ``unused_by`` uses it. Return the first that holds:
+
+        - ``unchanged``: the item has the digest of ``content`` already, whatever ``expected_digest`` is. So a caller
+          that lost the reply of a replacement can send it again.
+        - ``conflict``: the item's digest is not ``expected_digest``. The digest alone identifies the source: an item
+          that was deleted and created again with the same content is the same source.
+        - ``protected``: a scenario of ``unused_by`` uses the item, directly or through a set that it holds. The
+          result does not say which. ``unused_by`` can be empty.
+        - ``replaced``: the store wrote the content, and each use of the item gets a new use sequence.
+
+        The checks and the write are one step for every hold, direct use and change of sets. When a scenario of
+        ``unused_by`` comes to use the item first, also by the first hold of a set, the result is ``protected``, and
+        the item and its use sequences stay. When it comes later, it reads the new content.
+
+        Raises:
+            ItemNotFoundError: the owner stores no item ``item_id``.
+            ValueError: the item is not a trajectory, ``content`` is not the content of one, ``expected_digest`` is
+                not a non-empty string, or ``unused_by`` is not a list of distinct valid scenario names.
         """
 
 
@@ -122,4 +157,19 @@ def check_publication(
     return TrajectoryPublication(names, tuple(joined), added, retired, expected)
 
 
-__all__ = ["TRAJECTORY_SETS_KEY", "TrajectoryPublication", "TrajectoryWrites", "check_publication"]
+def check_replacement_condition(expected_digest: object, unused_by: object) -> tuple[str, ...]:
+    """Return ``unused_by`` as a tuple. Raise ``ValueError`` unless it is a list or tuple of distinct scenario names
+    (``check_owner``) and ``expected_digest`` is a non-empty string."""
+    if not isinstance(expected_digest, str) or not expected_digest:
+        raise ValueError("expected_digest is a non-empty string")
+    return tuple(check_owner(scenario) for scenario in check_names(unused_by, "unused_by"))
+
+
+__all__ = [
+    "TRAJECTORY_SETS_KEY",
+    "ContentReplacement",
+    "TrajectoryPublication",
+    "TrajectoryWrites",
+    "check_publication",
+    "check_replacement_condition",
+]

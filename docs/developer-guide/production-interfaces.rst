@@ -2140,6 +2140,15 @@ commits, or none. A reader sees the sets before the call or after it.
 - One call names 1 to ``MAX_ITEMS_PER_CREATE`` trajectories. The caller chooses them and checks permissions.
 - ``expected_instance_ids`` refuses the write when a set was deleted and created again.
 
+``replace_content(owner, item_id, content, expected_digest=..., unused_by=...)`` replaces the content of a trajectory
+only while it still has the content that you read, and no scenario of ``unused_by`` uses it (RFC #3386). Use it for
+maintenance that must not make a trainer read the trajectory again. It returns:
+
+- ``replaced``: the content was written. Each scenario that uses the trajectory reads it again.
+- ``unchanged``: the trajectory has this content already, such as after a lost reply.
+- ``conflict``: the trajectory has other content than ``expected_digest``. Read it again.
+- ``protected``: a scenario of ``unused_by`` uses it, directly or through a set that it holds.
+
 Publish trajectories under a work claim
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
