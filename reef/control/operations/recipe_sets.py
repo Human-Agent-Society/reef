@@ -18,7 +18,7 @@ from typing import Any
 from reef.control.dispatcher import Dispatcher
 from reef.control.operations.recipe_actions import ActionConflictError, action_key, permitted_run
 from reef.control.recipe.rounds.models import SetPlan, fingerprint_of
-from reef.control.recipe.rounds.store import scenario_recipe_rounds
+from reef.control.recipe.rounds.store import ScenarioRounds, scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
 from reef.core.http.auth import RoundCredential
 from reef.core.keyed_locks import KeyedLocks
@@ -104,7 +104,8 @@ def register_set(
 
     The calls of one key run one at a time (``SET_CALLS``), since a client can send a request again while its first call
     runs. Retention can remove a record between the two, so their plans and items can differ. Only the process that
-    holds the control lease runs them.
+    holds the control lease runs them, but a call that began before it lost the lease can go on, so the plan is read
+    again before it is written.
     """
     unknown = sorted(set(body) - {"key", "records", "title"})
     if unknown:
@@ -131,14 +132,19 @@ def register_set(
             raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
         return source
 
+    def plan_of(rounds: ScenarioRounds) -> SetPlan | None:
+        # The plan of the key, once it is of this request.
+        plan = rounds.set_plan(key)
+        if plan is not None and plan.request != fingerprint:
+            raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+        return plan
+
     with SET_CALLS.hold(source_key):
         found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
         if found:
             request_of(found[0])
         with dispatcher.lifecycle.access.locked(scenario) as current:
-            plan = scenario_recipe_rounds(current, run_id).set_plan(key)
-        if plan is not None and plan.request != fingerprint:
-            raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+            plan = plan_of(scenario_recipe_rounds(current, run_id))
         if found and plan is not None:
             # The set is made last: its items and the plan are there.
             return plan.result()
@@ -149,9 +155,17 @@ def register_set(
             # A title that the set refuses fails here, before the plan or an item is written.
             check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
             with dispatcher.lifecycle.access.locked(scenario) as current:
-                # A call that stopped before its items answered nothing, so this one can replace its plan by that of the
-                # trajectories that it builds now, of the records that the scenario keeps.
-                scenario_recipe_rounds(current, run_id).write_set_plan(key, plan)
+                rounds = scenario_recipe_rounds(current, run_id)
+                stored = plan_of(rounds)
+                if stored is not None and items_written(data, owner, stored):
+                    # Another instance, which took the control lease since this call read the plan, wrote the items of
+                    # its plan: that plan holds, and this call writes none.
+                    plan, trajectories = stored, []
+                else:
+                    # A call that stopped before its items answered nothing, so this one can replace its plan by that
+                    # of the trajectories that it builds now, of the records that the scenario keeps.
+                    plan = plan if stored is None else replace(plan, set_name=stored.set_name)
+                    rounds.write_set_plan(key, plan)
             # The scenario trains on the items: its train split holds them.
             metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [plan.set_name]}
             if trajectories:
