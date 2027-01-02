@@ -9,6 +9,10 @@ sequence never misses a later commit. The changes of two queues have no common o
 (a lease extension) takes no counter, so the counter does not delay it. It can still wait for the write of another
 transaction: for the writer lock of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
 
+On PostgreSQL, a change of one item is one statement, which takes the next number and writes the item if the item did
+not change since an earlier read without a lock. So the queue waits for that statement only, and not for the reads and
+the client. A number whose statement wrote nothing belongs to no change: readers must accept gaps.
+
 A transaction takes its locks in one order, so no two wait for each other: the counters of its queues by name, the
 rows of work items, the served counter, and then the control lease.
 
@@ -97,6 +101,12 @@ class CoordinationDatabase(CoordinationResource):
     @abstractmethod
     def locks_rows(self) -> bool:
         """Whether ``SELECT ... FOR UPDATE`` is needed to serialize transactions (it is for PostgreSQL)."""
+
+    @property
+    def commits_statements(self) -> bool:
+        """Whether each statement of ``connection()`` is a transaction of its own, which can change rows while other
+        connections write. Then a change of one item can hold its counter for one statement only."""
+        return False
 
     def current_time(self) -> float:
         """The time that the work items of this database are compared with, in seconds since the epoch. The default is
@@ -495,6 +505,10 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
 
     @property
     def locks_rows(self) -> bool:
+        return True
+
+    @property
+    def commits_statements(self) -> bool:
         return True
 
     def current_time(self) -> float:

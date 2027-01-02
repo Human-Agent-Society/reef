@@ -395,7 +395,8 @@ class WorkQueue(ABC):
 
         A worker can take an item when its ``kind`` is in ``kinds``, its ``available_at`` is not after ``now``,
         and every item with the same ``serial_key`` and a lower ``created_sequence`` is final. With ``item_ids``,
-        its ``id`` must also be one of them. When ``fair_group``
+        its ``id`` must also be one of them. An item that becomes one that the worker can take during the call, such as
+        a requeued item, can wait for the next call although its order is lower. When ``fair_group``
         is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
         set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
         or ``"id_prefix"`` (the first two parts of an ``item_id`` with three or more parts between ``":"``, such as
