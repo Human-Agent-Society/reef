@@ -21,15 +21,22 @@ Preconditions: a new instance.
 call create POST /reef/scenarios '{"name": "demo", "model": "smoke-model"}' --expect 201
 call ready GET /reef/scenarios/demo/inference/status --contains '"state": "ready"'
 receipt=$(call chat POST /v1/chat/completions '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}' -H 'x-reef-scenario: demo' --contains READY | sed -n 's/.* receipt //p')
-call stream POST /v1/chat/completions '{"model": "active", "stream": true, "messages": [{"role": "user", "content": "Hi"}]}' \
-  -H 'x-reef-scenario: demo' --contains READY --contains agent_record_id --contains '[DONE]'
+streamed=$(call stream POST /v1/chat/completions '{"model": "active", "stream": true, "messages": [{"role": "user", "content": "Hi"}]}' \
+  -H 'x-reef-scenario: demo' --contains READY --contains '[DONE]' \
+  | grep . | tail -2 | sed -n '1s/.*"agent_record_id": *"\([^"]*\)".*/\1/p')
+responses=$(call responses POST /v1/responses '{"model": "active", "input": "Hi"}' -H 'x-reef-scenario: demo' | sed -n 's/.* receipt //p')
+messages=$(call messages POST /v1/messages '{"model": "active", "max_tokens": 8, "messages": [{"role": "user", "content": "Hi"}]}' \
+  -H 'x-reef-scenario: demo' | sed -n 's/.* receipt //p')
 call unknown POST /v1/chat/completions '{"model": "active", "messages": [{"role": "user", "content": "Hi"}]}' -H 'x-reef-scenario: missing' --expect 404
-call record GET "/reef/scenarios/demo/records/$receipt" --contains '"content": "Hi"' --contains READY
-test "$(wc -l < "$D/provider-calls.jsonl")" -eq 2
+call record GET "/reef/scenarios/demo/records/${receipt:?}" --contains '"content": "Hi"' --contains READY
+call record-stream GET "/reef/scenarios/demo/records/${streamed:?}" --contains '"content": "Hi"' --contains READY
+call record-responses GET "/reef/scenarios/demo/records/${responses:?}" --contains '"input": "Hi"'
+call record-messages GET "/reef/scenarios/demo/records/${messages:?}" --contains '"content": "Hi"'
+test "$(wc -l < "$D/provider-calls.jsonl")" -eq 4
 ```
 
 ## Gotchas
 
 - A call never creates a scenario, and it gets 503 until the status is `ready`.
-- The stub answers every route in the shape of a chat completion. It proves that `/v1/responses` and `/v1/messages`
-  forward and record, not that their answers are right.
+- The stub answers every route in the shape of a chat completion. The journey shows that `/v1/responses` and
+  `/v1/messages` forward and record, not that their answers are right.
