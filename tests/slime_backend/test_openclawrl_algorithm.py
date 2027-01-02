@@ -159,6 +159,17 @@ def test_actor_init_keeps_the_original_teacher_across_training_and_resume(
         assert teacher.tolist() == base
 
 
+def test_actor_init_keeps_the_original_teacher_when_it_resumes_an_export(
+    tmp_path, topk_objective, megatron_checkpoint_probe
+):
+    # The Megatron save of the first rollout was lost: the save root has no checkpoint, and the workers loaded the export.
+    actor = _FakeActor(str(tmp_path / "megatron"), str(tmp_path / "hf"), base=[1.0], trained=[2.0])
+    actor.args.ckpt_step = 0
+    topk_objective.openclawrl_actor_init(actor)
+    assert actor.weights_backuper.get("openclaw_teacher")["w"].tolist() == [1.0]
+    assert actor.live["w"].tolist() == [2.0]
+
+
 def test_actor_init_on_resume_needs_the_base_checkpoint(tmp_path, topk_objective, megatron_checkpoint_probe) -> None:
     load = tmp_path / "megatron"
     load.mkdir()

@@ -301,6 +301,14 @@ Restart and recovery
 Keep the `stores and checkpoints <production.rst#back-up-a-deployment>`__ on persistent storage. After a restart,
 training resumes from the last save, and unsaved work runs again. Read ``/reef/status`` to check recovery.
 
+On Slime, a job reports a version as soon as its weights are exported, and then writes the Megatron checkpoint that
+holds Adam's state. If the job dies between the two, the version stays: its calls and records remain valid, and the next
+job starts from its weights. That job continues the learning rate schedule, starts Adam again, and reports
+``optimizer_restarted`` as 1. Jobs that write the Megatron checkpoint first, and so never lose Adam's state for a
+reported version: LoRA jobs, and jobs with ``load_optimizer_state: true`` or Slime's ``--use-stateless-adam``.
+
+An older Reef refuses a save root whose newest version has only its weights. Before a downgrade, let one job finish.
+
 If the training process dies in the middle of a Slime job, the job's driver process goes on. The restarted training
 service waits until that driver ends, and then resumes the job. The log says ``the Slime driver of an earlier component
 still trains it``. To stop waiting, stop that driver with SIGTERM.

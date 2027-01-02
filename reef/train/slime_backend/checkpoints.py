@@ -42,6 +42,11 @@ PUBLISHED_START = "reef-slime-start.json"
 ROOT_ID_FILE = "reef-root-id.json"
 
 
+def rollout_start_name(rollout_id: int) -> str:
+    """The name of the start, a directory of ``STARTS_DIRECTORY``, that continues the saved rollout ``rollout_id``."""
+    return f"rollout_{rollout_id}"
+
+
 def scenario_save_root(root: Path, scenario: str) -> Path:
     """The save root of ``scenario`` under the component's save root ``root``: ``SCENARIO_ROOTS/<name>-<digest>``.
 
@@ -353,7 +358,7 @@ def write_rollout_start(
     ``start_dir``, so a job on any mount of that root can train from the snapshot. The start records the supplied
     schedule and the rollout's objective state before returning.
     """
-    start_dir = starts_root / f"rollout_{rollout.rollout_id}"
+    start_dir = starts_root / rollout_start_name(rollout.rollout_id)
     artifact_dir = hf_directory
     if lora:
         artifact_dir = start_dir / "release"

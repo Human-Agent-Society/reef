@@ -60,6 +60,7 @@ from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import
     critic_checkpoint_due,
     is_optimizer_state_loaded,
     latest_megatron_iteration,
+    latest_saved_rollout,
 )
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
 from reef.train.slime_backend.reef_adapters.worker_hooks import OPTIMIZER_UPDATES_METRIC
@@ -177,11 +178,24 @@ class SlimeJobRunner(SlimeJobs):
         #: Completed training steps for the active trajectory job, updated before metric collection or saving.
         self.job_trained_steps = 0
         super().__init__(args, lora=lora)
-        # A job that continues an earlier rollout saves after the latest one, which Megatron's tracker names, so no
-        # two rollouts share an ID.
-        latest = latest_megatron_iteration(storage.megatron_root)
+        # A job that continues an earlier rollout saves after the latest one, so no two rollouts share an ID.
+        latest = latest_saved_rollout(storage.megatron_root)
         if latest is not None:
             self.next_rollout_id = max(self.next_rollout_id, latest + 1)
+
+    @property
+    def reports_export_first(self) -> bool:
+        """Whether a job reports a checkpoint before its Megatron save (``save_rollout``).
+
+        A publisher gets only complete pairs, an adapter's save is short, and stateless Adam keeps its schedule in the
+        Megatron checkpoint. A job that requires the optimizer state cannot continue an export.
+        """
+        return (
+            self.publish_checkpoint is None
+            and not self.lora
+            and not getattr(self.args, "use_stateless_adam", False)
+            and not getattr(self.args, "reef_load_optimizer_state", None)
+        )
 
     def bound_algorithm(self) -> SlimeAlgorithm:
         """The algorithm that the workers train, with the state of a new run (``SlimeAlgorithm.bind``)."""
@@ -633,7 +647,11 @@ class SlimeJobRunner(SlimeJobs):
         reward: float | None,
     ) -> None:
         """Save the trained ``rollout``'s checkpoint pair, with ``reward`` for retention (None when the rollout
-        reported none), and record it."""
+        reported none), and record it.
+
+        With ``reports_export_first``, the job reports the checkpoint as soon as its export is durable, so Reef can
+        serve it during the Megatron save. If that save is lost, the export is the checkpoint (``recover_intent``).
+        """
         schedule = None if schedule_state is None else schedule_state.to_dict()
         self.storage.begin_save(
             job.job_id,
@@ -652,7 +670,12 @@ class SlimeJobRunner(SlimeJobs):
                 else None
             ),
         )
-        self.group.save_model(rollout.rollout_id, force_sync=True)
+        if self.reports_export_first:
+            self.group.export_version(rollout.rollout_id)
+            self.record_rollout(directory, rollout, schedule_state, metrics)
+            self.group.save_training_state(rollout.rollout_id)
+        else:
+            self.group.save_model(rollout.rollout_id, force_sync=True)
         if self.critic_group is not None and critic_checkpoint_due(
             rollout.rollout_id, self.storage.critic_save_interval
         ):
@@ -665,7 +688,8 @@ class SlimeJobRunner(SlimeJobs):
             reward=reward,
             schedule_state=schedule,
         )
-        self.record_rollout(directory, rollout, schedule_state, metrics)
+        if not self.reports_export_first:
+            self.record_rollout(directory, rollout, schedule_state, metrics)
 
     def run_dataset(
         self,

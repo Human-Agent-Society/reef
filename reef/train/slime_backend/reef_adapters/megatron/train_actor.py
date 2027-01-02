@@ -55,6 +55,7 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
 from reef.train.slime_backend.reef_adapters.megatron.response_logits import install_response_only_logits
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
     aligned_optimizer_load,
+    load_start_export,
     restore_scheduler_progress,
     save_scheduler_progress,
 )
@@ -150,7 +151,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             flash_attn_4_version=installed_flash_attn_4_version(),
             environ=os.environ,
         )
-        with aligned_optimizer_load(args):
+        with aligned_optimizer_load(args), load_start_export(args):
             result = super().init(args, role, with_ref=with_ref, with_opd_teacher=with_opd_teacher)
         # Slime leaves the last reference or teacher in the live model unless it offloads the actor.
         # A worker hook can copy these weights over the actor backup before Slime switches back.
@@ -334,13 +335,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         # decorator therefore failed every full-weight save — the LoRA branch
         # below never delegates, which is why only non-LoRA runs hit it. Time
         # that branch explicitly instead.
-        if (
-            not self.args.debug_rollout_only
-            and self.opt_param_scheduler is not None
-            and not getattr(self.args, "use_stateless_adam", False)
-            and self.args.rank == 0
-        ):
-            save_scheduler_progress(Path(self.args.save), rollout_id, self.opt_param_scheduler.num_steps)
+        self.record_scheduler_progress(rollout_id)
         if not megatron_lora_enabled(self.args):
             save_hf = getattr(self.args, "save_hf", None)
             role = getattr(self, "role", None)
@@ -435,6 +430,49 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             if self.args.offload_train:
                 self.sleep()
 
+    def record_scheduler_progress(self, rollout_id: int) -> None:
+        """Stage the count of the scheduler's samples on rank 0, for the record of the saved ``rollout_id``."""
+        if (
+            not self.args.debug_rollout_only
+            and self.opt_param_scheduler is not None
+            and not getattr(self.args, "use_stateless_adam", False)
+            and self.args.rank == 0
+        ):
+            save_scheduler_progress(Path(self.args.save), rollout_id, self.opt_param_scheduler.num_steps)
+
+    def export_version(self, rollout_id: int) -> None:
+        """Export the trained weights before the Megatron save, with the scheduler count that a start from the export
+        alone needs."""
+        self.record_scheduler_progress(rollout_id)
+        self.export_hf(rollout_id)
+
+    def save_training_state(self, rollout_id: int) -> None:
+        """Write the durable Megatron checkpoint of ``rollout_id`` without an export."""
+        if self.args.debug_rollout_only:
+            return
+        self.record_scheduler_progress(rollout_id)
+        if self.args.offload_train:
+            self.wake_up()
+        try:
+            with Timer().context("save_model"):
+                self.write_megatron_checkpoint(rollout_id, force_sync=True)
+        finally:
+            if self.args.offload_train:
+                self.sleep()
+
+    def write_megatron_checkpoint(self, rollout_id: int, *, force_sync: bool) -> None:
+        """Save the live model, optimizer and scheduler. ``force_sync`` also waits for Megatron's background writes."""
+        if self.args.async_save:
+            from megatron.training.async_utils import maybe_finalize_async_save
+
+            maybe_finalize_async_save(blocking=True)
+
+        from slime.backends.megatron_utils.model import save
+
+        save(rollout_id, self.model, self.optimizer, self.opt_param_scheduler)
+        if force_sync and self.args.async_save:
+            maybe_finalize_async_save(blocking=True)
+
     def _save_lora_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only:
             return
@@ -442,17 +480,7 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
         if self.args.offload_train:
             self.wake_up()
         try:
-            if self.args.async_save:
-                from megatron.training.async_utils import maybe_finalize_async_save
-
-                maybe_finalize_async_save(blocking=True)
-
-            from slime.backends.megatron_utils.model import save
-
-            save(rollout_id, self.model, self.optimizer, self.opt_param_scheduler)
-            if force_sync and self.args.async_save:
-                maybe_finalize_async_save(blocking=True)
-
+            self.write_megatron_checkpoint(rollout_id, force_sync=force_sync)
             if self.args.save_hf is not None and self.role == "actor":
                 output_dir = Path(self.args.save_hf.format(rollout_id=rollout_id))
                 self.export_lora_hf(rollout_id, output_dir)

@@ -334,6 +334,8 @@ def test_a_local_dataset_save_restores_each_reward_without_a_publication_hook(ra
         set_dataset_args(patch)
         root = Path(directory).resolve()
         stack, _, group = dataset_stack(root, rollouts_per_epoch=2)
+        # Such jobs report a checkpoint only after its catalog write.
+        stack.component.args.reef_load_optimizer_state = True
         diagnostics = {} if raw is None else {"rollout/raw_reward": raw}
         if not legacy:
             diagnostics.update({"rollout/trained_reward": trained, "rollout/trained_rollouts": 3})

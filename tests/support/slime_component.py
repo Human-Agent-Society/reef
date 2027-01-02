@@ -17,6 +17,7 @@ from reef.core.training_jobs import JobStatus
 from reef.train.component import TrainingComponent
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import TrainingBatchProcessor
+from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
 from reef.train.slime_backend.reef_adapters.training_job.checkpoint_files import write_hf_export_marker
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
 from reef.train.slime_backend.reef_adapters.training_job.storage import CheckpointStorage
@@ -66,14 +67,35 @@ class FakeTrainGroup:
 
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         self.saved.append((rollout_id, force_sync))
+        self.write_megatron_checkpoint(rollout_id)
+        if self.hf_template is not None:
+            self.write_hf_export(rollout_id)
+
+    def scheduler_samples(self) -> int | None:
+        """The scheduler's sample count that a save records. A test replaces it. None: ``save_model`` records none."""
+        return None
+
+    def export_version(self, rollout_id: int) -> None:
+        if self.megatron_root is not None:
+            samples = self.scheduler_samples()
+            save_scheduler_progress(
+                self.megatron_root, rollout_id, len(self.train_calls) if samples is None else samples
+            )
+        self.write_hf_export(rollout_id)
+
+    def save_training_state(self, rollout_id: int) -> None:
+        self.saved.append((rollout_id, True))
+        self.write_megatron_checkpoint(rollout_id)
+
+    def write_megatron_checkpoint(self, rollout_id: int) -> None:
+        samples = self.scheduler_samples()
+        if self.megatron_root is not None and samples is not None:
+            save_scheduler_progress(self.megatron_root, rollout_id, samples)
         if self.megatron_root is not None:
             iteration = self.megatron_root / f"iter_{rollout_id:07d}"
             iteration.mkdir(parents=True)
             (iteration / "state").write_text("megatron")
             (self.megatron_root / "latest_checkpointed_iteration.txt").write_text(str(rollout_id))
-        if self.hf_template is None:
-            return
-        self.write_hf_export(rollout_id)
 
     def export_hf(self, rollout_id: int) -> None:
         self.hf_exports.append(rollout_id)

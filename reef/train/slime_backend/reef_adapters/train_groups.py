@@ -182,6 +182,14 @@ class SlimeTrainGroup:
             timeout=self.train_timeout_s,
         )
 
+    def export_version(self, rollout_id: int) -> None:
+        """Export the trained weights durably before ``save_training_state`` writes the same rollout."""
+        self.executor.collective_rpc("export_version", args=(rollout_id,), timeout=self.train_timeout_s)
+
+    def save_training_state(self, rollout_id: int) -> None:
+        """Write the durable Megatron checkpoint of a rollout that ``export_version`` exported."""
+        self.executor.collective_rpc("save_training_state", args=(rollout_id,), timeout=self.train_timeout_s)
+
     def set_rollout_manager(self, rollout_manager: Any) -> None:
         """Hand every worker the Ray handle of the component's rollout manager, whose engines ``update_weights`` loads."""
         self.executor.collective_rpc("set_rollout_manager", args=(rollout_manager,), timeout=self.train_timeout_s)
@@ -341,6 +349,7 @@ def apply_critic_checkpoint_roots(critic_args: SlimeArguments) -> None:
         )
         return
     critic_args.load = load
+    critic_args.reef_start_export = None
     critic_args.no_load_optim = not is_loaded
     critic_args.no_load_rng = False
     critic_args.finetune = False

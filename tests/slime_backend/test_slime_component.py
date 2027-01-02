@@ -255,22 +255,22 @@ def test_a_failed_step_reports_trained_progress_but_exposes_only_the_saved_prefi
             "hook": JobFailedWithMetricsError("hook failed", {"custom_metric": 7}),
         }[stage]
         trained_steps = stop if stage == "save" else stop - 1
-        train_and_save, save_model = stack.component.train_and_save, stack.group.save_model
+        train_and_save, save_state = stack.component.train_and_save, stack.group.save_training_state
 
         def fail_step(job, directory, rollout, payload):
             if rollout.step == stop:
                 raise failure
             return train_and_save(job, directory, rollout, payload)
 
-        def fail_save(rollout_id: int, force_sync: bool = False) -> None:
+        def fail_save(rollout_id: int) -> None:
             if rollout_id == stop - 1:
                 raise failure
-            save_model(rollout_id, force_sync=force_sync)
+            save_state(rollout_id)
 
         if stage != "save":
             stack.component.train_and_save = fail_step
         else:
-            stack.group.save_model = fail_save
+            stack.group.save_training_state = fail_save
         job = TrainingJob(
             "job-0",
             "slime",
@@ -283,7 +283,9 @@ def test_a_failed_step_reports_trained_progress_but_exposes_only_the_saved_prefi
         directory.mkdir(parents=True)
         with pytest.raises(type(failure), match=str(failure)) as caught:
             stack.component.run(job, directory)
-        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == list(range(1, stop))
+        # The job reports a step's export before its Megatron save.
+        reported = stop if stage == "save" else stop - 1
+        assert [checkpoint.step for checkpoint in stack.component.saved(directory)] == list(range(1, reported + 1))
         assert [i for i, _ in stack.group.train_calls] == list(range(trained_steps))
         if isinstance(caught.value, JobFailedWithMetricsError):
             assert caught.value.metrics == {"custom_metric": 7, "trained_steps": trained_steps}
@@ -1049,11 +1051,11 @@ def test_unsafe_publication_preserves_the_last_successful_start_and_cannot_write
         target = tmp_path / "checkpoint-target"
         target.mkdir()
 
-        def save_model(rollout_id, force_sync=False):
+        def export_version(rollout_id):
             Path(stack.args.save_hf.format(rollout_id=rollout_id)).parent.mkdir(parents=True, exist_ok=True)
             Path(stack.args.save_hf.format(rollout_id=rollout_id)).symlink_to(target, target_is_directory=True)
 
-        monkeypatch.setattr(stack.group, "save_model", save_model)
+        monkeypatch.setattr(stack.group, "export_version", export_version)
 
         status = stack.run("sft", step=prefix)
 
@@ -1073,8 +1075,8 @@ def test_opsd_never_trains_past_a_failed_save_or_receipt(prefix, failing):
         stack = stacks(tmp_path, loss_family="opsd")
         calls = {
             "train": (stack.group, "async_train"),
-            "save": (stack.group, "save_model"),
             "record": (stack.component, "save_checkpoint"),
+            "save": (stack.group, "save_training_state"),
         }
         made: list[str] = []
 
@@ -1101,7 +1103,7 @@ def test_opsd_never_trains_past_a_failed_save_or_receipt(prefix, failing):
         )
         status = finished(stack.component, "job-0")
 
-        cycle = ["train", "save", "record"]
+        cycle = ["train", "record", "save"]
         step_sizes = [call["external_step_sizes"] for call in stack.processor.calls]
         if failing is None:
             assert status.state == "finished", status.error
@@ -1110,9 +1112,11 @@ def test_opsd_never_trains_past_a_failed_save_or_receipt(prefix, failing):
             assert [checkpoint.step for checkpoint in status.checkpoints] == list(range(1, prefix + 4))
         else:
             assert status.state == "failed" and f"{failing} failed" in status.error
-            assert made == cycle * prefix + cycle[: 2 if failing == "save" else 3]
+            assert made == cycle * prefix + cycle[: 2 if failing == "record" else 3]
             assert step_sizes == [[1]] * (prefix + 1)
-            assert [c.step for c in status.checkpoints] == list(range(1, prefix + 1))
+            # A failed Megatron save leaves the checkpoint that the job reported before it.
+            reported = prefix + (failing == "save")
+            assert [c.step for c in status.checkpoints] == list(range(1, reported + 1))
 
 
 @pytest.mark.property

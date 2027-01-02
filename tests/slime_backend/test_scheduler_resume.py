@@ -4,6 +4,7 @@ import copy
 import math
 import sys
 import types
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,10 +13,12 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.storage.durable_files import write_json
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import (
     align_saved_optimizer_param_groups,
     align_saved_optimizer_state_dict,
     aligned_optimizer_load,
+    load_start_export,
     restore_scheduler_progress,
 )
 
@@ -699,3 +702,43 @@ def test_scheduler_resume_uses_the_most_authoritative_applicable_counter(saved_s
         fraction = min(1.0, expected / 128)
         assert opt.param_groups[0]["lr"] == pytest.approx(2e-7 + 1.9e-6 * (1 + math.cos(math.pi * fraction)))
         assert opt.param_groups[0]["weight_decay"] == pytest.approx(0.01 + 0.04 * fraction)
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(samples=st.integers(0, 200), rollout=st.integers(0, 50), fails=st.booleans())
+@example(samples=49, rollout=0, fails=False)
+@example(samples=49, rollout=3, fails=True)
+def test_a_start_export_resumes_its_rollout_and_leaves_other_loads_alone(samples, rollout, fails):
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        root = Path(directory).resolve()
+        write_json(
+            root / ".reef-retention" / "records" / f"{rollout:020d}.json",
+            {"export_only": True, "scheduler_samples": {"megatron": samples}},
+        )
+        _, scheduler = make_override_contract(4e-6, 2e-7, 0.01, 0.05, 128)
+        model_module, fake_load = install_fake_megatron_override_loader(monkeypatch, {}, {}, 0, 7)
+        loaded = []
+
+        def load_hf(ddp_model, optimizer, args, load_path):
+            loaded.append(load_path)
+            if fails:
+                raise RuntimeError("cannot load")
+            return 0, 0
+
+        checkpoint = types.ModuleType("slime.backends.megatron_utils.checkpoint")
+        checkpoint._load_checkpoint_hf = load_hf
+        monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.checkpoint", checkpoint)
+        save = str(root / "megatron")
+        args = resume_args(load=save, save=save, ckpt_step=rollout, no_load_optim=True, reef_start_export="export")
+        with pytest.raises(RuntimeError, match="cannot load") if fails else nullcontext(), load_start_export(args):
+            # A reference model loads from its own root.
+            args.load = "reference"
+            reference = SimpleNamespace(load_state_dict=lambda state: None, step=lambda increment: None)
+            assert model_module.load_checkpoint(None, reference, reference, {})[0] == 7 and loaded == []
+            args.load = save
+            assert model_module.load_checkpoint(None, None, scheduler, {}) == (rollout, 0)
+        assert loaded == ["export"] and model_module.load_checkpoint is fake_load
+        # The schedule goes on where the export's rollout left it.
+        restore_scheduler_progress(args, rollout + 1, scheduler)
+        assert scheduler.num_steps == samples
