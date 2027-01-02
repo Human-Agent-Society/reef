@@ -233,7 +233,7 @@ def harness_step_records(
         job = metrics.get(TRAINING_JOB_KEY)
         if not metrics.get("step_record") or not isinstance(job, Mapping):
             return {"status": "not_recorded", "files": []}
-        content = dispatcher.coordination.work_queue.retained_job_records(scenario.name, str(job["job_id"]))
+        content = dispatcher.coordination.work_queue.job_records.retained(scenario.name, str(job["job_id"]))
         if content is None:
             return {"status": "missing", "files": []}
         try:

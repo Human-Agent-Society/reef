@@ -59,19 +59,19 @@ def test_terminal_job_selects_only_its_own_completed_record_upload(open_coordina
     # Neither side of the selection survives a transaction failure.
     with pytest.raises(InterruptedError), queue.transaction("jobs") as transaction:
         complete(transaction)
-        assert transaction.retained_job_records("s", "one") == expected
+        assert transaction.job_records.retained("s", "one") == expected
         raise InterruptedError
     assert not queue.read("jobs", "one").final
-    assert queue.retained_job_records("s", "one") == job_records_content("one")
+    assert queue.job_records.retained("s", "one") == job_records_content("one")
     complete(queue)
     assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
     assert queue.read("jobs", "one") is None
-    assert queue.retained_job_records("s", "one") == expected
-    assert queue.retained_job_records("other", "one") == job_records_content("one")
-    queue.forget_job_records("other")
-    assert queue.retained_job_records("s", "one") == expected
-    queue.forget_job_records("s")
-    assert queue.retained_job_records("s", "one") == job_records_content("one")
+    assert queue.job_records.retained("s", "one") == expected
+    assert queue.job_records.retained("other", "one") == job_records_content("one")
+    queue.job_records.forget("other")
+    assert queue.job_records.retained("s", "one") == expected
+    queue.job_records.forget("s")
+    assert queue.job_records.retained("s", "one") == job_records_content("one")
 
 
 @pytest.mark.parametrize("interruption", ["expiry", "cancel", "retry", "upload"])
@@ -88,7 +88,7 @@ def test_unconfirmed_job_outcome_selects_no_records(queue, interruption):
     else:
         queue.fail("jobs", "one", "worker", "failed", retryable=interruption == "retry", claim=claim)
     expected = None if interruption == "upload" else job_records_content("one")
-    assert queue.retained_job_records("s", "one") == expected
+    assert queue.job_records.retained("s", "one") == expected
 
 
 @settings(max_examples=12, deadline=None)
@@ -111,7 +111,7 @@ def test_a_terminal_retry_selects_only_its_own_confirmed_upload(retries):
             if previous is not None:
                 with pytest.raises(WorkLeaseLostError):
                     queue.fail("jobs", "one", "worker", "late", retryable=False, claim=previous)
-                assert queue.retained_job_records("s", "one") == expected
+                assert queue.job_records.retained("s", "one") == expected
             if confirmed:
                 uploads[str(attempt)] = "stored"
                 queue.write_metadata("jobs", "one", RECORD_UPLOADS_KEY, uploads, lease=claim)
@@ -122,10 +122,10 @@ def test_a_terminal_retry_selects_only_its_own_confirmed_upload(retries):
                 if confirmed
                 else None
             )
-            assert queue.retained_job_records("s", "one") == expected
+            assert queue.job_records.retained("s", "one") == expected
             previous = claim
         assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
-        assert queue.retained_job_records("s", "one") == expected
+        assert queue.job_records.retained("s", "one") == expected
 
 
 @pytest.mark.property

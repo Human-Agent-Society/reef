@@ -518,16 +518,16 @@ def test_a_stale_upload_cannot_overwrite_the_winners_checkpoints_or_records(tmp_
     )
     assert (backend.materialize(snapshot).local_path / "weights.txt").read_text() == "step 1"
     assert (
-        backend.contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
+        backend.contents.materialize(queue.job_records.retained("s", "j1")) / "weights.txt"
     ).read_text() == "step 1"
-    selected = queue.retained_job_records("s", "j1")
+    selected = queue.job_records.retained("s", "j1")
     assert selected != paused_content
     with pytest.raises(ArtifactError):
         backend.contents.materialize(paused_content)
     deadline = time.time() + 1
     assert discard_ended_content(queue, backends, ended_before=deadline, give_up_before=0.0) == ()
     assert queue.maintenance.delete_final(finished_before=deadline) == 1
-    assert queue.retained_job_records("s", "j1") == selected
+    assert queue.job_records.retained("s", "j1") == selected
     assert (backend.contents.materialize(selected) / "worker.txt").read_text() == "replacement"
 
 
@@ -562,7 +562,7 @@ def test_only_the_terminal_claim_selects_records_after_retries_and_takeovers(pre
                 assert queue.maintenance.requeue_expired(now=queue.current_time() + 600)
             else:
                 assert not queue.fail(JOBS_QUEUE, "j1", "worker", "retry", retryable=True, claim=claim).final
-            assert queue.retained_job_records("s", "j1") == job_records_content("j1")
+            assert queue.job_records.retained("s", "j1") == job_records_content("j1")
         for old in reversed(lost):
             with pytest.raises(WorkLeaseLostError):
                 queue.finish(JOBS_QUEUE, "j1", "worker", {}, claim=old)
@@ -572,7 +572,7 @@ def test_only_the_terminal_claim_selects_records_after_retries_and_takeovers(pre
             queue.finish(JOBS_QUEUE, "j1", "worker", {}, claim=claim)
         assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
         expected = job_records_content("j1", created_sequence=original.created_sequence, attempt=len(previous) + 1)
-        assert queue.retained_job_records("s", "j1") == (expected if present else None)
+        assert queue.job_records.retained("s", "j1") == (expected if present else None)
 
 
 @pytest.mark.integration
@@ -595,9 +595,9 @@ def test_a_job_failing_before_record_collection_never_serves_an_older_jobs_files
             assert worker.run_once()
         item = queue.read(JOBS_QUEUE, "j1")
         assert item.state == "failed" and str(error) in item.error
-        assert queue.retained_job_records("s", "j1") is None
+        assert queue.job_records.retained("s", "j1") is None
         assert queue.maintenance.delete_final(finished_before=queue.current_time() + 1) == 1
-        assert queue.retained_job_records("s", "j1") is None
+        assert queue.job_records.retained("s", "j1") is None
 
 
 @pytest.mark.property
@@ -638,7 +638,7 @@ def test_checkpoint_refusal_keeps_the_admitted_prefix_and_records_through_releas
             backends("s").contents.materialize(
                 checkpoint_content("j1", 2, attempt=item.attempt_count, created_sequence=item.created_sequence)
             )
-        records = backends("s").contents.materialize(queue.retained_job_records("s", "j1"))
+        records = backends("s").contents.materialize(queue.job_records.retained("s", "j1"))
         assert (records / "weights.txt").read_text() == "step 1"
 
         # Cleanup is idempotent once it succeeds, even as idle polls keep running.

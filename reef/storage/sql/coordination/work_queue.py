@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import ClassVar
 
 import sqlalchemy
-from sqlalchemy import bindparam, delete, func, insert, select, update
+from sqlalchemy import bindparam, func, insert, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -27,7 +27,7 @@ from reef.core.work.queue import (
     WorkItem,
     is_finite_time,
 )
-from reef.core.work.training import JOBS_QUEUE, RECORD_UPLOADS_KEY, job_records_content, record_uploads
+from reef.core.work.training import JOBS_QUEUE, RECORD_UPLOADS_KEY, record_uploads
 from reef.protocol.base import JsonValue, ReefError, canonical_json, failure_text, require_text
 from reef.storage.coordination.work_queue import (
     FairGroup,
@@ -44,6 +44,7 @@ from reef.storage.sql.coordination.database import (
 )
 from reef.storage.sql.coordination.training_stops import SQLTrainingStops
 from reef.storage.sql.coordination.work_queue_claims import SQLWorkClaims
+from reef.storage.sql.coordination.work_queue_jobs import SQLJobLocks, SQLJobRecords
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
 from reef.storage.sql.coordination.work_queue_reads import SQLWorkReads
@@ -82,8 +83,8 @@ class SQLWorkQueue(SQLWorkReads):
     one item hold the counter for one statement (``take``, ``change_item``), except in ``transaction``.
 
     The queue adds and changes items. Its parts do the rest: ``claims`` gives items to workers, ``logs`` keeps the log
-    lines, ``maintenance`` sweeps, ``training_stops`` delivers stops, and ``rows`` reads and writes single rows in the
-    transaction of a caller.
+    lines, ``maintenance`` sweeps, ``training_stops``, ``job_records`` and ``job_locks`` serve training jobs, and ``rows``
+    reads and writes single rows in the transaction of a caller.
     """
 
     unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (
@@ -107,6 +108,8 @@ class SQLWorkQueue(SQLWorkReads):
         self.rows = SQLWorkRows(database)
         self.claims = SQLWorkClaims(self, self.rows)
         self.training_stops = SQLTrainingStops(self.rows)
+        self.job_records: SQLJobRecords = SQLJobRecords(database)
+        self.job_locks = SQLJobLocks(self.rows)
         self.logs: SQLWorkLogs = SQLWorkLogs(database)
         self.maintenance: SQLWorkMaintenance = SQLWorkMaintenance(self, self.rows)
 
@@ -184,7 +187,7 @@ class SQLWorkQueue(SQLWorkReads):
         ``change`` gets the item, or None when there is none. It returns the changes (``changed_values``), or None to
         leave the item as it is. It can run several times, so it must only decide, from its argument alone.
         ``announce`` wakes the workers that wait for the queue after the change. With ``select_records``, a
-        change that ends the item also selects the records of its job under ``claim`` (``select_job_records``).
+        change that ends the item also selects the records of its job under ``claim`` (``SQLJobRecords.select``).
 
         On a database that ``commits_statements``, the item is read and decided without a lock, and the write checks
         that no other change came between. So the counter is held for one statement. A refusal or a write that loses
@@ -213,7 +216,7 @@ class SQLWorkQueue(SQLWorkReads):
             if item is None or changes is None:
                 return item
             if select_records and changes.get("state") in FINAL_STATES:
-                self.select_job_records(connection, item, claim)
+                self.job_records.select(connection, item, claim)
             return self.rows.write_item(connection, counters, item, self.database.moment(moment), **changes)
 
     def change_held_item(
@@ -487,40 +490,6 @@ class SQLWorkQueue(SQLWorkReads):
             return {"progress": (*item.progress, dict(progress))}
 
         return self.change_held_item(queue, item_id, worker_id, moment, add, attempt=attempt, claim=claim)
-
-    @queue_operation
-    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
-        table = self.database.tables.job_record_selection
-        with self.database.read() as connection:
-            selected = connection.execute(
-                select(table.c.content).where(table.c.scenario == scenario, table.c.job_id == job_id)
-            ).first()
-        return job_records_content(job_id) if selected is None else selected.content
-
-    @queue_operation
-    def forget_job_records(self, scenario: str) -> None:
-        table = self.database.tables.job_record_selection
-        with self.database.write_queues((JOBS_QUEUE,)) as (connection, _):
-            connection.execute(delete(table).where(table.c.scenario == scenario))
-
-    def select_job_records(self, connection: Connection, item: WorkItem, claim: WorkItem | None) -> None:
-        """Select a confirmed upload or explicit absence under the same queue lock as the terminal claim.
-
-        An interrupted upload selects absence. Attempts without a registration preserve the legacy lookup.
-        """
-        if item.queue != JOBS_QUEUE:
-            return
-        state = record_uploads(item).get(str(item.attempt_count))
-        if state is None:
-            return
-        if claim is None:
-            raise WorkLeaseLostError("selecting job records requires the current claim")
-        content = None
-        if state == "stored":
-            content = job_records_content(item.id, created_sequence=item.created_sequence, attempt=item.attempt_count)
-        table = self.database.tables.job_record_selection
-        connection.execute(delete(table).where(table.c.scenario == item.scenario, table.c.job_id == item.id))
-        connection.execute(insert(table).values(scenario=item.scenario, job_id=item.id, content=content))
 
     @queue_operation
     def finish(

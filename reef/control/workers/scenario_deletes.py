@@ -208,7 +208,7 @@ class DeletedScenarioCleanup:
             ScenarioTrainingRequests(self.queue, scenario).cancel_all(SCENARIO_DELETED_ERROR)
             try:
                 self.backends.open_deleted(scenario).contents.discard_all()
-                self.queue.forget_job_records(scenario)
+                self.queue.job_records.forget(scenario)
             finally:
                 # Also after an error: another service can remove the clone under the discard, and the next sweep then
                 # needs a new backend.

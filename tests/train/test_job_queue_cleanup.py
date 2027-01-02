@@ -41,6 +41,7 @@ from reef.core.work.training import (
     job_records_content,
 )
 from reef.core.work.training_requests import TRAINING_REQUESTS_QUEUE, request_work
+from reef.data.client import RemoteWorkQueue
 from reef.execution.workers import ItemDeferredError
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
@@ -101,7 +102,7 @@ def test_a_sweep_retries_interrupted_record_uploads_without_discarding_the_winne
         assert worker.run_once()
     finally:
         worker.stop()
-    selected = queue.retained_job_records("s", "j1")
+    selected = queue.job_records.retained("s", "j1")
     assert selected and selected != stale
     # Never discard the winner even when checkpoint metadata also names it.
     checkpoints = queue.read(JOBS_QUEUE, "j1").metadata[STORED_CONTENT_KEY]
@@ -178,7 +179,7 @@ def test_resume_a_legacy_checkpoint_publish_then_sweep_only_uncommitted_files(tm
     with pytest.raises(ArtifactError):
         backend.contents.materialize(second_entry["content"])
     assert (backend.materialize(snapshot).local_path / "weights.txt").read_text() == "legacy step 1"
-    assert backend.contents.materialize(queue.retained_job_records("s", "j1")).is_dir()
+    assert backend.contents.materialize(queue.job_records.retained("s", "j1")).is_dir()
     worker.stop()
 
 
@@ -212,7 +213,7 @@ def test_archive_blocks_the_next_check_while_old_records_remain_readable(tmp_pat
     assert {"phase": "proposing"} in seen
     # The ended job reports no progress, and its record files are stored content.
     assert view.job_progress("j1") is None
-    records = backends("s").contents.materialize(queue.retained_job_records("s", "j1"))
+    records = backends("s").contents.materialize(queue.job_records.retained("s", "j1"))
     assert (records / "weights.txt").read_text() == "step 1"
 
     # A deleted scenario: control only asks, however long the training service was away.
@@ -237,7 +238,7 @@ def test_archive_blocks_the_next_check_while_old_records_remain_readable(tmp_pat
     view.submit(job("next"))
     assert queue.read(JOBS_QUEUE, "next").state == "queued"
     assert (
-        backends("s").contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
+        backends("s").contents.materialize(queue.job_records.retained("s", "j1")) / "weights.txt"
     ).read_text() == "step 1"
     worker.stop()
 
@@ -329,7 +330,7 @@ def test_content_cleanup_honors_explicit_holds_and_keeps_each_jobs_records(worke
 
     for job_id in ("j1", "j2"):
         assert (
-            backend.contents.materialize(queue.retained_job_records("s", job_id)) / "weights.txt"
+            backend.contents.materialize(queue.job_records.retained("s", job_id)) / "weights.txt"
         ).read_text() == "step 1"
 
 
@@ -814,3 +815,17 @@ def test_a_long_sweep_renews_distinct_directories_and_protects_concurrent_arriva
         clock += delay
         maintain_training_data(store, queue)
         assert not original.exists() and sibling.is_dir()
+
+
+def test_a_training_worker_refuses_a_queue_that_cannot_lock_its_jobs(tmp_path):
+    with closing(RemoteWorkQueue("https://data.example.test", token="example")) as queue:
+        assert queue.job_locks is None
+        with pytest.raises(ValueError, match="lock its jobs"):
+            TrainingJobWorker(
+                StepComponent(tmp_path / "jobs"),
+                queue,
+                SQLiteDataStore(None, LocalTaskFileStore(tmp_path / "tasks")),
+                registered_backends(tmp_path / "artifacts"),
+                checks=ACCEPT_ALL,
+                worker_id="worker",
+            )

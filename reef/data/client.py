@@ -1,6 +1,6 @@
 """Synchronous work queues through the Data Service's authenticated HTTP boundary.
 
-Only ``locked_item`` can use an explicitly supplied local training queue. All other operations use HTTP.
+Every operation uses HTTP, except ``training_stops`` and ``job_locks`` of an explicitly supplied local queue.
 The server's clock is authoritative; the inherited ``now`` arguments do not override it.
 """
 
@@ -9,8 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Mapping, Sequence
 from typing import ClassVar
 
 import httpx
@@ -19,7 +18,6 @@ from reef.core.http.data import log_line, object_value, optional_time, parse_log
 from reef.core.http.resources import data_path
 from reef.core.messages import read_optional_text
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
-from reef.core.work.training import JOBS_QUEUE
 from reef.data.client_reads import RemoteWorkReads
 from reef.data.http_client import DataClient
 from reef.data.wire import RevisionConflictError, check_path_identifier
@@ -27,6 +25,7 @@ from reef.protocol.base import JsonValue, failure_text
 from reef.storage.coordination.clock import HostClock
 from reef.storage.coordination.work_queue import (
     FairGroup,
+    JobRecords,
     WorkLeaseLostError,
     WorkLogs,
     WorkMaintenance,
@@ -42,7 +41,7 @@ class RemoteWorkQueue(RemoteWorkReads):
     fragment. HTTP requires a loopback host. Whitespace, control characters, backslashes, percent escapes and dot path
     segments are rejected. A final slash is allowed. Queue and task identifiers cannot contain dot path segments.
     ``token`` authenticates this service in ``deployment``. Timeouts are positive finite seconds; ``retries`` is a
-    nonnegative retry count. ``lock_queue``, when supplied, serves only local training ``jobs`` critical sections.
+    nonnegative retry count. ``lock_queue``, when supplied, gives only the local ``training_stops`` and ``job_locks``.
     Purpose: service assembly replaces direct queue access with this client while preserving ``WorkQueue`` values.
 
     Each HTTP mutation gets one idempotency key. Transport retries retain that key and the request body. Assignment
@@ -77,10 +76,12 @@ class RemoteWorkQueue(RemoteWorkReads):
         )
         self.lock_queue = lock_queue
         self.training_stops = None if lock_queue is None else lock_queue.training_stops
+        self.job_locks = None if lock_queue is None else lock_queue.job_locks
         self.clock = HostClock()
         self.claim_lock = threading.Lock()
         self.claims: OrderedDict[tuple[str, str, int, int, str], dict[str, object]] = OrderedDict()
         self.claims_by_attempt: dict[tuple[str, str, int, int], dict[str, dict[str, object]]] = {}
+        self.job_records = RemoteJobRecords(self)
         self.logs = RemoteWorkLogs(self)
         self.maintenance = RemoteWorkMaintenance(self)
         self.changes_supports_payload = True
@@ -96,13 +97,6 @@ class RemoteWorkQueue(RemoteWorkReads):
     def current_time(self) -> float:
         """The data service's time, from the last claim; this process's own time before the first claim."""
         return self.clock.current_time()
-
-    @contextmanager
-    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
-        if queue != JOBS_QUEUE or self.lock_queue is None:
-            raise ValueError("locked_item requires an explicitly configured local training jobs queue")
-        with self.lock_queue.locked_item(queue, item_id) as item:
-            yield item
 
     def held_claim(
         self,
@@ -430,17 +424,6 @@ class RemoteWorkQueue(RemoteWorkReads):
         )
         return None if value is None else self.response_item(value)
 
-    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
-        value = self.http.request_json(
-            "POST", data_path("maintenance", "job-records"), {"scenario": scenario, "job_id": job_id}
-        )
-        if value is None or "content" not in value:
-            raise ValueError("a job records response must include content")
-        return read_optional_text(object_value(value, "job records"), "content")
-
-    def forget_job_records(self, scenario: str) -> None:
-        self.http.request_json("POST", data_path("maintenance", "forget-job-records"), {"scenario": scenario})
-
     def write_metadata(
         self,
         queue: str,
@@ -497,6 +480,31 @@ class RemoteWorkQueue(RemoteWorkReads):
                     raise
                 body["expected_revision"] = current.changed_sequence
         raise RevisionConflictError("resource kept changing during annotation")
+
+
+class RemoteJobRecords(JobRecords):
+    """The selected records of training jobs, through the Data Service of one ``RemoteWorkQueue``.
+
+    Values: ``work_queue`` is the client that holds this part.
+
+    Purpose: ``RemoteWorkQueue.job_records``.
+    """
+
+    def __init__(self, work_queue: RemoteWorkQueue) -> None:
+        self.work_queue = work_queue
+
+    def retained(self, scenario: str, job_id: str) -> str | None:
+        value = self.work_queue.http.request_json(
+            "POST", data_path("maintenance", "job-records"), {"scenario": scenario, "job_id": job_id}
+        )
+        if value is None or "content" not in value:
+            raise ValueError("a job records response must include content")
+        return read_optional_text(object_value(value, "job records"), "content")
+
+    def forget(self, scenario: str) -> None:
+        self.work_queue.http.request_json(
+            "POST", data_path("maintenance", "forget-job-records"), {"scenario": scenario}
+        )
 
 
 class RemoteWorkLogs(WorkLogs):
@@ -626,6 +634,7 @@ class RemoteWorkMaintenance(WorkMaintenance):
 
 
 __all__ = [
+    "RemoteJobRecords",
     "RemoteWorkLogs",
     "RemoteWorkMaintenance",
     "RemoteWorkQueue",
