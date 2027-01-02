@@ -10,12 +10,13 @@ import logging
 import os
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 
 from reef.artifact.git_client import RefUpdate
+from reef.core.keyed_locks import KeyedLocks
 from reef.storage import durable_files
 
 logger = logging.getLogger(__name__)
@@ -28,41 +29,12 @@ PENDING_FSYNC_FILE = ".reef-pending-fsync.json"
 PENDING_FSYNC_LOCK_FILE = "reef-pending-fsync.lock"
 
 
-@dataclass
-class RefCountedLock:
-    """A mutex paired with the count of callers holding or waiting for it.
-
-    Values: ``lock`` serializes concurrent work for one cache destination; ``waiters`` is a positive integer while
-    the entry is stored in ``CHECKOUT_LOCKS``.
-    Purpose: ``checkout_lock`` uses it to provide singleflight materialization without leaking dictionary entries.
-    """
-
-    lock: Lock
-    waiters: int = 0
+CHECKOUT_LOCKS = KeyedLocks()
 
 
-CHECKOUT_LOCKS: dict[Path, RefCountedLock] = {}
-CHECKOUT_LOCKS_LOCK = Lock()
-
-
-@contextmanager
-def checkout_lock(destination: Path) -> Iterator[None]:
+def checkout_lock(destination: Path) -> AbstractContextManager[None]:
     """Serialize concurrent cache checkouts targeting the same resolved ``destination``."""
-    key = destination.resolve()
-    with CHECKOUT_LOCKS_LOCK:
-        entry = CHECKOUT_LOCKS.get(key)
-        if entry is None:
-            entry = RefCountedLock(Lock())
-            CHECKOUT_LOCKS[key] = entry
-        entry.waiters += 1
-    try:
-        with entry.lock:
-            yield
-    finally:
-        with CHECKOUT_LOCKS_LOCK:
-            entry.waiters -= 1
-            if entry.waiters == 0 and CHECKOUT_LOCKS.get(key) is entry:
-                CHECKOUT_LOCKS.pop(key, None)
+    return CHECKOUT_LOCKS.hold(destination.resolve())
 
 
 @contextmanager

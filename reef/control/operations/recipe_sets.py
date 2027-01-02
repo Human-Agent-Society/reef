@@ -21,6 +21,7 @@ from reef.control.recipe.rounds.models import SetPlan, fingerprint_of
 from reef.control.recipe.rounds.store import scenario_recipe_rounds
 from reef.core.errors import MissingResourceError
 from reef.core.http.auth import RoundCredential
+from reef.core.keyed_locks import KeyedLocks
 from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, safe_reason
 from reef.core.trajectory.atif import make_trajectory
 from reef.core.trajectory.rendering import TeacherRequest
@@ -67,6 +68,9 @@ RECORDS_REFUSAL = (
 #: The kind of the stored set that ``register_set`` writes.
 TRAJECTORY_SET = "trajectory_set"
 
+#: The calls of ``register_set`` by the source key of their set.
+SET_CALLS = KeyedLocks()
+
 
 def register_set(
     dispatcher: Dispatcher, credential: RoundCredential, body: Mapping[str, JsonValue]
@@ -97,6 +101,10 @@ def register_set(
     (``ActionConflictError``); a call whose set exists answers the plan's result and reads no record, which may be
     gone by then; and a call whose items exist without the set makes the set, also without reading a record. The
     scenario's lock is not held while records are read and items written, so records keep coming in meanwhile.
+
+    The calls of one key run one at a time (``SET_CALLS``), since a client can send a request again while its first call
+    runs. Retention can remove a record between the two, so their plans and items can differ. Only the process that
+    holds the control lease runs them.
     """
     unknown = sorted(set(body) - {"key", "records", "title"})
     if unknown:
@@ -123,58 +131,46 @@ def register_set(
             raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
         return source
 
-    found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
-    if found:
-        request_of(found[0])
-    with dispatcher.lifecycle.access.locked(scenario) as current:
-        plan = scenario_recipe_rounds(current, run_id).set_plan(key)
-    if plan is not None and plan.request != fingerprint:
-        raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
-    if found and plan is not None:
-        # The set is made last: its items and the plan are there.
-        return plan.result()
-    if plan is None or not items_written(data, owner, plan):
-        trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, chosen)
-        name = plan.set_name if plan is not None else found[0].name if found else uuid.uuid4().hex
-        plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped), title)
-        # A title that the set refuses fails here, before the plan or an item is written.
-        check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
+    with SET_CALLS.hold(source_key):
+        found = data.stored_sets.read(owner, TRAJECTORY_SET, source_key=source_key)
+        if found:
+            request_of(found[0])
         with dispatcher.lifecycle.access.locked(scenario) as current:
-            rounds = scenario_recipe_rounds(current, run_id)
-            stored = rounds.set_plan(key)
-            if stored is not None and stored.request != fingerprint:
-                raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
-            if stored is not None and data.query(
-                owner, ItemFilter(kind="trajectory", trajectory_set=stored.set_name), limit=1
-            ):
-                # Another call wrote the items of its plan meanwhile: that plan holds, and this call writes none.
-                plan, trajectories = stored, []
-            else:
-                # The plan says what this call writes. A call that stopped before its items answered nothing, so a
-                # retry keeps the plan of the trajectories that it builds now, of the records that the scenario
-                # keeps.
-                plan = plan if stored is None else replace(plan, set_name=stored.set_name)
-                rounds.write_set_plan(key, plan)
-        # The scenario trains on the items: its train split holds them.
-        metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [plan.set_name]}
-        if trajectories:
-            data.create(
-                owner,
-                [
-                    NewItem(
-                        f"recipe-round/{plan.set_name}/{name}",
-                        trajectory,
-                        metadata if group_id is None else {**metadata, "group_id": group_id},
-                    )
-                    for name, trajectory, group_id in trajectories
-                ],
-            )
-    if plan.title is None:
-        # A plan of a release that did not keep the title: the request gives it.
-        plan = replace(plan, title=title)
-    # Another call may have made the set first: it must be of the same request.
-    request_of(publish_set(data, owner, plan, scenario, run_id, key))
-    return plan.result()
+            plan = scenario_recipe_rounds(current, run_id).set_plan(key)
+        if plan is not None and plan.request != fingerprint:
+            raise ActionConflictError(f"the run used the key {key!r} for another register_set request")
+        if found and plan is not None:
+            # The set is made last: its items and the plan are there.
+            return plan.result()
+        if plan is None or not items_written(data, owner, plan):
+            trajectories, skipped = set_trajectories(dispatcher, scenario, record_ids, chosen)
+            name = plan.set_name if plan is not None else found[0].name if found else uuid.uuid4().hex
+            plan = SetPlan(fingerprint, name, len(record_ids), len(trajectories), tuple(skipped), title)
+            # A title that the set refuses fails here, before the plan or an item is written.
+            check_set_attributes({"title": title, "source": set_source(plan, scenario, run_id, key)})
+            with dispatcher.lifecycle.access.locked(scenario) as current:
+                # A call that stopped before its items answered nothing, so this one can replace its plan by that of the
+                # trajectories that it builds now, of the records that the scenario keeps.
+                scenario_recipe_rounds(current, run_id).write_set_plan(key, plan)
+            # The scenario trains on the items: its train split holds them.
+            metadata = {"kind": "trajectory", "scenarios": {scenario: "train"}, "trajectory_sets": [plan.set_name]}
+            if trajectories:
+                data.create(
+                    owner,
+                    [
+                        NewItem(
+                            f"recipe-round/{plan.set_name}/{name}",
+                            trajectory,
+                            metadata if group_id is None else {**metadata, "group_id": group_id},
+                        )
+                        for name, trajectory, group_id in trajectories
+                    ],
+                )
+        if plan.title is None:
+            # A plan of a release that did not keep the title: the request gives it.
+            plan = replace(plan, title=title)
+        request_of(publish_set(data, owner, plan, scenario, run_id, key))
+        return plan.result()
 
 
 def items_written(data: DataStore, owner: str, plan: SetPlan) -> bool:
