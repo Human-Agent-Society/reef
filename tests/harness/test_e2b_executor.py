@@ -26,6 +26,7 @@ from reef.execution.sandbox.process import (
 )
 from reef.execution.sandbox.remote import (
     PROCESS_ID,
+    TREE_COPY_S,
     TUNNEL_PORT_BASE,
     probe_command,
     protected_command,
@@ -802,5 +803,17 @@ def test_open_propagates_budget_above_one_hour_to_relay_and_pump(monkeypatch, e2
         ]
         assert len(relay_commands) == 1
         assert "--answer-seconds 7200.0" in relay_commands[0]
+    finally:
+        session.close()
+
+
+def test_a_command_on_a_tree_has_the_time_of_a_tree():
+    """The SDK allows a command 60 s unless it is told otherwise."""
+    sandbox = Mock()
+    session = E2BSession(sandbox)
+    try:
+        for as_root in (False, True):
+            session.run("tar czf copy.tgz .", as_root=as_root)
+            assert sandbox.commands.run.call_args.kwargs["timeout"] == TREE_COPY_S
     finally:
         session.close()

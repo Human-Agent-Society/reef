@@ -44,6 +44,7 @@ from typing import Any, Self
 
 from reef.core.errors import ConfigError, InternalError
 from reef.core.evaluation.selection import CandidateEvaluationPlugin, EvaluationResult, UpdateCandidate
+from reef.core.plain_files import keep_plain_files
 from reef.core.plugin_references import PluginConfigError
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import request_from_parameters
@@ -661,11 +662,13 @@ class HarnessTrainingComponent(LocalJobComponent):
 
     def job_records(self, job_id: str) -> Path | None:
         """The record directory that the ended job claimed, which its outcome names as ``step_record``; None
-        for a job with no outcome or no record directory."""
+        for a job with no outcome or no record directory. It holds no link that the job's agent left, since a store
+        follows links."""
         outcome = read_json(self.job_directory(job_id) / OUTCOME_FILE)
         named = None if outcome is None else outcome["metrics"].get("step_record")
         if not isinstance(named, str) or not Path(named).is_dir():
             return None
+        keep_plain_files(Path(named))
         return Path(named)
 
     def archive_scenario(self, scenario: str) -> None:

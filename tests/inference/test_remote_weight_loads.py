@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import itertools
+import os
+import queue
+import random
 import tarfile
+import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -14,6 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 from aiohttp import ClientSession, web
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from reef.artifact.artifact import Artifact
 from reef.core.weight_layout import ADAPTER_DIR, WeightFiles
@@ -596,8 +603,8 @@ def test_an_adapter_load_pauses_the_engines_without_a_free_slot_or_the_component
         runtime.shutdown()
 
 
-def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tmp_path, monkeypatch):
-    from reef.inference.remote.service import TarUploadStream
+def test_streaming_weight_upload_stages_no_tar_and_stops_when_closed(component, tmp_path, monkeypatch):
+    from reef.inference.remote.service import TarUploadStream, UploadAbortedError
 
     url, events, work_dir, _ = component
     service = started_service(url)
@@ -622,15 +629,16 @@ def test_streaming_weight_upload_stages_no_tar_and_cleans_producer(component, tm
     loaded_events = [event for event in events if isinstance(event, tuple) and event[0] == "load"]
     assert len(loaded_events) == 1
 
-    # The archive (about 21 MiB) outgrows the bounded queue, so the producer is still writing when it is closed.
-    stream = TarUploadStream(weights)
-    chunks = stream.iter_chunks()
-    assert next(chunks)
-    producer = stream.producer
-    assert producer is not None and producer.is_alive()
-    stream.close()
-    assert not producer.is_alive()
-    assert stream.producer is None
+    # Closed before its end, the archive stops: the component must not take a part of it for the whole.
+    (weights / "empty").mkdir()
+    (weights / "empty" / "file").touch()
+    for sent in range(len(list(TarUploadStream(weights).iter_chunks()))):
+        stream = TarUploadStream(weights)
+        chunks = stream.iter_chunks()
+        assert len(list(itertools.islice(chunks, sent))) == sent
+        stream.close()
+        with pytest.raises(UploadAbortedError):
+            list(chunks)
 
 
 def test_a_compressed_weight_stream_unpacks_when_its_first_chunk_is_short(tmp_path):
@@ -749,3 +757,69 @@ def test_stream_queue_reader_slices_large_chunks_without_copying_remainders(tmp_
         assert (tmp_path / "gz" / "adapter_model.safetensors").read_bytes() == payload
     finally:
         loop.close()
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    files=st.dictionaries(
+        st.lists(st.sampled_from(["a", "b", "weights-é", "n" * 120]), min_size=1, max_size=3).map(tuple),
+        st.integers(0, 3000),
+        max_size=6,
+    ),
+    linked=st.booleans(),
+    cuts=st.lists(st.integers(1, 5000), min_size=1, max_size=5),
+)
+def test_an_uploaded_directory_arrives_byte_for_byte(files, linked, cuts):
+    """Any tree of files arrives with its names and bytes, wherever the connection cuts the archive, and a link
+    arrives as the file behind it."""
+    from reef.inference.remote import service
+    from reef.inference.remote.server_weights import StreamQueueReader, unpack_archive
+
+    with tempfile.TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
+        # Small blocks, so that files cross them without megabytes of data.
+        patch.setattr(service, "UPLOAD_STREAM_CHUNK_BYTES", 700)
+        source, target, outside = Path(root, "source"), Path(root, "target"), Path(root, "outside")
+        source.mkdir()
+        expected = {}
+        for index, (names, size) in enumerate(files.items()):
+            path = source.joinpath(*(f"{name}-directory" for name in names[:-1]), names[-1])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = random.Random(index).randbytes(size)
+            if linked:
+                outside.mkdir(exist_ok=True)
+                (outside / str(index)).write_bytes(content)
+                path.symlink_to(outside / str(index))
+            else:
+                path.write_bytes(content)
+            expected[path.relative_to(source)] = content
+        archive = b"".join(service.TarUploadStream(source).iter_chunks())
+        loop = asyncio.new_event_loop()
+        try:
+            reader = StreamQueueReader(loop, asyncio.Event())
+            reader.chunks = queue.Queue()
+            position = 0
+            for cut in itertools.cycle(cuts):
+                if position >= len(archive):
+                    break
+                reader.chunks.put(archive[position : position + cut])
+                position += cut
+            reader.chunks.put(None)
+            unpack_archive(reader, target)
+        finally:
+            loop.close()
+        assert not any(path.is_symlink() for path in target.rglob("*"))
+        assert {
+            path.relative_to(target): path.read_bytes() for path in target.rglob("*") if path.is_file()
+        } == expected
+
+
+def test_a_file_that_shrinks_during_its_upload_ends_the_upload(tmp_path, monkeypatch):
+    from reef.inference.remote import service
+
+    monkeypatch.setattr(service, "UPLOAD_STREAM_CHUNK_BYTES", 512)
+    (tmp_path / "model.safetensors").write_bytes(b"w" * 4096)
+    chunks = service.TarUploadStream(tmp_path).iter_chunks()
+    next(chunks), next(chunks)
+    os.truncate(tmp_path / "model.safetensors", 1024)
+    with pytest.raises(OSError, match="became shorter"):
+        list(chunks)

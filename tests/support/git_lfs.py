@@ -25,6 +25,8 @@ class GitLFSServer:
 
     Values: ``url`` names the repository ``repository``, and ``objects`` holds the bytes of each LFS object by its ID.
     ``uploaded`` and ``downloaded`` list the IDs of the objects whose bytes a client sent and got, in order.
+    ``ranges`` says how it answers a request for a byte range: "ignored" gives the whole object, "right" the range, and
+    "spoiled" a range with other bytes. ``range_requests`` counts the last two.
     ``git http-backend`` serves Git, and the server itself the batch API of Git LFS.
     """
 
@@ -35,6 +37,8 @@ class GitLFSServer:
         self.objects: dict[str, bytes] = {}
         self.uploaded: list[str] = []
         self.downloaded: list[str] = []
+        self.ranges = "ignored"
+        self.range_requests = 0
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -86,6 +90,13 @@ class GitLFSServer:
                     server.objects[object_id] = data
                     server.uploaded.append(object_id)
                     self.answer(200, b"", {})
+                elif server.ranges != "ignored" and "Range" in self.headers:
+                    server.range_requests += 1
+                    held = server.objects[object_id]
+                    first, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+                    part = held[first : last + 1]
+                    named = {"Content-Range": f"bytes {first}-{last}/{len(held)}"}
+                    self.answer(206, bytes(len(part)) if server.ranges == "spoiled" else part, named)
                 else:
                     server.downloaded.append(object_id)
                     self.answer(200, server.objects[object_id], {"Content-Type": "application/octet-stream"})
