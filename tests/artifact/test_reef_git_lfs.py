@@ -25,7 +25,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.artifact import git_lfs_workspace
+from reef.artifact import git_lfs_local, git_lfs_workspace
 from reef.artifact.artifact import (
     Artifact,
     ArtifactConflictError,
@@ -3041,7 +3041,7 @@ def test_local_git_lfs_writes_fsync_objects_config_and_refs(tmp_path: Path, monk
     fsynced_dirs: list[Path] = []
     fsynced_files: list[Path] = []
     real_fsync_dir = durable_files.fsync_dir
-    real_fsync_file = git_lfs_workspace.fsync_file
+    real_fsync_file = git_lfs_local.fsync_file
 
     def spy_fsync_dir(directory: Path) -> None:
         fsynced_dirs.append(directory.resolve())
@@ -3052,7 +3052,7 @@ def test_local_git_lfs_writes_fsync_objects_config_and_refs(tmp_path: Path, monk
         real_fsync_file(file_path)
 
     monkeypatch.setattr(durable_files, "fsync_dir", spy_fsync_dir)
-    monkeypatch.setattr(git_lfs_workspace, "fsync_file", spy_fsync_file)
+    monkeypatch.setattr(git_lfs_local, "fsync_file", spy_fsync_file)
 
     remote = tmp_path / "artifacts.git"
     expected_config = dict(git_lfs_workspace.git_fsync_config())
@@ -3128,7 +3128,7 @@ def test_remote_git_lfs_push_skips_local_repository_fsync(
     local_push_fsyncs: list[Path] = []
     local_config_calls: list[Path] = []
     monkeypatch.setattr(
-        git_lfs_workspace,
+        git_lfs_local,
         "fsync_local_push",
         lambda repo, updates, before: local_push_fsyncs.append(repo),
     )
@@ -3270,7 +3270,7 @@ def test_fsync_local_refs_flushes_ref_files_and_changed_packed_refs_before_dirs(
     run_git("--git-dir", str(remote), "pack-refs", "--all")
 
     events: list[tuple[str, Path]] = []
-    real_fsync_file = git_lfs_workspace.fsync_file
+    real_fsync_file = git_lfs_local.fsync_file
     real_fsync_dir = durable_files.fsync_dir
 
     def record_file(path: Path) -> None:
@@ -3281,7 +3281,7 @@ def test_fsync_local_refs_flushes_ref_files_and_changed_packed_refs_before_dirs(
         events.append(("dir", path.resolve()))
         real_fsync_dir(path)
 
-    monkeypatch.setattr(git_lfs_workspace, "fsync_file", record_file)
+    monkeypatch.setattr(git_lfs_local, "fsync_file", record_file)
     monkeypatch.setattr(durable_files, "fsync_dir", record_dir)
 
     # Archiving deletes the packed ref (rewriting packed-refs) and creates a loose archived ref.
@@ -3296,8 +3296,8 @@ def test_fsync_local_refs_flushes_ref_files_and_changed_packed_refs_before_dirs(
 
     # Direct fsync_local_push skips packed-refs when its snapshot is unchanged.
     events.clear()
-    before_packed = git_lfs_workspace.file_state(remote / "packed-refs")
-    git_lfs_workspace.fsync_local_push(
+    before_packed = git_lfs_local.file_state(remote / "packed-refs")
+    git_lfs_local.fsync_local_push(
         remote,
         (RefUpdate(archived[0], root.revision),),
         {},
@@ -3389,7 +3389,7 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
 
     fsynced_files: list[Path] = []
     fsynced_dirs: list[Path] = []
-    real_fsync_file = git_lfs_workspace.fsync_file
+    real_fsync_file = git_lfs_local.fsync_file
     real_fsync_dir = durable_files.fsync_dir
 
     def spy_file(path: Path) -> None:
@@ -3400,7 +3400,7 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         fsynced_dirs.append(path.resolve())
         real_fsync_dir(path)
 
-    monkeypatch.setattr(git_lfs_workspace, "fsync_file", spy_file)
+    monkeypatch.setattr(git_lfs_local, "fsync_file", spy_file)
     monkeypatch.setattr(durable_files, "fsync_dir", spy_dir)
 
     # Second store with a copy of the same bytes reuses the stored LFS object.
@@ -3415,7 +3415,7 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
     # error, while a flush OSError propagates with the original ArtifactPublicationError as __cause__.
     push_fsync_calls: list[tuple[Path, dict[str, tuple[int, int, int]]]] = []
     real_git = GitClient.git
-    snapshot_before = git_lfs_workspace.object_directory_states(remote)
+    snapshot_before = git_lfs_local.object_directory_states(remote)
 
     def failing_push(client: GitClient, *args: str) -> str:
         if args and args[0] == "push":
@@ -3442,13 +3442,13 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         raise OSError(errno.EIO, "fsync failed")
 
     monkeypatch.setattr(GitClient, "git", failing_push)
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", ok_fsync_push)
+    monkeypatch.setattr(git_lfs_local, "fsync_local_push", ok_fsync_push)
     with pytest.raises(ArtifactPublicationError, match="receive-pack failed after ref update"):
         backend._workspace.push(RefUpdate(backend.ref_name, "a" * 40))
     assert push_fsync_calls == [(remote, snapshot_before)]
 
     push_fsync_calls.clear()
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", failing_fsync_push)
+    monkeypatch.setattr(git_lfs_local, "fsync_local_push", failing_fsync_push)
     with pytest.raises(OSError, match="failed to flush local repository after failed push") as exc_info:
         backend._workspace.push(RefUpdate(backend.ref_name, "a" * 40))
     assert isinstance(exc_info.value.__cause__, ArtifactPublicationError)
@@ -3466,7 +3466,7 @@ def test_reused_local_lfs_object_and_failed_local_push_and_cache_snapshot_are_fs
         events.append(("dir", path.resolve()))
         real_fsync_dir(path)
 
-    monkeypatch.setattr(git_lfs_workspace, "fsync_file", record_file)
+    monkeypatch.setattr(git_lfs_local, "fsync_file", record_file)
     monkeypatch.setattr(durable_files, "fsync_dir", record_dir)
     monkeypatch.setattr("reef.artifact.git_lfs.link_or_copy", shutil.copy2)
     source_tree = tmp_path / "cache-source"
@@ -3603,7 +3603,7 @@ def test_push_snapshot_does_not_succeed_when_failed_push_flush_fails(
         raise OSError(errno.EIO, "fsync failed")
 
     monkeypatch.setattr(GitClient, "git", push_then_fail)
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", failing_fsync_push)
+    monkeypatch.setattr(git_lfs_local, "fsync_local_push", failing_fsync_push)
     with pytest.raises(OSError, match="failed to flush local repository after failed push") as exc_info:
         backend.push_snapshot(commit, None, RefUpdate(backend.ref_name, commit, expected=root.revision))
     assert isinstance(exc_info.value.__cause__, ArtifactPublicationError)
@@ -3634,7 +3634,7 @@ def test_synchronize_checkpoint_replays_pending_local_flush_in_process_and_after
     committed = repository.publish(staged, expected_parent=root, advance_heads=False)
     repository.install_checkpoint(committed, expected=root, expected_checkpoint=root, activate=True)
 
-    real_fsync_push = git_lfs_workspace.fsync_local_push
+    real_fsync_push = git_lfs_local.fsync_local_push
     real_fsync_dir = durable_files.fsync_dir
     fail_fsync = True
     fsync_calls: list[tuple[tuple[str, ...], list[str]]] = []
@@ -3647,7 +3647,7 @@ def test_synchronize_checkpoint_replays_pending_local_flush_in_process_and_after
         *,
         before_packed_refs: tuple[int, int, int, int] | None = None,
     ) -> None:
-        after = git_lfs_workspace.object_directory_states(repo)
+        after = git_lfs_local.object_directory_states(repo)
         touched = sorted(
             {update.commit[:2] for update in updates if update.commit is not None}
             | {name for name, state in after.items() if before.get(name) != state}
@@ -3661,10 +3661,10 @@ def test_synchronize_checkpoint_replays_pending_local_flush_in_process_and_after
         fsynced_dirs.append(path.resolve())
         real_fsync_dir(path)
 
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", maybe_fail_fsync)
+    monkeypatch.setattr(git_lfs_local, "fsync_local_push", maybe_fail_fsync)
     monkeypatch.setattr(durable_files, "fsync_dir", spy_fsync_dir)
 
-    marker = remote / git_lfs_workspace.PENDING_FSYNC_FILE
+    marker = remote / git_lfs_local.PENDING_FSYNC_FILE
     with pytest.raises(OSError, match="simulated local fsync failure"):
         repository.synchronize_checkpoint()
 
@@ -3749,7 +3749,7 @@ def test_pending_fsync_keeps_in_memory_record_when_marker_write_fails(
     committed = repository.publish(staged, expected_parent=root, advance_heads=False)
     repository.install_checkpoint(committed, expected=root, expected_checkpoint=root, activate=True)
 
-    real_fsync_push = git_lfs_workspace.fsync_local_push
+    real_fsync_push = git_lfs_local.fsync_local_push
     fail_fsync = True
     fsync_calls = 0
 
@@ -3769,13 +3769,14 @@ def test_pending_fsync_keeps_in_memory_record_when_marker_write_fails(
     def fail_write_json(path: Path, value: Mapping[str, Any]) -> None:
         raise OSError(errno.ENOSPC, "cannot write pending marker")
 
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", maybe_fail_fsync)
+    monkeypatch.setattr(git_lfs_local, "fsync_local_push", maybe_fail_fsync)
     monkeypatch.setattr(durable_files, "write_json", fail_write_json)
 
     with pytest.raises(OSError, match="original push fsync failure"):
         repository.synchronize_checkpoint()
-    assert not (remote / git_lfs_workspace.PENDING_FSYNC_FILE).exists()
-    assert backend._workspace.pending_fsync is not None
+    assert not (remote / git_lfs_local.PENDING_FSYNC_FILE).exists()
+    assert backend._workspace.journal is not None
+    assert backend._workspace.journal.pending is not None
     assert repository.backend_head is None
     assert fsync_calls == 1
 
@@ -3787,7 +3788,7 @@ def test_pending_fsync_keeps_in_memory_record_when_marker_write_fails(
     fail_fsync = False
     repository.synchronize_checkpoint()
     assert fsync_calls == 3
-    assert backend._workspace.pending_fsync is None
+    assert backend._workspace.journal.pending is None
     assert repository.backend_head == committed
 
 
@@ -3808,9 +3809,9 @@ def test_pending_fsync_keeps_in_memory_record_when_path_resolve_fails(
     )
     local_repo = backend._workspace.local_repository
     assert local_repo is not None
-    fallback_marker = local_repo / git_lfs_workspace.PENDING_FSYNC_FILE
+    fallback_marker = local_repo / git_lfs_local.PENDING_FSYNC_FILE
 
-    real_fsync_push = git_lfs_workspace.fsync_local_push
+    real_fsync_push = git_lfs_local.fsync_local_push
     real_resolve = Path.resolve
     fail_fsync = True
     fail_resolve = False
@@ -3838,18 +3839,19 @@ def test_pending_fsync_keeps_in_memory_record_when_path_resolve_fails(
             raise OSError(errno.EACCES, "cannot resolve local repository")
         return real_resolve(self, strict=strict)
 
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", maybe_fail_fsync)
+    monkeypatch.setattr(git_lfs_local, "fsync_local_push", maybe_fail_fsync)
     monkeypatch.setattr(Path, "resolve", maybe_fail_resolve)
 
     with (
-        caplog.at_level(logging.WARNING, logger="reef.artifact.git_lfs_workspace"),
+        caplog.at_level(logging.WARNING, logger="reef.artifact.git_lfs_local"),
         pytest.raises(OSError, match="original push fsync failure"),
     ):
         backend.commit_snapshot(committed, expected_parent=root)
     assert fsync_calls == 1
     assert resolve_failures == 1
     assert not fallback_marker.exists()
-    assert backend._workspace.pending_fsync is not None
+    assert backend._workspace.journal is not None
+    assert backend._workspace.journal.pending is not None
     assert str(fallback_marker) in caplog.text
     assert "cannot resolve local repository" in caplog.text
 
@@ -3857,7 +3859,7 @@ def test_pending_fsync_keeps_in_memory_record_when_path_resolve_fails(
     fail_resolve = False
     backend.ensure_durable(committed)
     assert fsync_calls == 2
-    assert backend._workspace.pending_fsync is None
+    assert backend._workspace.journal.pending is None
 
 
 @pytest.mark.integration
@@ -3881,7 +3883,7 @@ def test_concurrent_pending_fsync_records_merge_and_flush_together(
         root_tree(tmp_path / "next-two", {"b.txt": "2b\n"}), expected_parent=second_root, advance_head=False
     )
 
-    real_fsync_push = git_lfs_workspace.fsync_local_push
+    real_fsync_push = git_lfs_local.fsync_local_push
     barrier = threading.Barrier(2)
 
     def fail_push_flush(
@@ -3895,7 +3897,7 @@ def test_concurrent_pending_fsync_records_merge_and_flush_together(
         raise OSError(errno.EIO, "concurrent flush failure")
 
     with monkeypatch.context() as patched:
-        patched.setattr(git_lfs_workspace, "fsync_local_push", fail_push_flush)
+        patched.setattr(git_lfs_local, "fsync_local_push", fail_push_flush)
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [
                 pool.submit(first.commit_snapshot, first_next, expected_parent=first_root),
@@ -3905,19 +3907,19 @@ def test_concurrent_pending_fsync_records_merge_and_flush_together(
                 with pytest.raises(OSError, match="concurrent flush failure"):
                     future.result(timeout=30)
 
-    marker = remote / git_lfs_workspace.PENDING_FSYNC_FILE
+    marker = remote / git_lfs_local.PENDING_FSYNC_FILE
     merged = json.loads(marker.read_text(encoding="utf-8"))
     recorded_refs = {entry["name"] for entry in merged["updates"]}
     assert {first.ref_name, second.ref_name}.issubset(recorded_refs)
 
     # Merging an unscanned shard failure (object_shards=None) and packed_refs=True preserves both.
-    second_record = git_lfs_workspace.PendingLocalFsync(
+    second_record = git_lfs_local.PendingLocalFsync(
         updates=(RefUpdate(second.ref_name, second_next.revision),),
         object_shards=None,
         packed_refs=True,
     )
-    combined = git_lfs_workspace.merge_pending_fsync(
-        git_lfs_workspace.read_pending_fsync(marker) or second_record,
+    combined = git_lfs_local.merge_pending_fsync(
+        git_lfs_local.read_pending_fsync(marker) or second_record,
         second_record,
     )
     assert combined.object_shards is None
@@ -3936,7 +3938,7 @@ def test_concurrent_pending_fsync_records_merge_and_flush_together(
         replayed.append((tuple(update.name for update in updates), dict(before), before_packed_refs))
         real_fsync_push(repo, updates, before, before_packed_refs=before_packed_refs)
 
-    monkeypatch.setattr(git_lfs_workspace, "fsync_local_push", spy_replay)
+    monkeypatch.setattr(git_lfs_local, "fsync_local_push", spy_replay)
     observer = GitLFSRepositoryBackend("one", remote, work_dir=tmp_path / "observer", cache_dir=tmp_path / "cache")
     observer.ensure_durable(first_next)
     assert len(replayed) == 1
@@ -3952,7 +3954,7 @@ def test_corrupt_pending_fsync_marker_raises_oserror_instead_of_reporting_durabl
     remote = tmp_path / "artifacts.git"
     backend = GitLFSRepositoryBackend("agent", remote, work_dir=tmp_path / "work", cache_dir=tmp_path / "cache")
     root = backend.register(root_tree(tmp_path / "root", {"seed.txt": "seed\n"}), metadata={})
-    marker = remote / git_lfs_workspace.PENDING_FSYNC_FILE
+    marker = remote / git_lfs_local.PENDING_FSYNC_FILE
     marker.write_text("{not valid json", encoding="utf-8")
     with pytest.raises(OSError, match="invalid pending fsync record"):
         backend.ensure_durable(root)
@@ -3965,7 +3967,7 @@ def test_remote_git_lfs_ensure_durable_is_a_noop(
     """Remote repositories perform no local flush replay on ``ensure_durable``."""
     calls: list[Path] = []
     monkeypatch.setattr(
-        git_lfs_workspace,
+        git_lfs_local,
         "fsync_local_push",
         lambda repo, updates, before, *, before_packed_refs=None: calls.append(repo),
     )
@@ -3975,7 +3977,7 @@ def test_remote_git_lfs_ensure_durable_is_a_noop(
     root = backend.register(root_tree(tmp_path / "root", {"notes.txt": "hi"}), metadata={})
     backend.ensure_durable(root)
     assert calls == []
-    assert backend._workspace.pending_fsync is None
+    assert backend._workspace.journal is None
 
 
 # Fixes: 99c523b37
@@ -4038,9 +4040,9 @@ def test_ref_durability_orders_both_creation_and_deletion_before_ancestors(survi
                 path.touch()
                 files.add(path)
         events = []
-        patch.setattr(git_lfs_workspace, "fsync_file", events.append)
+        patch.setattr(git_lfs_local, "fsync_file", events.append)
         patch.setattr(durable_files, "fsync_dir", events.append)
-        git_lfs_workspace.fsync_local_refs(root, names, fsync_packed_refs=packed_changed)
+        git_lfs_local.fsync_local_refs(root, names, fsync_packed_refs=packed_changed)
         assert len(events) == len(files) + len(directories)
         assert set(events[: len(files)]) == files
         assert set(events[len(files) :]) == directories
@@ -4050,7 +4052,7 @@ def test_ref_durability_orders_both_creation_and_deletion_before_ancestors(survi
         for name in names:
             (root / name).unlink(missing_ok=True)
         events.clear()
-        git_lfs_workspace.fsync_local_refs(root, names, fsync_packed_refs=True)
+        git_lfs_local.fsync_local_refs(root, names, fsync_packed_refs=True)
         assert events[0] == packed and events[-1] == root
         assert len(events) == len(directories) + 1 and set(events[1:]) == directories
 
