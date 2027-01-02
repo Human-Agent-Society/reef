@@ -424,6 +424,11 @@ def test_delayed_external_submission_and_offline_cancel_are_fenced_across_worker
                 snapshot = worker.health_snapshot()
                 assert snapshot["training_stops_pending"] == 1
                 assert snapshot["training_stops_repeated"] == int(index > 0)
+                # A store that does not answer is no reason to restart this process.
+                healthy = snapshot["healthy"]
+                patch.setattr(queue.training_stops, "counts", Mock(side_effect=ConnectionError("store down")))
+                snapshot = worker.health_snapshot()
+                assert snapshot["training_stops_pending"] is None and snapshot["healthy"] is healthy
             now += 2**index
 
         with restart() as (queue, final, worker, _):

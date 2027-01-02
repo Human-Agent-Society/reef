@@ -84,6 +84,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from reef.artifact.artifact import ArtifactError
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ComponentChecks
@@ -260,7 +262,13 @@ class TrainingJobWorker(QueueWorker):
         snapshot = super().health_snapshot(max_poll_age_seconds=max_poll_age_seconds)
         worker = self.stop_worker
         if worker is not None:
-            pending, repeated = worker.stops.counts(worker.kind, worker.scope)
+            pending: int | None = None
+            repeated: int | None = None
+            try:
+                pending, repeated = worker.stops.counts(worker.kind, worker.scope)
+            except (OSError, SQLAlchemyError):
+                # A restart of this process does not bring the store back, so the worker stays healthy.
+                logger.exception("worker %s could not count the pending training stops", self.worker_id)
             snapshot.update(training_stops_pending=pending, training_stops_repeated=repeated)
             if worker.thread is None or not worker.thread.is_alive():
                 snapshot["healthy"] = False
