@@ -1,6 +1,7 @@
 """Convert ATIF trajectories to training tokens and loss masks.
 
-A training component normally renders ATIF samples with its model's chat template (``render_trajectory``). When a
+A training component trains a recorded reply on the token IDs that the scenario's model read and sampled, when its
+call recorded them, and renders any other reply with its model's chat template (``trajectory_segments``). When a
 teacher scores the student's own sequence and the call requested token IDs, both models use the sampled IDs.
 The component computes log-probabilities with its own engine. A trajectory whose calls do not extend each other's
 tokens, as with a template that drops earlier turns' reasoning, trains as several segments, one sample each.
@@ -14,15 +15,23 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Iterator, Mapping, Sequence, Sized
+from dataclasses import dataclass, field, replace
+from itertools import groupby, pairwise
 from typing import Any
 
 from reef.core.chat_requests import prompt_text_parts
 from reef.core.trajectory.atif import atif_messages, recorded_payloads, step_finish_reason
 from reef.core.trajectory.atif_calls import ABNORMAL_FINISH_REASONS, SAMPLED_PREFIX_FINISH_REASONS
 from reef.core.trajectory.payloads import arguments_value, reef_extension, wrapped_arguments
-from reef.core.trajectory.source_calls import CallSettings, function_tools, recorded_arguments, source_calls
+from reef.core.trajectory.source_calls import (
+    CallSettings,
+    SampledTokens,
+    SourceCall,
+    function_tools,
+    recorded_arguments,
+    source_calls,
+)
 from reef.protocol.base import ReefError
 from reef.protocol.samples import Sample, TrajectorySample
 from reef.protocol.training.images import IMAGE_TYPES, check_training_image
@@ -159,6 +168,12 @@ class ChatTemplate(ABC):
         """This template with ``arguments`` over its own template arguments, key by key, as a request's
         ``chat_template_kwargs`` override the serving engine's."""
 
+    @property
+    def vocabulary_size(self) -> int | None:
+        """The number of token IDs of the model's tokenizer, or None when the template does not know it. A recorded
+        call with an ID at or above it trains on its text."""
+        return None
+
 
 class TokenizerChatTemplate(ChatTemplate):
     """The chat template of a Hugging Face tokenizer, with fixed template arguments.
@@ -173,6 +188,10 @@ class TokenizerChatTemplate(ChatTemplate):
 
     def with_arguments(self, arguments: Mapping[str, Any]) -> TokenizerChatTemplate:
         return TokenizerChatTemplate(self.tokenizer, {**self.template_kwargs, **arguments})
+
+    @property
+    def vocabulary_size(self) -> int | None:
+        return len(self.tokenizer) if isinstance(self.tokenizer, Sized) else None
 
     def render(
         self, messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None, *, prompt: bool
@@ -199,13 +218,15 @@ class RenderedTrajectory:
 
     Values: ``tokens`` is a non-empty list of token IDs. ``loss_mask`` holds one 0 or 1 for each token after the
     generation prompt of the first trained turn, so ``0 < len(loss_mask) < len(tokens)``: 1 on the tokens of each
-    trained turn, 0 on the tokens between them. The constructor checks the lengths.
-    Purpose: ``render_trajectory`` makes one for each segment of a trajectory; a training component writes it into
+    trained turn, 0 on the tokens between them. ``is_recorded`` says whether the tokens are the IDs that the engine
+    recorded, and not rendered text. The constructor checks the lengths.
+    Purpose: ``trajectory_segments`` makes one for each segment of a trajectory; a training component writes it into
     the sample's ``extra.reef.training`` as ``tokens`` and ``loss_mask``.
     """
 
     tokens: list[int]
     loss_mask: list[int]
+    is_recorded: bool = False
 
     def __post_init__(self) -> None:
         if not 0 < len(self.loss_mask) < len(self.tokens):
@@ -222,15 +243,18 @@ def trajectory_tools(trajectory: Mapping[str, Any]) -> list[dict[str, Any]] | No
 class AgentTurn:
     """One agent step of a trajectory as a turn of its chat conversation.
 
-    Values: ``position`` is the index of its message in the conversation, at least 0. ``settings`` are those of
-    the recorded call that generated it. When the trajectory does not name that call, as in an older or an imported
-    one, they are the agent's ``tool_definitions`` and the arguments of the last recorded call
-    (``recorded_template_arguments``). ``is_trained`` says whether the turn trains (``trained_turns``).
+    Values: ``position`` is the index of its message in the conversation, at least 0. ``call`` is the
+    recorded call that generated it, or None when the trajectory does not name one, as an older or an imported one.
+    ``settings`` are those of ``call``; without one, they are the agent's ``tool_definitions`` and the arguments of the
+    last recorded call (``recorded_template_arguments``). ``sampled`` holds the token IDs of its call when the step
+    carries valid ones, else None. ``is_trained`` says whether the turn trains (``trained_turns``).
     Purpose: ``agent_turns`` makes one for each agent step; ``render_trajectory`` renders the trained ones.
     """
 
     position: int
+    call: SourceCall | None
     settings: CallSettings
+    sampled: SampledTokens | None
     is_trained: bool
 
 
@@ -284,9 +308,15 @@ def agent_turns(
     positions = [index for index, message in enumerate(conversation) if message["role"] == "assistant"]
     unnamed = CallSettings(last_call_arguments(trajectory), trajectory_tools(trajectory))
     turns = [
-        AgentTurn(position, unnamed if call is None else call.settings, not is_copied and not is_abnormal)
-        for position, call, is_copied, is_abnormal in zip(
-            positions, source_calls(trajectory), copied, abnormal, strict=True
+        AgentTurn(
+            position,
+            call,
+            unnamed if call is None else call.settings,
+            None if call is None else SampledTokens.of_step(step),
+            not is_copied and not is_abnormal,
+        )
+        for position, step, call, is_copied, is_abnormal in zip(
+            positions, agent_steps, source_calls(trajectory), copied, abnormal, strict=True
         )
     ]
     trained = [turn.position for turn in turns if turn.is_trained]
@@ -327,32 +357,92 @@ def render_trajectory(template: ChatTemplate, trajectory: Mapping[str, Any]) -> 
     trained step has no step before it; or the chat template does not render a trained turn after its own generation
     prompt.
     """
+    return trajectory_segments(template, trajectory, use_recorded_ids=False)
+
+
+@dataclass(frozen=True)
+class TurnTokens:
+    """The tokens that train one reply: ``tokens`` is its prompt, of ``prompt_length`` > 0 tokens, and then the reply.
+    ``is_recorded`` says whether they are the IDs that the engine recorded, and not rendered text."""
+
+    tokens: list[int]
+    prompt_length: int
+    is_recorded: bool
+
+
+def recorded_reply(turns: Sequence[AgentTurn], template: ChatTemplate) -> TurnTokens | None:
+    """The recorded tokens of the call whose turns are ``turns``, or None when the call trains on its text: when the
+    scenario's own model did not answer it (``SourceCall.artifact_id``), when one of its turns does not train, or when
+    it has no valid IDs of the template's vocabulary."""
+    call, sampled = turns[-1].call, turns[-1].sampled
+    if call is None or call.artifact_id is None or sampled is None or not all(turn.is_trained for turn in turns):
+        return None
+    if not sampled.fits(template.vocabulary_size):
+        return None
+    return TurnTokens([*sampled.prompt, *sampled.completion], len(sampled.prompt), is_recorded=True)
+
+
+def reply_tokens(
+    template: ChatTemplate, trajectory: Mapping[str, Any], *, use_recorded_ids: bool
+) -> Iterator[TurnTokens]:
+    """The tokens of each trained reply of ``trajectory``, in order: those of ``recorded_reply`` with
+    ``use_recorded_ids``, else each turn of the call rendered as ``render_trajectory`` says."""
     conversation, turns = agent_turns(trajectory)
-    # Each segment is its tokens and the spans of its trained turns.
-    segments: list[tuple[list[int], list[tuple[int, int]]]] = []
-    for turn in turns:
-        if not turn.is_trained:
-            continue
-        arguments, tools = turn.settings.arguments, turn.settings.tools
-        call_template = template.with_arguments(arguments) if arguments else template
-        prompt_ids = call_template.render(conversation[: turn.position], tools, prompt=True)
-        turn_ids = call_template.render(conversation[: turn.position + 1], tools, prompt=False)
-        if turn_ids[: len(prompt_ids)] != prompt_ids or len(turn_ids) <= len(prompt_ids):
-            raise ValueError(
-                "the chat template does not render each turn as a prefix extension of its generation prompt, "
-                "so its agent turns cannot all train"
-            )
-        if segments and prompt_ids[: len(segments[-1][0])] == segments[-1][0]:
-            segments[-1] = (turn_ids, [*segments[-1][1], (len(prompt_ids), len(turn_ids))])
+    # A reply with several steps has one prompt and one completion in the record.
+    for _, group in groupby(turns, key=lambda turn: turn.position if turn.call is None else turn.call.agent_record_id):
+        call_turns = list(group)
+        recorded = recorded_reply(call_turns, template) if use_recorded_ids else None
+        if recorded is not None:
+            yield recorded
         else:
-            segments.append((turn_ids, [(len(prompt_ids), len(turn_ids))]))
+            yield from (rendered_turn(template, conversation, turn) for turn in call_turns if turn.is_trained)
+
+
+def rendered_turn(template: ChatTemplate, conversation: Sequence[Mapping[str, Any]], turn: AgentTurn) -> TurnTokens:
+    """The tokens of ``turn`` rendered with the settings of its call; ``ValueError`` when ``template`` does not render
+    it after its own generation prompt."""
+    arguments, tools = turn.settings.arguments, turn.settings.tools
+    call_template = template.with_arguments(arguments) if arguments else template
+    prompt_ids = call_template.render(conversation[: turn.position], tools, prompt=True)
+    turn_ids = call_template.render(conversation[: turn.position + 1], tools, prompt=False)
+    if turn_ids[: len(prompt_ids)] != prompt_ids or len(turn_ids) <= len(prompt_ids):
+        raise ValueError(
+            "the chat template does not render each turn as a prefix extension of its generation prompt, "
+            "so its agent turns cannot all train"
+        )
+    return TurnTokens(turn_ids, len(prompt_ids), is_recorded=False)
+
+
+def trajectory_segments(
+    template: ChatTemplate, trajectory: Mapping[str, Any], *, use_recorded_ids: bool
+) -> tuple[RenderedTrajectory, ...]:
+    """The training segments of a trajectory; ``render_trajectory`` says which turns train and how each renders.
+
+    With ``use_recorded_ids``, a reply of the scenario's own model trains on the token IDs that its call recorded, and
+    does not render (``recorded_reply``). A reply continues the segment before it only when its prompt starts with all
+    tokens of that segment and both come from the same source, so no segment mixes recorded and rendered tokens.
+    ``ValueError``: as for ``render_trajectory``."""
+    # Each segment is its last reply, which holds all its tokens, and the spans of its trained turns.
+    segments: list[tuple[TurnTokens, list[tuple[int, int]]]] = []
+    for reply in reply_tokens(template, trajectory, use_recorded_ids=use_recorded_ids):
+        span = (reply.prompt_length, len(reply.tokens))
+        last = segments[-1][0] if segments else None
+        if (
+            last is not None
+            and last.is_recorded == reply.is_recorded
+            and len(last.tokens) <= reply.prompt_length
+            and reply.tokens[: len(last.tokens)] == last.tokens
+        ):
+            segments[-1] = (reply, [*segments[-1][1], span])
+        else:
+            segments.append((reply, [span]))
     rendered = []
-    for tokens, spans in segments:
+    for reply, spans in segments:
         prompt_length = spans[0][0]
-        loss_mask = [0] * (len(tokens) - prompt_length)
+        loss_mask = [0] * (len(reply.tokens) - prompt_length)
         for start, end in spans:
             loss_mask[start - prompt_length : end - prompt_length] = [1] * (end - start)
-        rendered.append(RenderedTrajectory(tokens, loss_mask))
+        rendered.append(RenderedTrajectory(reply.tokens, loss_mask, reply.is_recorded))
     return tuple(rendered)
 
 
@@ -466,8 +556,11 @@ def needs_rendering(data: JobData) -> bool:
 def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, tuple[int, ...]]:
     """Return the tokenized samples and the indices of trajectories left out of the job.
 
-    When the teacher reads the student's own sequence, a single call with ``return_token_ids`` uses the recorded
-    prompt and reply IDs. Missing or invalid IDs leave the sample out. Other calls use ``render_trajectory``.
+    A reply of the scenario's own model trains on the token IDs that its call recorded. A reply without valid IDs, or
+    of another model, renders from its text (``trajectory_segments``), and so does every reply of a sample that no
+    model sampled (``policy_sampled``). A sample with a teacher renders from text, except when the teacher reads the
+    student's own sequence and a single call has ``return_token_ids``: that uses the recorded prompt and reply IDs, and
+    missing or invalid IDs leave the sample out.
 
     A rendered sample gets ``tokens`` and ``loss_mask`` in its ``extra.reef.training`` and no log-probabilities: the
     training component computes them with its own weights. A trajectory that renders as ``n > 1`` segments becomes
@@ -479,12 +572,59 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
     candidate's hint and teacher sequence; a candidate whose request fails to render drops, and a sample whose
     candidates all drop is left out. A teacher reads one student reply, so a sample with a teacher request or teacher
     candidates that renders as several segments is left out. A trajectory with tokens, such as a task rollout of the
-    component, and a task sample stay as they are. A teacher's request renders with the
-    last request's ``chat_template_kwargs`` over the template's own arguments (``recorded_template_arguments``). Samples that share one document, as the
-    times that a job trains one trajectory do (``read_job_data``), render once and share the result.
+    component, and a task sample stay as they are. A teacher's request renders with the last request's
+    ``chat_template_kwargs`` over the template's own arguments (``recorded_template_arguments``). Samples that share
+    one document, as the times that a job trains one trajectory do (``read_job_data``), render once and share the
+    result.
     """
     rendered = render_job_data(data, template)
     return rendered.data, tuple(rendered.left_out)
+
+
+@dataclass(frozen=True)
+class TokenSources:
+    """Where the trained tokens of rendered samples come from.
+
+    Values: each is a count of at least 0. ``recorded_tokens`` are the trained tokens that the engine recorded, and
+    ``rendered_tokens`` those rendered from text. ``prompt_splits`` are the segments that started because a prompt did
+    not extend the segment before it, which a change between the two sources does not count as.
+    Purpose: ``render_job_data`` adds them up, and a training component reports them (``metrics``).
+    """
+
+    recorded_tokens: int = 0
+    rendered_tokens: int = 0
+    prompt_splits: int = 0
+
+    @classmethod
+    def of_segments(cls, segments: Sequence[RenderedTrajectory]) -> TokenSources:
+        return cls(
+            sum(sum(part.loss_mask) for part in segments if part.is_recorded),
+            sum(sum(part.loss_mask) for part in segments if not part.is_recorded),
+            sum(before.is_recorded == after.is_recorded for before, after in pairwise(segments)),
+        )
+
+    def __add__(self, other: TokenSources) -> TokenSources:
+        return TokenSources(
+            self.recorded_tokens + other.recorded_tokens,
+            self.rendered_tokens + other.rendered_tokens,
+            self.prompt_splits + other.prompt_splits,
+        )
+
+    def metrics(self) -> dict[str, int]:
+        """The job metrics of these counts."""
+        return {
+            "trained_tokens_recorded": self.recorded_tokens,
+            "trained_tokens_rendered": self.rendered_tokens,
+            "prompt_split_segments": self.prompt_splits,
+        }
+
+
+@dataclass(frozen=True)
+class RenderedSample:
+    """The samples that one trajectory trains as, one for each segment, and where their tokens come from."""
+
+    segments: tuple[TrajectorySample, ...]
+    sources: TokenSources
 
 
 @dataclass(frozen=True)
@@ -492,12 +632,14 @@ class RenderedJobData:
     """What ``render_job_data`` made of a job's data.
 
     Values: ``data`` holds the samples that train. ``left_out`` maps the index of each sample of the job that was left
-    out, in increasing order, to the non-empty reason.
+    out, in increasing order, to the non-empty reason. ``sources`` counts the trained tokens of the samples that were
+    rendered, by their source.
     Purpose: a training component trains ``data``, and says why the others do not train (``reasons``).
     """
 
     data: JobData
     left_out: Mapping[int, str]
+    sources: TokenSources = field(default_factory=TokenSources)
 
     def reasons(self) -> str:
         """Each distinct reason with its number of samples, the most frequent first."""
@@ -510,7 +652,8 @@ def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
     left_out: dict[int, str] = {}
     # The samples of ``data`` keep each document alive, so an ID names one document during the call.
     uses = Counter(id(sample.trajectory) for sample in data.samples if isinstance(sample, TrajectorySample))
-    shared: dict[int, list[TrajectorySample] | str] = {}
+    shared: dict[int, RenderedSample | str] = {}
+    sources = TokenSources()
     for index, sample in enumerate(data.samples):
         if not isinstance(sample, TrajectorySample) or sample.training.get("tokens"):
             samples.append(sample)
@@ -523,10 +666,12 @@ def render_job_data(data: JobData, template: ChatTemplate) -> RenderedJobData:
             left_out[index] = rendered
         else:
             records = sample.source_agent_record_ids
+            sources += rendered.sources
             samples.extend(
-                replace(segment, group_id=sample.group_id, source_agent_record_ids=records) for segment in rendered
+                replace(segment, group_id=sample.group_id, source_agent_record_ids=records)
+                for segment in rendered.segments
             )
-    result = RenderedJobData(JobData(data.data_id, tuple(samples), request=data.request), left_out)
+    result = RenderedJobData(JobData(data.data_id, tuple(samples), request=data.request), left_out, sources)
     if left_out:
         logger.warning(
             "job data %s: %d of %d samples do not train: %s",
@@ -558,25 +703,14 @@ def sampled_student_sequence(trajectory: Mapping[str, Any]) -> RenderedTrajector
     reason = step_finish_reason(reply)
     if reason in ABNORMAL_FINISH_REASONS and reason not in SAMPLED_PREFIX_FINISH_REASONS:
         raise SampleLeftOutError(f"the sampled reply ended abnormally (finish reason: {reason})")
-    metrics = reply.get("metrics")
-    prompt, completion = (
-        (metrics.get("prompt_token_ids"), metrics.get("completion_token_ids"))
-        if isinstance(metrics, Mapping)
-        else (None, None)
-    )
-    if (
-        not isinstance(prompt, list)
-        or not isinstance(completion, list)
-        or not prompt
-        or not completion
-        or any(type(token) is not int or token < 0 for token in [*prompt, *completion])
-    ):
+    sampled = SampledTokens.of_step(reply)
+    if sampled is None:
         raise SampleLeftOutError("the call asked for token IDs, and its record has no valid ones")
-    tokens = [*prompt, *completion]
-    return RenderedTrajectory(tokens, [1] * len(completion))
+    tokens = [*sampled.prompt, *sampled.completion]
+    return RenderedTrajectory(tokens, [1] * len(sampled.completion), is_recorded=True)
 
 
-def samples_or_reason(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample] | str:
+def samples_or_reason(sample: TrajectorySample, template: ChatTemplate) -> RenderedSample | str:
     """The ``rendered_samples`` of ``sample``, or the reason why it is left out. Only the text stays: the
     error would keep the tokens of its frames alive while ``render_job_data`` shares the result."""
     try:
@@ -585,7 +719,7 @@ def samples_or_reason(sample: TrajectorySample, template: ChatTemplate) -> list[
         return str(exc)
 
 
-def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[TrajectorySample]:
+def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> RenderedSample:
     """The samples of ``sample`` rendered with ``template``, one for each segment; ``SampleLeftOutError`` when it is
     left out (``rendered_job_data``)."""
     arguments = recorded_template_arguments(sample)
@@ -608,21 +742,25 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
         segments: tuple[RenderedTrajectory, ...] = (sampled_student_sequence(sample.trajectory),)
     else:
         try:
-            segments = render_trajectory(template, sample.trajectory)
+            segments = trajectory_segments(
+                template, sample.trajectory, use_recorded_ids=not requests and sample.policy_sampled
+            )
         except ValueError as exc:
             raise SampleLeftOutError(str(exc)) from exc
+    sources = TokenSources.of_segments(segments)
     max_tokens = sample.metadata.get("max_tokens")
     if isinstance(max_tokens, int) and max_tokens > 0 and any(len(part.tokens) > max_tokens for part in segments):
         raise SampleLeftOutError(f"the rendered trajectory is longer than its max_tokens, {max_tokens}")
     if len(segments) > 1:
         if teacher is not None or candidates:
             raise SampleLeftOutError("a teacher reads one reply, and the trajectory renders as several segments")
-        return [
+        marked = (
             sample.with_training(
                 tokens=part.tokens, loss_mask=part.loss_mask, segment={"index": index, "count": len(segments)}
             )
             for index, part in enumerate(segments)
-        ]
+        )
+        return RenderedSample(tuple(marked), sources)
     (rendered,) = segments
     fields: dict[str, Any] = {"tokens": rendered.tokens, "loss_mask": rendered.loss_mask}
     if teacher is not None:
@@ -648,7 +786,7 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> list[T
             causes = "; ".join(f"{cause} ({count})" for cause, count in failures.most_common())
             raise SampleLeftOutError(f"no teacher candidate can be used: {causes}")
         fields["teacher_candidates"] = rendered_candidates
-    return [sample.with_training(**fields)]
+    return RenderedSample((sample.with_training(**fields),), sources)
 
 
 __all__ = [

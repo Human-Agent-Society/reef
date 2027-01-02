@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from reef.core.trajectory.payloads import reef_extension
+from reef.protocol.samples import recorded_artifact_id
 
 
 @dataclass(frozen=True)
@@ -37,15 +38,51 @@ class SourceCall:
     """A recorded call that generated one or more agent steps.
 
     Values: ``agent_record_id`` is the non-empty ID of the call's record, and ``settings`` are those of its request.
+    ``artifact_id`` is the non-empty ID of the scenario's artifact that answered, or None when the record names none:
+    another model can have answered then, such as a provider's, and its token IDs can be those of another tokenizer.
     Purpose: ``source_calls`` gives it for each step whose call the trajectory names.
     """
 
     agent_record_id: str
     settings: CallSettings
+    artifact_id: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.agent_record_id:
-            raise ValueError("SourceCall.agent_record_id must not be empty")
+        if not self.agent_record_id or self.artifact_id == "":
+            raise ValueError("SourceCall.agent_record_id must not be empty, nor artifact_id unless it is None")
+
+
+@dataclass(frozen=True)
+class SampledTokens:
+    """The token IDs of one call, as its engine read and sampled them.
+
+    Values: ``prompt`` and ``completion`` are non-empty lists of non-negative ints. The constructor checks them.
+    Purpose: ``of_step`` reads them from the step that carries a call's metrics, and training uses them in place of
+    rendered text.
+    """
+
+    prompt: list[int]
+    completion: list[int]
+
+    def __post_init__(self) -> None:
+        for tokens in (self.prompt, self.completion):
+            if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
+                raise ValueError("sampled tokens are non-empty lists of non-negative ints")
+
+    @classmethod
+    def of_step(cls, step: Mapping[str, Any]) -> SampledTokens | None:
+        """The token IDs in the ATIF ``metrics`` of ``step``, or None when it has no valid ones."""
+        metrics = step.get("metrics")
+        if not isinstance(metrics, Mapping):
+            return None
+        try:
+            return cls(metrics["prompt_token_ids"], metrics["completion_token_ids"])
+        except (KeyError, ValueError):
+            return None
+
+    def fits(self, vocabulary_size: int | None) -> bool:
+        """Whether each ID is below ``vocabulary_size``; None is an unknown size, which every ID fits."""
+        return vocabulary_size is None or max(max(self.prompt), max(self.completion)) < vocabulary_size
 
 
 def with_source_call(reply: Sequence[list[dict[str, Any]]], agent_record_id: str) -> list[list[dict[str, Any]]]:
@@ -91,7 +128,9 @@ def recorded_calls(trajectory: Mapping[str, Any]) -> dict[str, SourceCall]:
             tools = function_tools(record["tool_definitions"])
         record_id = record.get("agent_record_id")
         if isinstance(record_id, str) and record_id:
-            calls[record_id] = SourceCall(record_id, CallSettings(recorded_arguments(record), tools))
+            calls[record_id] = SourceCall(
+                record_id, CallSettings(recorded_arguments(record), tools), recorded_artifact_id(record)
+            )
     return calls
 
 
@@ -115,6 +154,7 @@ def source_calls(trajectory: Mapping[str, Any]) -> list[SourceCall | None]:
 
 __all__ = [
     "CallSettings",
+    "SampledTokens",
     "SourceCall",
     "function_tools",
     "recorded_arguments",
