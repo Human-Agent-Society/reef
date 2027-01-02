@@ -7,18 +7,23 @@ import json
 import math
 import secrets
 from collections.abc import Callable, Collection
+from contextlib import suppress
+from dataclasses import dataclass
 from typing import cast
 
 from sqlalchemy import Table, bindparam, delete, insert, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
 
 from reef.core.work.queue import is_finite_time
-from reef.protocol.base import JsonValue, canonical_json, require_text
+from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
 from reef.storage.coordination.work_queue import WorkConflictError, clock
+from reef.storage.sql.coordination.database import CoordinationDatabase
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import queue_operation
+from reef.storage.sql.postgres_engine import NO_ANSWER
 
 #: How many new requests of a process come from one look for expired receipts to the next, and how many receipts one
 #: look deletes. No request waits for the deletion, so most do not pay for a look. A look deletes more receipts than the
@@ -88,6 +93,7 @@ def request_transaction(
     queues: Collection[str],
     now: float | None = None,
     retention_seconds: float = 604800,
+    unlocked: bool = False,
 ) -> tuple[dict[str, JsonValue], bool]:
     """Commit an operation and its token-free JSON reply together, or replay a retained reply.
 
@@ -100,6 +106,11 @@ def request_transaction(
     Receipts expire after positive finite ``retention_seconds``. The first new request of a process and each
     ``PRUNE_INTERVAL``-th one after it prune at most ``PRUNE_LIMIT`` expired receipts.
     The caller derives claim tokens after this method returns, including on replay.
+
+    ``unlocked`` is for an operation that decides each change from what it reads of the changed item alone. On a database
+    that ``commits_statements`` it first runs in ``SQLWorkQueue.unlocked_transaction``, and looks for no earlier receipt:
+    one would refuse the new receipt, whose key is the primary key. After a refusal or any other failure, the
+    operation runs again under the counters, which decides it. So ``operation`` can run several times.
     """
     for value, name in ((principal, "principal"), (method, "method"), (path, "path"), (key, "key")):
         require_text(value, name)
@@ -113,50 +124,94 @@ def request_transaction(
     expires_at = moment + retention_seconds
     if not math.isfinite(expires_at):
         raise ValueError("request expiry must be finite")
-    request_id = request_receipt_id(principal, method, path, key)
-    database = queue.database
-    table = database.tables.work_request
     if not queues:
         raise ValueError("a request names at least one queue")
+    receipt = Receipt(request_receipt_id(principal, method, path, key), fingerprint, expires_at)
+    prunes = next(queue.database.receipts_written) % PRUNE_INTERVAL == 0
+    if unlocked and queue.database.commits_statements and not prunes:
+        with suppress(ReefError, ValueError, PermissionError, IntegrityError):
+            with queue.unlocked_transaction() as bound, bound.database.connection(write=True) as connection:
+                reply = operation(bound)
+                receipt.store(connection, queue.database, reply)
+            return reply, False
+    try:
+        return locked_request(queue, queues, receipt, operation, moment, prunes=prunes)
+    except IntegrityError:
+        # An unlocked request of the same key that changed nothing held no counter, and stored its receipt meanwhile.
+        return locked_request(queue, queues, receipt, operation, moment, prunes=False)
+
+
+@dataclass(frozen=True)
+class Receipt:
+    """What ``work_request`` keeps of one request beside its reply: the ID, the fingerprint and the expiry time."""
+
+    request_id: str
+    fingerprint: str
+    expires_at: float
+
+    def store(self, connection: Connection, database: CoordinationDatabase, reply: dict[str, JsonValue]) -> None:
+        """Insert the receipt with ``reply`` at the end of its transaction. ``IntegrityError``, at the commit on
+        PostgreSQL, when the request has one."""
+        check_reply(reply)
+        reply_json = json.dumps(reply, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        connection.execute(
+            database.statement(("write receipt",), lambda: insert(database.tables.work_request).inline()),
+            {
+                "request_id": self.request_id,
+                "fingerprint": self.fingerprint,
+                "reply_json": reply_json,
+                "expires_at": self.expires_at,
+            },
+            execution_options=NO_ANSWER,
+        )
+
+
+def check_reply(reply: dict[str, JsonValue]) -> None:
+    """Refuse a reply that is no JSON object, or that holds a lease token."""
+    if not isinstance(reply, dict):
+        raise TypeError("a request receipt must be a JSON object")
+    pending: list[JsonValue] = [reply]
+    while pending:
+        receipt_value = pending.pop()
+        if isinstance(receipt_value, dict):
+            for name, child in receipt_value.items():
+                if (
+                    name in {"lease", "claim", "owner_claim", "control_claim"}
+                    and isinstance(child, dict)
+                    and "token" in child
+                ):
+                    raise ValueError("request receipts must not contain lease tokens")
+                if name not in {"payload", "message", "result", "progress", "metadata"}:
+                    pending.append(child)
+        elif isinstance(receipt_value, list):
+            pending.extend(receipt_value)
+
+
+def locked_request(
+    queue: SQLWorkQueue,
+    queues: Collection[str],
+    receipt: Receipt,
+    operation: Callable[[SQLWorkQueue], dict[str, JsonValue]],
+    moment: float,
+    *,
+    prunes: bool,
+) -> tuple[dict[str, JsonValue], bool]:
+    """``request_transaction`` under the counters of ``queues``."""
+    database = queue.database
+    table = database.tables.work_request
     with queue.transaction(*queues) as bound, bound.database.connection(write=True) as connection:
         read = database.statement(
             ("receipt",), lambda: select(table).where(table.c.request_id == bindparam("receipt_id"))
         )
-        existing = connection.execute(read, {"receipt_id": request_id}).mappings().first()
+        existing = connection.execute(read, {"receipt_id": receipt.request_id}).mappings().first()
         if existing is not None and existing["expires_at"] > moment:
-            if existing["fingerprint"] != fingerprint:
+            if existing["fingerprint"] != receipt.fingerprint:
                 raise WorkRequestConflictError("the idempotency key already names a different request")
             return cast(dict[str, JsonValue], json.loads(existing["reply_json"])), True
         if existing is not None:
-            connection.execute(delete(table).where(table.c.request_id == request_id))
-        if next(database.receipts_written) % PRUNE_INTERVAL == 0:
+            connection.execute(delete(table).where(table.c.request_id == receipt.request_id))
+        if prunes:
             prune_receipts(connection, table, moment, locks_rows=database.locks_rows)
         reply = operation(bound)
-        if not isinstance(reply, dict):
-            raise TypeError("a request receipt must be a JSON object")
-        pending: list[JsonValue] = [reply]
-        while pending:
-            receipt_value = pending.pop()
-            if isinstance(receipt_value, dict):
-                for name, child in receipt_value.items():
-                    if (
-                        name in {"lease", "claim", "owner_claim", "control_claim"}
-                        and isinstance(child, dict)
-                        and "token" in child
-                    ):
-                        raise ValueError("request receipts must not contain lease tokens")
-                    if name not in {"payload", "message", "result", "progress", "metadata"}:
-                        pending.append(child)
-            elif isinstance(receipt_value, list):
-                pending.extend(receipt_value)
-        reply_json = json.dumps(reply, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        connection.execute(
-            database.statement(("write receipt",), lambda: insert(table)),
-            {
-                "request_id": request_id,
-                "fingerprint": fingerprint,
-                "reply_json": reply_json,
-                "expires_at": expires_at,
-            },
-        )
+        receipt.store(connection, database, reply)
         return reply, False

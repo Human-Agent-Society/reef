@@ -346,11 +346,16 @@ class SequenceCounter:
         return self.value
 
 
+class UndecidedChangeError(ReefError):
+    """A transaction without a counter cannot decide this change. Nothing is stored: decide it under the counter."""
+
+
 class TransactionCoordinationDatabase(CoordinationDatabase):
     """A queue's view of one open transaction, with the counters of its queues already locked.
 
     ``opened`` is the parent's active connection, and ``counters`` holds the counters of ``open_queues``, the only
-    queues that an operation can change here.
+    queues that an operation can change here. ``counters`` is None in a transaction without them, for changes of one
+    statement each (``commits_statements``): there an operation that needs a counter raises ``UndecidedChangeError``.
     ``active`` is true only inside SQLWorkQueue.transaction; every operation then reuses that connection.
     ``held_served_counter`` is None outside a serving-counter context, or that context's shared counter inside it.
     Serving writes acquire their counter after the queue counters and reuse it for nested operations.
@@ -358,14 +363,14 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
     This view never begins, commits, closes or borrows another connection.
     """
 
-    def __init__(self, parent: CoordinationDatabase, opened: Connection, counters: QueueCounters) -> None:
+    def __init__(self, parent: CoordinationDatabase, opened: Connection, counters: QueueCounters | None) -> None:
         super().__init__(parent.tables, parent.statements)
         if not opened.in_transaction():
             raise ValueError("a queue transaction requires an open database transaction")
         self.parent = parent
         self.opened = opened
         self.counters = counters
-        self.open_queues = frozenset(counters.values)
+        self.open_queues = frozenset(() if counters is None else counters.values)
         self.held_served_counter: SequenceCounter | None = None
         self.active = True
         self.failed = False
@@ -373,6 +378,14 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
     @property
     def locks_rows(self) -> bool:
         return self.parent.locks_rows
+
+    @property
+    def commits_statements(self) -> bool:
+        return self.counters is None
+
+    @property
+    def releases_before_flush(self) -> bool:
+        return self.parent.releases_before_flush
 
     @contextmanager
     def connection(self, *, write: bool = False, repeatable_read: bool = False) -> Iterator[Connection]:
@@ -387,6 +400,8 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
     @contextmanager
     def write_queues(self, queues: Collection[str]) -> Iterator[tuple[Connection, QueueCounters]]:
         with self.connection(write=True) as connection:
+            if self.counters is None:
+                raise UndecidedChangeError("the change needs the counter of its queue")
             if unopened := set(queues) - self.counters.values.keys():
                 # To lock another counter now could wait for a transaction that waits for this one.
                 raise ReefError(f"the transaction did not open the queues {sorted(unopened)}")

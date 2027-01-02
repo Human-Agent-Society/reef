@@ -22,6 +22,7 @@ from reef.core.http.web import MAX_REQUEST_BYTES
 from reef.core.messages import read_text, read_texts
 from reef.core.work.catalog import CONTRACTS
 from reef.core.work.evaluation import EVALUATIONS_QUEUE, STOP_REASON_METADATA
+from reef.core.work.training import JOBS_QUEUE
 from reef.data.assignments import parse_claim_request, worker_operation
 from reef.data.serving import serving_operation
 from reef.data.tasks import (
@@ -51,6 +52,11 @@ logger = logging.getLogger(__name__)
 
 #: The error of an item whose assignment alone exceeds the response limit.
 OVERSIZED_ITEM_ERROR = f"no worker can receive this item: its JSON is larger than {MAX_REQUEST_BYTES >> 20} MiB"
+
+
+#: The actions that read one item and change it, or that claim or add items. Each decides its change from what the item
+#: says, so it needs no lock while it decides (``request_transaction``). A change of a job also changes other tables.
+ONE_ITEM_ACTIONS = frozenset({"submit", "claims", "start", "progress", "complete", "fail", "release"})
 
 
 class EmptyPollError(ReefError):
@@ -374,7 +380,15 @@ def queue_request(
         operation = partial(receipt_of, apply, responses)
         try:
             receipt, replayed = request_transaction(
-                queue, principal, "POST", path, key, fingerprint, operation, queues=queues
+                queue,
+                principal,
+                "POST",
+                path,
+                key,
+                fingerprint,
+                operation,
+                queues=queues,
+                unlocked=name != JOBS_QUEUE and action in ONE_ITEM_ACTIONS,
             )
             break
         except EmptyPollError:
