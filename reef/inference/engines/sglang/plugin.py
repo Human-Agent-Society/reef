@@ -306,7 +306,8 @@ def install_optional_host_cache() -> None:
         built = None
         try:
             built = original(enable_hierarchical_cache=True, tp_worker=tp_worker, **kwargs)
-        except (ValueError, RuntimeError, OSError, MemoryError, AssertionError) as refusal:
+        # SGLang 0.5.21 raises TypeError when CUDA cannot pin the memory: it passes an int to ``cudaGetErrorString``.
+        except (ValueError, RuntimeError, OSError, MemoryError, AssertionError, TypeError) as refusal:
             logger.warning("This engine keeps its KV cache in GPU memory only: %s", refusal)
         # A model with sliding-window attention only gets a prefix cache that never uses host memory.
         every_rank_built = ranks_agree(built is not None and built.tree_cache.cache_controller is not None)

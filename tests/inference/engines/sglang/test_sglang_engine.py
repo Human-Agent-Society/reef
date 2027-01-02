@@ -797,7 +797,7 @@ def start_rank(outcome: str, *, enabled: bool, every_rank_built: bool) -> Simple
     def build_kv_cache(*, enable_hierarchical_cache, tp_worker):
         rank.builds.append(enable_hierarchical_cache)
         if enable_hierarchical_cache and outcome == "refused":
-            raise RuntimeError("cudaHostRegister failed")
+            raise TypeError("cudaGetErrorString(): incompatible function arguments")
         controller = object() if enable_hierarchical_cache and outcome == "built" else None
         return SimpleNamespace(tree_cache=SimpleNamespace(cache_controller=controller, release_host_resources=release))
 

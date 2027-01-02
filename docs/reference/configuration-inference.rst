@@ -264,7 +264,7 @@ The size:
   ``hicache-size`` there.
 - Size it for all open conversations: agents at once, times the tokens of a conversation, times the KV bytes of a token.
   For Qwen3-4B, which has 147 kB per token, 10,000 tokens take 1.5 GB.
-- The engine reserves the memory when it starts. RESERVE
+- The engine reserves the memory when it starts. Two engines on one host took 14 seconds for 110 GB each.
 - A weight update clears this copy too, so no call uses KV of earlier weights.
 
 One RTX 4090 with Qwen3-4B, SGLang 0.5.23 and 3-second tools ran this many calls per second. Each rollout has 12 calls
