@@ -369,7 +369,9 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         # ID names each result.
         sequences = self.reserve_sequences(connection, [row["item_id"] for row in values])
         by_id = {row["item_id"]: row for row in values}
-        rows = [{**by_id[item_id], "sequence": number} for item_id, number in sequences.items()] or list(values)
+        rows: Sequence[Mapping[str, Any]] = values
+        if sequences:
+            rows = [{**by_id[item_id], "sequence": number} for item_id, number in sequences.items()]
         written = connection.execute(
             statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
         )
