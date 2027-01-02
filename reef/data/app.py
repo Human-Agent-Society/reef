@@ -13,7 +13,7 @@ from aiohttp import web
 from reef.control.api.app import REQUEST_HANDLING_KEY, maintain_data_store, own_dispatcher
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import register_data_routes
-from reef.control.api.routes.evaluations import register_evaluation_reads
+from reef.control.api.routes.evaluations import register_evaluation_reads, register_owner_evaluation_reads
 from reef.control.api.routes.samples import register_sample_reads
 from reef.control.api.routes.scenario_files import register_scenario_file_routes
 from reef.control.api.routes.scenarios import register_scenario_reads
@@ -88,3 +88,4 @@ def register_data_service_routes(
     dispatcher = request_handling.dispatcher
     register_sample_reads(app, records=dispatcher.records)
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)
+    register_owner_evaluation_reads(app, request_handling=request_handling)

@@ -18,6 +18,7 @@ from reef.core.work.evaluation import (
     TASK_TEMPLATE_KIND,
     EvaluationRollout,
     TaskTemplateResult,
+    compact_attempt_error,
     rollout_of,
 )
 from reef.core.work.images import PreparedImage
@@ -113,7 +114,14 @@ class TaskTemplateWorker(QueueWorker):
         try:
             images = asyncio.run(
                 run_while_held(
-                    self.build_task_template(owner, rollout, task_directory, task_digest, build_deadline),
+                    self.build_task_template(
+                        owner,
+                        rollout,
+                        task_directory,
+                        task_digest,
+                        build_deadline,
+                        waits_for=item.attempt_waits_for,
+                    ),
                     lease_lost,
                     self.stopped,
                 )
@@ -122,6 +130,7 @@ class TaskTemplateWorker(QueueWorker):
             raise ItemPendingError(
                 f"the template of task {rollout.task_name!r} is pending: {pending}",
                 next_check(self.queue.current_time(), pending.retry_after_seconds, deadline),
+                {ATTEMPT_DEADLINE: item.deadline_entry(deadline, compact_attempt_error(str(pending)))},
             ) from pending
         if images is None:
             return TaskTemplateResult().to_json()
@@ -147,6 +156,8 @@ class TaskTemplateWorker(QueueWorker):
         task_directory: Path,
         task_digest: str | None,
         deadline: float,
+        *,
+        waits_for: str | None = None,
     ) -> tuple[PreparedImage, ...] | None:
         """Build the templates for the resolved task version within the attempt's monotonic deadline.
 
@@ -154,7 +165,8 @@ class TaskTemplateWorker(QueueWorker):
         Retry capacity timeouts within the remaining time. A ``TemplatePendingError`` before the deadline ends the
         check. Expiry or another build error fails this queue attempt.
         So does a result that ``TaskTemplateResult`` refuses: images that are not a tuple of ``PreparedImage``
-        values, or two of them with the same directory and source image.
+        values, or two of them with the same directory and source image. The error of an expiry ends with the last
+        refusal of this check, or with ``waits_for``, the reason of an earlier check, when this one has none.
         """
         retry_seconds = TEMPLATE_FIRST_RETRY_S
         last_refusal: Exception | None = None
@@ -187,8 +199,9 @@ class TaskTemplateWorker(QueueWorker):
         except TimeoutError:
             pass
         message = f"the template of task {rollout.task_name!r} was not ready after {TEMPLATE_WAIT_S:.0f} s"
-        if last_refusal is not None:
-            message += f": {last_refusal}"
+        reason = waits_for if last_refusal is None else str(last_refusal)
+        if reason:
+            message += f": {reason}"
         raise ReefError(message) from last_refusal
 
 
