@@ -33,7 +33,7 @@ from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.data.sync import data_sync_key
-from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.coordination.work_queue_claims import SQLWorkClaims
 from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 KIND = "training_job:tinker"
@@ -1084,18 +1084,18 @@ def test_a_claim_finds_work_when_others_took_the_items_that_it_read(tmp_path, mo
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             local.append_many([replace(job(f"group:{number:03}"), serial_key=None) for number in range(32 * 6)])
-            read = SQLWorkQueue.next_ids
+            read = SQLWorkClaims.next_ids
             looks = []
 
-            def read_then_lose(queue, *args, **kwargs):
-                found = read(queue, *args, **kwargs)
+            def read_then_lose(claims, *args, **kwargs):
+                found = read(claims, *args, **kwargs)
                 looks.append(found)
                 if len(looks) <= looks_taken:
                     for _ in found:
-                        queue.take("jobs", "other", [KIND])
+                        claims.take("jobs", "other", [KIND])
                 return found
 
-            monkeypatch.setattr(SQLWorkQueue, "next_ids", read_then_lose)
+            monkeypatch.setattr(SQLWorkClaims, "next_ids", read_then_lose)
             reply = await client.post(
                 "/internal/v1/training/jobs/claim",
                 json={"worker_id": "w1", "backends": ["tinker"], "limit": 2, **fair_group},

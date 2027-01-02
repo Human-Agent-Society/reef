@@ -11,10 +11,10 @@ from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select, up
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
 from reef.core.work.training import JOBS_QUEUE
-from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance
+from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance, WorkQueue
 from reef.storage.sql.coordination.work_queue_rows import (
     SQLWorkPart,
-    SQLWorkQueueBase,
+    SQLWorkRows,
     item_from_row,
     queue_operation,
     settle_training_stops,
@@ -25,16 +25,16 @@ from reef.storage.sql.tables import batches
 class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
     """The sweeps over the items of one ``SQLWorkQueue``.
 
-    Values: ``work_queue`` is the queue that holds this part; ``database`` and ``table`` are its database and its item
+    Values: ``work_queue`` is the queue that holds this part, and gives the allowed attempts; ``database`` and ``table`` are its database and its item
     table. A sweep holds the counter of each queue that it changes, as the changes of ``work_queue`` do.
 
     Purpose: ``SQLWorkQueue.maintenance``.
     """
 
-    def __init__(self, work_queue: SQLWorkQueueBase) -> None:
+    def __init__(self, work_queue: WorkQueue, rows: SQLWorkRows) -> None:
         self.work_queue = work_queue
-        self.database = work_queue.database
-        self.table = work_queue.table
+        self.database = rows.database
+        self.table = rows.table
 
     @cached_property
     def any_expired(self) -> Select[tuple[str]]:

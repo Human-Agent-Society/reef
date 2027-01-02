@@ -1228,7 +1228,7 @@ def test_the_fair_group_of_an_id_is_its_first_two_parts_when_it_has_three(open_c
     with queue.database.read() as connection:
         dialect = connection.dialect.name
         for item_id, group in groups.items():
-            key = queue._group_key(sqlalchemy.literal(item_id), dialect)
+            key = queue.claims._group_key(sqlalchemy.literal(item_id), dialect)
             assert connection.execute(sqlalchemy.select(key)).scalar_one() == group, item_id
 
 

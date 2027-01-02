@@ -293,7 +293,7 @@ def claim_work(
 
     The tasks are of the distinct supported operations that the body's filter field names, and none of
     ``exclude_item_ids``. With the resource's ``ids_field`` in the body, each is one of the tasks that it names. ``next_ids`` is None, or the
-    tasks that the caller read for this request (``SQLWorkQueue.next_ids``): then only they are taken. Each taken task's payload is validated by its kind. The response holds the task
+    tasks that the caller read for this request (``SQLWorkClaims.next_ids``): then only they are taken. Each taken task's payload is validated by its kind. The response holds the task
     responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
     unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
     other than the queue's lease."""
