@@ -128,12 +128,14 @@ class Commands:
 
 
 class Files:
-    """The SDK's ``files``: ``read`` gives pieces of 4096 bytes. ``closed`` counts the readers that were closed."""
+    """The SDK's ``files``: ``read`` gives pieces of 4096 bytes. ``closed`` counts the readers that were closed.
+    ``failures`` holds the errors of the next reads."""
 
     def __init__(self, home: Path, commands: Commands) -> None:
         self.home = home
         self.commands = commands
         self.closed = 0
+        self.failures: list[Exception] = []
         self.consumed = 0
 
     def write(self, path: str, data: bytes, user: str | None = None) -> None:
@@ -143,7 +145,12 @@ class Files:
 
     def read(self, path: str, *, format: str, user: str) -> Reader:
         assert (format, user) == ("stream", "root")
-        return Reader(self, Path(in_home(path, self.home)).read_bytes())
+        if self.failures:
+            raise self.failures.pop(0)
+        file = Path(in_home(path, self.home))
+        if not file.exists():
+            raise e2b.NotFoundException(f"{path} not found")
+        return Reader(self, file.read_bytes())
 
 
 class Reader:
@@ -262,6 +269,30 @@ def test_output_that_the_sandbox_could_not_keep_is_no_empty_output(
             session.execute("echo done", env={"FULL": full}, timeout=60)
     assert session.execute("echo done", env={"FULL": "none"}, timeout=60) == ProcessOutcome(0, "done\n", "")
     assert not records(tmp_path)
+
+
+@pytest.mark.integration
+def test_a_lost_connection_while_the_output_is_read_does_not_lose_a_run_that_ended(
+    session: E2BSession, sandbox: Sandbox, monkeypatch, tmp_path: Path
+) -> None:
+    sandbox.files.failures = drops()
+    assert session.execute("echo done; exit 4", env={}, timeout=60) == ProcessOutcome(4, "done\n", "")
+    monkeypatch.setattr(commands, "RECORDED_RETRIES", replace(commands.RECORDED_RETRIES, outage_s=-1.0))
+    sandbox.files.failures = drops()[:1]
+    with pytest.raises(ProgramLaunchError, match="could not read the command's output"):
+        session.execute("true", env={}, timeout=60)
+    assert not records(tmp_path)
+
+
+@pytest.mark.integration
+def test_an_interrupted_wait_stops_the_command(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
+    def interrupt(*args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(commands, "wait_process", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        session.execute("exec sleep 600", env={}, timeout=600)
+    wait_until(lambda: sandbox.commands.started[0].poll() is not None)
 
 
 def drops() -> list[Exception | None]:

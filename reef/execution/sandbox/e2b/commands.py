@@ -114,6 +114,27 @@ def recorded_command(record: str, max_output: int) -> str:
     )
 
 
+def read_record(records: RecordedCommandIO, path: str, max_bytes: int) -> bytes:
+    """The start of a file of a record, also over a drop of the connection for at most ``RECORDED_RETRIES.outage_s``.
+
+    Raise the last error after that, and the error of a file or a sandbox that is not there at once.
+    """
+    retries = RECORDED_RETRIES
+    failing_since: float | None = None
+    while True:
+        try:
+            return records.read_start(path, max_bytes)
+        except retries.ends:
+            raise
+        except retries.drops as exc:
+            now = time.monotonic()
+            failing_since = now if failing_since is None else failing_since
+            if now - failing_since > retries.outage_s:
+                raise
+            logger.warning("could not read %s in the E2B sandbox; trying again: %s", path, exc)
+        time.sleep(retries.pause_s)
+
+
 def run_recorded(
     sandbox: Sandbox,
     records: RecordedCommandIO,
@@ -155,7 +176,7 @@ def run_recorded(
             exit_code = int(exc.exit_code)
         except NotFoundException:
             # The command ended while no stream was open. It wrote its status last.
-            exit_code = int(records.read_start(f"{record}.status", 16))
+            exit_code = int(read_record(records, f"{record}.status", 16))
         if time.monotonic() >= deadline:
             raise TimeoutException("the exit status came after the deadline")
     except Exception as exc:
@@ -166,9 +187,12 @@ def run_recorded(
             raise ProgramTimeoutError(f"the command ran past its {timeout:g} s limit in the E2B sandbox") from exc
         failure = "could not run the command" if process is None else "lost the command"
         raise ProgramLaunchError(f"the E2B sandbox {failure}: {exc}") from exc
+    except BaseException:
+        records.kill_command(None if process is None else process.pid, record)
+        raise
     try:
         stdout, stderr = (
-            records.read_start(f"{record}.{stream}", max_output).decode("utf-8", "replace")
+            read_record(records, f"{record}.{stream}", max_output).decode("utf-8", "replace")
             for stream in ("out", "err")
         )
     except Exception as exc:
