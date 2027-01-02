@@ -706,6 +706,7 @@ def test_disk_adapters_load_and_unload_by_wire_name_without_the_distributed_sche
         ({}, 0.5 / 4),
         ({"enable_lmcache": True}, None),
         ({"hicache_size": 30}, None),
+        ({"hicache_size": 0}, None),
         ({"enable_hierarchical_cache": False}, None),
         ({"enable_hierarchical_cache": True}, 0.75 / 4),
         ({"enable_hierarchical_cache": True, "hicache_size": 30}, None),
@@ -728,6 +729,27 @@ def test_an_engine_gets_the_share_of_host_memory_of_its_gpus(monkeypatch, option
     # Without prefix sharing there is no conversation to keep.
     shares_nothing = ReefSGLangEngine(SGLangSettings("model", 2, 2, 2), 0)
     assert "enable_hierarchical_cache" not in shares_nothing._server_options("10.0.0.1:5000", 30000, None, "::1")
+
+
+@pytest.mark.parametrize(("lmcache", "by_default"), [("false", True), ("true", False)])
+def test_a_quoted_option_decides_the_host_cache_and_its_fallback_alike(monkeypatch, lmcache, by_default):
+    fields = [("enable_lmcache", bool), ("enable_hierarchical_cache", bool), ("hicache_host_memory_fraction", float)]
+    server_args = dataclasses.make_dataclass("ServerArgs", fields)
+    monkeypatch.setitem(sys.modules, "sglang.srt.server_args", types.SimpleNamespace(ServerArgs=server_args))
+    launched = []
+
+    def launch(options, *, optional_host_cache):
+        launched.append((options.get("enable_hierarchical_cache", False), optional_host_cache))
+        return types.SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(engine_module, "launch_engine", launch)
+    monkeypatch.setattr(engine_module, "wait_ready", lambda *_: None)
+    monkeypatch.setattr(engine_module, "check_server_owner", lambda *_: None)
+    config = SGLangSettings("model", 1, 1, 1, options={"enable_lmcache": lmcache}, pause_mode="retract")
+    engine = ReefSGLangEngine(config, 0)
+    monkeypatch.setattr(engine, "_register_to_router", lambda: None)
+    engine.init("10.0.0.1:5000", 30000, None, "::1")
+    assert launched == [(by_default, by_default)]
 
 
 @pytest.mark.parametrize("optional", [True, False])

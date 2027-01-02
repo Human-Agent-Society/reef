@@ -10,7 +10,7 @@ import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from typing import Any, TypeVar
+from typing import Any
 
 from reef.execution.executor.placement import OPTIONAL_HOST_CACHE_ENV
 from reef.inference.types import RuntimeLoadId
@@ -23,7 +23,6 @@ MADV_POPULATE_WRITE = 23
 POPULATE_BYTES = 256 * 2**20
 POPULATE_THREADS = 8
 
-Tensor = TypeVar("Tensor")
 
 logger = logging.getLogger(__name__)
 
@@ -360,14 +359,13 @@ def install_fast_host_memory() -> None:
     SGLang fills shared memory from one thread, at about 1 to 2.5 GiB/s, and the cache can be twice as large as
     the KV cache of the GPU. An engine with ``SGLANG_HUGEPAGE_SIZE`` keeps SGLang's own allocation.
     """
+    import torch
     from sglang.srt.mem_cache.pool_host import common
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def allocate(
-        original: Callable[[tuple[int, ...], object], Tensor], dims: tuple[int, ...], dtype: object
-    ) -> Tensor:
-        import torch
-
+        original: Callable[[tuple[int, ...], torch.dtype], torch.Tensor], dims: tuple[int, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
         count = math.prod(dims)
         if count == 0 or os.environ.get("SGLANG_HUGEPAGE_SIZE"):
             return original(dims, dtype)

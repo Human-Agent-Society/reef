@@ -26,10 +26,9 @@ logger = logging.getLogger(__name__)
 
 #: How often a reservation that cannot be placed yet logs the cluster's GPU counts.
 WAIT_LOG_INTERVAL_S = 30.0
-#: The SGLang ``ServerArgs`` fields that size SGLang's KV cache in host memory, with the values that leave the size to
-#: SGLang: each engine then takes up to 80% of the memory that its host has free when it starts, as if it were the only
-#: one.
-HOST_CACHE_SIZES = {"hicache_size": 0, "hicache_ratio": None, "hicache_host_memory_fraction": 0.8}
+#: The SGLang ``ServerArgs`` fields that size SGLang's KV cache in host memory. Without any of them, each engine takes
+#: up to 80% of the memory that its host has free when it starts, as if it were the only one.
+HOST_CACHE_SIZES = ("hicache_size", "hicache_ratio", "hicache_host_memory_fraction")
 #: The share of a host's free memory for the KV caches of all its engines. An engine reads the free memory and then
 #: fills its cache for a while, so others can start in between. At 0.75 or less the caches fit in any order of starts
 #: and exits, also while the memory of one dead engine is not free yet: for an engine with the share ``s``, they take at
@@ -78,11 +77,11 @@ def host_cache_fraction(gpus_per_engine: int, host_gpus: int, total: float = HOS
 
 def host_cache_by_default(options: Mapping[str, Any]) -> bool:
     """Whether Reef turns on the KV cache in host memory for an engine with these ``ServerArgs`` fields: the deployment
-    set no option of that cache, and none that excludes it. ``None`` and ``False`` in ``HOST_CACHE_CONFLICTS`` and the
-    values of ``HOST_CACHE_SIZES`` count as not set."""
+    set no option of that cache, and none that excludes it. ``None`` counts as not set for each field of
+    ``HOST_CACHE_SIZES`` and ``HOST_CACHE_CONFLICTS``, and ``False`` only for the latter."""
     return (
         "enable_hierarchical_cache" not in options
-        and all(options.get(name, unset) in (unset, None) for name, unset in HOST_CACHE_SIZES.items())
+        and all(options.get(name) is None for name in HOST_CACHE_SIZES)
         and not any(options.get(name) for name in HOST_CACHE_CONFLICTS)
         and options.get("disaggregation_mode") in (None, "null")
     )

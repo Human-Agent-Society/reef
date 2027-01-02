@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 from hypothesis import example, given, settings
@@ -612,29 +612,34 @@ def test_preflight_and_actor_overrides_require_transport_for_effective_weight_mo
     [(1, 8, None, 1 / 8), (2, 8, None, 1 / 4), (16, 8, None, 1), (4, 8, "x.yaml", 1 / 8)],
 )
 def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
-    monkeypatch, enabled, per_engine, host, config, share
+    monkeypatch, tmp_path, enabled, per_engine, host, config, share
 ) -> None:
     monkeypatch.setattr(preflight, "host_gpu_count", lambda at_least: max(at_least, host))
 
-    def fraction(*arguments: str, **parsed: Any) -> float | None:
+    def fraction(*arguments: str, **written: float) -> float | None:
+        """``written`` is in the --custom-config-path file, whose values Slime puts into its parsed arguments."""
+        custom = tmp_path / "custom.yaml"
+        custom.write_text(json.dumps(written))
         args = SlimeArguments(
             rollout_num_gpus=8,
             rollout_num_gpus_per_engine=per_engine,
             num_gpus_per_node=4,
             sglang_enable_hierarchical_cache=enabled,
             sglang_config=config,
-            **parsed,
+            custom_config_path=str(custom),
+            **written,
         )
         preflight.share_host_cache_memory(args, arguments)
         return args.sglang_hicache_host_memory_fraction
 
     # A group of an sglang_config can turn the cache on for itself, so the share does not depend on the main option.
     assert fraction("--lr", "1") == 0.75 * share
-    # A size that the deployment writes stays, also one from a --custom-config-path file, which has no argument here.
-    assert fraction("--sglang-hicache-size", "30", sglang_hicache_size=30) == 0.8
+    # A size that the deployment writes stays, also one that equals the option's default.
+    assert fraction("--sglang-hicache-size", "30") == 0.8
     assert fraction("--sglang-hicache-host-memory-fraction=0.8") == 0.8
     assert fraction(sglang_hicache_size=30) == fraction(sglang_hicache_ratio=3.0) == 0.8
     assert fraction(sglang_hicache_host_memory_fraction=0.05) == 0.05
+    assert fraction(sglang_hicache_host_memory_fraction=0.8) == 0.8
 
 
 @pytest.mark.parametrize(
@@ -648,7 +653,6 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
         ({"rollout_external": True}, False),
         ({"sglang_config": "x.yaml"}, False),
         ({"sglang_disable_radix_cache": True}, False),
-        ({"sglang_hicache_size": 30}, False),
     ],
 )
 def test_rollout_engines_keep_conversations_in_host_memory_unless_the_job_needs_it(
@@ -673,3 +677,33 @@ def test_rollout_engines_keep_conversations_in_host_memory_unless_the_job_needs_
     assert args.reef_optional_host_cache is args.sglang_enable_hierarchical_cache is by_default
     if by_default:
         assert args.sglang_hicache_host_memory_fraction == 0.5 / 4
+
+
+@pytest.mark.parametrize("in_file", [True, False])
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("hicache_size", 30),
+        ("hicache_size", 0),
+        ("hicache_host_memory_fraction", 0.8),
+        ("enable_hierarchical_cache", False),
+    ],
+)
+def test_a_written_option_of_the_host_cache_keeps_the_default_off(tmp_path, in_file, name, value) -> None:
+    """Also when the value equals Slime's own default, which the parsed arguments cannot show."""
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(json.dumps({f"sglang_{name}": value} if in_file else {}))
+    args = SlimeArguments(
+        rollout_num_gpus=4,
+        rollout_num_gpus_per_engine=1,
+        num_gpus_per_node=4,
+        colocate=False,
+        offload_train=False,
+        offload_rollout=False,
+        sglang_config=None,
+        reef_optional_host_cache=True,
+        custom_config_path=str(custom),
+        **{f"sglang_{name}": value},
+    )
+    preflight.share_host_cache_memory(args, () if in_file else (f"--sglang-{name.replace('_', '-')}={value}",))
+    assert args.reef_optional_host_cache is args.sglang_enable_hierarchical_cache is False

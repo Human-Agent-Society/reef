@@ -61,17 +61,23 @@ class ReefSGLangEngine(InferenceEngine):
         options = self._server_options(dist_init_addr, port, nccl_port, host)
         self.server_host, self.server_port = host, port
         self.router_ip, self.router_port = router_ip, router_port
-        process = launch_engine(options, optional_host_cache=host_cache_by_default(self.config.options))
+        process = launch_engine(options, optional_host_cache=host_cache_by_default(self.configured_options()))
         self.process = process
         wait_ready(self.get_url(), process, self.config.startup_timeout)
         check_server_owner(host, port, process.pid)
         self._register_to_router()
 
+    def configured_options(self) -> dict[str, Any]:
+        """The deployment's ``ServerArgs`` fields, with the types that SGLang declares."""
+        from sglang.srt.server_args import ServerArgs
+
+        return typed_options(ServerArgs, self.config.options)
+
     def _server_options(self, dist_init_addr: str, port: int, nccl_port: int | None, host: str) -> dict[str, Any]:
         """The ``ServerArgs`` fields for this engine: the configured options, then placement."""
         from sglang.srt.server_args import ServerArgs
 
-        options = typed_options(ServerArgs, self.config.options)
+        options = self.configured_options()
         pp = int(options.get("pp_size") or 1)
         tp = int(options.get("tp_size") or self.config.gpus_per_engine // pp)
         if tp * pp != self.config.gpus_per_engine:

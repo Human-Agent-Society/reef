@@ -66,6 +66,7 @@ class SlimeArguments(Namespace):
     use_wandb: bool
     wandb_key: str | None
     start_rollout_id: int | None
+    custom_config_path: str | None = None
     custom_megatron_init_path: str | None = None
     custom_critic_args_hook_path: str | None = None
     no_save_optim: bool = False
