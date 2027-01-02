@@ -150,8 +150,13 @@ class SlimeArguments(Namespace):
     sglang_hicache_size: int = 0
     sglang_hicache_ratio: float | None = None
     sglang_hicache_host_memory_fraction: float | None = 0.8
+    # Slime's engines that only read prompts, or None.
+    prefill_num_servers: int | None = None
     sglang_router_ip: str
     sglang_router_port: int
+    # How the router chooses the engine of a call (keep_trials_on_engines).
+    router_policy: str = "cache_aware"
+    router_assignment_mode: str = "random"
     reef_rollout_tensor_dtypes: dict[str, str]
     reef_external_batch_keys: tuple[str, ...]
     reef_rollout_log_skip_keys: tuple[str, ...]

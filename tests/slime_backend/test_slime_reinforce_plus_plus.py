@@ -65,7 +65,9 @@ def test_only_harbor_jobs_enable_action_discount(patched_slime, monkeypatch, wit
     from reef.train.slime_backend.settings import SlimeSettings
 
     monkeypatch.setattr(
-        arguments, "prepare_slime_arguments", lambda flags, *, execution: (Namespace(rollout_function_path=None), None)
+        arguments,
+        "prepare_slime_arguments",
+        lambda flags, *, execution: (Namespace(rollout_function_path=None, rollout_num_gpus=0), None),
     )
     monkeypatch.setattr(arguments, "loss_family_arguments", lambda args, family, flags: (args, None))
     deployment = SlimeSettings((), {}, "auto", "test")

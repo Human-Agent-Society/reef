@@ -8,7 +8,7 @@ again before it builds the model.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from reef.execution.executor.placement import (
@@ -32,6 +32,13 @@ REEF_ROLLOUT_DATA_KEYS = ("producing_artifact_ids",)
 PYTORCH_ALLOCATOR_ENVS = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
 #: Slime's own switch: ``1`` turns on expandable segments when a training worker starts.
 SLIME_EXPANDABLE_SEGMENTS_ENV = "SLIME_ENABLE_EXPANDABLE_SEGMENTS"
+#: Slime's options that choose the engine of a call. With one of them written, the deployment places the calls itself.
+ROUTER_PLACEMENT_OPTIONS = (
+    "router_policy",
+    "router_assignment_mode",
+    "router_balance_abs_threshold",
+    "router_balance_rel_threshold",
+)
 
 
 def validate_slime_args(args: SlimeArguments, spec: SlimeAlgorithm | None) -> None:
@@ -174,8 +181,8 @@ def configure_rollout_runtime(args: SlimeArguments) -> None:
     args.custom_rollout_data_keys = tuple(dict.fromkeys((*configured, *REEF_ROLLOUT_DATA_KEYS)))
 
 
-def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -> set[str]:
-    """The options of the KV cache in host memory that the deployment writes, as SGLang ``ServerArgs`` names.
+def written_options(args: SlimeArguments, arguments: Sequence[str], names: Iterable[str]) -> set[str]:
+    """The arguments among ``names`` that the deployment writes.
 
     They are in ``arguments`` or in Slime's ``--custom-config-path`` file. The parsed values do not show them: Slime
     gives each option a value, which can equal a written one. ``null`` in the file is a written value too.
@@ -187,9 +194,41 @@ def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -
         in_file = set(yaml.safe_load(Path(args.custom_config_path).read_text(encoding="utf-8")) or {})
     return {
         name
-        for name in ("enable_hierarchical_cache", *HOST_CACHE_SIZES)
-        if f"sglang_{name}" in in_file or option_values(arguments, f"--sglang-{name.replace('_', '-')}") is not None
+        for name in names
+        if name in in_file or option_values(arguments, f"--{name.replace('_', '-')}") is not None
     }
+
+
+def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -> set[str]:
+    """The options of the KV cache in host memory that the deployment writes, as SGLang ``ServerArgs`` names."""
+    names = (f"sglang_{name}" for name in ("enable_hierarchical_cache", *HOST_CACHE_SIZES))
+    return {name.removeprefix("sglang_") for name in written_options(args, arguments, names)}
+
+
+def keep_trials_on_engines(args: SlimeArguments, arguments: Sequence[str]) -> None:
+    """Let the router keep each trial of a task job on one engine, unless the deployment places the calls itself.
+
+    An engine keeps the KV cache of the conversations that it served. Slime's default policy sends a call to the engine
+    that got the longest part of its prompt. All trials of a job start with the same system prompt, so one engine gets
+    most new trials until it has 10 calls more than another. Calls then move, and their new engine computes the whole
+    conversation again. The ``manual`` policy sends all calls with one ``X-SMG-Routing-Key`` to one engine, and with
+    ``min_group`` a new key goes to the engine that answers the fewest keys at that moment.
+
+    Only the calls of ``TrialEngineChat`` have that key. The policy sends calls without it to random engines, so a job
+    that samples a prompt dataset keeps Slime's default. Groups of ``sglang_config``, prefill servers and external
+    engines keep it too: they choose between engines of different kinds.
+    """
+    if (
+        not args.rollout_num_gpus
+        or args.rollout_num_gpus <= args.rollout_num_gpus_per_engine
+        or args.sglang_config is not None
+        or args.prefill_num_servers is not None
+        or args.rollout_external
+        or written_options(args, arguments, ROUTER_PLACEMENT_OPTIONS)
+    ):
+        return
+    args.router_policy = "manual"
+    args.router_assignment_mode = "min_group"
 
 
 def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> None:

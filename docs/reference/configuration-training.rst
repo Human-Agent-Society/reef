@@ -458,6 +458,12 @@ cache is off, or a hybrid model such as Qwen3.5 can resume only at some position
 conversations in the host's memory where they can. When that is full too, or off, give it more memory (`Keep
 conversations in host memory <configuration-inference.rst#keep-conversations-in-host-memory>`__).
 
+**Several engines.** All calls of one rollout go to one engine, which already holds its conversation. A new rollout
+starts on the engine that answers the fewest rollouts at that moment. To choose the engines another way, set
+``router-policy``, ``router-assignment-mode``, ``router-balance-abs-threshold`` or ``router-balance-rel-threshold`` in
+``training.options``. Jobs that sample a prompt dataset keep Slime's policy, ``cache_aware``. Engines
+restart when the policy changes, so they do between a task job and a job of another kind.
+
 **On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys
 except ``max_weights_age``, and these:
 
