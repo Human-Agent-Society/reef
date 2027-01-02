@@ -41,8 +41,8 @@ class SlimeArguments(Namespace):
     offload_rollout: bool
     # The GPUs of a job's rollout engines; 0 for a job that starts none.
     rollout_num_gpus: int
-    rollout_num_gpus_per_engine: int
-    num_gpus_per_node: int
+    rollout_num_gpus_per_engine: int = 1
+    num_gpus_per_node: int = 8
     megatron_lora_rank: int
     megatron_lora_alpha: int | None
     megatron_lora_target_modules: list[str] | None
