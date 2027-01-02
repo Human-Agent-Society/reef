@@ -223,7 +223,7 @@ def content_text(content: object) -> str | None:
             not isinstance(key, str) or (key not in PART_FIELDS and key.lower() in PART_FIELDS) for key in part
         ):
             return None
-        kind, text = part.get("type") or "", part.get("text") or ""
+        kind, text = ("" if part.get(name) is None else part[name] for name in ("type", "text"))
         if not isinstance(kind, str) or not kind.isascii() or not isinstance(text, str):
             return None
         if text and kind.strip(ROUTER_WHITESPACE).lower() in TEXT_PART_TYPES:

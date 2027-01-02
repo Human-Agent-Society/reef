@@ -786,7 +786,10 @@ TEXTS = st.text("ab \n\x1c\x85\u2003", max_size=4)
 PARTS = (
     st.fixed_dictionaries(
         {},
-        optional={"type": st.sampled_from(["text", " Input_Text", "refusal", "", None, 3]), "text": TEXTS | st.none()},
+        optional={
+            "type": st.sampled_from(["text", " Input_Text", "refusal", "", None, 0, False]),
+            "text": TEXTS | st.sampled_from([None, 0, []]),
+        },
     )
     | st.fixed_dictionaries(
         {"type": st.just("image_url"), "image_url": st.just({"url": "data:image/png;base64,AA=="})}
@@ -805,6 +808,7 @@ MESSAGES = st.fixed_dictionaries(
 @given(st.lists(MESSAGES, min_size=1, max_size=5))
 @example([{"role": "user", "content": "a"}, {"role": "user", "content": [{"type": "text", "Text": "b"}]}])
 @example([{"role": "user", "content": "a"}, {"role": "user", "content": "\x1c"}])
+@example([{"role": "user", "content": "a"}, {"role": "user", "content": [{"type": 0, "text": "b"}]}])
 def test_the_router_reads_the_same_text_as_in_the_whole_conversation(messages: list[dict[str, object]]) -> None:
     sent = json.loads(routing_preview.preview_body(CHAT, {"messages": messages}))["messages"]
 
