@@ -14,6 +14,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import SetRevisionConflictError
 from reef.storage.data.store import DataStore
+from reef.storage.sql.data.sets import HOLDS_LOCK
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 
 
@@ -98,6 +99,40 @@ def test_concurrent_publications_of_one_set_all_stay(open_store):
                 job.result(timeout=60)
         assert members(first) == {f"new-{number}" for number in range(12)}
         assert members(first, "other") == {f"old-{number}" for number in range(12)}
+
+
+def test_a_publication_takes_every_scenario_lock_in_one_call(store, monkeypatch):
+    """A later call for another scenario could wait for a writer that waits for this one: a deadlock."""
+    store.create(
+        "acme",
+        [
+            trajectory("gone", trajectory_sets=["s"], scenarios={"z": "train"}),
+            trajectory("kept", trajectory_sets=["s", "other"], scenarios={"y": "train"}),
+            trajectory("added", trajectory_sets=["other"], scenarios={"x": "train"}),
+            trajectory("again", scenarios={"w": "train"}),
+        ],
+    )
+    store.create("acme", [trajectory("earlier", scenarios={"v": "train"})])
+    store.delete("acme", "earlier")
+    store.create("acme", [trajectory("earlier", trajectory_sets=["s"])])
+    for scenario, name in (("coding", "s"), ("math", "other")):
+        store.holds.hold("acme", scenario, "trajectory_set", name, "train")
+    lock_scenarios = store.lock_scenarios
+    locked = []
+
+    def record(connection, owner, scenarios, *, shared=()):
+        names = set(scenarios)
+        assert not set(shared)
+        locked.append(names)
+        lock_scenarios(connection, owner, names)
+
+    monkeypatch.setattr(store, "lock_scenarios", record)
+    new = trajectory("new", scenarios={"u": "train"})
+    store.trajectory_writes.publish("acme", ["s"], [new, trajectory("again")], ["added"], ["gone", "kept", "earlier"])
+    calls = [names - {HOLDS_LOCK} for names in locked if names != {HOLDS_LOCK}]
+    assert locked[0] == {HOLDS_LOCK}
+    assert calls[0] == {"u", "v", "w", "x", "y", "z", "coding", "math"}
+    assert all(names <= calls[0] for names in calls)
 
 
 def test_a_retired_trajectory_leaves_only_the_named_sets_and_one_without_a_set_can_be_restored(store):
