@@ -12,7 +12,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
+from reef.train.slime_backend.engine_chat import EngineChat, EngineReply, PromptReuse, TrialEngineChat
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollouts import (
     rollout_context_tokens,
@@ -335,3 +335,95 @@ def test_the_engine_chat_answers_each_call_with_its_status(path, payload, answer
     chat.reply = (200, GENERATED)
     repaired, reply = trial.answer("/v1/chat/completions", CHAT)
     assert repaired == 200 and reply["training"]["tokens"][-2:] == [7, 8]
+
+
+def reply_of(tokens: list[int], version: str, cached: int | None) -> EngineReply:
+    return EngineReply("", tokens, [0.0] * len(tokens), "stop", None, (version,), cached)
+
+
+@pytest.mark.property
+@settings(max_examples=300, deadline=None)
+@given(
+    st.sampled_from([1, 4]),
+    st.lists(
+        st.tuples(
+            st.integers(0, 2),  # which conversation of the agent
+            st.sampled_from(["extend", "rewrite", "fork"]),
+            st.integers(1, 9),  # new prompt tokens
+            st.integers(1, 5),  # sampled tokens
+            st.integers(0, 60),  # tokens that the engine still holds, before its real limit
+            st.sampled_from(["1", "1", "1", "2"]),
+            st.booleans(),  # the call is sent before the one before it is answered
+        ),
+        max_size=12,
+    ),
+)
+def test_reuse_counts_the_repeated_tokens_that_the_engine_did_not_hold(block, calls) -> None:
+    """Against every sequence that an engine with unlimited memory would hold, whatever the order of the calls. An
+    answer of the earlier weights can come after one of the later weights."""
+    reuse, histories, unique = PromptReuse(block=block), [[], [], []], iter(range(10**6))
+    computed: dict[str, list[list[int]]] = {}
+    waiting: list[tuple[list[int], EngineReply, Any]] = []
+    reusable = recomputed = counted = 0
+
+    def finish() -> None:
+        for prompt, reply, sent in waiting:
+            reuse.answered(prompt, reply, sent)
+            computed.setdefault(reply.weight_versions[0], []).append([*prompt, *reply.tokens][:-1])
+        waiting.clear()
+
+    for index, change, added, sampled, kept, weights, overlaps in calls:
+        if not overlaps:
+            finish()
+        history = histories[index]
+        if change == "rewrite":
+            history = history[: len(history) // 2]
+        elif change == "fork":
+            history = histories[(index + 1) % 3]
+        prompt = [*history, *(next(unique) for _ in range(added))]
+        most = max((common_length(prompt[:-1], known) for known in computed.get(weights, [])), default=0)
+        cached = min(kept, most)
+        if weights in computed:
+            reusable += most
+            recomputed += most - cached
+            counted += 1
+        tokens = [next(unique) for _ in range(sampled)]
+        waiting.append((prompt, reply_of(tokens, weights, cached), reuse.sent(prompt)))
+        histories[index] = [*prompt, *tokens]
+    finish()
+    if block == 1:
+        assert (reuse.reusable_tokens, reuse.recomputed_tokens) == (reusable, recomputed)
+    # Whole blocks can only leave out the end of a prompt, so the share never blames an engine that kept everything.
+    assert reusable - counted * (block - 1) <= reuse.reusable_tokens <= reusable
+    assert recomputed - counted * (block - 1) <= reuse.recomputed_tokens <= recomputed
+
+
+def common_length(first: list[int], second: list[int]) -> int:
+    return next(
+        (i for i, (a, b) in enumerate(zip(first, second, strict=False)) if a != b), min(len(first), len(second))
+    )
+
+
+def test_calls_that_an_agent_makes_at_the_same_time_are_not_computed_again() -> None:
+    reuse, prompt = PromptReuse(block=1), [1, 2, 3, 4, 5]
+    first, second = reuse.sent(prompt), reuse.sent(prompt)
+    for sent in (first, second):
+        reuse.answered(prompt, reply_of([6], "1", 0), sent)
+    assert reuse.reusable_tokens == 0
+    # The same prompt again: an engine always computes its last token.
+    reuse.answered(prompt, reply_of([6], "1", 4), reuse.sent(prompt))
+    assert (reuse.reusable_tokens, reuse.recomputed_tokens) == (4, 0)
+
+
+@pytest.mark.parametrize("meta", [{}, {"cached_tokens": None}, {"cached_tokens": True}, {"cached_tokens": 3}])
+def test_a_trial_counts_reuse_only_from_an_engine_that_reports_it(meta) -> None:
+    chat = Chat((200, {**GENERATED, "meta_info": {**GENERATED["meta_info"], **meta}}))
+    trial = TrialEngineChat(chat, {}, PromptReuse(block=1))
+    messages = CHAT["messages"]
+    assert trial.answer("/v1/chat/completions", {"messages": messages})[0] == 200
+    assert trial.reuse.reusable_tokens == 0
+    later = [*messages, {"role": "assistant", "content": "done"}, {"role": "user", "content": "more"}]
+    assert trial.answer("/v1/chat/completions", {"messages": later})[0] == 200
+    # The engine computed 1, 2, 3 and 7, and sampled 8 last. It still holds the first three.
+    expected = (4, 1) if meta.get("cached_tokens") == 3 else (0, 0)
+    assert (trial.reuse.reusable_tokens, trial.reuse.recomputed_tokens) == expected

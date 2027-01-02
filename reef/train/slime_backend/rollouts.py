@@ -43,7 +43,7 @@ from reef.protocol.samples.generator import TaskRollout
 from reef.storage.durable_files import read_json
 from reef.train import task_rollouts
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
-from reef.train.slime_backend.engine_chat import EngineChat, TrialEngineChat
+from reef.train.slime_backend.engine_chat import EngineChat, PromptReuse, TrialEngineChat
 from reef.train.slime_backend.objectives.native import (
     DATASET_SOURCE_PATH,
     SLIME_DEFAULT_SOURCE_PATH,
@@ -358,9 +358,10 @@ class HarborRolloutSession:
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None
     ) -> RolloutFields:
         """Run and assemble one rollout on this thread's own loop."""
+        reuse = PromptReuse()
         try:
             # The trial's own chat records how the rollout's last call ended, apart from the session's other rollouts.
-            trial = TrialEngineChat(self.chat, sampling_params or {})
+            trial = TrialEngineChat(self.chat, sampling_params or {}, reuse)
             with ChatEndpoint(trial, self.endpoint.captures) as endpoint:
                 rollout = await self.runner.run_async(task_path, inference_url=endpoint.url)
         # Harbor and the agent raise their own types, and one rollout must not stop the Slime rollout's other samples.
@@ -372,6 +373,7 @@ class HarborRolloutSession:
                 RolloutFields.removed(f"the rollout raised: {exc!r}", self.top_k),
                 None,
                 cause=self.noted_cause(sandbox_exception_cause(exc)),
+                reuse=reuse,
             )
         rollout = task_rollouts.training_rollout(rollout)
         if rollout.reward is None:
@@ -381,6 +383,7 @@ class HarborRolloutSession:
                 RolloutFields.removed(rollout.error, self.top_k),
                 None,
                 cause=self.noted_cause(training_rollout_failure_cause(rollout)),
+                reuse=reuse,
             )
         reward = rollout.reward
         rows = rollout_rows(rollout, task, self.assembly, self.source.job_id)
@@ -390,8 +393,8 @@ class HarborRolloutSession:
                 error = NO_VERIFIER_REWARD_ERROR
             else:
                 error = rollout.error or "the rollout's model calls do not assemble into a sample"
-            return self.finish(task, group_index, RolloutFields.removed(error, self.top_k), reward)
-        return self.finish(task, group_index, fields, reward)
+            return self.finish(task, group_index, RolloutFields.removed(error, self.top_k), reward, reuse=reuse)
+        return self.finish(task, group_index, fields, reward, reuse=reuse)
 
     def finish(
         self,
@@ -400,12 +403,13 @@ class HarborRolloutSession:
         fields: RolloutFields,
         reward: float | None,
         cause: str | None = None,
+        reuse: PromptReuse | None = None,
     ) -> RolloutFields:
         """Append the rollout's result and return ``fields`` unchanged.
 
         Store None for a failed trial or a completed trial without a verifier score. A scored trial retains its
         numeric reward even when its tokens could not be assembled into a sample. When ``fields.is_removed`` is
-        False, ``cause`` must be None.
+        False, ``cause`` must be None. ``reuse`` is that of the rollout's calls, or None for one that made none.
         """
         result = TaskRolloutResult(
             self.source.token,
@@ -416,6 +420,8 @@ class HarborRolloutSession:
             fields.error,
             cause,
             len(fields.rows),
+            reusable_tokens=0 if reuse is None else reuse.reusable_tokens,
+            recomputed_tokens=0 if reuse is None else reuse.recomputed_tokens,
         )
         with self.results_lock:
             append_rollout_row(self.results_directory, result.to_record())

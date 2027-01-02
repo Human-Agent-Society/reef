@@ -25,6 +25,14 @@ from reef.core.http.public import ROUTES
 MAX_REQUEST_BYTES = 64 * 1024 * 1024
 
 
+@web.middleware
+async def refuse_nul(request: web.Request, handler: Handler) -> web.StreamResponse:
+    """Refuse a path or a query that holds a NUL character with 400: no ID has one, and PostgreSQL stores none."""
+    if "\0" in request.path or "\0" in request.query_string:
+        raise web.HTTPBadRequest(text="the path and the query must not contain a NUL character")
+    return await handler(request)
+
+
 def add_public_route(
     app: web.Application, operation: str, handler: Handler, *, head: bool = True
 ) -> web.AbstractRoute:
@@ -54,7 +62,7 @@ def service_application(
     authorizer: RequestAuthorizer | None = None,
 ) -> web.Application:
     """An app behind ``authorizer``, or behind the service ``tokens`` (and ``evaluation_tokens`` on the evaluation
-    routes) when ``authorizer`` is None. It reads bodies of up to ``MAX_REQUEST_BYTES``, translates Reef's errors to
+    routes) when ``authorizer`` is None. It refuses a NUL character in a path or a query (``refuse_nul``), reads bodies of up to ``MAX_REQUEST_BYTES``, translates Reef's errors to
     HTTP statuses, marks started responses so post-header errors abort instead of writing a second response, logs the
     request ID of each refusal, and answers ``/healthz``, which needs no credential. When ``health_check`` returns
     ``{"ok": False, ...}``, ``/healthz`` answers HTTP 503."""
@@ -65,6 +73,7 @@ def service_application(
                 sorted_tokens, evaluation_tokens=evaluation_tokens, authorizer=authorizer
             ),
             translate_errors,
+            refuse_nul,
         ],
         client_max_size=MAX_REQUEST_BYTES,
         # 100 record IDs of 256 percent-encoded, four-byte characters plus the path.

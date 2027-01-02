@@ -28,6 +28,7 @@ from reef.protocol.base import ReefError, canonical_json
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.store import Coordination
+from reef.storage.scenario.store import ControlWriter
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ class ControlInstance(ABC):
         """Another instance took the lease: stop the work that only the active instance does."""
 
 
-class ServedModelsPublisher(IntervalWorker):
+class ServedModelsPublisher(IntervalWorker, ControlWriter):
     """Queue each loaded scenario's selection while this instance holds the control lease.
 
     ``registry`` owns the scenarios; ``coordination`` stores requests and the lease.
@@ -139,6 +140,8 @@ class ServedModelsPublisher(IntervalWorker):
         self.instance = instance
         self.instance_id = instance_id
         self.lease: ControlLeaseState | None = None
+        #: Whether this instance ever took the lease. Its commits are checked from then on, also after a loss.
+        self.took_lease = False
         self.wait_for_control = wait_for_control
         self.stop_delay_seconds = stop_delay_seconds
         self.scenario_locks: dict[str, threading.Lock] = {}
@@ -176,6 +179,15 @@ class ServedModelsPublisher(IntervalWorker):
                     f"control instance {None if holder is None else holder.instance_id} holds the control lease"
                 )
         self.next_lease_extend_at = 0.0
+        self.took_lease = True
+
+    @property
+    def writer_id(self) -> str | None:
+        return self.instance_id if self.took_lease else None
+
+    def holds_lease(self) -> bool:
+        holder = self.coordination.control_lease.current()
+        return holder is not None and holder.instance_id == self.instance_id
 
     def start(self) -> None:
         """Take the lease synchronously and start renewal before the dispatcher loads any scenarios."""

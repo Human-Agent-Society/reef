@@ -150,6 +150,13 @@ class RecordStore(ABC):
         found = {record_id: self.read(scenario, record_id) for record_id in dict.fromkeys(agent_record_ids)}
         return {record_id: record for record_id, record in found.items() if record is not None}
 
+    def artifact_ids(self, scenario: str, agent_record_ids: Sequence[str]) -> dict[str, str | None]:
+        """The ``artifact_id`` of each record that ``read_many`` gives for ``agent_record_ids``, by ID. A store that
+        keeps it apart from the payloads reads no payload; the default reads the records."""
+        return {
+            record_id: record.artifact_id for record_id, record in self.read_many(scenario, agent_record_ids).items()
+        }
+
     @abstractmethod
     def replay(
         self,

@@ -237,6 +237,54 @@ prefix but keep ``router-``. On the command line:
 - External KV stores are not supported.
 - For prefix caching of SGLang adapter snapshots, the adapters need adapter-specific cache keys.
 
+Keep conversations in host memory
+---------------------------------
+
+An agent that waits for a tool has no request in the engine, so the engine can drop its conversation from the GPU's KV
+cache and compute it again at the next call. SGLang's option ``enable-hierarchical-cache`` keeps a copy in the host's
+memory instead. Set it under ``inference.options``, or as ``sglang-enable-hierarchical-cache`` for Slime's rollout
+engines. It is off by default, because it pins that memory and SGLang does not support it for every model.
+
+- Without a size, each engine takes the share of the host's free memory that matches its share of the host's GPUs: all
+  engines together at most 75%, and each at most twice its GPU cache. SGLang first keeps 10 GiB free. An engine fails to
+  start when less is free. ``hicache-size`` sets the gigabytes of each engine, and ``hicache-ratio`` the multiple of its
+  GPU cache.
+- Containers that share one host's memory without a memory limit of their own do not see each other's engines. Set
+  ``hicache-size`` there.
+- Size it for all open conversations: agents at once, times the tokens of a conversation, times the KV bytes of a token.
+  For Qwen3-4B, which has 147 kB per token, 10,000 tokens take 1.5 GB.
+- SGLang reserves the memory when it starts, which took 39 seconds for 24 GB.
+- A weight update clears this copy too, so no call uses KV of earlier weights.
+
+One RTX 4090 with Qwen3-4B, SGLang 0.5.23 and 3-second tools ran this many calls per second. Each rollout has 12 calls
+and grows by 1,200 tokens a call. The share is the prompt tokens that the engine computed again:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Agents at once
+     - GPU cache only
+     - 24 GB of host memory
+     - 34 GB of host memory
+   * - 10
+     - 1.5 (12%)
+     - 1.6 (0%)
+     - Not measured
+   * - 16
+     - 0.95 (85%)
+     - 1.9 (0.3%)
+     - Not measured
+   * - 24
+     - 0.95 (89%)
+     - 1.3 (32%)
+     - 1.8 (2%)
+   * - 32
+     - 0.93 (89%)
+     - 1.1 (47%)
+     - 1.4 (18%)
+
+The 24 GB hold about 17 of these agents and the 34 GB about 24.
+
 Set the chat handler
 --------------------
 
@@ -258,7 +306,8 @@ underscore keys:
      - object
      - ``{}``
      - Fills sampling fields that a request omits. Scenario serving settings can override ``temperature``,
-       ``top_p`` and ``top_k``.
+       ``top_p`` and ``top_k``. Reef refuses a default or a setting that the engine refuses in a request; vLLM
+       takes no ``top_p`` below 1 and no positive ``top_k``.
    * - ``chat_template_kwargs``
      - object
      - ``{}``

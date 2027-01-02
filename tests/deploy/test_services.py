@@ -71,7 +71,7 @@ from reef.deploy.server import startup as assembly
 from reef.deploy.server.services import build_service_app
 from reef.evaluation.service.template_worker import TaskTemplateWorker
 from reef.evaluation.service.worker import EvaluationRolloutWorker
-from reef.execution.workers import SERVICE_NAMES, ServiceWorker, service_names
+from reef.execution.workers import SERVICE_NAMES, QueueWorker, ServiceWorker, service_names
 from reef.inference.engine_groups import AdapterGroupsRuntime
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
@@ -80,7 +80,7 @@ from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from reef.train.component import JobCheckPendingError, SnapshotStart, TrainingArtifactLayout
 from reef.train.harness_backend.component import HarnessTrainingComponent
 from reef.train.service.job_queue import JobQueueComponent
-from reef.train.service.worker import TrainingJobWorker
+from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker
 from reef.train.tinker_backend.facts import TinkerFacts
 from reef.train.tinker_backend.launch import TinkerComponentFactory
 from tests.support.artifact_versions import ImportingComponent
@@ -312,6 +312,49 @@ def test_a_training_worker_start_failure_closes_its_component_and_queue(
     assert all(thread is not None and not thread.is_alive() for thread in threads)
     with pytest.raises(ReefError, match="closed"):
         coordination.work_queue.items(JOBS_QUEUE)
+
+
+@hypothesis.settings(max_examples=12, deadline=None)
+@given(job_dead=st.booleans(), check_dead=st.booleans(), stopping=st.booleans())
+@hypothesis.example(job_dead=True, check_dead=False, stopping=False)
+def test_training_health_says_whether_its_workers_run(job_dead: bool, check_dead: bool, stopping: bool) -> None:
+    """A process whose job or check worker ended by itself takes no more work, so ``/healthz`` answers 503. A worker
+    that was told to stop is healthy, so a probe does not interrupt a stop."""
+    workers: list[QueueWorker] = []
+
+    def observe(worker_type: type[QueueWorker]) -> Callable[[QueueWorker], None]:
+        start = worker_type.start
+
+        def observed(worker: QueueWorker) -> None:
+            workers.append(worker)
+            start(worker)
+
+        return observed
+
+    async def health() -> tuple[int, dict[str, object]]:
+        app = build_service_app("training", settings(Path(directory)), environ={})
+        async with TestClient(TestServer(app)) as client:
+            for worker, dead in zip(workers, (job_dead, check_dead), strict=True):
+                if dead:
+                    # End the thread as an error outside its handlers would: the worker was not told to stop.
+                    worker.begin_stop()
+                    assert worker.thread is not None
+                    await asyncio.to_thread(worker.thread.join, 20)
+                    if not stopping:
+                        worker.stopped.clear()
+            answer = await client.get("/healthz")
+            return answer.status, await answer.json()
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        deployment = LiveObjects(training=StubTrainingComponent())
+        monkeypatch.setattr(service_apps, "deployment_objects", lambda settings, environ, runs_training: deployment)
+        for worker_type in (TrainingJobWorker, TrainingCheckWorker):
+            monkeypatch.setattr(worker_type, "start", observe(worker_type))
+        status, body = asyncio.run(health())
+    is_healthy = stopping or not (job_dead or check_dead)
+    assert status == (200 if is_healthy else 503)
+    assert body["ok"] is is_healthy
+    assert len(body["workers"]) == 2
 
 
 @hypothesis.settings(max_examples=12, deadline=None)

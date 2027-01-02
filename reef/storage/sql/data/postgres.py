@@ -20,6 +20,8 @@ from reef.storage.sql.data.call_totals import start_call_total_fill
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.schema import DATA_SCHEMA_STEPS, VERSION_TABLE
 from reef.storage.sql.data.tables import data_tables
+from reef.storage.sql.data.token_id_migration import TokenIdMigration
+from reef.storage.sql.data.token_id_step import refuse_unmigrated
 from reef.storage.sql.pool_holders import PoolHolders
 from reef.storage.sql.schema_upgrades import upgrade_schema
 from reef.storage.sql.setup import (
@@ -47,6 +49,7 @@ class PostgresDataDatabase(SQLDataDatabase):
         *,
         schema: str,
         advisory_lock_namespace: str | None,
+        migrate: bool = False,
     ) -> None:
         validate_postgres_schema(schema)
         self.advisory_lock_namespace = advisory_lock_namespace_of(schema, advisory_lock_namespace)
@@ -73,7 +76,11 @@ class PostgresDataDatabase(SQLDataDatabase):
             upgrade_schema(
                 connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
             )
+            if not migrate:
+                refuse_unmigrated(connection, schema)
             start_call_total_fill(connection, self)
+        if migrate:
+            TokenIdMigration(self).run()
 
     @contextmanager
     def transaction(

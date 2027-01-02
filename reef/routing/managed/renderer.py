@@ -90,11 +90,38 @@ class ManagedRoutingRender:
 
 
 def write_private_document(path: Path, document: object) -> None:
-    """Create private YAML without following a preexisting symlink."""
+    """Create private YAML, as ``write_private_text`` does."""
+    write_private_text(path, yaml.safe_dump(document, sort_keys=False))
+
+
+def write_private_text(path: Path, text: str) -> None:
+    """Create a private file without following a preexisting symlink."""
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         os.fchmod(stream.fileno(), 0o600)
-        yaml.safe_dump(document, stream, sort_keys=False)
+        stream.write(text)
+
+
+class RouterDumper(yaml.SafeDumper):
+    """YAML whose strings the router reads back unchanged.
+
+    The router's YAML library takes some plain scalars for numbers that PyYAML leaves unquoted (``1e3``, ``0o17``), so
+    every string is quoted. It then expands ``$NAME`` and ``${NAME}`` in every string value (its
+    ``pkg/config/env_substitution.go``), where ``$$`` is a literal dollar.
+    """
+
+
+RouterDumper.add_representer(
+    str, lambda dumper, text: dumper.represent_scalar("tag:yaml.org,2002:str", text.replace("$", "$$"), style='"')
+)
+
+
+def router_document(configuration: Mapping[str, object]) -> str:
+    """The text of a ``router_configuration`` for the router's configuration file and its management API.
+
+    The router keeps this text and expands a copy, so its own rewrites of the file need no second escape.
+    """
+    return yaml.dump(configuration, Dumper=RouterDumper, sort_keys=False)
 
 
 def scenario_recipe(scenario: RoutingScenario, enabled: Mapping[str, RoutingTarget]) -> dict[str, object]:
@@ -373,7 +400,7 @@ def render_external(manifest_path: Path, output_file: Path, settings: RoutingDep
     if snapshot.semantic_router_image is None:
         raise ValueError(EXTERNAL_IMAGE_MESSAGE)
     check_domain_classifier(snapshot)
-    write_private_document(output_file, router_configuration(snapshot, settings))
+    write_private_text(output_file, router_document(router_configuration(snapshot, settings)))
     return snapshot
 
 
@@ -416,7 +443,7 @@ def generate(manifest_path: Path, output: Path, managed: ManagedRoutingRender) -
     manifest["deployment"]["configuration_digest"] = "sha256:" + hashlib.sha256(encoded_configuration).hexdigest()
     snapshot = RoutingSnapshot.from_mapping(manifest)
     check_domain_classifier(snapshot)
-    router_config = router_configuration(snapshot, settings)
+    router_config = router_document(router_configuration(snapshot, settings))
     labels = {
         "io.reef.routing.deployment": managed.deployment_id,
         "io.reef.routing.owner": managed.owner_id,
@@ -470,9 +497,9 @@ def generate(manifest_path: Path, output: Path, managed: ManagedRoutingRender) -
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     output.chmod(0o700)
     write_private_document(output / "manifest.yaml", manifest)
-    write_private_document(output / "router.yaml", router_config)
+    write_private_text(output / "router.yaml", router_config)
     write_private_document(output / "compose.yaml", compose)
     router_directory = output / ROUTER_CONFIG_DIRECTORY
     router_directory.mkdir(mode=0o700)
-    write_private_document(router_directory / "config.yaml", router_config)
+    write_private_text(router_directory / "config.yaml", router_config)
     return snapshot

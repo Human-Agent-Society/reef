@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import cast
 
 from reef.core.snapshot import RootSource
+from reef.core.values import check_no_nul
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 
@@ -83,6 +84,7 @@ def creation_fields(payload: Mapping[str, object]) -> tuple[str, str | None, str
     if not isinstance(name, str) or not name.strip():
         raise ScenarioRequestError("name must be a non-empty string")
     name = name.strip()
+    check_no_nul(name, "name")
     owner = payload.get("owner")
     if owner is not None:
         owner = check_owner(owner)
