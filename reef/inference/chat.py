@@ -408,8 +408,16 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
 
     def call_sampling_params(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """The engine's sampling parameters for the normalized ``request``. ``ValueError`` for one that it cannot take."""
-        return self._client.sampling_params(request, self._sampling_defaults)
+        """The engine's sampling parameters for the normalized ``request``. ``ValueError`` for one that it cannot take,
+        and its subclass ``HandlerFaultError`` when the handler's own defaults are the cause."""
+        try:
+            return self._client.sampling_params(request, self._sampling_defaults)
+        except ValueError:
+            try:
+                self._client.sampling_params({}, self._sampling_defaults)
+            except ValueError as fault:
+                raise HandlerFaultError(f"the deployment's sampling defaults are not valid: {fault}") from fault
+            raise
 
     @preparing_request()
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:

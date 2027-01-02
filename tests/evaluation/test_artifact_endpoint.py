@@ -308,20 +308,26 @@ class BatchTokenizer(FakeTokenizer):
 
 
 @pytest.mark.parametrize(
-    "tokenizer, changes, status",
+    "tokenizer, defaults, changes, status",
     [
-        (FakeTokenizer(), {"messages": [{"role": 1}]}, 400),
-        (FakeTokenizer(), {"tools": "all"}, 400),
-        (FakeTokenizer(), {"tools": [{"type": "function", "function": {"name": "f"}}]}, 502),
-        (BatchTokenizer(), {}, 502),
-        (None, {}, 502),
+        (FakeTokenizer(), {}, {"messages": [{"role": 1}]}, 400),
+        (FakeTokenizer(), {}, {"tools": "all"}, 400),
+        (FakeTokenizer(), {}, {"tools": [{"type": "function", "function": {"name": "f"}}]}, 502),
+        (BatchTokenizer(), {}, {}, 502),
+        (None, {}, {}, 502),
+        (FakeTokenizer(), {"max_new_tokens": -1}, {}, 502),
+        (FakeTokenizer(), {"max_new_tokens": 8}, {"max_tokens": -1}, 400),
     ],
-    ids=["message", "tools", "no tool parser", "token batch", "no tokenizer"],
+    ids=["message", "tools", "no tool parser", "token batch", "no tokenizer", "default", "sampling"],
 )
-def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(tokenizer, changes, status) -> None:
+def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(tokenizer, defaults, changes, status) -> None:
     """An evaluation blames the agent for a 400, so a 400 must come from the body of the call."""
     handler = TokenNativeChatHandler(
-        "http://engine.invalid", client=SGLangGenerateClient(), model_path=None, tokenizer=tokenizer
+        "http://engine.invalid",
+        client=SGLangGenerateClient(),
+        model_path=None,
+        tokenizer=tokenizer,
+        sampling_defaults=defaults,
     )
     body = {**CHAT, "messages": [{"role": "user", "content": "query"}], **changes}
     runtime, _ = scripted()
