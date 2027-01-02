@@ -21,7 +21,7 @@ the host's Docker socket.
 docker/
   Dockerfile.reef           the image, with the targets reef (the default) and tttd
   Dockerfile.recipe-round   the image of the one-time sandbox of a recipe round
-  patch/                    fixes to Slime that the build applies
+  patch/                    fixes to Slime and SGLang that the build applies
 ```
 
 `Dockerfile.recipe-round` holds Docker and Harbor. [Run each round in a one-time
