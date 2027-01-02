@@ -37,13 +37,12 @@ from reef.train.slime_backend.reef_adapters.preflight import (
     validate_slime_args,
     validate_training_worker_environment,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     MEGATRON_TRACKER,
-    RetentionSettings,
     is_optimizer_state_loaded,
     latest_megatron_iteration,
     megatron_iteration_path,
-    retention_options,
 )
 
 logger = logging.getLogger(__name__)
