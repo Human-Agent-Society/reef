@@ -343,7 +343,7 @@ def test_refusal_publishes_records_only_for_confirmed_attempts_across_restarts(o
         with closing(SQLiteCoordinationDatabase(root / "c")) as reopened:
             restored = SQLWorkQueue(reopened)
             assert not restored.training_stops.pending(attempt)
-            selected = restored.retained_job_records("s", "j1")
+            selected = restored.job_records.retained("s", "j1")
             if cancel:
                 assert selected == job_records_content("j1")
             else:
@@ -545,7 +545,7 @@ def test_the_run_directory_decides_which_resources_survive_takeover(tmp_path, mo
             item = queue.read(JOBS_QUEUE, "j1")
             assert item.state == "finished" and [cp["step"] for cp in item.progress] == [1, 2]
             assert (
-                backends("s").contents.materialize(queue.retained_job_records("s", "j1")) / "weights.txt"
+                backends("s").contents.materialize(queue.job_records.retained("s", "j1")) / "weights.txt"
             ).read_text() == "step 1"
     finally:
         first.release.set()
@@ -693,7 +693,7 @@ def test_reentrant_cleanup_delays_release_but_cannot_consume_the_next_jobs_resou
         worker.check_lost_runs()
         assert released == ["j1"] * 3
         assert [row["state"] for row in scenario_jobs(queue, "s")] == ["failed", "finished"]
-        assert worker.backends("s").contents.materialize(queue.retained_job_records("s", "j2")).is_dir()
+        assert worker.backends("s").contents.materialize(queue.job_records.retained("s", "j2")).is_dir()
 
 
 @pytest.mark.property
@@ -715,8 +715,8 @@ def test_outages_preserve_the_run_until_lease_expiration_exhausts_the_attempt_bu
             with monkeypatch.context() as outage:
 
                 def lose_the_queue(*arguments, **options):
-                    for operation in ("fail", "read", "locked_item"):
-                        outage.setattr(queue, operation, Mock(side_effect=OSError(f"no answer to {operation}")))
+                    for part, operation in ((queue, "fail"), (queue, "read"), (queue.job_locks, "hold")):
+                        outage.setattr(part, operation, Mock(side_effect=OSError(f"no answer to {operation}")))
                     raise OSError("no answer to finish")
 
                 outage.setattr(queue, "finish", lose_the_queue)
@@ -751,16 +751,16 @@ def test_a_retry_at_the_row_lock_protects_each_new_attempt_until_final_cancellat
         queue.append(queued_step())
         released: list[str] = []
         monkeypatch.setattr(component, "release_job_resources", released.append)
-        locked_item = queue.locked_item
+        hold = queue.job_locks.hold
 
         @contextmanager
-        def retry_then_lock(queue_name: str, item_id: str) -> Iterator[WorkItem | None]:
-            monkeypatch.setattr(queue, "locked_item", locked_item)
+        def retry_then_lock(job_id: str) -> Iterator[WorkItem | None]:
+            monkeypatch.setattr(queue.job_locks, "hold", hold)
             assert queue.retry(JOBS_QUEUE, "j1").state == "queued"
             if is_adopted:
                 # Another service shares the jobs directory, and so the run.
                 assert queue.take(JOBS_QUEUE, "other", [job_kind("steps")], run_scope=component.run_scope) is not None
-            with locked_item(queue_name, item_id) as current:
+            with hold(job_id) as current:
                 yield current
 
         lost = queue.take(JOBS_QUEUE, "training", [job_kind("steps")], run_scope=component.run_scope)
@@ -768,7 +768,7 @@ def test_a_retry_at_the_row_lock_protects_each_new_attempt_until_final_cancellat
 
         for is_adopted in adoptions:
             queue.cancel(JOBS_QUEUE, "j1", "cancelled")
-            monkeypatch.setattr(queue, "locked_item", retry_then_lock)
+            monkeypatch.setattr(queue.job_locks, "hold", retry_then_lock)
             worker.check_lost_runs(lost)
             assert queue.read(JOBS_QUEUE, "j1").state == ("assigned" if is_adopted else "queued")
             assert component.status("j1").state == "running" and not released and worker.lost_runs == {"j1"}

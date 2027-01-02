@@ -229,7 +229,7 @@ def mutation_receipt(
         reply = retain_tasks(bound, body)
     elif action == "forget-job-records":
         check_fields(body, "scenario")
-        bound.forget_job_records(read_text(body, "scenario"))
+        bound.job_records.forget(read_text(body, "scenario"))
         reply = {}
     elif action == "cancel-batch":
         check_fields(body, "ids", "reason", "metadata")
@@ -295,7 +295,7 @@ def queue_request(
     authorize(role, name, action, body)
     if action == "job-records":
         check_fields(body, "scenario", "job_id")
-        content = queue.retained_job_records(read_text(body, "scenario"), read_text(body, "job_id"))
+        content = queue.job_records.retained(read_text(body, "scenario"), read_text(body, "job_id"))
         return 200, encode_response({"content": content})
     if action == "read-results" and name == EVALUATIONS_QUEUE:
         return 200, encode_response(evaluation_results(queue, item_id, query))

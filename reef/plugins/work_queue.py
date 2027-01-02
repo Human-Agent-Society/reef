@@ -6,7 +6,9 @@ it, runs it and writes its result. ``WorkQueue`` is Reef's store of the queues, 
 reads the number of open items of a queue in all scenarios (``WorkQueue.backlog``). Its part ``logs``
 (``WorkLogs``) keeps the log lines of the attempts, and its part ``maintenance`` (``WorkMaintenance``) returns expired
 work and deletes old final items. A queue with ``training_stops`` (``TrainingStops``) records each
-``TrainingAttempt`` before dispatch and keeps its stop request until a worker confirms it.
+``TrainingAttempt`` before dispatch and keeps its stop request until a worker confirms it. Its part
+``job_records`` (``JobRecords``) keeps which stored records belong to each job, and a queue that shares a database with
+the worker has ``job_locks`` (``JobLocks``).
 Implement a ``QueueWorker`` to take the items of some kinds of one queue. Each payload, result and progress entry is a
 ``Message``.
 
@@ -48,6 +50,8 @@ from reef.execution.workers import (
 )
 from reef.storage.coordination.store import instance_id
 from reef.storage.coordination.work_queue import (
+    JobLocks,
+    JobRecords,
     PrefixChanges,
     TrainingStops,
     WorkBacklog,
@@ -82,7 +86,9 @@ __all__ = [
     "ItemFailedError",
     "ItemHandedBackError",
     "ItemPendingError",
+    "JobLocks",
     "JobPayload",
+    "JobRecords",
     "JobRequestSummary",
     "Message",
     "NewWork",
