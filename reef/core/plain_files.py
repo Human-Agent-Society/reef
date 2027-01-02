@@ -129,14 +129,20 @@ def copy_plain_tree(source: Path, target: Path) -> None:
         os.utime(copied, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-def unlock_directories(directory: Path) -> None:
-    """Give the owner of ``directory`` access to it and to each directory below it, without following a link."""
+def unlock_entries(directory: Path) -> None:
+    """Give the owner of ``directory`` access to it, to each directory below it, and to read each regular file there.
+    A link is not followed. A file with a second hard link keeps its rights, since the other one may be elsewhere."""
     directory.chmod(0o700)
-    for parent, names, _ in os.walk(directory):
-        for name in names:
+    for parent, directories, files in os.walk(directory):
+        for name in directories:
             child = Path(parent) / name
             if not child.is_symlink():
                 child.chmod(0o700)
+        for name in files:
+            child = Path(parent) / name
+            status = child.lstat()
+            if stat.S_ISREG(status.st_mode) and status.st_nlink == 1 and not status.st_mode & stat.S_IRUSR:
+                child.chmod(stat.S_IMODE(status.st_mode) | stat.S_IRUSR)
 
 
 def keep_plain_files(directory: Path) -> None:
@@ -148,7 +154,7 @@ def keep_plain_files(directory: Path) -> None:
     with tempfile.TemporaryDirectory(prefix=".plain-", dir=directory.parent) as temporary:
         copied = Path(temporary) / "copied"
         if directory.is_dir() and not directory.is_symlink():
-            unlock_directories(directory)
+            unlock_entries(directory)
         copy_plain_tree(directory, copied)
         copied.mkdir(exist_ok=True)
         if not os.path.lexists(directory):

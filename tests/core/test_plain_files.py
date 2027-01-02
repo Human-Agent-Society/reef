@@ -144,7 +144,17 @@ def test_open_plain_gives_none_for_a_directory_without_permissions(
 
 
 #: What a program can leave at a name: the kinds of entry, and links of both kinds to what it must not reach.
-ENTRY_KINDS = ("file", "directory", "link", "broken link", "directory link", "hard link", "pipe", "closed directory")
+ENTRY_KINDS = (
+    "file",
+    "closed file",
+    "directory",
+    "closed directory",
+    "link",
+    "broken link",
+    "directory link",
+    "hard link",
+    "pipe",
+)
 
 
 @pytest.mark.property
@@ -154,6 +164,7 @@ ENTRY_KINDS = ("file", "directory", "link", "broken link", "directory link", "ha
 @example(entries=[(["a"], "link")])
 @example(entries=[(["a"], "closed directory"), (["a", "b"], "link")])
 @example(entries=[(["a"], "hard link")])
+@example(entries=[(["a"], "closed directory"), (["a", "b"], "closed file")])
 def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[tuple[list[str], str]]) -> None:
     with tempfile.TemporaryDirectory() as temporary:
         outside, directory = Path(temporary) / "outside", Path(temporary) / "directory"
@@ -168,8 +179,9 @@ def test_writes_below_a_kept_directory_never_reach_a_file_outside(entries: list[
             if kind in ("directory", "closed directory"):
                 path.mkdir()
                 closed += [path] if kind == "closed directory" else []
-            elif kind == "file":
+            elif kind in ("file", "closed file"):
                 path.write_text("agent", encoding="utf-8")
+                closed += [path] if kind == "closed file" else []
                 files[path] = "agent"
             elif kind == "hard link":
                 os.link(outside / "file", path)
