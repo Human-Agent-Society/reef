@@ -363,17 +363,22 @@ class RemoteWorkQueue(RemoteWorkReads):
         )
         return None if value is None else self.response_item(value)
 
-    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+    def cancel_items(
+        self, queue: str, item_ids: Sequence[str], error: str, *, metadata: Mapping[str, JsonValue] | None = None
+    ) -> int:
         if not item_ids:
             return 0
         for item_id in item_ids:
             check_path_identifier(item_id, "item_id")
+        body: dict[str, object] = {"ids": list(item_ids), "reason": failure_text(error)}
+        if metadata:
+            body["metadata"] = dict(metadata)
         # One request, as on main: a later chunk that failed or was never sent would leave its items claimable.
         return self.response_count(
             self.http.request_json(
                 "POST",
                 self.collection_path(queue, "cancel-batch"),
-                {"ids": list(item_ids), "reason": failure_text(error)},
+                body,
             )
         )
 

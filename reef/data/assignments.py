@@ -31,6 +31,7 @@ from reef.core.work.evaluation import (
     RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
+    STOP_REASON_METADATA,
     STOP_RUN_BYPASS_METADATA,
     parse_rollout_attempts,
 )
@@ -56,7 +57,12 @@ def checked_metadata(
 ) -> dict[str, JsonValue]:
     """Validate registered metadata annotations. Control-only keys require ``allow_control_keys=True``."""
     updates = object_value(value, "metadata")
-    control_only = {DECIDED_STOP_BYPASS_METADATA, RETRY_STOP_REASON_METADATA, STOP_RUN_BYPASS_METADATA}
+    control_only = {
+        DECIDED_STOP_BYPASS_METADATA,
+        RETRY_STOP_REASON_METADATA,
+        STOP_REASON_METADATA,
+        STOP_RUN_BYPASS_METADATA,
+    }
     for key, entry in updates.items():
         if (
             key in TAKE_RESERVED_METADATA

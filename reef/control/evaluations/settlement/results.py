@@ -255,7 +255,7 @@ class EvaluationResults:
             if stopped is not None:
                 item = stopped
         error = f"{SERVER_FAILURE}{item.error}"
-        self.cleanup.clear_wait_marks(scenario, evaluation_id, error)
+        self.cleanup.clear_wait_marks(scenario, evaluation_id, error, None)
         failed = store.fail(evaluation_id, error=error, finished_at=time.time())
         self.cleanup.keep_progress(scenario, store, failed)
         return True

@@ -1236,6 +1236,22 @@ def test_bulk_cancel_resumes_after_a_partial_commit_without_renumbering_or_touch
     assert not queue.read_changes("jobs", changes[-1].changed_sequence)
 
 
+@pytest.mark.integration
+def test_bulk_cancel_sets_its_metadata_only_on_the_items_that_it_changes(open_coordination):
+    queue = open_coordination().queue
+    queue.append_many([job(item_id, serial_key=None) for item_id in ("done", "marked", "plain")], now=0)
+    queue.take("jobs", "w", ["training_job:tinker"], now=1)
+    done = queue.finish("jobs", "done", "w", {}, now=2)
+    queue.write_metadata("jobs", "marked", "kept", 1)
+    queue.write_metadata("jobs", "marked", "why", "old")
+    with pytest.raises(ValueError):
+        queue.cancel_items("jobs", ["marked"], "stop", metadata={RUN_SCOPE: "r"})
+    assert queue.cancel_items("jobs", ["done", "marked", "plain"], "stop", metadata={"why": "new"}) == 2
+    marked, plain = queue.read_items("jobs", ["marked", "plain"])
+    assert (marked.metadata, plain.metadata) == ({"kept": 1, "why": "new"}, {"why": "new"})
+    assert queue.read("jobs", "done") == done
+
+
 @pytest.mark.property
 def test_a_work_item_has_a_worker_exactly_while_it_is_held():
     for state in ("queued", "assigned", "running", "finished", "failed"):

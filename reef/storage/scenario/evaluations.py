@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, get_args
 
 from reef.core.errors import ResourceConflictError
 from reef.core.evaluation.policy import PolicyEvaluation
@@ -32,7 +32,8 @@ EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished
 #: Why Reef stopped an evaluation: a client cancelled it, too many of its rollouts failed, the service that held it
 #: stopped, or the queue no longer keeps its rollouts. The reason decides what a retry or a resume does; the error
 #: text is for people.
-EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "decided_stop", "service_stopped", "rollouts_lost")
+EvaluationStopReason = Literal["cancelled", "failure_stop", "decided_stop", "service_stopped", "rollouts_lost"]
+EVALUATION_STOP_REASONS: tuple[EvaluationStopReason, ...] = get_args(EvaluationStopReason)
 
 
 #: The start of the ``trainer`` of an evaluation that a script of a recipe round started.
@@ -241,7 +242,7 @@ class StoredEvaluation:
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
         a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty. The answer has
-        no ``stop_reason`` and no ``served_artifact_id``.
+        no ``served_artifact_id``.
 
         By default, ``request`` has no ``task_digests``. When ``include_task_digests`` is true and the evaluation
         pinned its task files, ``request.task_digests`` is the list of accepted task-file digests: entry ``i`` is the
@@ -260,6 +261,7 @@ class StoredEvaluation:
                 [] if self.result is None or collection is None else collection.benchmark_scores(self.result.scores)
             ),
             "error": self.error,
+            "stop_reason": self.stop_reason,
             "recipe_call": None if self.recipe_call is None else self.recipe_call.to_json(),
             "labels": dict(self.labels),
         }
@@ -478,6 +480,7 @@ __all__ = [
     "EvaluationSource",
     "EvaluationState",
     "EvaluationStateConflictError",
+    "EvaluationStopReason",
     "EvaluationStore",
     "KeyedEvaluationStore",
     "StoredEvaluation",

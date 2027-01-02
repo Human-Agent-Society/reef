@@ -203,7 +203,12 @@ or ``nop``, it takes no ``log_probs`` either.
        With a collection, each ``{benchmark, task_count, mean_score}``.
 
    ``error`` : string or null
-       Why it failed.
+       Why it failed. The text is for people and can change.
+
+   ``stop_reason`` : string or null
+       Why Reef stopped it: ``cancelled``, ``failure_stop`` (too many failed rollouts, or a ``stop_run``
+       `failure cause <#failure-causes>`__), ``decided_stop`` (``stop_when_decided``), ``service_stopped`` or
+       ``rollouts_lost``. Null for any other failure, and for an evaluation that did not fail.
 
    ``recipe_call`` : object or null
        ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
@@ -251,7 +256,7 @@ or ``nop``, it takes no ``log_probs`` either.
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {}}
+       "benchmark_scores": [], "error": null, "stop_reason": null, "recipe_call": null, "labels": {}}
 
 Harnesses
 ~~~~~~~~~
@@ -704,6 +709,9 @@ the new field. Use the same setting on control and all evaluation workers.
    ``scored_share`` : number or null
        ``scored`` divided by ``total``: the part of the evaluation that ``mean_score`` covers. Null when ``total`` is 0.
 
+   ``ended_scored_share`` : number or null
+       ``scored`` divided by ``ended``: the health of the work so far. Null when ``ended`` is 0.
+
    ``cancelled``, ``running`` : integer
        The cancelled rollouts, and those that a worker runs.
 
@@ -757,9 +765,10 @@ In progress that an older Reef kept, ``failed_by_cause`` is null, and ``trial_en
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {},
+       "benchmark_scores": [], "error": null, "stop_reason": null, "recipe_call": null, "labels": {},
        "progress": {"total": 2, "ended": 1, "scored": 1, "failed": 0, "failed_by_cause": {}, "scored_share": 0.5,
-                    "cancelled": 0, "running": 1, "trial_end_known": 1, "timed_out": 0, "truncated": 0, "mean_score": 1.0,
+                    "ended_scored_share": 1.0, "cancelled": 0, "running": 1, "trial_end_known": 1, "timed_out": 0,
+                    "truncated": 0, "mean_score": 1.0,
                     "eta_seconds": 340.0, "benchmarks": []}}
 
 List rollouts

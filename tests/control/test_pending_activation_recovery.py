@@ -520,7 +520,7 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
     results.reads.queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "active", EVALUATION_ROLLOUT_KIND, {}))
     results.reads.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_WAIT_METADATA, True)
     results.reads.queue.cancel_items(EVALUATIONS_QUEUE, [item_id], "cancelled")
-    updated = results.cleanup.clear_wait_marks("active", "e-wait", "cancelled")
+    updated = results.cleanup.clear_wait_marks("active", "e-wait", "cancelled", "cancelled")
     assert len(updated) == 1
     assert updated[0].metadata[RETRY_WAIT_METADATA] is False
 
