@@ -12,21 +12,25 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 import reef
 from reef.core.plugins import PluginConfigError
-from reef.execution.sandbox.bwrap import BwrapExecutor
+from reef.execution.sandbox.bwrap import STDIN_AS_OPTIONS, BwrapExecutor
 from reef.execution.sandbox.config import build_executor, host_sandbox
 from reef.execution.sandbox.process import (
     ISOLATION_ENV,
     LocalExecutor,
     ProcessOutcome,
+    ProgramLaunchError,
     SandboxExecutor,
     SandboxLimits,
     SandboxUnavailableError,
 )
 from reef.execution.sandbox.seatbelt import SeatbeltExecutor
 from reef.protocol.base import ReefError
+from tests.support.native_harness import require_nested_jail
 from tests.support.remote_sandbox_plugin import STAND_IN_PROVIDER, StandInRemoteExecutor
 
 
@@ -274,19 +278,81 @@ def test_host_settings_control_the_run_environment_and_network(monkeypatch, tmp_
         ["true"],
         root=tmp_path,
         workspace=workspace,
-        env={"A": "b", ISOLATION_ENV: "forged", "REEF_NATIVE_ENFORCE": "forged"},
     )
-    assert argv[0] == "bwrap"
+    assert argv[argv.index("bwrap-options") + 1] == "bwrap"
     assert ("--unshare-net" in argv) == (not egress)
     assert "--die-with-parent" in argv and "--clearenv" in argv
     mounts = [(flag, argv[i + 1], argv[i + 2]) for i, flag in enumerate(argv) if flag in ("--bind", "--ro-bind")]
     assert ("--ro-bind", str(tmp_path), str(tmp_path)) in mounts
     assert [(src, dst) for flag, src, dst in mounts if flag == "--bind"] == [(str(workspace), str(workspace))]
-    env = {argv[i + 1]: argv[i + 2] for i, token in enumerate(argv) if token == "--setenv"}
+    env = executor.jail_environment({"A": "b", ISOLATION_ENV: "forged", "REEF_NATIVE_ENFORCE": "forged"})
     assert env["REMOTE_KEY"] == "deliberately-forwarded"
     assert env["A"] == "b"
     assert env[ISOLATION_ENV] == env["REEF_NATIVE_ENFORCE"] == "bwrap"
     assert "UNRELATED_SECRET" not in env
+
+
+ENVIRONMENT = st.dictionaries(
+    st.text("ABC=\n ", min_size=1, max_size=3),
+    st.text(st.characters(codec="utf-8") | st.sampled_from("\0\udcff"), max_size=8),
+    max_size=3,
+)
+
+
+@pytest.mark.property
+@given(ENVIRONMENT, ENVIRONMENT, st.sampled_from(["default", "isolated"]))
+@example({"KEY": "sk-secret"}, {}, "default")
+@example({"KEY": "x\0--bind\0/\0/"}, {}, "default")
+def test_the_command_line_of_a_jail_shows_no_environment_and_bwrap_reads_all_of_it(env, forwarded, network) -> None:
+    """Each user of the host can read a command line, and a run's environment holds credentials."""
+    started = []
+
+    def run_process(argv, *, stdin_text, **options) -> ProcessOutcome:
+        started.append((argv, stdin_text))
+        return ProcessOutcome(0, "done", "")
+
+    def launch(env: dict[str, str], forwarded: dict[str, str]) -> tuple[list[str], str]:
+        executor = BwrapExecutor(network=network, env=forwarded)
+        executor.launch(["true"], root=Path("/root"), workspace=Path("/root/w"), env=env, timeout=1)
+        return started.pop()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(BwrapExecutor, "preflight", lambda self: None)
+        patch.setattr("reef.execution.sandbox.process.run_process", run_process)
+        effective = {**env, **forwarded}
+        if any("\0" in value for value in effective.values()):
+            with pytest.raises(ProgramLaunchError, match="NUL"):
+                launch(env, forwarded)
+            assert not started
+            return
+        argv, options = launch(env, forwarded)
+        assert argv == launch({}, {})[0]
+    # ``bwrap --args`` splits its input at each NUL.
+    words = options.split("\0")
+    assert words.pop() == "" and words[::3] == ["--setenv"] * (len(words) // 3)
+    given_to_jail = dict(zip(words[1::3], words[2::3], strict=True))
+    assert given_to_jail.items() >= effective.items()
+    assert given_to_jail[ISOLATION_ENV] == given_to_jail["REEF_NATIVE_ENFORCE"] == "bwrap"
+
+
+@pytest.mark.parametrize("network", ["default", "isolated"])
+def test_a_program_in_a_real_jail_gets_its_environment_and_an_empty_stdin(tmp_path: Path, network: str) -> None:
+    require_nested_jail()
+    executor = BwrapExecutor(network=network, env={"KEY": "two words\nand 'quotes' \udcff"})
+    if network == "isolated":
+        try:
+            executor.preflight()
+        except SandboxUnavailableError as exc:
+            pytest.skip(str(exc))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    probe = """printf '%s|' "$KEY" "$A" "$(cat)"; ls /proc/$$/fd"""
+    outcome = executor.launch(["sh", "-c", probe], root=tmp_path, workspace=workspace, env={"A": "b"}, timeout=30)
+    assert outcome.exit_code == 0, outcome.stderr
+    key, a, stdin, descriptors = outcome.stdout.split("|")
+    assert (key, a, stdin) == ("two words\nand 'quotes' \ufffd", "b", "")
+    # The pipe that held the environment is not open in the jail.
+    assert descriptors.split() == ["0", "1", "2"]
 
 
 def test_sandbox_opens_the_workspace_and_runtime_state_but_rebinds_inputs_read_only(
@@ -307,7 +373,6 @@ def test_sandbox_opens_the_workspace_and_runtime_state_but_rebinds_inputs_read_o
         ["true"],
         root=root,
         workspace=workspace,
-        env={},
         writable_paths=(state,),
         readonly_paths=(config, material),
     )
@@ -464,7 +529,7 @@ def test_isolated_session_forwards_the_ordered_union_of_requested_ports(tmp_path
             session = executor.open_session(forward_ports=requested, timeout_s=60)
             assert isinstance(session, BwrapExecutor) and session.forward_ports == expected
             assert (session is executor) == (base == expected)
-            argv = session.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace", env={})
+            argv = session.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path / "workspace")
             separator = argv.index("--")
             assert argv[:separator] == [
                 "pasta",
@@ -480,8 +545,8 @@ def test_isolated_session_forwards_the_ordered_union_of_requested_ports(tmp_path
                 "-U",
                 "none",
             ]
-            assert argv[separator + 1] == "bwrap" and "--unshare-net" not in argv
+            assert argv[separator + 1 : separator + 6] == [*STDIN_AS_OPTIONS, "bwrap"] and "--unshare-net" not in argv
             assert executor.forward_ports == base
     default = BwrapExecutor().open_session(forward_ports=ports, timeout_s=60)
     assert default == BwrapExecutor()
-    assert "--unshare-net" in default.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path, env={})
+    assert "--unshare-net" in default.bwrap_argv(["pi"], root=tmp_path, workspace=tmp_path)
