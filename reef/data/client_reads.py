@@ -153,9 +153,10 @@ class RemoteWorkReads(WorkQueue):
         after_sequence: int = 0,
         limit: int | None = None,
         max_pages: int | None = None,
-    ) -> tuple[WorkItem, ...]:
+    ) -> tuple[tuple[WorkItem, ...], bool]:
         """Read ordered live pages, reducing oversized responses without advancing their cursor. With ``max_pages``,
-        stop after that many pages that the server answered."""
+        stop after that many pages that the server answered. Return the items, and whether the server had more after
+        them."""
         found: list[WorkItem] = []
         changes: OrderedDict[str, WorkItem] = OrderedDict()
         page_size = READ_PAGE_SIZE
@@ -164,6 +165,7 @@ class RemoteWorkReads(WorkQueue):
         # A larger page size that fails doubles the number of successful pages before the next attempt to grow.
         pages_before_growth = 2
         page_size_grew = False
+        more = True
         while True:
             count = len(changes) if action == "changes" else len(found)
             if limit is not None and count >= limit:
@@ -203,6 +205,7 @@ class RemoteWorkReads(WorkQueue):
             else:
                 found.extend(page)
             pages += 1
+            more = has_more
             if not has_more or pages == max_pages:
                 break
             if not sequences:
@@ -217,7 +220,7 @@ class RemoteWorkReads(WorkQueue):
                 page_size = min(READ_PAGE_SIZE, page_size * 2)
                 page_size_grew = True
                 consecutive_ok = 0
-        return tuple(changes.values()) if action == "changes" else tuple(found)
+        return tuple(changes.values()) if action == "changes" else tuple(found), more
 
     def read_changes(
         self,
@@ -226,10 +229,13 @@ class RemoteWorkReads(WorkQueue):
         *,
         limit: int = 1000,
         payload: bool = True,
-        max_pages: int | None = None,
     ) -> tuple[WorkItem, ...]:
-        """As ``WorkQueue.read_changes``. With ``max_pages``, stop after that many pages that the server answered
-        (``read_pages``): the answer then can end before ``limit`` while the queue has more changes."""
+        return self.read_change_pages(queue, after_sequence, limit=limit, payload=payload)[0]
+
+    def read_change_pages(
+        self, queue: str, after_sequence: int, *, limit: int, payload: bool, max_pages: int | None = None
+    ) -> tuple[tuple[WorkItem, ...], bool]:
+        """The changes of ``queue`` after ``after_sequence``, and whether it has more after them (``read_pages``)."""
         require_integer(limit, "limit", minimum=1)
         if not payload and self.changes_supports_payload:
             try:
@@ -245,10 +251,12 @@ class RemoteWorkReads(WorkQueue):
                 if "payload" not in str(exc):
                     raise
                 self.changes_supports_payload = False
-        items = self.read_pages(queue, "changes", {}, after_sequence=after_sequence, limit=limit, max_pages=max_pages)
+        items, has_more = self.read_pages(
+            queue, "changes", {}, after_sequence=after_sequence, limit=limit, max_pages=max_pages
+        )
         if not payload:
-            return tuple(replace(item, payload={}) for item in items)
-        return items
+            items = tuple(replace(item, payload={}) for item in items)
+        return items, has_more
 
     def items(
         self,
@@ -271,7 +279,7 @@ class RemoteWorkReads(WorkQueue):
         if states is not None:
             # Omit the field when unfiltered so older servers remain compatible.
             body["states"] = list(check_states(states))
-        return self.read_pages(queue, "search", body)
+        return self.read_pages(queue, "search", body)[0]
 
     def prefix_changes(
         self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
@@ -304,15 +312,17 @@ class RemoteWorkReads(WorkQueue):
         count: int | None = None
         try:
             # One page of the server for each call, so the number of pages is bounded. A page that the server made
-            # smaller for its size ends the read early: the next read goes on after it.
+            # smaller for its size does not end the read: a settle decides from the items, so none may be old.
             for _ in range(PREFIX_FEED_LIMIT // READ_PAGE_SIZE):
-                page = self.read_changes(queue, sequence, limit=READ_PAGE_SIZE, payload=False, max_pages=1)
+                page, has_more = self.read_change_pages(
+                    queue, sequence, limit=READ_PAGE_SIZE, payload=False, max_pages=1
+                )
                 for item in page:
                     latest[item.id] = item
                 if page:
                     sequence = page[-1].changed_sequence
                     self.feed_tails[queue] = max(self.feed_tails.get(queue, 0), sequence)
-                if len(page) < READ_PAGE_SIZE:
+                if not has_more:
                     # The count comes last, as ``PrefixChanges`` asks. The marker only fills the route's field.
                     counts = self.prefix_state_counts(
                         queue, scenario=scenario, kind=kind, id_prefix=id_prefix, marker="marked"
