@@ -639,6 +639,11 @@ class TrainingComponent(ABC):
         """
         return
 
+    def checkpoint_software(self, job_id: str, step: int) -> Mapping[str, JsonValue] | None:
+        """The ``training_software`` of the process that saved the checkpoint ``step`` of the job, or None when it is not
+        known, as here."""
+        return None
+
     def job_progress(self, job_id: str) -> Mapping[str, JsonValue] | None:
         """Where the running job ``job_id`` stands now: a JSON object whose keys the component defines, or None
         for a job that does not run or a component that reports none, the default.

@@ -50,9 +50,11 @@ SOURCE_PACKAGES = {"megatron-core": ("megatron",), "reef-infra": ("reef",), "sli
 def source_digest(locations: Iterable[str]) -> str | None:
     """The SHA-256 of the names and contents of the Python files under ``locations``, the directories of one package, or
     None when there is no file. It does not depend on where the package is installed."""
-    files = {
-        path.relative_to(location).as_posix(): path for location in locations for path in Path(location).rglob("*.py")
-    }
+    files: dict[str, Path] = {}
+    for location in locations:
+        for path in Path(location).rglob("*.py"):
+            # Python imports a module of a package with several directories from the first one that has it.
+            files.setdefault(path.relative_to(location).as_posix(), path)
     if not files:
         return None
     digest = hashlib.sha256()

@@ -76,8 +76,8 @@ from reef.train.service.job_queue import (
     scenario_jobs,
     unended_jobs,
 )
-from reef.train.service.software import TRAINING_SOFTWARE_KEY, training_software
 from reef.train.service.worker import TrainingCheckWorker, TrainingJobWorker, discard_ended_content
+from reef.train.software import TRAINING_SOFTWARE_KEY, training_software
 from tests.support.coordination import memory_coordination
 from tests.support.job_data import job_data_ref
 from tests.support.job_queue import (

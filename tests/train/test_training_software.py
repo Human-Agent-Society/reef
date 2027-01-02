@@ -10,8 +10,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from reef.train.service import software
-from reef.train.service.software import git_commit, source_digest, training_software
+from reef.core.training_jobs import SavedCheckpoint
+from reef.train import local_jobs, software
+from reef.train.software import git_commit, source_digest, training_software
+from tests.support.job_queue import StepComponent
 
 NAMES = st.sampled_from(["a.py", "b.py", "sub/a.py", "sub/b.py"])
 TREES = st.dictionaries(NAMES, st.sampled_from([b"", b"x = 1\n", b"x = 2\n"]), min_size=1)
@@ -34,6 +36,27 @@ def test_two_sources_have_one_digest_exactly_when_their_files_are_the_same(left,
         (Path(second) / "a.pyc").write_bytes(b"compiled")
         digests = source_digest([write(Path(first), left)]), source_digest([write(Path(second), right)])
     assert (digests[0] == digests[1]) == (left == right)
+
+
+def test_the_first_directory_of_a_package_gives_the_module(tmp_path) -> None:
+    patched = write(tmp_path / "patched", {"a.py": b"x = 2\n"})
+    installed = write(tmp_path / "installed", {"a.py": b"x = 1\n", "b.py": b""})
+    imported = write(tmp_path / "imported", {"a.py": b"x = 2\n", "b.py": b""})
+    assert source_digest([patched, installed]) == source_digest([imported])
+    assert source_digest([installed, patched]) == source_digest([installed])
+
+
+def test_a_service_that_takes_a_job_over_keeps_the_software_of_its_checkpoints(tmp_path, monkeypatch) -> None:
+    for step, version in enumerate(("1", "2"), start=1):
+        monkeypatch.setattr(local_jobs, "training_software", lambda version=version: {"versions": {"torch": version}})
+        service = StepComponent(tmp_path)
+        service.save_checkpoint(tmp_path / "job", SavedCheckpoint(step, "start", "artifact", {"loss": 0.5}))
+        service.close()
+    assert [service.checkpoint_software("job", step) for step in (1, 2, 3)] == [
+        {"versions": {"torch": "1"}},
+        {"versions": {"torch": "2"}},
+        None,
+    ]
 
 
 def test_the_software_names_this_python_and_the_source_of_reef() -> None:
