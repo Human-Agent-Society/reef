@@ -334,7 +334,7 @@ def test_root_packs_the_root_of_a_run_and_no_directory_that_the_run_can_replace(
         run = session.run
 
         def noted(command: str, *, as_root: bool = False) -> None:
-            if "tar czf" in command:
+            if "tar --use" in command:
                 packed.append(as_root)
             run(command, as_root=as_root)
 
@@ -425,7 +425,7 @@ def test_a_partial_download_leaves_no_tree_and_retry_at_the_exact_limit_succeeds
 
             def changed(command, **options):
                 outcome = execute(command, **options)
-                if "tar czf" in command:
+                if "tar --use" in command:
                     return remote.ProcessOutcome(1, outcome.stdout, "file changed as we read it")
                 return outcome
 
