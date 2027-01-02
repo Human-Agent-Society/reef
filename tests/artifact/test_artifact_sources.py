@@ -691,3 +691,12 @@ def test_a_directory_import_stops_while_it_copies_and_while_it_checks_its_copy(t
     files.checkpoint = Stop()
     with pytest.raises(InterruptedError):
         files.stage_files(tmp_path / "copy", ["a", "b"])
+
+
+def test_a_stopped_hub_import_starts_no_download(tmp_path: Path) -> None:
+    hub = MemoryHub(tmp_path / "cache", "org/model", {"weights.bin": b"data"})
+    files = HuggingFaceRevisionFiles("org/model", COMMIT, hub)
+    files.checkpoint = Mock(check=Mock(side_effect=WorkerStoppedError("the worker stops")))
+    with pytest.raises(WorkerStoppedError):
+        files.stage_files(tmp_path, ["weights.bin"])
+    assert hub.downloads == []

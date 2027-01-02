@@ -586,6 +586,7 @@ class HuggingFaceRevisionFiles(SourceFiles):
             relative = PurePosixPath(path)
             if relative.is_absolute() or ".." in relative.parts:
                 raise ValueError("a Hub file path must stay inside the staging directory")
+            self.checkpoint.check()
             with self.download(path).open("rb") as file:
                 digests[path] = write_hashed(self.chunks(file.read), directory / relative)
             if path in self.lfs_sha256 and self.lfs_sha256[path] != digests[path]:
