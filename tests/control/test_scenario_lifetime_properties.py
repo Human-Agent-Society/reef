@@ -10,7 +10,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from reef.control.evaluations import results
+from reef.control.evaluations.settlement import results
 from reef.control.operations.recipe_rounds import open_round
 from reef.control.recipe.rounds.access import RoundClosedError
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs

@@ -381,6 +381,13 @@ of the serving itself.
        each activation
      - The fields that a scenario may set, with their values. The default has the handler's fields only, and
        applies no engine field.
+   * - ``ArtifactServingConfigurer.apply_artifact_serving_config(scenario, artifact, override)``
+     - When a valid value depends on the version
+     - In place of ``apply_serving_config`` for a version with weights: after ``set_scenario_model``, and before
+       the activation and the start of any version beside it
+     - Nothing. ``artifact`` is the version that serves next. Check the fields against it, and leave the engine
+       that serves now as it is until the activation. When only the fields changed, ``artifact`` serves already,
+       so apply them now. The runtime class names this base class beside ``InferenceRuntime``.
    * - ``serving_slots``
      - No
      - The inference service starts its serving worker
@@ -471,6 +478,10 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
    * - ``serving_config``
      - ``ValueError`` for a field that the runtime does not have, or a value that the field does not take
      - Reef refuses the setting of the scenario
+   * - ``apply_artifact_serving_config``
+     - ``ValueError`` for a value that the version does not take
+     - The startup of the version fails before it activates, and the earlier routes stay. For a version that serves
+       beside the active one, the active one may have changed already, and Reef does not undo that.
    * - ``inference``
      - ``UpstreamStatusError(message, status=...)``
      - The client gets that HTTP status
@@ -1828,6 +1839,19 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - After the scenario commits a version that was published without moving the head
      - Nothing
+   * - ``RepositoryBackend.file_downloads``
+     - No: the default is ``None``, and Reef serves the files itself
+     - The default ``component_downloads`` calls it
+     - A ``FileDownload`` with a signed URL for each file of the version, in path order
+   * - ``RepositoryBackend.component_downloads``
+     - No: the default calls ``file_downloads`` for the whole version, and selects
+     - A client lists the files of an artifact. Override it to sign only the files whose path starts with ``prefix``.
+     - As ``file_downloads``, for those files. Each path stays relative to the version.
+   * - ``materialize_component_files``
+     - No: the default makes the whole component local
+     - A client downloads one file of an artifact, or a service reads a few small files. Override it to fetch only
+       the files of ``paths``.
+     - The component, in a local directory that holds at least those files
 
 The signatures of the abstract methods of a ``RepositoryBackend``. ``materialize(ref) -> Artifact`` is abstract too, in
 its base class ``ArtifactRepository``:

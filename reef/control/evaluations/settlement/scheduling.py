@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.progress import (
     archived_attempt_metadata,
     planned_rollout,
     rollout_cancelled,

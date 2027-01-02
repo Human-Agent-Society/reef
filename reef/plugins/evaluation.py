@@ -14,7 +14,7 @@ The ``harness`` kind holds ``ModelCalls``, the budget and the record of the mode
 The base classes of this kind: ``RolloutPreparer``, ``TaskTemplateBuilder``, ``TrialObserver``.
 """
 
-from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.core.errors import ScenarioLimitReachedError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest

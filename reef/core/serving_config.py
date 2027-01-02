@@ -3,7 +3,8 @@
 A component declares the fields that a scenario may set and checks their values. For the component that an
 inference runtime serves, that is ``InferenceRuntime.serving_config``. Control stores the scenario's
 ``ServingConfig`` with its settings. The serving request carries the override of the served component to
-inference, which applies it to the engine (``InferenceRuntime.apply_serving_config``) and to each request
+inference, which applies it to the engine (``InferenceRuntime.apply_serving_config``, or
+``ArtifactServingConfigurer.apply_artifact_serving_config``) and to each request
 (``InferenceHandler.request_payload``).
 """
 

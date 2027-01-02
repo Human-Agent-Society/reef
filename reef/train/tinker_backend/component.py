@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from reef.core.training_jobs import SavedCheckpoint
-from reef.core.trajectory.rendering import needs_rendering, rendered_job_data
+from reef.core.trajectory.rendering import needs_rendering, render_job_data
 from reef.integration.tinker.checkpoint import MANIFEST
 from reef.protocol.base import JsonValue
 from reef.protocol.evaluation.scores import RolloutScores
@@ -379,8 +379,10 @@ class TinkerJobComponent(LocalJobComponent, ABC):
         # template, and the client computes its log probabilities with the weights of the job's start.
         left_out = 0
         if needs_rendering(data):
-            data, unrenderable = rendered_job_data(data, client.chat_template(self._config.chat_template_kwargs or {}))
-            left_out += len(unrenderable)
+            rendered = render_job_data(data, client.chat_template(self._config.chat_template_kwargs or {}))
+            data = rendered.data
+            left_out += len(rendered.left_out)
+            rollout_metrics.update(rendered.sources.metrics())
         # Tinker refuses a whole optimizer step for one row whose targets, every token but the first, are longer than
         # the model's context window, so such a sample and any sibling segments of its attempt are left out as ones
         # that cannot render.

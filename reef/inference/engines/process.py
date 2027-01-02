@@ -309,6 +309,25 @@ def wait_proc_targets(
         time.sleep(min(STOP_POLL_SECONDS, remaining))
 
 
+def terminate_launcher(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        with suppress(ProcessLookupError, OSError):
+            process.terminate()
+
+
+def kill_launcher(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        with suppress(ProcessLookupError, OSError):
+            process.kill()
+
+
+def require_stopped(process: subprocess.Popen[bytes], survivors: Iterable[int], *, timeout: float) -> None:
+    """Raise ``TimeoutError`` when ``process`` still runs or ``survivors`` names the PID of another process."""
+    surviving_pids = sorted({*survivors, *([process.pid] if process.poll() is None else [])})
+    if surviving_pids:
+        raise TimeoutError(f"engine process tree did not stop within {timeout:g}s: surviving pids {surviving_pids}")
+
+
 def stop_process_tree_proc(
     process: subprocess.Popen[bytes],
     *,
@@ -323,21 +342,15 @@ def stop_process_tree_proc(
     """
     root = PROC_ROOT if proc_root is None else proc_root
     targets = collect_proc_targets(process, token=token, token_env=token_env, proc_root=root)
-    if process.poll() is None:
-        with suppress(ProcessLookupError, OSError):
-            process.terminate()
+    terminate_launcher(process)
     signal_proc_targets(targets, signal.SIGTERM, proc_root=root, skip_pid=process.pid)
     survivors = wait_proc_targets(process, targets, token=token, token_env=token_env, timeout=timeout, proc_root=root)
     if not survivors and process.poll() is not None:
         return
-    if process.poll() is None:
-        with suppress(ProcessLookupError, OSError):
-            process.kill()
+    kill_launcher(process)
     signal_proc_targets(survivors, signal.SIGKILL, proc_root=root, skip_pid=process.pid)
     remaining = wait_proc_targets(process, targets, token=token, token_env=token_env, timeout=timeout, proc_root=root)
-    surviving_pids = sorted({*remaining, *([process.pid] if process.poll() is None else [])})
-    if surviving_pids:
-        raise TimeoutError(f"engine process tree did not stop within {timeout:g}s: surviving pids {surviving_pids}")
+    require_stopped(process, remaining, timeout=timeout)
 
 
 def stop_process_direct(process: subprocess.Popen[bytes], *, timeout: float) -> None:
@@ -464,9 +477,7 @@ def stop_process_tree(
             time.sleep(min(STOP_POLL_SECONDS, remaining))
 
     targets = _collect()
-    if process.poll() is None:
-        with suppress(ProcessLookupError, OSError):
-            process.terminate()
+    terminate_launcher(process)
     for pid, proc in targets.items():
         if pid == process.pid:
             continue
@@ -482,18 +493,14 @@ def stop_process_tree(
                 survivors[launcher.pid] = launcher
     if not survivors and process.poll() is not None:
         return
-    if process.poll() is None:
-        with suppress(ProcessLookupError, OSError):
-            process.kill()
+    kill_launcher(process)
     for pid, proc in survivors.items():
         if pid == process.pid:
             continue
         with suppress(*process_errors):
             proc.kill()
     remaining = _wait(survivors)
-    surviving_pids = sorted({*remaining, *([process.pid] if process.poll() is None else [])})
-    if surviving_pids:
-        raise TimeoutError(f"engine process tree did not stop within {timeout:g}s: surviving pids {surviving_pids}")
+    require_stopped(process, remaining, timeout=timeout)
 
 
 def wait_ready(url: str, process: Any, timeout: float, *, path: str = "/health_generate") -> None:

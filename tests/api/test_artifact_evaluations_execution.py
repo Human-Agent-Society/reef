@@ -20,11 +20,11 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.evaluation_progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
-from reef.control.evaluation_reads_calls import CALLS_SETTLE_SECONDS
-from reef.control.evaluations.automatic import NewArtifact
-from reef.control.evaluations.retries import RetrySelectionConflictError
-from reef.control.evaluations.tasks import inputs_digest
+from reef.control.evaluations.activation.automatic import NewArtifact
+from reef.control.evaluations.admission.tasks import inputs_digest
+from reef.control.evaluations.progress import CANCELLED_ERROR, ROLLOUTS_LOST_ERROR
+from reef.control.evaluations.reads.calls import CALLS_SETTLE_SECONDS
+from reef.control.evaluations.reruns.retries import RetrySelectionConflictError
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import RequestStatusError

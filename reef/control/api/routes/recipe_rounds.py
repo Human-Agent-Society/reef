@@ -22,8 +22,8 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import archive_response
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.reads.reads import EvaluationReads
+from reef.control.evaluations.service import ArtifactEvaluations
 from reef.control.operations import recipe_actions, recipe_artifacts, recipe_evaluations, recipe_sets, recipe_tasks
 from reef.control.operations.recipe_rounds import (
     RoundPermissionError,

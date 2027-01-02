@@ -37,7 +37,7 @@ class FileDownload:
     absolute ``https`` or ``http`` URL that opens the file with a GET and no Reef credential until ``expires_at``
     (Unix seconds, positive).
 
-    Purpose: ``RepositoryBackend.file_downloads`` makes them, and the data service's artifact file list gives them
+    Purpose: ``RepositoryBackend.file_downloads`` and ``component_downloads`` make them, and the data service's artifact file list gives them
     to clients, so that the bytes of a large artifact do not pass through a Reef process.
     """
 
@@ -223,6 +223,21 @@ class RepositoryBackend(ArtifactRepository):
         backend holds no snapshot ``ref``.
         """
         return None
+
+    def component_downloads(
+        self, ref: SnapshotRef, prefix: str, expires_in_seconds: int
+    ) -> tuple[FileDownload, ...] | None:
+        """The ``file_downloads`` of the snapshot ``ref`` whose path starts with ``prefix``: the directory of one
+        component, which ends with ``/``, or the empty string for every file. Each ``path`` stays relative to the
+        snapshot, so it includes ``prefix``.
+
+        This default signs every file and then selects. A backend whose signatures cost a call each selects the files
+        first, and signs only those. None and ``ArtifactNotFoundError`` are as for ``file_downloads``.
+        """
+        downloads = self.file_downloads(ref, expires_in_seconds)
+        if downloads is None:
+            return None
+        return tuple(download for download in downloads if download.path.startswith(prefix))
 
     def snapshot_uri(self, ref: SnapshotRef) -> str | None:
         """The URI of the directory of the snapshot ``ref``, as ``ArtifactSources`` reads it, ending with ``/``.
