@@ -630,12 +630,12 @@ when the response of `Start an evaluation`_ was lost. It starts, queues and repa
        The ID of the request.
 
    ``evaluation_id`` : string
-       The evaluation that it started. `Read an evaluation`_ gives its state.
+       The evaluation that it started.
 
    ``pending`` : boolean
-       True while Reef has accepted the start and has not yet confirmed that its first work is in the queue. The work
-       can be there already, so a pending evaluation can run. Reef confirms it when control recovers, or when you send
-       the same start again. An evaluation that was cancelled before that stays pending until you resume it.
+       True while Reef has not yet settled the delivery of the start to its queue, for example after control stopped
+       during the start. It does not say whether the evaluation runs: a pending one can run already, and one that is
+       not pending can have failed before any work. `Read an evaluation`_ gives the state.
 
 **Errors:**
 
