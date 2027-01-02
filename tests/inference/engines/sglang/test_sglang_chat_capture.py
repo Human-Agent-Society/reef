@@ -36,6 +36,7 @@ from tests.support.sglang_chat_capture import (
     local_artifact,
     native_response,
 )
+from tests.support.training_capture import assert_captured
 
 
 class HybridThinkingTokenizer(FakeTokenizer):
@@ -412,7 +413,7 @@ def test_generated_native_samples_round_trip_without_retokenization_with_or_with
                         (f"<{token}>", score) for score, token in scores
                     ]
                     assert (response["prompt_token_ids"], choice["token_ids"]) == ([10, 11], ids)
-                    assert "training" not in response
+                    assert_captured(response)
                 assert fold_stream(stream_events(frames))["choices"][0]["message"]["content"] == "decoded answer"
             assert headers == [None, None, pinned.served_model, pinned.served_model]
 
@@ -492,7 +493,7 @@ def test_read_call_round_trips_through_anthropic_tool_history_into_a_new_write(s
             assert choice["finish_reason"] == "tool_calls" and choice["message"]["content"] is None
             (read,) = choice["message"]["tool_calls"]
             assert read["function"] == {"name": "read_file", "arguments": arguments}
-            assert "training" not in first
+            assert_captured(first)
 
             history = [
                 {"role": "user", "content": "Read the file"},
@@ -542,7 +543,8 @@ def test_read_call_round_trips_through_anthropic_tool_history_into_a_new_write(s
             assert rendered[2] == {"role": "tool", "tool_call_id": "toolu_read", "content": "contents"}
             assert rendered[3] == {"role": "user", "content": "Now write it"}
             assert kwargs == {"tools": openai_tools}
-            assert response["stop_reason"] == "tool_use" and "training" not in response
+            assert response["stop_reason"] == "tool_use"
+            assert_captured(response)
             (tool,) = response["content"]
             assert (tool["type"], tool["name"], tool["input"]) == ("tool_use", "write_file", {"path": destination})
 
@@ -634,7 +636,7 @@ def test_counting_and_inference_share_one_normalized_anthropic_template_with_opt
             {"type": "thinking", "thinking": "working", "signature": LOCAL_THINKING_SIGNATURE},
             {"type": "text", "text": "Finished."},
         ]
-        assert "training" not in response
+        assert_captured(response)
         assert "meta_info" not in response, "only an engine abort adds meta_info"
 
     asyncio.run(run())
@@ -795,7 +797,7 @@ def test_usage_opt_in_changes_only_the_trailer_and_preserves_every_sample_over_a
             list(range(20, 20 + len(text_parts))),
         )
 
-        assert "training" not in recorded
+        assert_captured(recorded)
         assert recorded["stream_delivery"]["complete"] is True
         folded = fold_stream(stream_events([body]))["choices"][0]
         assert folded["message"] == recorded["choices"][0]["message"]
@@ -871,7 +873,8 @@ def test_gated_delivery_distinguishes_aborts_from_completed_streams_on_the_same_
                 assert inference_aborted(stream.record_response) is (outcome == "abort")
                 assert call_answered(200, folded, streamed=True) is (outcome != "abort")
                 recorded = stream_record(stream, wire, complete=True)
-                assert "training" not in recorded and recorded["stream_delivery"]["complete"] is True
+                assert_captured(recorded)
+                assert recorded["stream_delivery"]["complete"] is True
                 expected = "ans" if outcome == "abort" else "answer"
                 if path == "/v1/messages":
                     assert b"event: message_start" in wire
@@ -925,7 +928,7 @@ def test_reasoning_boundary_is_independent_of_every_split_in_the_closing_tag_and
         frames = [frame async for frame in stream.chunks]
         events = list(stream_events(frames))
         recorded = stream_record(stream, b"".join(frames), complete=True)
-        assert "training" not in recorded
+        assert_captured(recorded)
         if path == "/v1/chat/completions":
             for response in (buffered, recorded, fold_stream(events)):
                 message = response["choices"][0]["message"]

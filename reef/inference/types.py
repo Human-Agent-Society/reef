@@ -313,7 +313,7 @@ class InferenceStream:
     Reef records ``record_response`` in place of the forwarded bytes, and records those bytes when it is None.
     A terminal frame alone is not successful completion. ``close`` releases transport resources.
     ``capture`` is empty, or holds the ``training`` block of a stream that is recorded as its bytes
-    (``reef.inference.training_capture``) once the last chunk was read.
+    (``reef.inference.training_capture``) once its terminal event was read.
     """
 
     def __init__(

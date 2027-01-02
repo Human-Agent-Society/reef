@@ -35,6 +35,7 @@ from reef.inference.engines.vllm.chat import (
 from reef.inference.http import HttpInferenceHandler
 from reef.inference.types import InferenceArtifact, InferenceStream, full_weight_name
 from tests.support.tokenizers import FakeTokenizer, TemplateTokenizer
+from tests.support.training_capture import assert_captured
 
 
 class FixedParserClient(VLLMGenerateClient):
@@ -190,7 +191,9 @@ def test_native_samples_survive_pinned_and_live_streams_in_both_protocols(sample
                 stream = await handler.inference_stream(artifact, path, {**payload, "stream": True})
                 frames = [frame async for frame in stream.chunks]
                 recorded = stream.record_response
-                assert recorded is not None and "training" not in recorded and "training" not in buffered
+                assert recorded is not None
+                assert_captured(recorded)
+                assert_captured(buffered)
                 assert stream.headers["Content-Type"].startswith("text/event-stream")
                 assert inference_aborted(recorded) is inference_aborted(buffered) is (finish_reason == "abort")
                 assert call_answered(200, fold_stream(stream_events(frames)), streamed=True) is (
@@ -414,7 +417,7 @@ def test_one_event_per_token_in_both_incremental_protocols_without_requested_log
             )
             assert received[-1]["stream"] is True
             wire = b"".join([chunk async for chunk in stream.chunks])
-            assert "training" not in stream.record_response
+            assert_captured(stream.record_response)
             if path == "/v1/chat/completions":
                 frames = SSEFrameDecoder().feed(wire)
                 assert frames[-1] == b"data: [DONE]\n\n"
@@ -672,7 +675,7 @@ def test_extracted_tool_arguments_survive_all_finish_reasons_in_both_protocols(p
         # client hears ``length`` and does not run half of a call.
         expected_finish_reason = "tool_calls" if finish_reason == "stop" else finish_reason
         assert response["choices"][0]["finish_reason"] == expected_finish_reason
-        assert "training" not in response
+        assert_captured(response)
 
         stream = await backend.inference_stream(
             live_artifact(),
@@ -687,7 +690,7 @@ def test_extracted_tool_arguments_survive_all_finish_reasons_in_both_protocols(p
         )
         frames = [frame async for frame in stream.chunks]
         assert b"message_stop" in frames[-1]
-        assert "training" not in stream.record_response
+        assert_captured(stream.record_response)
         expected_stop_reason = {"stop": "tool_use", "abort": "end_turn", "length": "max_tokens"}[finish_reason]
         assert stream.record_response["stop_reason"] == expected_stop_reason
         assert inference_aborted(stream.record_response) is (finish_reason == "abort")

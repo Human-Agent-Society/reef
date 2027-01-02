@@ -293,6 +293,9 @@ class ConvertedCall(ModelCall):
             failure: str | None = None
             try:
                 async for frame in frames:
+                    # A reader can stop at the terminal event, which the handler's record comes before.
+                    if exchange.stream is not None and exchange.stream.record_response is not None:
+                        stream.capture = carried_capture(exchange.stream.record_response)
                     yield frame
             except Exception as exc:
                 failure = f"the backend's stream could not be converted: {exc}"
@@ -300,8 +303,6 @@ class ConvertedCall(ModelCall):
                 failure = str(exchange.failure)
             if failure is not None:
                 yield self.error_frame(failure)
-            elif exchange.stream is not None and exchange.stream.record_response is not None:
-                stream.capture = carried_capture(exchange.stream.record_response)
 
         stream = InferenceStream(
             status=200,
