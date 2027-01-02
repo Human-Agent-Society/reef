@@ -119,6 +119,9 @@ The other services take work from their queues, so you can run several copies of
      - The state
 
 Every process must use the same Reef version, the same deployment file, the same ``REEF_TOKEN`` and the shared state.
+During an upgrade, processes of two versions can run side by side for a while. Upgrade the workers before control: a
+worker does not run an item that has a key which its version does not know. It hands the item back, and the item waits
+for an upgraded worker without using up an attempt. Until then the item's ``error`` and the worker's log name the key.
 Each process needs its own port, ``storage.artifact-work-dir`` and ``storage.artifact-cache-dir``. To check a
 process, call ``curl -f http://<host>:<port>/healthz``. ``GET /reef/status`` on control shows the state of each
 scenario.

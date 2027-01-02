@@ -411,6 +411,12 @@ class CheckPayload(Message):
         return cls(check.from_json(value))
 
     @classmethod
+    def unknown_keys(cls, value: Mapping[str, JsonValue]) -> tuple[str, ...]:
+        """The keys that the named check does not know; none for an unknown check, which ``from_json`` refuses."""
+        check = TRAINING_CHECKS.get(str(value.get("check")))
+        return () if check is None else check.unknown_keys(value)
+
+    @classmethod
     def reference_keys(cls) -> tuple[ReferenceKey, ...]:
         """The key ``check``, then the other keys of each check, with the check that has them."""
         names = ", ".join(f'``"{name}"``' for name in TRAINING_CHECKS)

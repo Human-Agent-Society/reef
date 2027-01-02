@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from reef.core.closing import CloseErrors
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugin_references import PluginConfigError
+from reef.core.work.catalog import CONTRACTS
 from reef.core.work.queue import TAKE_RESERVED_METADATA, WorkItem
 from reef.execution.slots import SlotLimit
 from reef.execution.work_logs import capture_log
@@ -28,6 +29,10 @@ from reef.storage.coordination.work_leases import LeasePool
 from reef.storage.coordination.work_queue import FairGroup, WorkLeaseLostError, WorkMaintenance, WorkQueue
 
 logger = logging.getLogger(__name__)
+
+#: How long an item that a newer Reef wrote waits before a worker takes it again. It does not grow: the next worker can
+#: be a newer one.
+NEWER_ITEM_SECONDS = 30.0
 
 
 class RequeueSchedule:
@@ -404,6 +409,12 @@ class QueueWorker(ServiceWorker):
     - ``WorkLeaseLostError``: the item stays with the worker that holds it now;
     - any other error: the item fails as retryable, until it uses up its attempts.
 
+    Before it starts an item, the worker looks for payload keys that this version of Reef does not know
+    (``Message.unknown_keys``). A newer Reef wrote such an item, and to run it without them could do other work than was
+    asked for. So the worker hands the item back for ``NEWER_ITEM_SECONDS``, and the attempt does not count: a newer
+    worker takes the item, or this one after its upgrade. The item's error says so, the log warns once for each item,
+    and ``health_snapshot`` counts them.
+
     A store error ends the round, and the worker looks again after ``poll_seconds``. Each item that ends
     ``failed`` here, including an expired item with no attempts left, gets one warning in the log.
 
@@ -462,6 +473,8 @@ class QueueWorker(ServiceWorker):
         self.lease_pool = LeasePool(self.queue, self.worker_id, max_concurrency=self.slots)
         self._active_items = 0
         self._active_items_lock = threading.Lock()
+        #: The IDs of the items that this worker handed back because a newer Reef wrote them.
+        self.newer_items: set[str] = set()
 
     @abstractmethod
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
@@ -524,6 +537,7 @@ class QueueWorker(ServiceWorker):
             "stopping": self.stopped.is_set(),
             "last_poll_age_seconds": poll_age,
             "last_lease_age_seconds": lease_age,
+            "newer_items": len(self.newer_items),
         }
 
     def begin_stop(self) -> None:
@@ -672,6 +686,10 @@ class QueueWorker(ServiceWorker):
 
     def run_taken(self, item: WorkItem) -> None:
         """Run the item that this worker took, and end it."""
+        unknown = self.unknown_payload_keys(item)
+        if unknown:
+            self.hand_back_newer(item, unknown)
+            return
         try:
             with self.lease_pool.extend(item, wait_on_exit=True) as lease_lost:
                 self.queue.start(self.queue_name, item.id, self.worker_id, claim=item)
@@ -704,6 +722,36 @@ class QueueWorker(ServiceWorker):
             self.fail_attempt(item, exc, {})
             return
         self.item_finished(item, result)
+
+    def unknown_payload_keys(self, item: WorkItem) -> tuple[str, ...]:
+        """The payload keys of ``item`` that this version of Reef does not know; none for a queue or a kind that it does
+        not declare."""
+        contract = CONTRACTS.get(item.queue)
+        kinds = () if contract is None else contract.kinds
+        return next((kind.payload.unknown_keys(item.payload) for kind in kinds if kind.matches(item.kind)), ())
+
+    def hand_back_newer(self, item: WorkItem, unknown: Sequence[str]) -> None:
+        """Give ``item``, whose payload has the ``unknown`` keys, back for a worker of a newer Reef."""
+        reason = (
+            f"a newer Reef wrote this item: upgrade the workers of the {self.queue_name} queue, which do not know "
+            f"{', '.join(unknown)}"
+        )
+        if item.id not in self.newer_items:
+            self.newer_items.add(item.id)
+            logger.warning("worker %s cannot run %s/%s: %s", self.worker_id, item.queue, item.id, reason)
+        available_at = self.queue.current_time() + NEWER_ITEM_SECONDS
+        try:
+            # No deferral: those make the next wait for capacity longer.
+            self.queue.give_back(
+                self.queue_name,
+                item.id,
+                self.worker_id,
+                available_at=available_at,
+                error=failure_text(reason, default="a newer Reef wrote this item"),
+                claim=item,
+            )
+        except WorkLeaseLostError:
+            logger.warning("worker %s lost %s", self.worker_id, item.id)
 
     def give_back_stopped(self, item: WorkItem) -> None:
         """Give ``item`` back to the queue because this worker is stopping."""

@@ -301,6 +301,10 @@ class ServePayload(Message):
         return cls(ServeRequest.from_json(value) if value else None)
 
     @classmethod
+    def unknown_keys(cls, value: Mapping[str, JsonValue]) -> tuple[str, ...]:
+        return ServeRequest.unknown_keys(value)
+
+    @classmethod
     def reference_keys(cls) -> tuple[ReferenceKey, ...]:
         return ServeRequest.reference_keys()
 

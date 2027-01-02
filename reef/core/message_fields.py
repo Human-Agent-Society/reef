@@ -37,6 +37,11 @@ class FieldCodec(ABC, Generic[ValueT]):
     def write(self, value: ValueT) -> JsonValue:
         """The JSON of a value that ``check`` accepted."""
 
+    def unknown_keys(self, value: object) -> tuple[str, ...]:
+        """The paths of the keys in the JSON ``value`` that ``read`` would drop, such as ``job.priority``. The default
+        names none: the value is no object, or its codec does not know which keys it drops."""
+        return ()
+
     def check(self, value: object, key: str) -> None:
         """Raise ``MessageError`` naming ``key`` unless ``value`` is a Python value of the field.
 
@@ -206,6 +211,9 @@ class NullableCodec(FieldCodec[ValueT | None]):
     def write(self, value: ValueT | None) -> JsonValue:
         return None if value is None else self.inner.write(value)
 
+    def unknown_keys(self, value: object) -> tuple[str, ...]:
+        return () if value is None else self.inner.unknown_keys(value)
+
     def check(self, value: object, key: str) -> None:
         if value is not None:
             self.inner.check(value, key)
@@ -228,6 +236,10 @@ class ListCodec(FieldCodec[tuple[ValueT, ...]]):
 
     def write(self, value: tuple[ValueT, ...]) -> JsonValue:
         return [self.item.write(entry) for entry in value]
+
+    def unknown_keys(self, value: object) -> tuple[str, ...]:
+        entries = value if isinstance(value, list) else ()
+        return tuple(dict.fromkeys(path for entry in entries for path in self.item.unknown_keys(entry)))
 
     def check(self, value: object, key: str) -> None:
         if not isinstance(value, tuple):
