@@ -276,6 +276,9 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
     accepts_rollout_logprobs: bool = False
     #: Whether one actor or teacher pass is valid for only the first optimizer step of a rollout.
     single_step_rollout: bool = False
+    #: Whether the worker functions train with ``--context-parallel-size`` above 1, where a worker holds only a
+    #: slice of each response.
+    supports_context_parallel: ClassVar[bool] = True
     advantages: Literal["required", "forbidden", "optional"] = "optional"
     forbidden_advantages_message: str | None = None
     allows_slime_advantage_computation: bool = False
@@ -646,6 +649,8 @@ class SlimeAlgorithm(WeightAlgorithm, ABC):
                 f"{source} trains rows without rollout log-probabilities: remove --use-rollout-logprobs, so that "
                 "the actor computes the old-policy log-probabilities"
             )
+        if int(getattr(args, "context_parallel_size", None) or 1) > 1 and not self.supports_context_parallel:
+            raise RuntimeError(f"{source} trains with --context-parallel-size 1 only")
         self.validate_specific_args(args, source)
 
     def parse_driver_options(self, arguments: Sequence[str]) -> tuple[Any | None, list[str]]:

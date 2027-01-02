@@ -300,6 +300,8 @@ class DistillAlgorithm(SlimeAlgorithm):
     forbidden_advantages_message = (
         "a distillation family distils its teacher's distribution; the Reef payload must omit advantages"
     )
+    # The teacher pass and the loss read each sample's whole response on one worker.
+    supports_context_parallel = False
     single_step_rollout = True
     rollout_data_keys = ("teacher_tokens", "distill_sample_weights", *MIXED_SAMPLER_KEYS, *ENGINE_TEACHER_BATCH_KEYS)
     response_aligned_keys = ("distill_sampler_log_probs",)

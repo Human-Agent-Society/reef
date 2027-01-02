@@ -821,3 +821,27 @@ def test_stamped_family_loads_and_invokes_its_hook_in_a_fresh_worker(tmp_path) -
     }
     result = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True, env=env)
     assert result.stdout.split() == ["canonical:unknown", "ref:toy_worker", "7", "objective:ok"]
+
+
+@pytest.mark.property
+@given(
+    family=st.sampled_from([*sorted(BUILTIN_LOSS_FAMILIES), "toy"]),
+    workers=st.integers(1, 8),
+)
+@example(family="sdft", workers=2)
+@example(family="sao", workers=2)
+def test_context_parallelism_is_refused_before_launch_exactly_where_the_workers_refuse_it(family, workers):
+    algorithm = ToyAlgorithm() if family == "toy" else resolve_loss_family(family)
+    # The worker functions of these families raise on a worker that holds a slice of a response.
+    workers_refuse = family in {"opd", "opsd", "sdft", "sdpo", "openclawrl", "tttd"}
+    args = SimpleNamespace(loss_type=algorithm.loss_type, context_parallel_size=workers)
+    checked = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(algorithm), "validate_specific_args", lambda self, args, source: checked.append(source))
+        if workers > 1 and workers_refuse:
+            with pytest.raises(RuntimeError, match=f"{algorithm.loss_family} trains with --context-parallel-size 1"):
+                algorithm.validate_backend_args(args)
+            assert checked == []
+        else:
+            algorithm.validate_backend_args(args)
+            assert checked == [f"loss family {algorithm.loss_family}"]
