@@ -27,6 +27,7 @@ from reef.data.serving import serving_operation
 from reef.data.tasks import (
     TaskNotFoundError,
     check_fields,
+    drop_task_payload,
     evaluation_results,
     producer_operation,
     read_tasks,
@@ -229,6 +230,8 @@ def mutation_receipt(
         reply = serving_operation(bound, action, body, secret)
     elif action == "retention":
         reply = retain_tasks(bound, body)
+    elif action == "drop-payload":
+        reply = drop_task_payload(bound, body)
     elif action == "forget-job-records":
         check_fields(body, "scenario")
         bound.job_records.forget(read_text(body, "scenario"))

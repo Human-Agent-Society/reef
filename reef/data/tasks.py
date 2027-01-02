@@ -477,3 +477,14 @@ def retain_tasks(queue: WorkQueue, body: dict[str, JsonValue]) -> dict[str, Json
             keep={by_path[path]: read_texts(keep, path) for path in keep},
         )
     }
+
+
+def drop_task_payload(queue: WorkQueue, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Drop the payload of the final item that ``resource``, a collection path, and ``id`` name; ``count`` is 1 when it
+    changed (``WorkMaintenance.drop_payload``)."""
+    check_fields(body, "resource", "id")
+    path = read_text(body, "resource")
+    names = [name for name, resource in RESOURCES.items() if resource.path == path]
+    if not names:
+        raise ValueError("unknown resource")
+    return {"count": int(queue.maintenance.drop_payload(names[0], read_text(body, "id")))}

@@ -104,6 +104,29 @@ paths:
                 required: [count]
                 additionalProperties: false
         default: {$ref: common.yaml#/components/responses/Error}
+  /internal/v1/maintenance/drop-payload:
+    post:
+      operationId: runtimeMaintenanceDropPayload
+      summary: Empty the message of one final resource that no one reads again (Control only)
+      parameters:
+      - {$ref: common.yaml#/components/parameters/IdempotencyKey}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DropPayload'}
+      responses:
+        '200':
+          description: Successful operation.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: {type: integer, minimum: 0, maximum: 1}
+                required: [count]
+                additionalProperties: false
+        default: {$ref: common.yaml#/components/responses/Error}
 components:
   securitySchemes:
     ServiceToken:
@@ -159,3 +182,13 @@ components:
       additionalProperties: false
       description: Delete final resources older than finished_before except IDs retained in keep. Keep keys are
         resource collection paths, such as /training/jobs.
+    DropPayload:
+      type: object
+      properties:
+        resource: {enum: [/training/jobs, /training/checks, /training/requests, /evaluations, /serving/requests,
+            /serving/owners, /data/transfers, /data/syncs, /harness/imports, /recipes/rounds, /scenarios/deletions]}
+        id: {$ref: common.yaml#/components/schemas/Identifier}
+      required: [resource, id]
+      additionalProperties: false
+      description: The resource collection path and the identifier of one resource. Its result and its state stay.
+        The count is 0 when the resource is missing, not final or already empty.

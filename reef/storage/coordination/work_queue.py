@@ -166,13 +166,14 @@ LEASE_EXPIRED_ERROR = "the worker's lease expired"
 
 
 class WorkMaintenance(ABC):
-    """The two sweeps over all the queues of one store: return expired work, and delete old final items.
+    """The upkeep of the queues of one store: return expired work, delete old final items, and drop payloads that no one
+    reads again.
 
     Values: an instance changes the items of the one ``WorkQueue`` that holds it (``WorkQueue.maintenance``). It
     uses the attempt settings of that queue.
 
     Purpose: a worker returns expired work before it takes an item (``requeue_expired``); control deletes old final
-    items (``delete_final``).
+    items (``delete_final``), and drops the payload of a recipe round that ended (``drop_payload``).
     """
 
     @abstractmethod
@@ -190,6 +191,14 @@ class WorkMaintenance(ABC):
         so a deleted item is one that no reader needs.
         Keep each scenario's newest serving request: its status remains readable until another selection replaces it.
         """
+
+    @abstractmethod
+    def drop_payload(self, queue: str, item_id: str) -> bool:
+        """Make the payload of a final item empty, as a numbered change that keeps everything else of it, such as its
+        result; return whether it changed. An item that is missing, not final or already empty stays as it is.
+
+        The caller is the producer of the item, and knows that nobody reads the payload again and that it never queues
+        the item again (``WorkQueue.retry``): the item would run without its message."""
 
 
 @dataclass(frozen=True)
