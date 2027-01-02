@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -98,40 +100,40 @@ def run_mode(
         env = dict(subprocess_env or os.environ)
         env["POPCORN_FD"] = str(pipe_write)
         started_at = time.monotonic()
-        completed: subprocess.CompletedProcess[str] | None = None
-        timed_out = False
+        returncode: int | None = None
         timeout_message = ""
-        try:
-            completed = subprocess.run(
-                [sys.executable, "eval.py", mode, str(cases_path)],
-                cwd=workspace,
-                env=env,
-                pass_fds=[pipe_write],
-                text=True,
-                capture_output=True,
-                timeout=max(1, int(timeout_s)),
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            timeout_message = f"official {mode} evaluation timed out after {timeout_s}s"
-            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
-            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
-        else:
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
+        with subprocess.Popen(
+            [sys.executable, "eval.py", mode, str(cases_path)],
+            cwd=workspace,
+            env=env,
+            pass_fds=[pipe_write],
+            text=True,
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=max(1, int(timeout_s)))
+                returncode = process.returncode
+            except subprocess.TimeoutExpired:
+                timeout_message = f"official {mode} evaluation timed out after {timeout_s}s"
+            finally:
+                # The evaluator runs the candidate in a worker process, which would outlive it and slow the timing of
+                # the next candidates.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            if timeout_message:
+                stdout, stderr = process.communicate()
         output.seek(0)
         popcorn_output = output.read()
     elapsed_s = time.monotonic() - started_at
     result = parse_popcorn_output(popcorn_output)
     return {
         "mode": mode,
-        "passed": not timed_out
-        and completed is not None
-        and completed.returncode == 0
-        and result.get("check") == "pass",
-        "returncode": None if completed is None else completed.returncode,
-        "timed_out": timed_out,
+        "passed": returncode == 0 and result.get("check") == "pass",
+        "returncode": returncode,
+        "timed_out": bool(timeout_message),
         "error": timeout_message,
         "elapsed_s": elapsed_s,
         "result": result,
