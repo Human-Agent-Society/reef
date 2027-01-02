@@ -36,13 +36,13 @@ from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
     TaskJobSource,
-    read_task_rollout_results,
     read_task_rollout_results_since,
 )
 from reef.train.task_rollouts import TooManyRolloutsFailedError
 from tests.support import slime_stack
 from tests.support.job_data import job_data_ref
 from tests.support.slime_component import finished
+from tests.support.slime_rollouts import read_task_rollout_results
 from tests.support.slime_stack import Stack, batch_for, parameters
 
 OBJECTIVE = "slime_dataset"

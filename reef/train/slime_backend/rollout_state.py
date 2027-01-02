@@ -582,14 +582,6 @@ def append_rollout_row(directory: Path, row: Mapping[str, Any]) -> None:
         append_line(results.fileno(), json.dumps(row), sync=False)
 
 
-def read_task_rollout_results(directory: Path) -> tuple[TaskRolloutResult, ...]:
-    """The results in the job directory's ``TASK_ROLLOUTS_FILE``, in the order the rollouts ended.
-
-    Causes read as in ``read_task_rollout_results_since``.
-    """
-    return read_task_rollout_results_since(directory, 0)[0]
-
-
 def check_rollout_failure_rate(
     results: Sequence[TaskRolloutResult],
     *,

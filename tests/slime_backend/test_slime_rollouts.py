@@ -60,7 +60,6 @@ from reef.train.slime_backend.rollout_state import (
     apply_fields,
     check_rollout_can_train,
     check_rollout_failure_rate,
-    read_task_rollout_results,
     read_task_rollout_results_since,
     remove_unfinished_rollout_row,
     removed_fields,
@@ -75,6 +74,7 @@ from reef.train.slime_backend.rollouts import (
 )
 from reef.train.task_rollouts import NO_VERIFIER_REWARD_ERROR, HarborSettings, TooManyRolloutsFailedError
 from tests.support.cancellation import cancel_twice
+from tests.support.slime_rollouts import read_task_rollout_results
 
 DISTRIBUTION = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 
