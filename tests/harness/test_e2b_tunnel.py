@@ -120,19 +120,53 @@ def test_disconnected_process_resumes_only_within_both_retry_and_time_budgets(
     assert events == [*expected, ("pull", tmp_path)]
 
 
+@pytest.mark.parametrize("step", ["copy", "start"])
+def test_a_timeout_before_the_program_runs_is_a_failed_launch(tmp_path, monkeypatch, step) -> None:
+    e2b = pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import executor
+
+    now = 0.0
+
+    def time_out(*args: object, **kwargs: object) -> None:
+        nonlocal now
+        now += 60
+        raise e2b.TimeoutException("no answer")
+
+    sandbox = Mock()
+    with closing(E2BSession(sandbox)) as session:
+        monkeypatch.setattr(session, "push", time_out if step == "copy" else lambda root: None)
+        monkeypatch.setattr(session, "pull", lambda root: None)
+        monkeypatch.setattr(executor, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None))
+        sandbox.commands.run.side_effect = time_out
+        with pytest.raises(ProgramLaunchError, match="no answer"):
+            session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
+
+
 @pytest.mark.property
 @settings(max_examples=10, deadline=None)
-@given(st.integers(1, 99999), st.integers(1, 120))
-@example(42, 60)
-def test_timed_out_command_is_killed_before_pull_and_the_session_accepts_a_new_process(pid: int, limit: int) -> None:
+@given(st.integers(1, 99999), st.integers(1, 120), st.booleans())
+@example(42, 60, True)
+@example(42, 60, False)
+def test_timed_out_command_is_killed_before_pull_and_the_session_accepts_a_new_process(
+    pid: int, limit: int, ran_to_its_limit: bool
+) -> None:
+    """A timeout that the SDK raises before the program's limit is its own request's, so the program did not fail."""
     e2b = pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import executor
+
+    now = 0.0
+
+    def wait_until_the_timeout() -> None:
+        nonlocal now
+        now += limit if ran_to_its_limit else max(0, limit - 2)
+        raise e2b.TimeoutException("deadline exceeded")
+
+    limit += 2
+    waits = [wait_until_the_timeout, lambda: SimpleNamespace(exit_code=0, stdout="retry", stderr="")]
     sandbox = Mock()
     command = sandbox.commands.run.return_value
     command.pid = pid
-    command.wait.side_effect = [
-        e2b.TimeoutException("deadline exceeded"),
-        SimpleNamespace(exit_code=0, stdout="retry", stderr=""),
-    ]
+    command.wait.side_effect = lambda: waits.pop(0)()
     pulled = []
 
     def pull(root):
@@ -147,7 +181,8 @@ def test_timed_out_command_is_killed_before_pull_and_the_session_accepts_a_new_p
         tmp_path = Path(folder)
         monkeypatch.setattr(session, "push", lambda root: None)
         monkeypatch.setattr(session, "pull", pull)
-        with pytest.raises(ProgramTimeoutError):
+        monkeypatch.setattr(executor, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None))
+        with pytest.raises(ProgramTimeoutError if ran_to_its_limit else ProgramLaunchError):
             session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=limit)
         assert pulled == [tmp_path]
         command.pid = pid + 1
