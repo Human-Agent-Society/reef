@@ -18,7 +18,7 @@ from hypothesis import strategies as st
 
 from reef.assembly import ScenarioReads, ServiceSettings, build_dispatcher, open_coordination
 from reef.control.scenario.registration import ModelStart
-from reef.core.work.evaluation import item_position
+from reef.core.work.evaluation import RETRY_WAIT_METADATA, item_position
 from reef.plugins.data_store import evaluation_call_item
 from reef.plugins.evaluation import ArtifactEvaluationRequest, EvaluationReads, PolicyModel
 from reef.plugins.work_queue import (
@@ -333,3 +333,83 @@ def test_mismatched_and_borrowed_reads_never_close_the_owner_and_plain_reads_can
             reads.list_scenarios()
         assert reads.scenario_owner("math") == "acme"
         assert reads.evaluation("math", "e1") == stored
+
+
+def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tmp_path, monkeypatch):
+    """Even unchanged finish times do not pin queue history. A hit only needs the page's details."""
+    deployment = settings(tmp_path)
+    request = ArtifactEvaluationRequest(
+        "artifact-1", "weights", {"name": "native"}, task_names=("a", "b", "c"), rollouts_per_task=500
+    )
+    with scenario_session(deployment, "math", owner="acme") as session:
+        session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
+        session.evaluations.fail("e1", error="failed", finished_at=2)
+    with (
+        closing(
+            open_coordination("sqlite", agent_record_dir=deployment.agent_record_dir, record_database_url=None)
+        ) as coordination,
+        closing(ScenarioReads.open(deployment)) as reads,
+    ):
+        queue = coordination.work_queue
+        reader = EvaluationReads(reads, queue, reads.data)
+        kind = EVALUATION_ROLLOUT_KIND_CONTRACT
+
+        def add(i, j, score):
+            rollout = EvaluationRollout(
+                "math",
+                "e1",
+                "artifact-1",
+                "weights",
+                i,
+                request.task_names[i],
+                j,
+                PolicyModel("m"),
+                {"name": "native"},
+                "docker",
+                {},
+            )
+            queue.append(kind.new_work(EVALUATIONS_QUEUE, rollout.item_id(), "math", kind.kind, rollout))
+            taken = queue.take(EVALUATIONS_QUEUE, "w", [kind.kind])
+            assert taken.id == rollout.item_id()
+            queue.finish(EVALUATIONS_QUEUE, taken.id, "w", {"score": score})
+            return taken.id
+
+        def page(failed=False):
+            return reader.rollout_page_json(
+                "math",
+                "e1",
+                offset=0,
+                limit=1,
+                calls=False,
+                state="failed" if failed else "all",
+                lowest_first=not failed,
+            )
+
+        add(1, 12, "failed")
+        first = add(1, 0, "failed")
+        add(2, 0, 0.5)
+        add(0, 0, 0.5)
+        assert page()["rollouts"][0]["task"] == "a"
+        read_items = queue.read_items
+        fetched = []
+
+        def read_page(name, ids, *, payload):
+            fetched.extend(ids)
+            return read_items(name, ids, payload=payload)
+
+        monkeypatch.setattr(queue, "read_items", read_page)
+        assert page(True)["total"] == 2
+        assert fetched == [first]
+        # Same count, new sequence. A waiting rollout no longer counts as a failure.
+        queue.write_metadata(EVALUATIONS_QUEUE, first, RETRY_WAIT_METADATA, True)
+        assert page(True)["total"] == 1
+        assert page(True)["rollouts"][0]["repeat"] == 12
+
+        def expire(name, ids, *, payload):
+            found = read_items(name, ids, payload=payload)
+            assert queue.maintenance.delete_final(finished_before=float("inf")) == 4
+            return found
+
+        monkeypatch.setattr(queue, "read_items", expire)
+        assert page(True)["total"] == 0
+        assert page()["rollouts"][0]["state"] == "waiting"
