@@ -255,7 +255,7 @@ def test_a_failed_job_reports_its_error_and_saves_no_checkpoint(component, clien
     client.fail = True
     failed = train(component, batch(), reference(objective))
     assert failed.state == "failed" and "uncertain remote optimizer result" in failed.error
-    assert failed.checkpoints == ()
+    assert failed.checkpoints == () and failed.metrics == {"trained_steps": 0}
     client.fail = False
     retried = train(component, batch(name="retry", rows=2), reference(objective))
     assert retried.state == "finished"
@@ -337,6 +337,19 @@ def test_a_job_with_parameters_tinker_does_not_take_is_refused_and_records_nothi
     with pytest.raises(KeyError):
         component.status("refused")
     assert client.calls == []
+
+
+def test_a_job_that_fails_after_a_checkpoint_reports_the_steps_that_it_saved(
+    component, client, objective, monkeypatch
+):
+    def fail_after_the_second_save(checkpoint, directory):
+        client.fail = directory.name == "4"
+
+    monkeypatch.setattr(component, "complete_artifact", fail_after_the_second_save)
+    failed = train(component, batch(6), reference(objective), save_interval=2)
+    assert failed.state == "failed" and "uncertain remote optimizer result" in failed.error
+    assert [checkpoint.step for checkpoint in failed.checkpoints] == [2, 4]
+    assert failed.metrics == {"trained_steps": 4}
 
 
 def test_a_restarted_component_resumes_a_job_after_its_last_checkpoint(config, client, objective):
@@ -587,6 +600,7 @@ def test_exclusive_state_dir_and_model_validation(component, config, inference, 
 def test_skip_and_an_algorithm_of_another_backend_do_not_mutate_remote(component, client):
     skipped = train(component, batch(), reference(SkippingObjective()))
     assert skipped.state == "finished" and skipped.checkpoints == ()
+    assert skipped.metrics["trained_steps"] == 0
     with pytest.raises(ValueError, match="must name a class that inherits TinkerAlgorithm"):
         train(component, batch(2), "reef.train.slime_backend.objectives.sao.algorithm:SaoAlgorithm")
     assert not client.calls
