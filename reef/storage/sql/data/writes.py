@@ -248,11 +248,17 @@ class ItemWrites:
 
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         """Prepare each trajectory without locking readers or retaining the other documents. Write the prepared
-        rows and remove the previous items in one transaction. Segment files from an interrupted preparation are
-        reclaimed by the store's ordinary unused-segment cleanup."""
+        rows and remove the previous items in one transaction, which locks in the order of ``write_creates`` for all
+        batches together: the scenarios, the previous items, then the new rows in ID order. Segment files from an
+        interrupted preparation are reclaimed by the store's ordinary unused-segment cleanup."""
         check_owner(owner)
         old = {check_item_id(item_id) for item_id in previous_ids}
+        # The place of each staged row in the file: its offset and length, in the order of the input.
+        places: dict[str, tuple[int, int]] = {}
         seen: set[str] = set()
+        # The scenarios and the sets of all the new trajectories.
+        scenarios: dict[str, str] = {}
+        sets: set[str] = set()
 
         def input_sizes() -> Iterator[tuple[NewItem, int]]:
             for item in items:
@@ -263,17 +269,41 @@ class ItemWrites:
                 seen.add(item.item_id)
                 yield item, len(trajectory_json(item.content).encode("utf-8"))
 
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as staged:
+        def staged_lines(sequences: Mapping[str, int]) -> Iterator[tuple[bytes, int]]:
+            for item_id in sequences or places:
+                offset, length = places[item_id]
+                staged.seek(offset)
+                yield staged.read(length), length
+
+        with tempfile.TemporaryFile() as staged:
             has_segments = False
             for batch in trajectory_batches(input_sizes()):
                 pending = self.prepare_create(owner, batch, None)
-                for row in pending.values.values():
+                for _, metadata, _ in pending.prepared:
+                    scenarios.update(metadata.get("scenarios", {}))
+                    sets.update(metadata.get(SET_KEYS["trajectory_set"], ()))
+                for item_id, row in pending.values.items():
                     has_segments = has_segments or row["segment_id"] is not None
-                    staged.write(canonical_json(row) + "\n")
-            staged.seek(0)
+                    line = canonical_json(row).encode("utf-8")
+                    places[item_id] = (staged.tell(), len(line))
+                    staged.write(line)
             # Take the table lock before the first batch, even if only a later batch uses segments.
             with self.database.transaction(segment_access="read" if has_segments else None) as connection:
-                for lines in trajectory_batches((line, len(line.encode("utf-8"))) for line in staged):
+                old_rows = self.database.rows(connection, owner, sorted(old), content=False) if old else {}
+                old_metadata = [json.loads(old_row["metadata_json"]) for old_row in old_rows.values()]
+                if any(metadata.get("kind") != "trajectory" for metadata in old_metadata):
+                    raise ValueError("the previous revision contains a non-trajectory item")
+                earlier = self.item_deletes.deleted_rows(connection, owner, list(old_rows)).values()
+                every_use = {"kind": "trajectory", "scenarios": scenarios, SET_KEYS["trajectory_set"]: sorted(sets)}
+                self.item_uses.lock_uses(
+                    connection,
+                    owner,
+                    [every_use, *old_metadata, *(json.loads(row["metadata_json"]) for row in earlier)],
+                )
+                if old_rows:
+                    self.database.rows(connection, owner, list(old_rows), lock=True, content=False)
+                sequences = self.database.reserve_sequences(connection, list(places))
+                for lines in trajectory_batches(staged_lines(sequences)):
                     prepared = []
                     values = {}
                     for line in lines:
@@ -282,15 +312,11 @@ class ItemWrites:
                         metadata = json.loads(row["metadata_json"])
                         # The prepared row owns the inline content or the immutable segment reference.
                         prepared.append((NewItem(item_id, {}, metadata), metadata, row["digest"]))
-                        values[item_id] = row
+                        values[item_id] = {**row, "sequence": sequences[item_id]} if sequences else row
                     pending = PendingCreate(prepared, values, {}, None)
                     self.write_creates(owner, [pending], nullcontext(connection))
-                if old:
-                    old_rows = self.database.rows(connection, owner, sorted(old), content=False)
-                    for old_row in old_rows.values():
-                        if json.loads(old_row["metadata_json"]).get("kind") != "trajectory":
-                            raise ValueError("the previous revision contains a non-trajectory item")
-                    deleted = self.item_deletes.delete_rows(connection, owner, old_rows) if old_rows else {}
+                if old_rows:
+                    deleted = self.item_deletes.delete_rows(connection, owner, old_rows)
                     left = [item_id for item_id in old_rows if item_id not in deleted]
                     # ``delete_rows`` keeps an item that another write put in the place of a checked one. The error
                     # ends the transaction, so that the new revision does not stand beside it. An item that another
