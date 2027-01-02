@@ -21,21 +21,27 @@ from reef.core.work.evaluation import (
     rollout_of,
 )
 from reef.core.work.images import PreparedImage
-from reef.core.work.queue import WorkItem
+from reef.core.work.queue import ATTEMPT_DEADLINE, WorkItem
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.lease import run_while_held
-from reef.evaluation.service.task_templates import TaskTemplateBuilder
-from reef.execution.workers import ItemFailedError, QueueWorker
+from reef.evaluation.service.task_templates import TaskTemplateBuilder, TemplatePendingError
+from reef.execution.workers import ItemFailedError, ItemPendingError, QueueWorker
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.work_queue import WorkQueue
 
 logger = logging.getLogger(__name__)
 
-#: The longest time one attempt waits for its task's templates, including time queued for a builder.
+#: The longest time one counted attempt waits for its task's templates, including time queued for a builder and time
+#: back in the queue.
 TEMPLATE_WAIT_S = 6 * 3600.0
 #: Upper bounds on the first and last waits between temporary template refusals, in seconds.
 TEMPLATE_FIRST_RETRY_S = 1.0
 TEMPLATE_MAX_RETRY_S = 30.0
+#: Bounds on the wait that a builder asks for with ``TemplatePendingError``, in seconds.
+TEMPLATE_MIN_PENDING_S = 1.0
+TEMPLATE_MAX_PENDING_S = 600.0
+#: The time before the deadline that the last check of a pending template gets, in seconds.
+TEMPLATE_LAST_CHECK_S = 30.0
 
 
 class TaskTemplateWorker(QueueWorker):
@@ -53,6 +59,10 @@ class TaskTemplateWorker(QueueWorker):
     trial then builds the template itself, and its failure is the rollout's failure; but a rollout that requires
     prepared templates fails with the item's error, and runs no trial. When the builder gives prepared images, the item
     finishes with them and the task digest that the builder got (``TaskTemplateResult``); else with an empty result. The trials of that digest start the images (``prepared_task_images``).
+
+    When the builder raises ``TemplatePendingError``, the item goes back to the queue with the builder's reason and
+    frees its slot (``ItemPendingError``). The attempt does not count, and its deadline stays in the item
+    (``WorkItem.attempt_deadline``), so neither a check nor a restart of the worker makes the wait longer.
 
     Purpose: the evaluation service starts one beside its ``EvaluationRolloutWorker``. A wait for a template builder
     then holds a slot of this worker, not a rollout slot of the evaluation or a sandbox slot.
@@ -86,7 +96,7 @@ class TaskTemplateWorker(QueueWorker):
         self.stopped.set()
 
     def run_item(self, item: WorkItem, lease_lost: threading.Event) -> Mapping[str, JsonValue]:
-        deadline = time.monotonic() + TEMPLATE_WAIT_S
+        deadline = self.attempt_deadline(item)
         rollout = rollout_of(item)
         owner = self.endpoints.task_owner(rollout)
         if rollout.owner is not None and owner != rollout.owner:
@@ -99,16 +109,36 @@ class TaskTemplateWorker(QueueWorker):
         task_directory, task_digest = self.endpoints.stored_task_version(rollout)
         if rollout.task_digest is not None and task_digest != rollout.task_digest:
             raise ItemFailedError("the task resolver returned different files from the pinned version")
-        images = asyncio.run(
-            run_while_held(
-                self.build_task_template(owner, rollout, task_directory, task_digest, deadline),
-                lease_lost,
-                self.stopped,
+        build_deadline = time.monotonic() + min(deadline - self.queue.current_time(), TEMPLATE_WAIT_S)
+        try:
+            images = asyncio.run(
+                run_while_held(
+                    self.build_task_template(owner, rollout, task_directory, task_digest, build_deadline),
+                    lease_lost,
+                    self.stopped,
+                )
             )
-        )
+        except TemplatePendingError as pending:
+            raise ItemPendingError(
+                f"the template of task {rollout.task_name!r} is pending: {pending}",
+                next_check(self.queue.current_time(), pending.retry_after_seconds, deadline),
+            ) from pending
         if images is None:
             return TaskTemplateResult().to_json()
         return TaskTemplateResult(images, task_digest).to_json()
+
+    def attempt_deadline(self, item: WorkItem) -> float:
+        """The time on the queue's clock at which the counted attempt of ``item`` ends. The first check of the attempt
+        writes it into the item, ``TEMPLATE_WAIT_S`` after the worker took the item, and each later one reads it."""
+        kept = item.attempt_deadline
+        if kept is not None:
+            return kept
+        started_at = item.attempt_started_at
+        deadline = (self.queue.current_time() if started_at is None else started_at) + TEMPLATE_WAIT_S
+        self.queue.write_metadata(
+            self.queue_name, item.id, ATTEMPT_DEADLINE, item.deadline_entry(deadline), lease=item
+        )
+        return deadline
 
     async def build_task_template(
         self,
@@ -121,12 +151,13 @@ class TaskTemplateWorker(QueueWorker):
         """Build the templates for the resolved task version within the attempt's monotonic deadline.
 
         Lookup, builder calls and waits share this deadline. The builder can return verified images or None.
-        Retry capacity timeouts within the remaining time. Expiry or another build error fails this queue attempt.
+        Retry capacity timeouts within the remaining time. A ``TemplatePendingError`` before the deadline ends the
+        check. Expiry or another build error fails this queue attempt.
         So does a result that ``TaskTemplateResult`` refuses: images that are not a tuple of ``PreparedImage``
         values, or two of them with the same directory and source image.
         """
         retry_seconds = TEMPLATE_FIRST_RETRY_S
-        last_refusal = None
+        last_refusal: Exception | None = None
         try:
             async with asyncio.timeout(deadline - time.monotonic()):
                 while time.monotonic() < deadline:
@@ -144,6 +175,11 @@ class TaskTemplateWorker(QueueWorker):
                         await asyncio.sleep(retry_seconds * random.uniform(0.5, 1.0))
                         retry_seconds = min(TEMPLATE_MAX_RETRY_S, retry_seconds * 2)
                         continue
+                    except TemplatePendingError as error:
+                        last_refusal = error
+                        if time.monotonic() < deadline:
+                            raise
+                        break
                     # A builder can suppress cancellation or return before the loop delivers it.
                     if time.monotonic() < deadline:
                         return images
@@ -154,6 +190,15 @@ class TaskTemplateWorker(QueueWorker):
         if last_refusal is not None:
             message += f": {last_refusal}"
         raise ReefError(message) from last_refusal
+
+
+def next_check(now: float, retry_after_seconds: float, deadline: float) -> float:
+    """When a worker checks a pending template again: after ``retry_after_seconds``, within its bounds, and at the
+    latest ``TEMPLATE_LAST_CHECK_S`` before ``deadline``. A check that is still pending after that waits for the
+    deadline, where the attempt fails."""
+    delay_seconds = min(max(retry_after_seconds, TEMPLATE_MIN_PENDING_S), TEMPLATE_MAX_PENDING_S)
+    last_check = deadline - TEMPLATE_LAST_CHECK_S
+    return min(now + delay_seconds, last_check if now < last_check else deadline)
 
 
 __all__ = ["TaskTemplateWorker"]
