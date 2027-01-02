@@ -101,6 +101,8 @@ OLD_AND_NEW: list[tuple[dict, Message]] = [
     ({"check": "archive"}, CheckPayload(ArchiveCheckPayload())),
     ({"refusal": None}, CheckResult(None)),
     ({"refusal": None, "modalities": ["image", "text"]}, CheckResult(None, ("image", "text"))),
+    ({"refusal": None, "parameters": {}}, CheckResult(None, parameters={})),
+    ({"refusal": None, "parameters": {"revision": "a"}}, CheckResult(None, parameters={"revision": "a"})),
     ({"refusal": "this component cannot train the job"}, CheckResult("this component cannot train the job")),
 ]
 

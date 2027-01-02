@@ -79,7 +79,7 @@ from reef.core.work.data import (
 from reef.core.work.queue import WorkItem
 from reef.protocol.base import JsonValue, canonical_json
 from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
-from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
+from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem, check_expected_digest
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.sql.trajectory_publication import TrajectoryPublisher
@@ -432,29 +432,62 @@ def write_export_archive(
     return count
 
 
-def item_archive(
-    data: DataAccess, owner: str, item_id: str, directory: Path, *, name: str | None = None, reference: bool = False
-) -> tuple[Path, str]:
-    """Write the archive of the item ``item_id`` of ``owner`` into ``directory``; return its file and media type.
+@dataclass(frozen=True)
+class ItemArchive:
+    """The download of one item (``item_archive``).
 
-    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. ``name`` is
-    None for the last part of the ID, or another name of the file and of the task's directory. Raise
-    ``ItemNotFoundError`` for an unknown ID.
+    Values: ``file`` is the path of a file, and ``media_type`` its content type. ``digest`` is the digest of the item
+    that the file was made from, so it names the files or the content in it, not the bytes of a tar.gz.
+
+    Purpose: a route sends the file, with ``digest`` as its ``ETag``.
     """
+
+    file: Path
+    media_type: str
+    digest: str
+
+
+def referenced_item(
+    data: DataAccess, owner: str, item_id: str, *, reference: bool = False, expected_digest: str | None = None
+) -> StoredItem:
+    """The item ``item_id`` of ``owner``, from ``read_reference`` with ``reference``. Raise ``ItemNotFoundError`` for
+    an unknown ID, and ``ItemDigestConflictError`` when ``expected_digest`` is given and is not its digest."""
     store = data.require_store()
     item = store.read_reference(owner, item_id) if reference else store.read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+    check_expected_digest(item, expected_digest)
+    return item
+
+
+def item_archive(
+    data: DataAccess,
+    owner: str,
+    item_id: str,
+    directory: Path,
+    *,
+    name: str | None = None,
+    reference: bool = False,
+    expected_digest: str | None = None,
+) -> ItemArchive:
+    """Write the archive of the item ``item_id`` of ``owner`` into ``directory``, and return it.
+
+    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. ``name`` is
+    None for the last part of the ID, or another name of the file and of the task's directory. ``reference`` and
+    ``expected_digest`` are as in ``referenced_item``. One read of the item gives its digest and its files, so a
+    replacement meanwhile does not mix two versions.
+    """
+    item = referenced_item(data, owner, item_id, reference=reference, expected_digest=expected_digest)
     if name is None:
         name = item_id.rsplit("/", 1)[-1]
     if item.kind == "task":
         archive = directory / f"{name}.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
-            tar.add(store.task_path(item), arcname=name)
-        return archive, "application/gzip"
+            tar.add(data.require_store().task_path(item), arcname=name)
+        return ItemArchive(archive, "application/gzip", item.digest)
     document = directory / f"{name}.json"
     document.write_text(json.dumps(dict(item.content or {}), ensure_ascii=False), encoding="utf-8")
-    return document, "application/json"
+    return ItemArchive(document, "application/json", item.digest)
 
 
 def add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
@@ -581,8 +614,10 @@ __all__ = [
     "ArchiveWriter",
     "ArchiveWriters",
     "FileWriter",
+    "ItemArchive",
     "S3Writer",
     "item_archive",
+    "referenced_item",
     "run_export",
     "run_import",
     "start_transfer",

@@ -96,6 +96,19 @@ def check_page(owner: str, after: object, limit: object, before: object = None) 
         raise ValueError("before must be a positive int")
 
 
+def check_max_bytes(item_filter: ItemFilter, content: bool, max_bytes: object) -> None:
+    """Raise ``ValueError`` unless ``max_bytes`` is None, or a positive int for a page with content of one kind other
+    than ``record``: the nodes of a trajectory share the content of its records, so a record has no size of its own."""
+    if max_bytes is None:
+        return
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive int")
+    if not content:
+        raise ValueError("max_bytes limits the content of a page, so it needs content")
+    if item_filter.kind is None or item_filter.kind == "record":
+        raise ValueError("max_bytes needs a kind other than record")
+
+
 def check_groups(owner: str, kind: object, key: object, scenario: object, before: object, limit: object) -> None:
     """Raise ``ValueError`` unless the arguments of ``DataStore.groups`` are valid."""
     check_page(owner, 0, limit, before)

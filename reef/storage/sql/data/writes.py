@@ -29,11 +29,13 @@ from reef.storage.data.item_writes import (
 )
 from reef.storage.data.items import (
     ItemConflictError,
+    ItemDigestConflictError,
     ItemNotFoundError,
     ItemRevisionConflictError,
     NewItem,
     ScenarioArchivedError,
     StoredItem,
+    check_expected_digest,
     check_expected_revisions,
 )
 from reef.storage.data.metadata import (
@@ -729,10 +731,13 @@ class ItemWrites:
             select(generations.c.generation).where(generations.c.owner == owner, generations.c.scenario == scenario)
         ).scalar_one_or_none()
 
-    def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
+    def replace_task(
+        self, owner: str, item_id: str, files: Path | TaskFilesReference, *, expected_digest: str | None = None
+    ) -> StoredItem:
         check_owner(owner)
 
         def write(connection: Connection, stored: StoredItem) -> StoredItem:
+            check_expected_digest(stored, expected_digest)
             digest = replaced_task_digest(owner, stored, files, self.database.task_files)
             if digest == stored.digest:
                 return stored
@@ -743,7 +748,12 @@ class ItemWrites:
             self.item_uses.begin_uses_again(connection, owner, stored)
             return replace(stored, digest=digest)
 
-        return self.replace_locked(owner, item_id, write)
+        try:
+            return self.replace_locked(owner, item_id, write)
+        except ItemNotFoundError as exc:
+            if expected_digest is None:
+                raise
+            raise ItemDigestConflictError(str(exc)) from None
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         check_owner(owner)

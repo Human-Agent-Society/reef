@@ -362,19 +362,34 @@ def query_items(
     limit: int,
     content: bool,
     before: int | None = None,
+    max_bytes: int | None = None,
 ) -> dict[str, Any]:
     """The items of ``owner`` in ``item_filter`` after ``after``, at most ``limit`` (``DataStore.query``):
     ``{owner, items, next}``, each item with its content when ``content`` (``item_json``), else without. With
     ``before``, the items come newest first, from the one just before ``before``.
 
     ``next`` is the ``after`` of the next page, or with ``before`` the ``before`` of the next page: the sequence of
-    the page's last item. It is null after the last item.
+    the page's last item. It is null after the last item. ``max_bytes`` ends the page before the item that would pass
+    it (``DataStore.query``). Then a page shorter than ``limit`` can have a ``next``, and the store tells whether an
+    item follows.
     """
-    found = data.require_store().query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+    store = data.require_store()
+    # A store plugin whose query lacks max_bytes still serves a page without it.
+    if max_bytes is None:
+        found = store.query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+    else:
+        found = store.query(
+            owner, item_filter, after=after, limit=limit, content=content, before=before, max_bytes=max_bytes
+        )
+    last = found[-1].sequence if found else None
+    more = len(found) == limit
+    if max_bytes is not None and last is not None and not more:
+        start, end = (last, None) if before is None else (after, last)
+        more = bool(store.query(owner, item_filter, after=start, limit=1, content=False, before=end))
     return {
         "owner": owner,
         "items": [item_json(item, content=content) for item in found],
-        "next": found[-1].sequence if len(found) == limit else None,
+        "next": last if more else None,
     }
 
 

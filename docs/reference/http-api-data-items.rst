@@ -137,6 +137,12 @@ Lists the owner's items in sequence order. All filters together select the items
    ``content`` : 0 or 1 : 0
        1 adds the content of each item.
 
+   ``max_bytes`` : integer : none
+       The page ends before the item that would bring its content above this many bytes. The first item always comes,
+       also when it is larger. It needs ``content=1`` and a ``kind`` other than ``record``. The bytes are those of the
+       stored JSON content in UTF-8, without the metadata. The response can be larger, because it escapes characters
+       outside ASCII. An older service ignores the parameter.
+
 **Response:** 200:
 
 .. container:: config
@@ -148,7 +154,8 @@ Lists the owner's items in sequence order. All filters together select the items
        Each ``{id, sequence, digest, metadata}``, and ``content`` when asked for.
 
    ``next`` : integer or null
-       The ``after`` or ``before`` of the next page; null when the page is not full.
+       The ``after`` or ``before`` of the next page; null when the page is not full. With ``max_bytes``, a page that
+       is not full also has it when more items follow, so read until it is null.
 
 **Errors:**
 
@@ -156,7 +163,7 @@ Lists the owner's items in sequence order. All filters together select the items
 
    400
        ``group_value`` without ``group_key``, ``split`` without ``scenario``, ``request_type`` without ``kind=record``,
-       or a value out of range.
+       ``max_bytes`` without ``content=1`` or without a ``kind`` other than ``record``, or a value out of range.
 
 **Example:**
 
@@ -271,7 +278,8 @@ Reads one item with its content.
 or ``groups/<x>``, or starts with ``sets/<x>`` reaches another route. Read such an item with `Read many items`_.
 
 **Response:** 200 with ``owner`` and the item: ``id``, ``sequence``, ``digest``, ``metadata`` and ``content``. The
-content of a task is null: `Download an item`_ gives its files.
+content of a task is null: `Download an item`_ gives its files. The response sets ``ETag`` to ``"<digest>"``. It changes
+with the content, not with the metadata. For a record, it leaves out ``created_at``.
 
 **Errors:**
 
@@ -608,18 +616,29 @@ content. ``<name>`` is the last segment of the ID.
    ``expires_in`` : integer : 3600
        With ``signed=1``: the life of the URL, 1 to 86400 seconds.
 
+   ``digest`` : string : none
+       The ``digest`` that you read. Reef sends the file, or makes the URL, only while the item has it. The URL checks
+       it again when it is opened, so it never gives a later version.
+
 **Response:** 200 with the file, or with ``{"url": string, "expires_at": number}`` (Unix seconds). A ``GET`` of ``url``
-without ``Authorization`` opens the download until ``expires_at``. Reef does not check that the item exists when it
-makes the URL.
+without ``Authorization`` opens the download until ``expires_at``. Without ``digest``, Reef does not check that the
+item exists when it makes the URL.
+
+A file comes with ``ETag: "<digest>"``, the digest of the item that it holds. Two archives of the same task can differ
+in their bytes.
 
 **Errors:**
 
 .. container:: errors
 
+   400
+       ``digest`` is not 64 lowercase hexadecimal digits, or ``expires_in`` is outside its range.
    401
        A signed URL that expired or changed, or whose token was removed. Ask for a new one.
    404
-       An unknown item. With ``signed=1``, only the returned URL gives this error.
+       An unknown item. With ``signed=1`` and no ``digest``, only the returned URL gives this error.
+   412
+       The item has another digest than ``digest`` (``precondition_failed``). Read the item again.
 
 **Example:**
 
@@ -630,8 +649,11 @@ makes the URL.
       curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/sum-391/archive \
         -H "Authorization: Bearer $REEF_TOKEN" -o sum-391.tar.gz
 
-The signature covers the path, the ``path`` and ``component`` queries and the expiry. Without service tokens, the URL
-has no signature.
+The signature covers the path, the ``path``, ``component`` and ``digest`` queries and the expiry. Without service
+tokens, the URL has no signature.
+
+An older service ignores ``digest`` and sends no ``ETag``, so compare the ``ETag`` of a file with the digest that you
+asked for. It refuses a signed URL with ``digest`` with 401.
 
 Group items by a metadata key
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

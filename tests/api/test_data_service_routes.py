@@ -806,3 +806,25 @@ def test_a_client_reads_a_single_training_job_of_its_scenario(tmp_path: Path) ->
             assert body["request_id"]
 
     served(dispatcher, check)
+
+
+def test_a_listing_with_a_byte_limit_pages_to_the_last_item(tmp_path: Path) -> None:
+    async def check(client: TestClient) -> None:
+        assert (await upload_trajectories(client, AUTH, "t1", "t2", "t3", scenario=None, base=DATA)).status == 201
+        size = len(json.dumps(atif("t1"), separators=(",", ":")))
+        listing = f"{DATA}?kind=trajectory&content=1&max_bytes={2 * size}"
+        first = await (await client.get(listing, headers=AUTH)).json()
+        assert [item["content"] for item in first["items"]] == [atif("t1"), atif("t2")]
+        last = await (await client.get(f"{listing}&after={first['next']}", headers=AUTH)).json()
+        assert ([item["id"] for item in last["items"]], last["next"]) == (["t3"], None)
+
+        for refused in (
+            "kind=trajectory&content=1&max_bytes=0",
+            "kind=trajectory&content=1&max_bytes=x",
+            "kind=trajectory&max_bytes=10",
+            "kind=record&content=1&max_bytes=10",
+            "content=1&max_bytes=10",
+        ):
+            assert (await client.get(f"{DATA}?{refused}", headers=AUTH)).status == 400, refused
+
+    served(dispatcher_for(tmp_path, live=upload_live()), check)
