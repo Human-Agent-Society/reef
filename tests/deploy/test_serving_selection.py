@@ -154,8 +154,25 @@ def test_a_profile_shapes_each_engine_group_and_num_gpus_counts_the_host_s_servi
 
 
 @pytest.mark.parametrize(
+    "settings",
+    [
+        slime(inference_options={"max-loras-per-batch": "1"}),
+        slime(inference_profiles={"small": {"options": {"max_loras_per_batch": "1"}}}),
+    ],
+)
+def test_lora_batch_limit_reaches_the_engine_from_options_or_a_profile(settings):
+    config: dict = {"reef": {}}
+    prepare_engine_serving(config, settings)
+    serving = serving_runtime_config(slime(**config["reef"]), SlimeDeployment(), ADAPTER)
+    assert serving["options"] == {"max-loras-per-batch": "1"}
+    assert serving["adapter_capacity"] == 2
+
+
+@pytest.mark.parametrize(
     ("changes", "message"),
     [
+        ({"inference_options": {"max-loaded-loras": 3}}, "max-loaded-loras is managed by Reef"),
+        ({"inference_options": {"max-loras-per-bat": 1}}, "max-loras-per-bat is managed by Reef"),
         ({"inference_profiles": {"a": {}, "b": {}}}, "inference.profiles names one profile"),
         ({"inference_profiles": {"a": {}}, "tensor_parallel_size": 2}, "set tensor-parallel-size and options in"),
         ({"inference_profiles": {"a": {}}, "inference_options": {"x": 1}}, "set tensor-parallel-size and options in"),
