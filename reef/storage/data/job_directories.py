@@ -12,7 +12,6 @@ import tempfile
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -20,6 +19,7 @@ from typing import Any
 
 from reef.core.work.jobs import JobLoader, JobPayload
 from reef.protocol.training.job_data import JobData
+from reef.storage.data.job_batches import ordered_job_reads
 from reef.storage.data.job_data import (
     JOB_DATA_PREFIX,
     JobDataReader,
@@ -158,8 +158,14 @@ class JobDirectories(JobDataReader, JobLoader[TrainingJob]):
         files = job_task_files(directory)
         if not files:
             return ()
-        with ThreadPoolExecutor(max_workers=TASK_PATH_READERS) as readers:
-            return tuple(readers.map(lambda task: self.task_files.path(task.partition, task.digest), files))
+        paths: list[Path] = []
+
+        def read(index: int) -> Path:
+            task = files[index]
+            return self.task_files.path(task.partition, task.digest)
+
+        ordered_job_reads(len(files), TASK_PATH_READERS, read, lambda _, path: paths.append(path))
+        return tuple(paths)
 
     def open(self, value: Mapping[str, Any]) -> JobDataRef:
         """The reference that ``JobDataRef.to_dict`` wrote as ``value``. Opening it records a use of its directory."""

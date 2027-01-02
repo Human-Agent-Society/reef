@@ -53,11 +53,10 @@ import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from threading import Condition
-from typing import IO, Any
+from typing import Any
 
 from reef.protocol.samples import (
     FILES_DIGEST_PATTERN,
@@ -72,6 +71,7 @@ from reef.protocol.samples import (
 )
 from reef.protocol.training.job_data import JobData, sample_modalities
 from reef.protocol.training.modalities import TEXT_AND_IMAGES, TEXT_ONLY, check_modalities
+from reef.storage.data.job_batches import ordered_job_reads
 
 JOB_DATA_FORMAT = 2
 #: The format of a directory with a trajectory that trains more than once.
@@ -303,11 +303,13 @@ def sample_entry(line: str | bytes, directory: Path, number: int) -> dict[str, A
     return entry
 
 
-def decode_rows(lines: Iterable[str | bytes], task_paths: Sequence[Path], directory: Path) -> Iterator[JobRow]:
-    """Restore a local path per task and stream the rows without reading any files."""
+def decode_rows(
+    lines: Iterable[str | bytes | dict[str, Any]], task_paths: Sequence[Path], directory: Path
+) -> Iterator[JobRow]:
+    """Restore a local path per task. A caller that inspected the JSON can pass the parsed object directly."""
     paths = iter(task_paths)
     for number, line in enumerate(lines, start=1):
-        entry = sample_entry(line, directory, number)
+        entry = line if isinstance(line, dict) else sample_entry(line, directory, number)
         repeat = line_repeat(entry, directory)
         try:
             if entry.get("kind") == "task":
@@ -328,6 +330,19 @@ def decode_rows(lines: Iterable[str | bytes], task_paths: Sequence[Path], direct
 JOB_DATA_PREFIX = "job-data"
 
 
+@contextmanager
+def staged_job_data(directory: Path) -> Iterator[Path]:
+    """Publish a complete directory with one rename and discard the staging directory on error."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
+    try:
+        yield staged
+        os.replace(staged, directory)
+    except BaseException:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+
+
 def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobData:
     """Write ``rows``, in job order, as a job data directory at ``directory``, which must not exist.
 
@@ -339,9 +354,7 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
     ``ValueError`` for rows of both kinds of samples, or for a task whose directory the task file store does not
     keep. The directory is not written when a row raises.
     """
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    staged = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
-    try:
+    with staged_job_data(directory) as staged:
         digest = hashlib.sha256()
         sample_count = 0
         modalities = TEXT_ONLY
@@ -360,11 +373,7 @@ def write_job_data_rows(rows: Iterable[Sample], directory: Path) -> WrittenJobDa
                 sample_count += 1
         written = WrittenJobData(digest.hexdigest(), sample_count, kind, modalities=modalities)
         (staged / JOB_FILE).write_bytes(job_file(written))
-        os.replace(staged, directory)
-        return written
-    except BaseException:
-        shutil.rmtree(staged, ignore_errors=True)
-        raise
+    return written
 
 
 class SampleBatches(ABC):
@@ -401,12 +410,45 @@ class SampleBatches(ABC):
         return
 
 
+@dataclass(frozen=True)
+class EncodedBatch:
+    """The result of ``encode_batch``, ready to write without retaining the original samples.
+
+    Each line carries its kind, the exact bytes to write, and the canonical bytes to hash.
+    The sample count includes repeats. The writer combines the modalities of all batches.
+    """
+
+    lines: list[tuple[SampleKind, bytes, bytes]]
+    sample_count: int
+    modalities: frozenset[str]
+
+
+def encode_batch(batches: SampleBatches, index: int) -> EncodedBatch:
+    """Read, validate and encode one batch without sharing file or digest state between workers."""
+    samples = batches.read_batch(index)
+    repeats = batches.read_repeats(index)
+    if repeats is None:
+        repeats = (1,) * len(samples)
+    row_modalities = [sample_modalities(sample) for sample in samples]
+    batches.check_modalities(index, row_modalities)
+    lines = []
+    count = 0
+    for sample, repeat in zip(samples, repeats, strict=True):
+        row = JobRow(sample, repeat)
+        entry = sample_line(row.sample)
+        if row.repeat > 1:
+            entry[REPEAT_KEY] = row.repeat
+        lines.append((entry["kind"], (sample_text(entry) + "\n").encode(), key_encoding(entry)))
+        count += row.repeat
+    return EncodedBatch(lines, count, TEXT_ONLY.union(*row_modalities))
+
+
 def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int) -> WrittenJobData:
     """Write the samples of ``batches``, in job order, as a job data directory at ``directory``, which must not exist.
 
-    ``workers`` threads read and encode batches at once. A thread writes the lines of its batch to ``samples.jsonl``
-    and adds them to the key after the thread of the batch before; it holds its batch until then, so at most
-    ``workers`` batches are in memory. A line is the JSON of ``sample_line`` in insertion order, just as for serial
+    Up to ``workers`` batches are read and encoded at once. The caller writes the lines and updates the key
+    in order, reporting each batch before admitting the next read. A single worker runs on the calling thread.
+    A line is the JSON of ``sample_line`` in insertion order, just as for serial
     writes. The key uses ``key_encoding`` and is independent of object order, batches and ``workers``.
 
     The function writes a sibling temporary directory and renames it, so a reader never sees part of a directory.
@@ -417,79 +459,29 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
     """
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise ValueError(f"job data is written by a positive number of workers, got {workers!r}")
-    directory.parent.mkdir(parents=True, exist_ok=True)
-    staged = Path(tempfile.mkdtemp(prefix=f".{directory.name}.", dir=directory.parent))
     digest = hashlib.sha256()
     ordered = hashlib.sha256()
-    turn = Condition()
-    next_index = 0
-    line_count = 0
-    sample_count = 0
+    line_count = sample_count = 0
     kind: SampleKind | None = None
     modalities = TEXT_ONLY
-    failed = False
 
-    def write(index: int, lines_file: IO[bytes]) -> bool:
-        # Whether the lines of the batch are written: another batch's error stops this one.
-        nonlocal next_index, line_count, sample_count, kind, modalities, failed
-        try:
-            if failed:
-                return False
-            lines: list[tuple[bytes, bytes]] = []
-            kinds: set[SampleKind] = set()
-            samples = batches.read_batch(index)
-            repeats = batches.read_repeats(index) or (1,) * len(samples)
-            row_modalities = [sample_modalities(sample) for sample in samples]
-            batches.check_modalities(index, row_modalities)
-            batch_modalities = TEXT_ONLY.union(*row_modalities)
-            for row in (JobRow(sample, repeat) for sample, repeat in zip(samples, repeats, strict=True)):
-                kinds.add("task" if isinstance(row.sample, TaskSample) else "trajectory")
-                entry = sample_line(row.sample)
-                if row.repeat > 1:
-                    entry[REPEAT_KEY] = row.repeat
-                lines.append(((sample_text(entry) + "\n").encode(), key_encoding(entry)))
-            with turn:
-                turn.wait_for(lambda: failed or next_index == index)
-                if failed:
-                    return False
-                if kind is not None:
-                    kinds.add(kind)
-                if len(kinds) > 1:
-                    raise ValueError(f"job data at {directory} holds both trajectories and tasks")
-                for line, encoded in lines:
-                    digest.update(encoded)
-                    ordered.update(line)
-                    lines_file.write(line)
-                line_count += len(lines)
-                sample_count += sum(repeats)
-                modalities |= batch_modalities
-                kind = next(iter(kinds), kind)
-                next_index += 1
-                turn.notify_all()
-            return True
-        except BaseException:
-            with turn:
-                failed = True
-                turn.notify_all()
-            raise
+    def write(index: int, batch: EncodedBatch) -> None:
+        nonlocal line_count, sample_count, kind, modalities
+        for row_kind, line, encoded in batch.lines:
+            if kind is not None and kind != row_kind:
+                raise ValueError(f"job data at {directory} holds both trajectories and tasks")
+            kind = row_kind
+            digest.update(encoded)
+            ordered.update(line)
+            lines_file.write(line)
+        line_count += len(batch.lines)
+        sample_count += batch.sample_count
+        modalities |= batch.modalities
+        batches.batch_written(index)
 
-    try:
-        with (
-            (staged / SAMPLES_FILE).open("wb") as lines_file,
-            ThreadPoolExecutor(max_workers=workers, thread_name_prefix="job-data") as writers,
-        ):
-            # The pool starts the batches in order, so the batch whose turn it is has always started.
-            writes = [writers.submit(write, index, lines_file) for index in range(batches.batch_count)]
-            try:
-                for index, written_batch in enumerate(writes):
-                    if written_batch.result():
-                        batches.batch_written(index)
-            except BaseException:
-                # An error of ``batch_written`` is no error of a batch, so the threads do not know of it yet.
-                with turn:
-                    failed = True
-                    turn.notify_all()
-                raise
+    with staged_job_data(directory) as staged:
+        with (staged / SAMPLES_FILE).open("wb") as lines_file:
+            ordered_job_reads(batches.batch_count, workers, lambda index: encode_batch(batches, index), write)
         written = WrittenJobData(
             digest.hexdigest(),
             sample_count,
@@ -499,11 +491,7 @@ def write_job_data_batches(batches: SampleBatches, directory: Path, workers: int
             sample_digest=ordered.hexdigest() if kind == "trajectory" else None,
         )
         (staged / JOB_FILE).write_bytes(job_file(written))
-        os.replace(staged, directory)
-        return written
-    except BaseException:
-        shutil.rmtree(staged, ignore_errors=True)
-        raise
+    return written
 
 
 def write_job_data(data: JobData, directory: Path) -> WrittenJobData:
@@ -602,13 +590,14 @@ def job_task_samples(directory: Path) -> Iterator[TaskSample]:
     with (directory / SAMPLES_FILE).open(encoding="utf-8") as lines:
         for number, line in enumerate(lines, start=1):
             try:
-                files = json.loads(line)["files"]
+                entry = json.loads(line)
+                files = entry["files"]
                 if FILES_DIGEST_PATTERN.fullmatch(files["digest"]) is None:
                     raise ValueError("digest must be 64 lowercase hexadecimal characters")
                 name = files["name"]
                 if name in ("", ".", "..") or "/" in name or "\0" in name:
                     raise ValueError(f"{name!r} is not the name of a directory")
-                (row,) = decode_rows([line], [Path(name)], directory)
+                (row,) = decode_rows([entry], [Path(name)], directory)
             except (KeyError, TypeError, ValueError, RecursionError) as exc:
                 raise ValueError(f"{directory}/{SAMPLES_FILE} line {number} holds no valid task: {exc!r}") from exc
             # ``decode_rows`` refuses a line of another kind, because the task path is then left over.
