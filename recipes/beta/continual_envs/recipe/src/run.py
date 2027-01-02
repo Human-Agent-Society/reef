@@ -5,7 +5,7 @@ A round waits for nothing. It looks at everything that is under way, does what c
 when to look again:
 
 1. The job that runs: once it ended, keep its rewards, review the pool of tasks when a review is due, and propose the
-   trained artifact. A recipe without tests serves it.
+   trained artifact. A recipe without tests serves it. After ``FAILED_JOBS`` failed jobs in a row, the run ends.
 2. The traffic: read the reports after the cursor. While the pool has room and fewer than ``OPEN_WINDOWS`` windows are
    under way, each window of ``window_sessions`` sessions gives one start: the sessions of the window that scored at most
    ``max_score``. The other reports wait in Reef, after the cursor.
@@ -55,6 +55,10 @@ BATCH_BYTES = 32 * 1024 * 1024
 #: The windows whose start waits or whose run works. At this many, the script reads no further: the traffic stays in
 #: Reef, and neither a round nor the state grows with it.
 OPEN_WINDOWS = 16
+#: The failed jobs in a row that end the run: its config does not change, so each later job would fail alike.
+FAILED_JOBS = 3
+#: The characters of a job's error that the state and the reason of the run keep.
+ERROR_CHARACTERS = 500
 
 reef = Reef.from_env()
 config = reef.config
@@ -115,6 +119,9 @@ progress: dict[str, Any] = {
     # The job that runs or is about to: {number, tasks, filed}; and the number of the next job.
     "job": None,
     "jobs": 0,
+    # The jobs that failed since the last one that finished, and the error of the last one.
+    "failed_jobs": 0,
+    "job_error": "",
     # The artifact of the last job, and the round that proposes it.
     "proposal": None,
     **store.load(),
@@ -138,7 +145,11 @@ def end_job() -> None:
     if not training.ended:
         return
     if training.state == "failed":
+        progress["failed_jobs"] += 1
+        progress["job_error"] = str(training.error)[:ERROR_CHARACTERS]
         print(f"job {job['number']} failed: {training.error}")
+    else:
+        progress["failed_jobs"] = 0
     retired = pool.job_ended(job["tasks"], (training.metrics or {}).get("rollout_rewards") or {})
     for task, reason in retired.items():
         print(f"the review retired the task {task}: {reason}")
@@ -146,6 +157,16 @@ def end_job() -> None:
         progress["proposal"] = {"round": number, "artifact": training.artifact_id}
     progress["job"] = None
     store.save(progress)
+
+
+def end_run() -> None:
+    """End the run after its last failed job, and cancel the runs of the generation service that it leaves."""
+    for record in progress["runs"]:
+        try:
+            service.cancel(record["run_id"])
+        except ServiceError as exc:
+            print(f"the run {record['run_id']} is not cancelled: {exc}")
+    reef.finish(f"{FAILED_JOBS} jobs in a row failed: {progress['job_error']}")
 
 
 # ---------------------------------------------------------------------------------------------------- 2. the traffic
@@ -573,6 +594,9 @@ def start_job() -> None:
 
 
 end_job()
+if progress["failed_jobs"] >= FAILED_JOBS:
+    end_run()
+    raise SystemExit(0)
 if progress["proposal"] is not None and progress["proposal"]["round"] == number:
     # Also in an attempt after a stop, whose round lost the proposal.
     reef.propose(progress["proposal"]["artifact"])
