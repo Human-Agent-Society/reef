@@ -683,11 +683,12 @@ class RemoteSession(ProgramExecutor):
         archive = f"/tmp/reef-pull-{secrets.token_hex(6)}.tgz"
         try:
             # An archive over the limit comes back empty, so the host never holds more than the limit of it.
-            # As root: the run can take the access to a file away from the sandbox's user.
+            # As root for the whole run, which can take the access to a file away from the sandbox's user. The run
+            # cannot replace its root, but any directory in it, also with a link to what only root can read.
             self.run(
                 f"tar czf {archive} -C {shlex.quote(remote)} . &&"
                 f' if [ "$(wc -c < {archive})" -gt {MAX_RUN_BYTES} ]; then : > {archive}; fi',
-                as_root=True,
+                as_root=not relative,
             )
             data = self.read_file(archive)
         finally:

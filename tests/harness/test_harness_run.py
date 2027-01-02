@@ -252,7 +252,9 @@ def test_run_cleanup_failure_is_not_suppressed(tmp_path: Path, monkeypatch) -> N
     (root / "a" / "link").symlink_to(outside)
     (root / "a" / "b").chmod(0)
     remove_run_root(root)
-    assert not root.exists() and (outside / "file").read_text() == "kept"
+    root.symlink_to(outside)
+    remove_run_root(root)
+    assert not root.is_symlink() and (outside / "file").read_text() == "kept"
 
 
 def test_nonzero_exit_code_is_reported_not_raised(tmp_path: Path) -> None:

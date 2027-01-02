@@ -142,9 +142,11 @@ def remove_any_tree(root: Path) -> None:
 
 
 def remove_run_root(root: Path) -> None:
-    """Remove a root, also one that its run damaged."""
+    """Remove a root, also one that its run damaged. A link in its place goes, and what it leads to stays."""
 
-    if not root.exists() and not root.is_symlink():
+    if root.is_symlink():
+        root.unlink()
+    if not root.exists():
         return
 
     try:
