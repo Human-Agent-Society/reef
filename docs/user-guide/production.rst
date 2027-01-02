@@ -257,7 +257,9 @@ Tell Reef the addresses that others use, and keep the engine addresses private:
 Restart a service
 ~~~~~~~~~~~~~~~~~
 
-A service that stops loses no work: its work waits in the queues until a process takes it again. While it is down:
+A service that stops loses no work: its work waits in the queues until a process takes it again. Its open requests
+have 20 seconds to end. Then Reef cuts them and stores the record of each cut stream. Give a process 30 seconds between
+the stop signal and a kill, for example ``docker stop --time 30``. While it is down:
 
 .. list-table::
    :header-rows: 1
