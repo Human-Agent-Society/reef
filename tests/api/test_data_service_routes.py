@@ -858,7 +858,8 @@ def test_each_stored_item_reads_downloads_and_deletes_by_its_id(item_ids: list[s
             read = await client.get(item, headers=AUTH)
             head = await client.head(archive, headers=AUTH)
             download = await client.get(archive, headers=AUTH)
-            assert await download.json() == (await read.json())["content"]
+            stored = await read.json()
+            assert (stored["id"], stored["content"], await download.json()) == (item_id, atif(item_id), atif(item_id))
             name = content_disposition_filename(parse_content_disposition(download.headers["Content-Disposition"])[1])
             deleted = await client.delete(item, headers=AUTH)
             statuses = [response.status for response in (read, head, download, deleted)]
