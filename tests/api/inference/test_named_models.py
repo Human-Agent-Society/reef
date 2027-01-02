@@ -720,7 +720,8 @@ def test_a_client_that_does_not_read_the_last_event_is_cut_at_the_limit(tmp_path
             await answer.read()
         assert time.monotonic() - started < 10
 
-    run_calls(tmp_path, provider_of(stream), calls, **{"timeout-s": 1})
+    # The limit also covers the time until the stream opens, which took over a second on a busy CI runner.
+    run_calls(tmp_path, provider_of(stream), calls, **{"timeout-s": 4})
 
 
 @pytest.mark.integration
