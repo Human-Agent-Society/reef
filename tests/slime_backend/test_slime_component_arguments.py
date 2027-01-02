@@ -149,19 +149,26 @@ def test_teacher_arguments_are_prefixed_once_and_conflicting_sources_never_reach
 
 @pytest.mark.property
 def test_overlapping_rollouts_correct_for_old_weights_unless_the_job_or_its_loss_does() -> None:
+    """A trajectory job of the same deployment runs no task, so it keeps its own loss."""
     family = resolve_loss_family(SLIME_ALGORITHMS["sft"])
-    for overlaps, option, compares, loss, centers in product(
-        (False, True), (None, False, True), (False, True), (None, "ppo", "reinforce"), (False, True)
+    for path, harbor, option, compares, loss, centers in product(
+        (SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH),
+        ({}, {"harbor": {}}),
+        (None, False, True),
+        (False, True),
+        (None, "ppo", "reinforce"),
+        (False, True),
     ):
         with worker_launch() as (_, build_calls, patch):
             patch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
             args = build_calls["args"]
-            args.rollout_function_path = TASK_ASYNC_ROLLOUT_PATH if overlaps else SLIME_SYNC_ROLLOUT_PATH
+            args.rollout_function_path = path
             args.use_tis = option is True
             args.use_rollout_logprobs, args.pg_loss_type, args.use_score_centering = compares, loss, centers
             options = {} if option is None else {"use-tis": option}
-            job = SlimeJobParameters.from_parameters({"objective": "sft", "options": options})
+            job = SlimeJobParameters.from_parameters({"objective": "sft", "options": options, **harbor})
             parsed, _, _ = argument_module.job_slime_arguments(settings(), family, job)
+            overlaps = path == TASK_ASYNC_ROLLOUT_PATH and bool(harbor)
             needed = not compares or loss == "reinforce" or centers
             assert parsed.use_tis is (option is True or (option is None and overlaps and needed))
 
