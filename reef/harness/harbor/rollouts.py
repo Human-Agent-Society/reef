@@ -31,7 +31,7 @@ from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from reef_client.client import ReefClient, ReefClientError
 
@@ -47,6 +47,7 @@ from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, env
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
 from reef.harness.harbor.capture_mode import call_aborted, capture_mode
 from reef.harness.harbor.rollout_slots import RolloutSlots
+from reef.harness.harbor.shared_agent import SHARED_AGENT_MOUNT, NpmAgent, shared_agents
 from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import TaskRollout
@@ -61,6 +62,8 @@ DEFAULT_AGENT: Mapping[str, object] = {
 #: The import path of Terminus 2 whose run ends for the verifier when its context is full, instead of failing
 #: (``ContextEndedTerminus2``). It takes the configuration of ``DEFAULT_AGENT``.
 CONTEXT_ENDED_TERMINUS = "reef.harness.harbor.terminus:ContextEndedTerminus2"
+#: The import path of the agent that runs an adapter's tree (``TreeAgent``), which this module cannot import.
+TREE_AGENT = "reef.harness.harbor.agent:TreeAgent"
 #: A placeholder for SDKs that require a key. The trial's private URL authorizes access to the proxy.
 PLACEHOLDER_API_KEY = "reef"
 #: The file of a task directory that holds the task's own extra instructions.
@@ -142,6 +145,12 @@ class ReefEvalLab(TaskLab):
         # A Lab binds its asyncio primitives to the loop of its first use, so every rollout gets its own Lab.
         # reef-eval types each override by name; the caller's mapping passes through as it is.
         options: dict[str, Any] = dict(overrides)
+        environment = options.get("environment")
+        image = await asyncio.to_thread(self.shared_agent_image, agent, environment)
+        if image is not None and isinstance(environment, Mapping):
+            mount = {"type": "image", "source": image, "target": SHARED_AGENT_MOUNT, "read_only": True}
+            options["environment"] = {**environment, "mounts": [*environment.get("mounts", ()), mount]}
+            agent = {**agent, "kwargs": {**cast(Mapping[str, object], agent["kwargs"]), "shared_agent": True}}
         lab = Lab(self.work_dir)
         try:
             row = await lab.run(str(task_path), dict(agent), tags=dict(tags), key=key, **options)
@@ -152,6 +161,22 @@ class ReefEvalLab(TaskLab):
         row_tags = dict(row.tags)
         rewards = {str(name): float(value) for name, value in dict(row.rewards).items()}
         return RolloutRow(rewards=rewards, error=str(row_tags.get("error") or ""), trial_uri=row.uri)
+
+    def shared_agent_image(self, agent: Mapping[str, object], environment: object) -> str | None:
+        """The image with the prepared files of ``agent`` for a trial on Docker (``SharedAgents.image``), or None for a
+        trial that installs its agent, as on a cloud sandbox."""
+        kwargs = agent.get("kwargs")
+        if (
+            agent.get("import_path") != TREE_AGENT
+            or not isinstance(kwargs, Mapping)
+            or kwargs.get("install_kind") != "npm"
+            or not isinstance(environment, Mapping)
+            or environment.get("type") != "docker"
+        ):
+            return None
+        return shared_agents.image(
+            NpmAgent.of(kwargs["package"], kwargs["version"], kwargs["packages"], kwargs["commands"])
+        )
 
     async def build_environment(self, task_path: Path, *, overrides: Mapping[str, object]) -> str:
         row = await self.run(
