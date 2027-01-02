@@ -13,12 +13,17 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import pytest
-from aiohttp import web
+from aiohttp import content_disposition_filename, parse_content_disposition, web
 from aiohttp.test_utils import TestClient, TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from yarl import URL
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.backend import DefaultStart, FileDownload
@@ -33,6 +38,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import Caller, RequestAuthorizer
 from reef.core.http.routes import PublicRoute, RouteTarget
+from reef.core.http.web import attachment_header
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
@@ -848,3 +854,49 @@ def test_a_listing_with_a_byte_limit_pages_to_the_last_item(tmp_path: Path) -> N
             assert (await client.get(f"{DATA}?{refused}", headers=AUTH)).status == 400, refused
 
     served(dispatcher_for(tmp_path, live=upload_live()), check)
+
+
+@settings(max_examples=12, deadline=None)
+@given(
+    st.lists(
+        st.text(st.characters(exclude_characters="/\0", exclude_categories=["Cs"]), max_size=80).map("i{}".format),
+        min_size=1,
+        max_size=5,
+        unique=True,
+    )
+)
+@example(['i say "hi"', "i two\nlines", "i\r\nX-Injected: 1", "i\u00e9\\", "i" * 300, "i" + "\u6f22" * 300])
+def test_each_stored_item_reads_downloads_and_deletes_by_its_id(item_ids: list[str]) -> None:
+    answers: list[tuple[str, list[int], str | None, set[str]]] = []
+
+    async def check(client: TestClient) -> None:
+        lines = {"Content-Type": "application/x-ndjson", **AUTH}
+        body = "\n".join(json.dumps(atif(item_id)) for item_id in item_ids)
+        assert (await client.post(f"{DATA}/trajectories", headers=lines, data=body)).status == 201
+        for item_id in item_ids:
+            item = URL(f"{DATA}/{quote(item_id, safe='')}", encoded=True)
+            archive = URL(f"{item}/archive", encoded=True)
+            read = await client.get(item, headers=AUTH)
+            head = await client.head(archive, headers=AUTH)
+            download = await client.get(archive, headers=AUTH)
+            stored = await read.json()
+            assert (stored["id"], stored["content"], await download.json()) == (item_id, atif(item_id), atif(item_id))
+            name = content_disposition_filename(parse_content_disposition(download.headers["Content-Disposition"])[1])
+            deleted = await client.delete(item, headers=AUTH)
+            statuses = [response.status for response in (read, head, download, deleted)]
+            answers.append((item_id, statuses, name, set(download.headers)))
+
+    with TemporaryDirectory() as directory:
+        served(dispatcher_for(Path(directory), live=upload_live()), check)
+    for item_id, statuses, name, headers in answers:
+        assert statuses == [200] * 4 and "X-Injected" not in headers, item_id
+        # A file system takes the name, and it is the ID's unless that is too long.
+        assert name is not None and len(name.encode()) <= 255 and name.endswith(".json"), item_id
+        stem = name.removesuffix(".json")
+        assert item_id == stem or (item_id.startswith(stem) and len(f"{item_id}.json".encode()) > 255), item_id
+    assert len(answers) == len(item_ids)
+
+
+def test_the_name_of_a_long_task_archive_keeps_its_whole_extension() -> None:
+    for name, kept in (("t" * 249, "t" * 248), ("t" * 248, "t" * 248)):
+        assert attachment_header(f"{name}.tar.gz")["Content-Disposition"] == f'attachment; filename="{kept}.tar.gz"'
