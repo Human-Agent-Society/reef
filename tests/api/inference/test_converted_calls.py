@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,7 +12,7 @@ from typing import Any
 import aiohttp
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestServer
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from reef_client.provider_protocol import SSEFrameDecoder, frame_data
@@ -25,18 +24,13 @@ from reef.core.serving import ServedArtifact
 from reef.core.snapshot import SnapshotRef
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint
-from reef.inference.api import app as app_module
 from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH
-from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMInferenceHandler
 from reef.protocol.records import AgentRecord
-from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.api.inference.test_inference_request_payload import recorded_inferences, streamed_reply
 from tests.evaluation.test_artifact_endpoint import StartedElsewhereRuntime, call
 from tests.support.chat_backend import BODIES, PATCH, USAGE, ChatBackend, answer_chunks, chunk
-from tests.support.coordination import memory_coordination
-from tests.support.inference_app import build_inference_app
 from tests.support.replica import SCENARIO, replica_client
 from tests.support.tokenizers import FakeTokenizer
 
@@ -215,61 +209,6 @@ def test_one_evaluation_endpoint_recovers_a_transient_failure_in_each_dialect_an
             first, retried = backend.bodies[index * 2 :]
             assert first == retried and first["model"] == "engine-model"
         assert backend.bodies[0] != backend.bodies[2]
-
-
-@pytest.mark.integration
-def test_only_converting_services_load_the_converter_and_shutdown_waits_for_the_worker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    loaded, release, finished = threading.Event(), threading.Event(), threading.Event()
-    load_converter = app_module.load_litellm
-    workers = []
-
-    def load() -> None:
-        workers.append(threading.current_thread())
-        loaded.set()
-        assert release.wait(30)
-        load_converter()
-        finished.set()
-
-    monkeypatch.setattr(app_module, "load_litellm", load)
-
-    class ConvertedEngines(FixedEngineClients):
-        converts_calls = True
-
-    async def run() -> None:
-        with closing(memory_coordination()) as coordination, closing(SQLiteScenarioStorage(tmp_path)) as storage:
-            native = build_inference_app(coordination, storage, FixedEngineClients(ChatBackend()), tokens=None)
-            async with TestClient(TestServer(native)) as client:
-                assert (await client.get("/healthz")).status == 200
-            assert not workers
-            app = build_inference_app(coordination, storage, ConvertedEngines(ChatBackend()), tokens=None)
-            closing_converter = asyncio.Event()
-            converter = app.cleanup_ctx[-1]
-
-            async def observed(application):
-                worker = converter(application)
-                await anext(worker)
-                yield
-                closing_converter.set()
-                assert await anext(worker, None) is None
-                assert finished.is_set()
-
-            app.cleanup_ctx[-1] = observed
-            async with TestClient(TestServer(app)) as client:
-                assert await asyncio.to_thread(loaded.wait, 30)
-                assert (await client.get("/healthz")).status == 200 and not finished.is_set()
-                shutdown = asyncio.create_task(client.close())
-                try:
-                    await asyncio.wait_for(closing_converter.wait(), 10)
-                    assert not shutdown.done() and not finished.is_set()
-                finally:
-                    release.set()
-                    await asyncio.wait_for(shutdown, 30)
-            (worker,) = workers
-            assert worker is not threading.current_thread() and finished.is_set()
-
-    asyncio.run(run())
 
 
 @pytest.mark.property

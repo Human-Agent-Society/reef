@@ -23,6 +23,7 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.backend import FileDownload, RepositoryBackend, StoredFiles, StoredTree
 from reef.artifact.composite import compose_snapshot, link_immutable_or_copy, link_or_copy
+from reef.artifact.temporary_contents import TemporaryContents
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import COMPONENTS_METADATA_KEY, ComponentEntry, SnapshotComponents
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SELECTION_VIEW_PREFIX, SnapshotRef
@@ -80,6 +81,8 @@ class Repository(ArtifactRepository):
         self.materialized_stored: dict[str, Artifact] = {}
         #: The stored content that exists for one staged snapshot of ``stored_trees`` alone, by its revision.
         self.owned_content: dict[str, str] = {}
+        #: The content that control stores for one publication. Control sets one that notes each name.
+        self.temporary_contents = TemporaryContents(backend.contents)
         self.selections: dict[str, ArtifactSelection] = {}
         self.selection_lock = Lock()
         self._process_id = uuid.uuid4().hex
@@ -551,9 +554,9 @@ class Repository(ArtifactRepository):
                 composed.discard()
             owned = self.owned_content.pop(artifact.ref.revision, None)
             if owned is not None:
-                # The snapshot keeps the files. A failure leaves content that no job item names.
+                # The snapshot keeps the files. A failure leaves the content for the next control instance.
                 try:
-                    self.backend.contents.discard(owned)
+                    self.temporary_contents.discard(owned)
                 except ArtifactError:
                     logger.warning("could not discard the stored content %s", owned)
         path = artifact.local_path

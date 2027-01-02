@@ -574,13 +574,13 @@ class CommitArtifacts:
         if content.local_path is None:
             raise ReefError(f"scenario {self.commits.name!r}: a staged component needs its local files")
         name = f"staged:{content.artifact_id}"
-        backend = self.commits.repository.backend
-        backend.contents.store(name, content.local_path)
+        contents = self.commits.repository.temporary_contents
+        contents.store(name, content.local_path)
         try:
             stored = Artifact(content.ref, None, metadata=content.storage_metadata, content=name)
             return self.stage_stored_combination(next_commit_number, stored, component, owned=True)
         except BaseException:
-            backend.contents.discard(name)
+            contents.discard(name)
             raise
 
     def recorded_selection(self, ref: SnapshotRef) -> ArtifactSelection | None:

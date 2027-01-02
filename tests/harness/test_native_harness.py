@@ -303,6 +303,35 @@ def test_tool_results_carry_closed_error_codes_and_validate_arguments(tmp_path: 
     )
 
 
+@given(entry=st.sampled_from([".reef", ".reef/tool-output", ".reef/tool-output/1-c1.txt"]), dangling=st.booleans())
+def test_a_long_result_never_follows_a_link_that_a_tool_left(entry: str, dangling: bool) -> None:
+    class Note(ToolRunner):
+        def __call__(self, args, workdir):
+            return "x" * (MAX_RESULT_CHARS + 5)
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        workdir, outside = root / "work", root / "outside"
+        target = outside / "missing" if dangling else outside
+        if entry.endswith(".txt") and not dangling:
+            target = outside / "kept.txt"
+        outside.mkdir()
+        (outside / "kept.txt").write_text("kept", encoding="utf-8")
+        link = workdir / entry
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+
+        output = workdir / ".reef" / "tool-output" / "1-c1.txt"
+        result = _invoke({"note": ToolModule("note", "", {}, Note())}, "note", "{}", workdir, full_output_path=output)
+
+        assert {path.name: path.read_text() for path in outside.iterdir()} == {"kept.txt": "kept"}
+        assert not result["is_error"] and result["meta"]["truncated"]
+        # A link at the file's own name is replaced. One at a directory leaves the run without the file.
+        assert ("output_file" in result["meta"]) is entry.endswith(".txt")
+        if entry.endswith(".txt"):
+            assert not output.is_symlink() and output.read_text() == "x" * (MAX_RESULT_CHARS + 5)
+
+
 def test_native_loop_runs_seed_tools_and_logs_everything_the_model_saw(tmp_path: Path, fake_model) -> None:
     result = _run(tmp_path, fake_model, {**NATIVE_SEED_FILES, "rules.md": "Be brief."})
     kinds = [event["type"] for event in result.trajectory]

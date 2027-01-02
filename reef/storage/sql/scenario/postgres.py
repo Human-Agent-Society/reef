@@ -56,7 +56,7 @@ from reef.storage.scenario.state_documents import StateStorageReads
 from reef.storage.scenario.store import OwnerReads, ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
-from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
+from reef.storage.sql.scenario.commits import COMMIT_WRITERS, SQLCommitHistory, commit_table
 from reef.storage.sql.scenario.database import SQLScenarioDatabase
 from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
@@ -480,6 +480,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
             self,
             ScopedTable(self._database.commit_table, scope={"storage_id": self.storage_id}),
             pending=self.state_storage().open(PENDING_EVALUATIONS),
+            writers=self.state_storage().open(COMMIT_WRITERS),
             label=f"postgres://{self._database.schema}/record-store/{self.storage_id}/commits",
             durable=True,
         )

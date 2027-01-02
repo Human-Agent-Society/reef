@@ -6,7 +6,7 @@ Split out from ``reef.inference.api.service`` with zero back-references.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 from aiohttp import web
 
@@ -24,7 +24,6 @@ from reef.inference.api.service import INFERENCE_OPERATIONS, INFERENCE_PATHS, In
 from reef.inference.api.startup_status import KnownScenarios, StartupStatus
 from reef.inference.connections import ProviderConnections
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
-from reef.inference.dialects import load_litellm
 from reef.inference.engine_clients import DeploymentEngineClients
 from reef.inference.engine_contracts import EngineClients, FixedEngineClients
 from reef.inference.named_models import NamedModels
@@ -34,19 +33,9 @@ from reef.storage.scenario.store import ScenarioStorage
 
 def add_inference_routes(app: web.Application, replica: InferenceReplica) -> None:
     """Add the model routes of ``replica`` (see the module rules) to ``app``, and open the replica's provider
-    connections, and those of its named models, while ``app`` runs: they close after the app's requests end.
-    For engines whose calls Reef converts, load the converter in a thread when ``app`` starts, so that no client
-    waits the seconds that it takes."""
+    connections, and those of its named models, while ``app`` runs: they close after the app's requests end."""
     app.cleanup_ctx.append(replica.connections.while_app_runs)
     app.cleanup_ctx.append(replica.named_models.connections.while_app_runs)
-
-    async def converter(app: web.Application) -> AsyncIterator[None]:
-        loading = asyncio.create_task(asyncio.to_thread(load_litellm))
-        yield
-        await loading
-
-    if replica.engines.converts_calls:
-        app.cleanup_ctx.append(converter)
 
     def checked(route: str) -> str:
         path = "/v1/" + route

@@ -506,7 +506,7 @@ def concrete_path(template: str) -> str:
         pattern = match.group(2) or ""
         if pattern == r"\d{1,9}":
             return "1"
-        if pattern and pattern != ".+":
+        if pattern and pattern not in (".+", r"[\s\S]+"):
             return pattern.split("|")[0]
         return "missing"
 

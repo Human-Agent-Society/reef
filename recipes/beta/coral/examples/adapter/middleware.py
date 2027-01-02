@@ -227,7 +227,7 @@ def _extra_headers_receive(receive: Any, reef_headers: Mapping[str, str], scope:
     ``extra_headers`` (caller-provided entries win nothing — the adapter
     owns this channel, same rule as the header path), and replays it as a
     single message with a corrected ``content-length``. Non-JSON bodies
-    pass through untouched.
+    pass through untouched. Later messages are those of ``receive``.
     """
 
     async def buffered() -> dict:
@@ -244,7 +244,8 @@ def _extra_headers_receive(receive: Any, reef_headers: Mapping[str, str], scope:
 
     async def replay() -> dict:
         if state["done"]:
-            return {"type": "http.request", "body": b"", "more_body": False}
+            # A streamed response waits here for the client to disconnect. An answer without a wait stops the event loop.
+            return await receive()
         result = await buffered()
         state["done"] = True
         if result["passthrough"] is not None:

@@ -1112,6 +1112,8 @@ def test_a_warm_catalog_and_a_read_only_follower_track_commits_and_repeated_acti
         scenario_storage=SQLiteScenarioStorage(tmp_path / "records"),
         coordination=memory_coordination(),
     ).start()
+    # A follower writes no commits, so it does not take them from the writer.
+    follower.lifecycle.registry.factory.control_writer = None
     try:
         writer_scenario = writer.lifecycle.registry.get_or_create("math")
         scenario = writer_scenario

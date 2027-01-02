@@ -18,6 +18,9 @@ REQUIRE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 #: An env item names a variable the harness reads from the environment, so it is an identifier.
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+#: A half of a surrogate pair: a JSON string can hold it as an escape, and UTF-8 cannot.
+LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
 
 def parse_requires(value: object, *, limit: int | None = MAX_REQUIRES) -> list[dict[str, Any]]:
     """Read ``requires`` as ``{name, kind, check?, prompt?}`` records. A ValueError names the first bad item.
@@ -57,6 +60,9 @@ def parse_requires(value: object, *, limit: int | None = MAX_REQUIRES) -> list[d
             )
         if prompt is not None and not isinstance(prompt, str):
             raise ValueError(f"requires[{index}].prompt must be a string when present")
+        for field, text in (("check", check), ("prompt", prompt)):
+            if text is not None and LONE_SURROGATE.search(text):
+                raise ValueError(f"requires[{index}].{field} must be text that UTF-8 can hold")
         prompt = prompt.strip() if isinstance(prompt, str) else ""
         if len(prompt) > MAX_REQUIRE_PROMPT:
             raise ValueError(f"requires[{index}].prompt must be at most {MAX_REQUIRE_PROMPT} characters")
