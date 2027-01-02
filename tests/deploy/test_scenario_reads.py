@@ -19,6 +19,7 @@ from hypothesis import strategies as st
 
 from reef.assembly import ScenarioReads, ServiceSettings, build_dispatcher, open_coordination
 from reef.control.scenario.registration import ModelStart
+from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.work.evaluation import RETRY_WAIT_METADATA, item_position
 from reef.plugins.data_store import evaluation_call_item
 from reef.plugins.evaluation import ArtifactEvaluationRequest, EvaluationReads, PolicyModel
@@ -356,7 +357,12 @@ def test_mismatched_and_borrowed_reads_never_close_the_owner_and_plain_reads_can
 def ended_rollouts(tmp_path):
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest(
-        "artifact-1", "weights", {"name": "native"}, task_names=("a", "b", "c"), rollouts_per_task=500
+        "artifact-1",
+        "weights",
+        {"name": "native"},
+        task_names=("a", "b", "c"),
+        rollouts_per_task=500,
+        collection=EvaluationCollection("sample", "task", (("first", ("a", "b")), ("last", ("c",)))),
     )
     with scenario_session(deployment, "math", owner="acme") as session:
         session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
@@ -409,7 +415,7 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
                 lowest_first=not failed,
             )
 
-        add(1, 12, "failed")
+        later = add(1, 12, "failed")
         first = add(1, 0, "failed")
         add(2, 0, 0.5)
         add(0, 0, 0.5)
@@ -429,6 +435,18 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         fetched.clear()
         assert page(True)["total"] == 2
         assert fetched == [first]
+        fetched.clear()
+        subset = reader.rollout_page_json(
+            "math", "e1", offset=1, limit=1, calls=False, state="failed", benchmark="first", lowest_first=True
+        )
+        assert subset["total"] == 2 and subset["rollouts"][0]["repeat"] == 12
+        assert fetched == [later]
+        fetched.clear()
+        last = reader.rollout_page_json(
+            "math", "e1", offset=0, limit=1, calls=False, benchmark="last", lowest_first=True
+        )
+        assert last["total"] == 500 and last["rollouts"][0]["task"] == "c"
+        assert len(fetched) == 1
         projected.assert_called_once()
         # Remote reads advance a queue-wide cursor even for changes to another evaluation.
         other = add(0, 0, 0.5, "e2")
@@ -468,6 +486,31 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         monkeypatch.setattr(queue, "read_items", expire)
         assert page(True)["total"] == 0
         assert page()["rollouts"][0]["state"] == "waiting"
+
+
+def test_failure_page_reloads_when_a_new_repeat_masks_retention_during_lookup(tmp_path, monkeypatch):
+    with ended_rollouts(tmp_path) as (reads, queue, add):
+        reader = EvaluationReads(reads, queue, reads.data)
+        old = add(1, 0, "failed")
+        read_items, prefix_changes = queue.read_items, queue.prefix_changes
+
+        def expire(name, ids, *, payload):
+            assert list(ids) == [old]
+            assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
+            return read_items(name, ids, payload=payload)
+
+        def insert_before_count(name, sequence, **kwargs):
+            # SQL reads changed rows and the prefix count in different statements.
+            delta = prefix_changes(name, sequence, **kwargs)
+            assert delta.count == 0
+            add(1, 1, "failed")
+            return replace(delta, count=prefix_changes(name, sequence, **kwargs).count)
+
+        monkeypatch.setattr(queue, "read_items", expire)
+        monkeypatch.setattr(queue, "prefix_changes", insert_before_count)
+        page = reader.rollout_page_json("math", "e1", offset=0, limit=1, calls=False, state="failed")
+        assert page["total"] == 1
+        assert page["rollouts"][0]["repeat"] == 1
 
 
 @pytest.mark.property

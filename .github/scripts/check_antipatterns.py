@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Reef source for high-risk anti-patterns: unsafe extractall(), blocking time.sleep(), and asyncio.run() in async def."""
+"""Check Reef source for high-risk anti-patterns. Each message says what to write instead."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = ROOT / "reef"
+#: The module that holds the safe forms of ``asyncio.shield`` and of waiting for a cancelled task.
+CANCELLATION_MODULE = "reef/core/cancellation.py"
 UNSAFE_EXTRACT_FILTERS = (None, "fully_trusted")
 
 
@@ -79,6 +81,19 @@ def _is_asyncio_run(node: ast.AST) -> bool:
     )
 
 
+def is_shield(node: ast.expr) -> bool:
+    return (isinstance(node, ast.Attribute) and node.attr == "shield" and ast.unparse(node.value) == "asyncio") or (
+        isinstance(node, ast.Name) and node.id == "shield"
+    )
+
+
+def suppresses_cancel(node: ast.Call) -> bool:
+    if ast.unparse(node.func) not in ("suppress", "contextlib.suppress"):
+        return False
+    names = {ast.unparse(argument).rpartition(".")[2] for argument in node.args}
+    return bool(names & {"CancelledError", "BaseException"})
+
+
 def _direct_async_calls(func: ast.AsyncFunctionDef, predicate: Callable[[ast.Call], bool]) -> list[ast.Call]:
     found: list[ast.Call] = []
 
@@ -116,6 +131,26 @@ def inspect_source(source: str, path: str) -> list[Finding]:
                     node.lineno,
                     node.col_offset + 1,
                     "extractall() must pass a safe filter= (not None or 'fully_trusted')",
+                )
+            )
+        elif path != CANCELLATION_MODULE and isinstance(node, ast.Call) and is_shield(node.func):
+            findings.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    "asyncio.shield() lets a cancelled caller leave running work behind; use run_to_end() of "
+                    f"{CANCELLATION_MODULE}, or await_shared() for a task that someone else keeps",
+                )
+            )
+        elif isinstance(node, ast.Call) and suppresses_cancel(node):
+            findings.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    "suppressing CancelledError also swallows the cancel of the caller; use cancel_and_wait() of "
+                    f"{CANCELLATION_MODULE}",
                 )
             )
         elif isinstance(node, ast.AsyncFunctionDef):
