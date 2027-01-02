@@ -23,7 +23,6 @@ from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.training.job_data import JobData
-from reef.samples.recorded import make_multi_turn_policy_trajectory
 
 
 def call(index, messages, response):
@@ -207,7 +206,7 @@ def test_a_teacher_scoring_the_same_call_uses_exact_sampled_ids_or_skips_failed_
     sample = make_trajectory([record]).with_metadata(teacher=TeacherRequest().as_json())
     template = Mock()
     if reason in ("stop", "length"):
-        (rendered,) = rendered_samples(sample, template)
+        (rendered,) = rendered_samples(sample, template).segments
         assert rendered.training["tokens"] == rendered.training["teacher_tokens"] == prompt + reply
         assert rendered.training["loss_mask"] == [1] * len(reply)
     else:
@@ -238,40 +237,6 @@ def test_rendering_a_mixed_job_reports_each_omitted_position_and_keeps_its_neigh
     for index, reason in omitted.items():
         assert reason in result.left_out[index]
         assert f"{result.left_out[index]} ({reasons.count(reason)})" in result.reasons()
-
-
-tokens = st.lists(st.integers(1, 100), min_size=1, max_size=8)
-
-
-@given(tokens, tokens, tokens, st.booleans())
-@example([1], [2], [4, 5], False)
-@example([1], [2, 3], [4], True)
-def test_realigning_a_shorter_prompt_keeps_every_final_output_token(prompt, dropped, reply, probabilities):
-    """The second turn drops initial scaffold and rewrites the first response at the tolerance boundary."""
-
-    def sampled(name, prefix, output):
-        training = {"tokens": prefix + output, "loss_mask": [1] * len(output)}
-        if probabilities:
-            training.update(
-                rollout_log_probs=[-i / 10 for i in output],
-                topk_indices=[[i] for i in output],
-                topk_log_probs=[[-i / 10] for i in output],
-            )
-        return AgentRecord(
-            name, "math", RequestType.INFERENCE, {"response": {"training": training}}, 1.0, artifact_id="a"
-        )
-
-    records = [sampled("one", prompt + dropped, [3]), sampled("two", prompt, reply)]
-    sample = make_multi_turn_policy_trajectory(
-        records, 1.0, source_agent_record_id="two", scaffold_tolerance=len(dropped), realign_threshold=len(dropped) + 1
-    )
-    assert sample is not None
-    assert sample.training["tokens"] == prompt + reply
-    assert sample.training["loss_mask"] == [1] * len(reply)
-    if probabilities:
-        assert sample.training["rollout_log_probs"] == [-i / 10 for i in reply]
-        assert sample.training["topk_indices"] == [[i] for i in reply]
-        assert sample.training["topk_log_probs"] == [[-i / 10] for i in reply]
 
 
 @given(text, st.booleans())

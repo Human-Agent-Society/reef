@@ -17,7 +17,7 @@ from reef.control.operations.data_transfer import transfer_json
 from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.workers.scenario_deletes import DeletedScenarioFollower
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
-from reef.core.messages import Message
+from reef.core.messages import DeclarativeMessage, Message
 from reef.core.training_jobs import TrainingAttempt
 from reef.core.training_request import TrainingRequest
 from reef.core.work.data import DATA_EXPORT_KIND, DATA_EXPORT_KIND_CONTRACT, DATA_QUEUE, DataExportRequest, ItemCount
@@ -41,6 +41,7 @@ from reef.execution.workers import (
     ItemDeferredError,
     ItemFailedError,
     ItemHandedBackError,
+    ItemPendingError,
     QueueWorker,
     ServiceWorker,
     WorkerStoppedError,
@@ -69,6 +70,7 @@ __all__ = [
     "TASK_TEMPLATE_KIND",
     "DataExportRequest",
     "DataWorker",
+    "DeclarativeMessage",
     "DeletedScenarioFollower",
     "EvaluationCall",
     "EvaluationCallSummary",
@@ -79,6 +81,7 @@ __all__ = [
     "ItemDeferredError",
     "ItemFailedError",
     "ItemHandedBackError",
+    "ItemPendingError",
     "JobPayload",
     "JobRequestSummary",
     "Message",

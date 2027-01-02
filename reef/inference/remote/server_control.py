@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 
 from aiohttp import web
 
-from reef.core.cancellation import wait_ended
+from reef.core.cancellation import run_to_end
 from reef.core.http import remote
 from reef.core.http.remote import ENGINE_GROUP_NAME, OWNER_SEQUENCE_HEADER
 from reef.inference.remote.engine_group import EngineGroup
@@ -26,17 +26,12 @@ async def control_call[T](group: EngineGroup, function: Callable[[], T], *, muta
 
     Cancellation of a mutation also quarantines a pinned group. A cancelled read leaves its pins intact.
     """
-    task = asyncio.create_task(asyncio.to_thread(function))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
+
+    def quarantine_mutated() -> None:
         if mutates and group.pins.enabled:
             group.pins.quarantine()
-        await wait_ended(task)
-        # Retrieve a thread exception; the cancellation is the outcome of this call.
-        if not task.cancelled():
-            task.exception()
-        raise
+
+    return await run_to_end(asyncio.to_thread(function), on_cancel=quarantine_mutated)
 
 
 class EngineControl:

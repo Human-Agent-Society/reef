@@ -169,8 +169,8 @@ class RuntimeContractError(ReefError):
 class RuntimeLoadMismatchError(RuntimeContractError):
     """The binding selected for a request does not hold.
 
-    The engine refused the selected model name before it generated (HTTP 421). The inference replica retries such a
-    request once while the client has received no response.
+    The engine refused the selected model name before it generated (HTTP 421). The inference replica holds such
+    a request and tries it again, within a bound, while the client has received no response.
     """
 
 

@@ -99,7 +99,7 @@ Run the publication and storage tests with Ray in the CPU environment from `Chec
 
 .. code:: bash
 
-   python -m pytest -n 0 -rs tests/slime_backend/test_checkpoint_publication.py tests/slime_backend/test_checkpoint_storage.py
+   python -m pytest -n 0 -rs tests/slime_backend/test_checkpoint_publication.py tests/slime_backend/test_checkpoint_storage*.py
 
 Interrupt a save at a named operation. Retry it with and without a saved job entry.
 Check what the publisher received and what the journal recorded. If the saved start changed,

@@ -132,16 +132,14 @@ def test_the_rule_alone_decides_about_a_requested_change_of_the_native_loop(tmp_
         first = made("first")
         assert active_harness(scenario) == first
 
-        dispatcher.settings.set_evaluation_and_activation("agents", {"activation": NEVER})
+        dispatcher.settings.change_settings("agents", {"activation": NEVER})
         second = made("second")
         assert active_harness(scenario) == first
         end_evaluation(dispatcher, scenario, second, 1.0)
         assert active_harness(scenario) == first
 
         evaluated = {"module": "evaluated", "config": {"min_mean_score": 0.5}}
-        dispatcher.settings.set_evaluation_and_activation(
-            "agents", {"artifact_evaluation": {"model": "m"}, "activation": evaluated}
-        )
+        dispatcher.settings.change_settings("agents", {"artifact_evaluation": {"model": "m"}, "activation": evaluated})
         third = made("third")
         end_evaluation(dispatcher, scenario, third, 0.4)
         assert active_harness(scenario) == first

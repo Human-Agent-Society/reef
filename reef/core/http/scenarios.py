@@ -6,11 +6,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import cast
 
+from reef.core.snapshot import RootSource
 from reef.core.work.data import check_owner
 from reef.protocol.base import ReefError
 
 #: The number of buckets for conversations. A weight is a number of buckets.
 BUCKET_COUNT = 100
+#: The keys of an update that change a scenario's stored settings. The update stores them in one write, and the ETag
+#: of the settings covers them.
+UPDATED_SETTINGS = ("artifact_evaluation", "activation", "serving_config")
 
 
 @dataclass(frozen=True)
@@ -99,12 +103,16 @@ def creation_fields(payload: Mapping[str, object]) -> tuple[str, str | None, str
     return name, owner, cast(str | None, artifact_id), cast(str | None, component), serves, model
 
 
-def scenario_response(name: str, owner: str | None, components: dict[str, str]) -> dict[str, object]:
-    """Include the legacy artifact ID only for a single component."""
+def scenario_response(
+    name: str, owner: str | None, components: dict[str, str], start: RootSource
+) -> dict[str, object]:
+    """The answer of a creation. ``start`` is what the scenario was created from, so a client whose first answer was
+    lost can check it. The legacy artifact ID is there only for a single component."""
     answer: dict[str, object] = {
         "scenario": name,
         "owner": owner,
         "components": components,
+        "start": start.to_dict(),
     }
     if len(components) == 1:
         answer["artifact_id"] = next(iter(components.values()))
@@ -113,8 +121,7 @@ def scenario_response(name: str, owner: str | None, components: dict[str, str]) 
 
 def check_update(payload: Mapping[str, object]) -> None:
     """Reject an empty body and unknown keys."""
-    settings = {"artifact_evaluation", "activation", "serving_config", "served", "component"}
-    if not payload or set(payload) - settings:
+    if not payload or set(payload) - {*UPDATED_SETTINGS, "served", "component"}:
         raise ValueError("expected artifact_evaluation, activation, serving_config or served settings")
 
 

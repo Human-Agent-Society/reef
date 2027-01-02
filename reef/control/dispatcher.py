@@ -14,7 +14,7 @@ from reef.control.data_access import DataAccess
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
-from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.operational_metrics import OperationalMetrics
 from reef.control.scenario.live_objects import LiveObjects, close_runtimes
 from reef.control.scenario.registry import ScenarioDirectory

@@ -51,7 +51,7 @@ def job_data(groups, counts, prefix="r") -> JobData:
 @pytest.mark.parametrize("schedule", [slime_schedule, tinker_schedule], ids=["slime", "tinker"])
 @given(
     size=st.integers(max_value=0) | st.booleans() | st.floats() | st.text(max_size=6),
-    unit=st.sampled_from(["sample", "comparison_set"]),
+    unit=st.sampled_from(["sample", "attempt", "comparison_set"]),
     packing=st.none() | st.integers(1, 6),
 )
 @example(0, "sample", None)
@@ -178,6 +178,8 @@ def test_shuffle_is_replayable_across_backends_and_job_renumbering(count, size) 
 @example(10, [6, 9, 2, 7, 4, 1, 12], 2)
 @example(4, [0, 4, 1, 1, 5, 0], 3)
 @example(10, [], 2)
+@example(10, [6, 6, 6, 4, 4, 4, 0], 2)
+@example(12, [9, 8, 7, 3, 2, 0, 2, 3], 7)
 def test_packing_preserves_indices_and_only_oversized_singletons_exceed_capacity(limit, counts, factor):
     packs = pack_rollouts(counts, limit)
     assert sorted(chain.from_iterable(packs)) == list(range(len(counts)))
@@ -187,13 +189,17 @@ def test_packing_preserves_indices_and_only_oversized_singletons_exceed_capacity
         assert len(pack) == 1 or sum(counts[index] for index in pack) <= limit
     assert pack_rollouts([n * factor for n in counts], limit * factor) == packs
 
-    # Check each placement against the partial packs, independent of the sorted index of free space.
+    # A linear scan in pack creation order breaks ties in favor of the earliest pack.
     remaining = {}
     owner = {i: tuple(pack) for pack in packs for i in pack}
     for i in sorted(range(len(counts)), key=counts.__getitem__, reverse=True):
-        choices = [space for space in remaining.values() if space > 0 and space >= counts[i]]
+        choices = (pack for pack, space in remaining.items() if space > 0 and space >= counts[i])
+        best = min(choices, key=remaining.__getitem__, default=None)
         pack = owner[i]
-        assert remaining.get(pack) == min(choices, default=None)
+        if best is None:
+            assert pack not in remaining
+        else:
+            assert pack == best
         remaining[pack] = remaining.get(pack, limit) - counts[i]
 
 
@@ -216,3 +222,23 @@ def test_empty_packing_still_checks_capacity(limit):
         pack_rollouts([], limit)
     with pytest.raises(ValueError, match="packing_length"):
         StepScheduling.from_parameter({"packing_length": limit})
+
+
+@pytest.mark.property
+@given(st.lists(st.integers(1, 4), min_size=1, max_size=8), st.integers(1, 4), st.booleans())
+@example([1, 3, 2], 2, False)
+def test_the_segments_of_an_attempt_share_one_optimizer_step(segments, size, shuffle) -> None:
+    owners = [attempt for attempt, count in enumerate(segments) for _ in range(count)]
+    marks = [{"index": index, "count": count} for count in segments for index in range(count)]
+    data = job_data(["g"] * len(owners), [2] * len(owners))
+    marked = tuple(
+        sample.with_training(segment=mark) if mark["count"] > 1 else sample
+        for sample, mark in zip(data.samples, marks, strict=True)
+    )
+    steps = tinker_schedule(JobData("job", marked), "attempt", StepScheduling(shuffle=shuffle), step_size=size).steps
+    assert sorted(chain.from_iterable(steps)) == list(range(len(owners)))
+    attempts = [{owners[row] for row in step} for step in steps]
+    assert sum(map(len, attempts)) == len(segments)
+    assert [len(step) for step in attempts] == [
+        min(size, len(segments) - start) for start in range(0, len(segments), size)
+    ]

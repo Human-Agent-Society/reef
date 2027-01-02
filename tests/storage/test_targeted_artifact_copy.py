@@ -26,6 +26,7 @@ def test_artifact_copy_request_round_trip_and_validation() -> None:
     targeted = ArtifactCopyRequest(("a1", "a2"))
     assert targeted.to_json() == {"artifact_ids": ["a1", "a2"]}
     assert ArtifactCopyRequest.from_json({"artifact_ids": ["a1", "a2", "a1"]}) == targeted
+    assert ArtifactCopyRequest(("a1", "a2", "a1")) == targeted
 
     with pytest.raises(MessageError):
         ArtifactCopyRequest(())

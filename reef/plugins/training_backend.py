@@ -13,8 +13,8 @@ job with the ``ChatTemplate`` of the model, and ``render_trajectory`` renders on
 A training image can publish the files of one attempt with ``write_checkpoint_atomic``. Its backend checks the
 ``CheckpointManifest`` and the files with ``verify_checkpoint`` before accepting the result.
 
-The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``RecoverableTrainingComponent``, ``TrainingComponentFactory``,
-``TrainingBackendFacts``, ``TrainingDeployment``.
+The base classes of this kind: ``ChatTemplate``, ``TrainingComponent``, ``RecoverableTrainingComponent``,
+``JobParameterResolver``, ``TrainingComponentFactory``, ``TrainingBackendFacts``, ``TrainingDeployment``.
 """
 
 from reef.artifact.artifact import (
@@ -35,7 +35,7 @@ from reef.artifact.sources import SourceFiles
 from reef.core.components import ComponentEntry, SnapshotComponents
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import DeployConfigError
-from reef.core.messages import Message
+from reef.core.messages import DeclarativeMessage, Message
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.tasks.harbor import primary_reward
 from reef.core.training_jobs import JobStatus, SavedCheckpoint, TrainingAttempt
@@ -89,6 +89,7 @@ from reef.train.component import (
     JobCheckPendingError,
     JobDraft,
     JobFailedWithMetricsError,
+    JobParameterResolver,
     RecoverableTrainingComponent,
     ScenarioRoot,
     TrainingBackendFacts,
@@ -135,6 +136,7 @@ __all__ = [
     "ComponentEntry",
     "ComponentSpec",
     "ConfiguredFactory",
+    "DeclarativeMessage",
     "DefaultStart",
     "DeployConfigError",
     "EngineWeights",
@@ -145,6 +147,7 @@ __all__ = [
     "JobDataRef",
     "JobDraft",
     "JobFailedWithMetricsError",
+    "JobParameterResolver",
     "JobPayload",
     "JobRequestSummary",
     "JobRow",

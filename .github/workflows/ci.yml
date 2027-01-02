@@ -30,8 +30,11 @@ concurrency:
   group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number || github.ref) || github.ref }}"
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# A bot can edit the description after the merge. Nothing is left to check then, so every job skips that event. A closed
+# pull request that did not merge can reopen, so it keeps its failed checks.
 jobs:
   lint:
+    if: '!github.event.pull_request.merged'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
@@ -92,7 +95,7 @@ jobs:
   # The suites start beside lint, not after it: lint takes about 1.5 minutes and fails rarely, so waiting for it
   # delays every result more than it saves on the runs it fails. lint stays a required check of its own.
   select-tests:
-    if: '!github.event.pull_request.draft'
+    if: '!github.event.pull_request.draft && !github.event.pull_request.merged'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -286,7 +289,7 @@ jobs:
       - name: Install Reef and the test dependencies
         run: |
           if [ "$SUITE" = source ]; then
-            uv pip install --system --python python peft pillow safetensors transformers \
+            uv pip install --system --python python peft pillow pylatexenc safetensors transformers \
               --editable ".[e2b,modal,opentelemetry,postgres,tinker,wandb]"
           else
             uv pip install --system --python python --editable ".[e2b,opentelemetry,postgres]"
@@ -300,7 +303,7 @@ jobs:
         if: matrix.suite == 'source'
         run: |
           python - <<'PY'
-          import modal, peft, PIL, reef_eval, safetensors.torch, slime.data.data_source
+          import modal, peft, PIL, reef_eval, safetensors.torch, slime.data.data_source, slime.rollout.sglang_rollout
           import tinker, tinker_cookbook, torch, transformers, wandb.sdk.lib.console_capture
           if torch.version.cuda is not None:
               raise RuntimeError("the source suite requires CPU Torch")
@@ -375,8 +378,8 @@ jobs:
           GIT_CONFIG_SYSTEM: /dev/null
       # The sandbox runner finishes its tests first and already has CPU Torch in
       # the uv cache. Both matrix jobs must pass before coverage can be combined.
-      # The Qwen3.5 patch needs Transformers 5.12 or 5.13. Keep its older Hub
-      # and Tokenizers dependencies separate from the source suite.
+      # The Qwen3.5 patch needs the Transformers version of the training image.
+      # Keep it separate from the source suite, which installs the newest one.
       - name: Check the Qwen3.5 vision tower on CPU
         env:
           OMP_NUM_THREADS: '1'
@@ -385,7 +388,7 @@ jobs:
           uv venv --python python "$RUNNER_TEMP/vision"
           source "$RUNNER_TEMP/vision/bin/activate"
           uv pip install torch --index-url https://download.pytorch.org/whl/cpu
-          uv pip install pytest pytest-xdist==3.8.0 transformers==5.12.1
+          uv pip install pytest pytest-xdist==3.8.0 transformers==5.19.0 tokenizers==0.23.2
           python -c "import torch, transformers"
           file=tests/slime_backend/test_qwen3_5_vision_numerics.py
           python -m pytest -n 0 --junitxml=vision.xml \
@@ -431,7 +434,7 @@ jobs:
           python verification/history.py --full --junit source.xml --junit retired.xml
           python verification/history.py --required-report source.xml --modules \
             tests/inference/engines/vllm/test_vllm_engine.py tests/inference/test_local_engine.py \
-            tests/storage/test_data_store.py tests/deploy/test_open_file_limit.py
+            tests/storage/test_data_store*.py tests/deploy/test_open_file_limit.py
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           GIT_CONFIG_SYSTEM: /dev/null
@@ -533,7 +536,7 @@ jobs:
     # On a push whose files a pull request run already tested, both suites and this job are skipped. That cannot
     # happen on a pull request, where a skipped suite must fail this check.
     if: >-
-      always() && !github.event.pull_request.draft
+      always() && !github.event.pull_request.draft && !github.event.pull_request.merged
       && (github.event_name != 'push' || needs.select-tests.outputs.tested-run == '')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5

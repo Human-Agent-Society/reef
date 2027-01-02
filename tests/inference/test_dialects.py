@@ -547,8 +547,8 @@ def test_text_that_arrives_together_is_converted_together(path):
 
 
 def test_a_batch_sends_the_first_text_at_once_and_later_text_after_the_wait():
-    def text(frame: bytes | None) -> str | None:
-        return None if frame is None else json.loads(frame_data(frame))["choices"][0]["delta"]["content"]
+    def text(event: Any) -> str | None:
+        return None if event is None else event["choices"][0]["delta"]["content"]
 
     batch, key = DeltaBatch(), ("content", 0)
     assert text(batch.add({}, key, "a", 10.0)) == "a"
@@ -558,7 +558,8 @@ def test_a_batch_sends_the_first_text_at_once_and_later_text_after_the_wait():
     assert batch.add({}, key, "e", 10.02 + BATCH_SECONDS) is None
     # Another text goes on in its own event, after the one that waits.
     assert text(batch.add({}, ("reasoning_content", 0), "f", 10.03 + BATCH_SECONDS)) == "e"
-    assert json.loads(frame_data(batch.take()))["choices"][0]["delta"] == {"reasoning_content": "f"}
+    last = batch.take()
+    assert last is not None and last["choices"][0]["delta"] == {"reasoning_content": "f"}
     assert batch.take() is None
 
 
@@ -818,7 +819,10 @@ def test_a_buffered_converted_call_closes_its_http_client(path: str, monkeypatch
 
     monkeypatch.setattr(dialects, "ChatExchange", noted_exchange)
     monkeypatch.setattr(dialects, "litellm_settings", noted_settings)
-    send(ChatBackend(), path)
+    image = {"type": "image", "source": {"type": "url", "url": "http://images.invalid/a.png"}}
+    send(
+        ChatBackend(), path, **({"messages": [{"role": "user", "content": [image]}]} if path == MESSAGES_PATH else {})
+    )
     (exchange,), (client,) = exchanges, clients
     assert client.is_closed and exchange.http_client is None
 

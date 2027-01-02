@@ -317,6 +317,13 @@
     "credentials": []
   },
   {
+    "operation": "evaluations.get_owner_evaluations",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/evaluations",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "evaluations.get_evaluation",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}",
@@ -355,6 +362,13 @@
     "operation": "evaluations.get_export",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories",
+    "access": "read",
+    "credentials": []
+  },
+  {
+    "operation": "evaluations.get_start",
+    "method": "GET",
+    "path": "/reef/scenarios/{scenario}/evaluation-starts/{start_id}",
     "access": "read",
     "credentials": []
   },
@@ -711,6 +725,13 @@
     "operation": "scenario_files.get_job",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/jobs/{job_id}",
+    "access": "read",
+    "credentials": []
+  },
+  {
+    "operation": "scenario_files.get_owner_jobs",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/jobs",
     "access": "read",
     "credentials": []
   },

@@ -33,11 +33,6 @@ FROM slimerl/slime:${SLIME_IMAGE_TAG} AS reef-common
 
 WORKDIR /workspace/Reef
 
-# The base already has transformers 5.12.1 (the first release line with the
-# qwen3_5 architecture, and the last before qwen3_asr, which collides with
-# SGLang's own registration) and peft, which the HF trainer backend's LoRA uses.
-RUN python -c "import transformers, peft; assert transformers.__version__ == '5.12.1', transformers.__version__"
-
 # opencode CLI — AI coding agent available inside the container.
 # Pinned GitHub release, x86_64 build (verified against the base image).
 # Kept above COPY so repo changes don't bust this layer's cache.
@@ -71,6 +66,26 @@ RUN pip uninstall -y flashinfer-cubin flashinfer-jit-cache flashinfer-python && 
         "$(python -c 'import flashinfer, pathlib; print(pathlib.Path(flashinfer.__file__).parent)')/data/include/flashinfer/math.cuh"
 
 COPY . .
+
+# transformers 5.19.0 and tokenizers 0.23.2, the pair that SGLang 1.0.1 pins, over the 5.12.1 and 0.22.2 of the
+# base's SGLang 0.5.21. Training encodes only the new text of each turn with tokenizers 0.23 or later, and encodes the
+# full conversation again with an older one (reef.core.prompt_encoding.copied_prompt_encoder). The first transformers
+# release that allows tokenizers 0.23 is 5.16.
+# The patch holds SGLang's own changes for these versions, sgl-project/sglang#39012 and the part of #43688 that
+# SGLang's text and vision engine uses. Without it, the Pixtral, MiMo-VL and MOSS-VL models do not import. Remove the
+# patch and this step when the base's SGLang pins transformers 5.19 or later.
+# The base's constraints file names transformers 5.12.1, so this step changes the line for every later pip install.
+ARG TRANSFORMERS_VERSION=5.19.0
+ARG TOKENIZERS_VERSION=0.23.2
+RUN SGLANG_ROOT=$(python -c "import importlib.util, pathlib; \
+        print(pathlib.Path(importlib.util.find_spec('sglang').origin).parents[2])") && \
+    git -C "$SGLANG_ROOT" apply "$PWD/docker/patch/sglang_transformers_5_19.patch" && \
+    sed -i '/^\(transformers\|tokenizers\)==/d' "$PIP_CONSTRAINT" && \
+    printf 'transformers==%s\ntokenizers==%s\n' "$TRANSFORMERS_VERSION" "$TOKENIZERS_VERSION" >> "$PIP_CONSTRAINT" && \
+    pip install --no-cache-dir transformers tokenizers "huggingface-hub<2" && \
+    python -c "import sys, peft, tokenizers, transformers; \
+               assert [transformers.__version__, tokenizers.__version__] == sys.argv[1:]" \
+        "$TRANSFORMERS_VERSION" "$TOKENIZERS_VERSION"
 
 # Replace the image's Slime distribution with Reef's exact pin. Install Slime
 # with --no-deps, and without the base's constraints, which name the image's

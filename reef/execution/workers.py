@@ -21,6 +21,7 @@ from reef.core.closing import CloseErrors
 from reef.core.errors import ConfigError, InternalError
 from reef.core.plugin_references import PluginConfigError
 from reef.core.work.queue import TAKE_RESERVED_METADATA, WorkItem
+from reef.execution.slots import SlotLimit
 from reef.execution.work_logs import capture_log
 from reef.protocol.base import JsonValue, failure_text
 from reef.storage.coordination.work_leases import LeasePool
@@ -297,6 +298,18 @@ class ItemDeferredError(InternalError):
     to the queue with this message, and waits before a worker takes it again (``QueueWorker``)."""
 
 
+class ItemPendingError(ItemDeferredError):
+    """The work of an item runs outside this worker, and a later attempt reads its end: the item goes back to the queue
+    with this message, and no worker takes it before ``available_at``, a finite time of the queue's clock
+    (``WorkQueue.current_time``). The attempt does not count (``QueueWorker``). ``metadata`` holds the item's metadata
+    keys that the give-back sets in the same change."""
+
+    def __init__(self, message: str, available_at: float, metadata: Mapping[str, JsonValue] | None = None) -> None:
+        super().__init__(message)
+        self.available_at = available_at
+        self.metadata = dict(metadata or {})
+
+
 class ItemHandedBackError(InternalError):
     """``run_item`` stopped its attempt, and showed that the attempt's work no longer runs anywhere, so that another
     attempt runs the item from the start: the item goes back to the queue at once with this message, and the attempt
@@ -360,7 +373,7 @@ class QueueWorker(ServiceWorker):
     Values: ``queue`` holds the items; ``queue_name`` and ``kinds`` name the items that it takes; ``worker_id``
     names it in leases; ``poll_seconds`` is the longest wait after a look that found no item, a positive number: the
     wait ends when this process gives the queue an item (``WorkQueue.wait_for_work``); ``slots``
-    is the number of items that it runs at once, a positive integer. ``permanent_errors`` are the errors of
+    is the most items that it runs at once, a positive integer. ``permanent_errors`` are the errors of
     ``run_item`` that a retry cannot fix, since the item's input stays the same: ``ValueError`` by default, and a
     subclass names its own.
 
@@ -386,6 +399,8 @@ class QueueWorker(ServiceWorker):
       worker that stopped does not make the wait longer. The worker goes on to take other items, so one item that
       finds no capacity does not hold back work that can run. The item never fails for want of capacity: it waits
       until an attempt finds capacity or its producer cancels it;
+    - ``ItemPendingError``: as ``ItemDeferredError``, but no worker takes the item before the error's
+      ``available_at``;
     - ``WorkLeaseLostError``: the item stays with the worker that holds it now;
     - any other error: the item fails as retryable, until it uses up its attempts.
 
@@ -407,6 +422,9 @@ class QueueWorker(ServiceWorker):
     retry_delay_max_seconds = 600.0
     #: Move retried failures to the back of the queue so they do not starve newer items.
     requeue_failed_at_back = False
+    #: Whether an item without capacity (``ItemDeferredError``, not ``ItemPendingError``) also lowers the number of items
+    #: that the worker runs at once, until capacity is back (``SlotLimit``).
+    slots_follow_capacity = False
     #: Optional fair-share grouping key passed to ``WorkQueue.take``.
     fair_group: FairGroup | None = None
 
@@ -432,7 +450,7 @@ class QueueWorker(ServiceWorker):
         self.worker_id = worker_id
         self.poll_seconds = poll_seconds
         self.slots = slots
-        self.free_slots = threading.BoundedSemaphore(slots)
+        self.slot_limit = SlotLimit(slots)
         #: The threads of the items in progress, when the worker has more than one slot.
         self.item_threads: list[threading.Thread] = []
         self._item_threads_lock = threading.Lock()
@@ -485,7 +503,7 @@ class QueueWorker(ServiceWorker):
             return False
         if max_poll_age_seconds is not None and self.last_poll_at is not None:
             with self._active_items_lock:
-                all_slots_busy = self._active_items >= self.slots
+                all_slots_busy = self._active_items >= self.slot_limit.limit
             if not all_slots_busy:
                 return (time.monotonic() - self.last_poll_at) <= max_poll_age_seconds
         return True
@@ -567,7 +585,7 @@ class QueueWorker(ServiceWorker):
                 took = False
             if not took:
                 with self._active_items_lock:
-                    all_slots_busy = self._active_items >= self.slots
+                    all_slots_busy = self._active_items >= self.slot_limit.limit
                 if all_slots_busy and not self.stopped.is_set():
                     self.slot_freed.wait(timeout=self.poll_seconds)
                     self.slot_freed.clear()
@@ -585,7 +603,7 @@ class QueueWorker(ServiceWorker):
         """Take one item and run it; return whether there was one. With more than one slot, start the item on a
         thread of its own and return at once; return False when every slot is busy. A stopped worker takes no
         item, and gives back an item that it took while it began to stop (``WorkQueue.give_back``)."""
-        if self.stopped.is_set() or not self.free_slots.acquire(blocking=False):
+        if self.stopped.is_set() or not self.slot_limit.take():
             return False
         now = time.monotonic()
         self.last_poll_at = now
@@ -616,11 +634,12 @@ class QueueWorker(ServiceWorker):
                 self.give_back_stopped(item)
                 item = None
         except BaseException:
-            self.free_slots.release()
+            self.slot_limit.free()
             raise
         if item is None:
-            self.free_slots.release()
+            self.slot_limit.free()
             return False
+        self.slot_limit.start()
         if self.slots == 1:
             self.run_in_slot(item)
             return True
@@ -648,7 +667,7 @@ class QueueWorker(ServiceWorker):
             # ``stop``), so a stop still waits for this cleanup.
             with self._active_items_lock:
                 self._active_items -= 1
-            self.free_slots.release()
+            self.slot_limit.free()
             self.slot_freed.set()
 
     def run_taken(self, item: WorkItem) -> None:
@@ -672,7 +691,13 @@ class QueueWorker(ServiceWorker):
         except ItemAttemptFailedError as exc:
             self.fail_attempt(item, exc.error, exc.metadata)
             return
+        except ItemPendingError as exc:
+            self.defer_until(item, str(exc), exc.available_at, now=self.queue.current_time(), metadata=exc.metadata)
+            return
         except ItemDeferredError as exc:
+            if self.slots_follow_capacity:
+                limit = self.slot_limit.refused()
+                logger.info("worker %s runs at most %d of %d items now", self.worker_id, limit, self.slots)
             self.defer(item, str(exc))
             return
         except Exception as exc:
@@ -715,10 +740,22 @@ class QueueWorker(ServiceWorker):
     def defer(self, item: WorkItem, reason: str) -> None:
         """Give ``item`` back with ``reason``, to wait as ``ItemDeferredError`` says. ``item`` is the item as this
         attempt took it, so its deferral count is the stored one: only this attempt can change it while it holds
-        the item. ``failure_text`` cleans ``reason`` first so log and queue match."""
-        reason = failure_text(reason, default="waiting for capacity")
+        the item."""
         now = self.queue.current_time()
-        available_at = self.deferral_time(item, now)
+        self.defer_until(item, reason, self.deferral_time(item, now), now=now)
+
+    def defer_until(
+        self,
+        item: WorkItem,
+        reason: str,
+        available_at: float,
+        *,
+        now: float,
+        metadata: Mapping[str, JsonValue] | None = None,
+    ) -> None:
+        """Give ``item`` back with ``reason``, as a deferral that ends at ``available_at``. ``now`` is the time of the
+        queue's clock, and the same change sets the keys of ``metadata``. ``failure_text`` cleans ``reason`` first so log and queue match."""
+        reason = failure_text(reason, default="waiting for capacity")
         logger.info("worker %s gives %s back for %.0f s: %s", self.worker_id, item.id, available_at - now, reason)
         try:
             self.queue.give_back(
@@ -729,6 +766,7 @@ class QueueWorker(ServiceWorker):
                 error=reason,
                 deferred=True,
                 claim=item,
+                metadata=metadata,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
@@ -745,10 +783,11 @@ class QueueWorker(ServiceWorker):
         return min(self.first_deferral_seconds * 2**doublings, self.max_deferral_seconds)
 
     def retry_delay(self, item: WorkItem) -> float:
-        """The wait after a retryable failure of ``item``: ``retry_delay_seconds * 2**(attempt - 1)``, capped."""
+        """The wait after a retryable failure of ``item``: ``retry_delay_seconds``, doubled for each earlier attempt
+        that failed, at most ``retry_delay_max_seconds``. An attempt that a worker gave back did not fail."""
         if self.retry_delay_seconds <= 0:
             return 0.0
-        doublings = min(max(item.attempt_count - 1, 0), 32)
+        doublings = min(max(item.attempt_count - item.stopped_attempt_count - 1, 0), 32)
         return min(self.retry_delay_seconds * 2**doublings, self.retry_delay_max_seconds)
 
     def fail(

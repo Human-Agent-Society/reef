@@ -6,15 +6,16 @@ import hashlib
 import json
 import math
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import cast
 
 from sqlalchemy import delete, insert, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from reef.core.work.queue import is_finite_time
 from reef.protocol.base import JsonValue, canonical_json, require_text
 from reef.storage.coordination.work_queue import WorkConflictError, clock
-from reef.storage.sql.coordination.database import WORK_SEQUENCE
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from reef.storage.sql.coordination.work_queue_rows import queue_operation
 
@@ -27,16 +28,13 @@ class WorkRequestConflictError(WorkConflictError):
 def signing_key(queue: SQLWorkQueue) -> str:
     """The deployment's persistent server-only HMAC key: 32 random bytes encoded as 64 hex characters.
 
-    Create it lazily under the work lock. HTTP authentication credentials and issued lease tokens are not stored.
+    The first caller creates it, and each caller reads the one that is stored. HTTP authentication credentials and issued lease tokens are not stored.
     """
     table = queue.database.tables.work_signing_key
-    with queue.database.write(WORK_SEQUENCE) as (connection, _counter):
-        existing = connection.execute(select(table.c.secret).where(table.c.id == 1)).scalar_one_or_none()
-        if existing is not None:
-            return str(existing)
-        secret = secrets.token_hex(32)
-        connection.execute(insert(table).values(id=1, secret=secret))
-        return secret
+    with queue.database.connection(write=True) as connection:
+        create = sqlite_insert if connection.dialect.name == "sqlite" else postgresql_insert
+        connection.execute(create(table).values(id=1, secret=secrets.token_hex(32)).on_conflict_do_nothing())
+        return str(connection.execute(select(table.c.secret).where(table.c.id == 1)).scalar_one())
 
 
 def request_receipt_id(principal: str, method: str, path: str, key: str) -> str:
@@ -45,7 +43,7 @@ def request_receipt_id(principal: str, method: str, path: str, key: str) -> str:
 
 
 def has_active_receipt(queue: SQLWorkQueue, request_id: str, *, now: float | None = None) -> bool:
-    """Whether ``work_request`` holds an unexpired receipt for ``request_id``, checked without ``WORK_SEQUENCE``."""
+    """Whether ``work_request`` holds an unexpired receipt for ``request_id``, checked without a counter."""
     moment = clock(now)
     table = queue.database.tables.work_request
     with queue.database.read() as connection:
@@ -69,6 +67,7 @@ def request_transaction(
     fingerprint: str,
     operation: Callable[[SQLWorkQueue], dict[str, JsonValue]],
     *,
+    queues: Collection[str],
     now: float | None = None,
     retention_seconds: float = 604800,
 ) -> tuple[dict[str, JsonValue], bool]:
@@ -77,7 +76,8 @@ def request_transaction(
     The database identifies the deployment. The key scope is principal, uppercase HTTP method and canonical
     path; the caller authorizes every request before this call. ``fingerprint`` is the normalized request's
     lowercase SHA-256 hex digest. A different fingerprint raises WorkRequestConflictError before execution.
-    ``operation`` receives a transaction-bound queue. Exceptions leave neither its effects nor a receipt.
+    ``operation`` receives a queue bound to a transaction that can change ``queues``. Two requests of the same key scope
+    name a common queue, so the second waits for the first and replays its reply. Exceptions leave neither its effects nor a receipt.
     A true second result means replay; mutation preconditions are not rechecked by replay.
     Receipts expire after positive finite ``retention_seconds``; prune at most 100 expired receipts per call.
     The caller derives claim tokens after this method returns, including on replay.
@@ -96,7 +96,9 @@ def request_transaction(
         raise ValueError("request expiry must be finite")
     request_id = request_receipt_id(principal, method, path, key)
     table = queue.database.tables.work_request
-    with queue.transaction() as bound, bound.database.connection(write=True) as connection:
+    if not queues:
+        raise ValueError("a request names at least one queue")
+    with queue.transaction(*queues) as bound, bound.database.connection(write=True) as connection:
         existing = connection.execute(select(table).where(table.c.request_id == request_id)).mappings().first()
         if existing is not None and existing["expires_at"] > moment:
             if existing["fingerprint"] != fingerprint:
@@ -106,13 +108,13 @@ def request_transaction(
         if existing is not None:
             connection.execute(delete(table).where(table.c.request_id == request_id))
             cleanup_limit -= 1
-        expired = (
-            select(table.c.request_id)
-            .where(table.c.expires_at <= moment)
-            .order_by(table.c.expires_at)
-            .limit(cleanup_limit)
-        )
-        connection.execute(delete(table).where(table.c.request_id.in_(expired)))
+        expired = select(table.c.request_id).where(table.c.expires_at <= moment).order_by(table.c.expires_at)
+        if queue.database.locks_rows:
+            # Requests of other queues clean up at the same time. To wait for their rows could deadlock.
+            expired = expired.with_for_update(skip_locked=True)
+        gone = connection.execute(expired.limit(cleanup_limit)).scalars().all()
+        if gone:
+            connection.execute(delete(table).where(table.c.request_id.in_(gone)))
         reply = operation(bound)
         if not isinstance(reply, dict):
             raise TypeError("a request receipt must be a JSON object")

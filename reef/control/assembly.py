@@ -14,7 +14,7 @@ from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
 from reef.control.dispatcher_records import DispatcherRecords
 from reef.control.dispatcher_settings import DispatcherSettings
-from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.recipe.rounds.loop import RoundActivation, RoundLoop
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.admission import ScenarioAdmission

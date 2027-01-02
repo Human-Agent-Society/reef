@@ -63,7 +63,7 @@ from reef.inference.api.routed_inference import InferenceRetryTimeoutError
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.http import HttpInferenceHandler
 from reef.protocol.base import ERROR_CODE_PATTERN, MessageError, ReefError
-from reef.storage.data.items import ItemConflictError, ItemNotFoundError
+from reef.storage.data.items import ItemConflictError, ItemDigestConflictError, ItemNotFoundError
 from reef.storage.data.sets import SetInUseError, SetNotFoundError, SetRevisionConflictError
 from reef.storage.data.task_collections import CollectionNotFoundError
 from reef.storage.data.tasks import TaskFilesNotFoundError
@@ -89,6 +89,7 @@ from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, uplo
         (SetNotFoundError("no such set"), 404, "set_not_found", False),
         (SetInUseError("set is in use"), 409, "set_in_use", False),
         (SetRevisionConflictError("stale revision"), 412, "precondition_failed", False),
+        (ItemDigestConflictError("other content"), 412, "precondition_failed", False),
         (CollectionNotFoundError("no such collection"), 404, "collection_not_found", False),
         (TaskFilesNotFoundError("no task files"), 404, "task_files_not_found", False),
         (ItemConflictError("item id already used"), 409, "item_conflict", False),

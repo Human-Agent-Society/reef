@@ -3,8 +3,8 @@
 The report reader ``report_score`` lives in ``reef.samples.report_context``.
 ``recorded_response_message`` reads the final assistant message of a
 recorded inference; the sample builders turn one inference
-record — or an ordered multi-call rollout — into a ``TrajectorySample`` with the
-tensors the training component requires. ``SampleAssembly`` uses these builders: a recipe round's
+record into a ``TrajectorySample`` with the tensors the training component requires, and an ordered multi-call
+rollout into one or more of them (``make_policy_rows``). ``SampleAssembly`` uses these builders: a recipe round's
 ``register_set`` calls it for its reports, and a training component's task rollouts (``reef.train.task_rollouts``) call it for the
 calls of each rollout.
 """
@@ -84,21 +84,6 @@ def common_prefix_length(left: list[int], right: list[int]) -> int:
     return shared
 
 
-def drift_is_realignable(
-    common_prefix: int,
-    previous_prompt_length: int,
-    previous_call_length: int,
-    realign_threshold: int,
-    scaffold_tolerance: int,
-) -> bool:
-    """Whether a new prompt that first differs from the previous call (its prompt and output, ``previous_call_length``
-    tokens) at ``common_prefix`` differs at most ``scaffold_tolerance`` tokens before that call's output, and at most
-    ``realign_threshold`` tokens before the call's end."""
-    if common_prefix < previous_prompt_length - scaffold_tolerance:
-        return False
-    return previous_call_length - common_prefix <= realign_threshold
-
-
 @dataclass(frozen=True)
 class PolicyTensors:
     """The policy tensors of one recorded call, which its inference backend attached in ``response.training``.
@@ -109,7 +94,7 @@ class PolicyTensors:
     record, so they can disagree or be out of range: ``policy_turn_tokens`` checks them. ``artifact_id`` is the
     non-empty ID of the artifact that sampled the call, or None when the call names none.
     Purpose: ``recorded_tensors`` makes it. ``make_policy_trajectory`` writes it into a sample, and
-    ``make_multi_turn_policy_trajectory`` reads one for each call of a rollout.
+    ``make_policy_rows`` reads one for each call of a rollout.
     """
 
     tokens: list[int]
@@ -174,93 +159,83 @@ def policy_turn_tokens(turn: PolicyTensors) -> tuple[list[int], list[int]] | Non
     return turn.tokens[:-response_length], turn.tokens[-response_length:]
 
 
-class PolicyTranscript:
-    """The token transcript of a multi-turn rollout, which ``make_multi_turn_policy_trajectory`` builds call by call.
+class PolicyRow:
+    """One training row of a multi-turn rollout, which ``make_policy_rows`` builds call by call.
 
-    Values: ``tokens``, ``token_mask`` and, when ``retain_log_probs``, ``token_log_probs`` have one entry for each
-    transcript token; so does ``token_topk`` when it is not None. A masked context token has mask 0, log probability
-    0.0 and an empty top-k row. ``previous_call`` is the previous call as its sampler saw it: its first
-    ``previous_prompt_length`` tokens are the prompt, and the rest are the output. The transcript also keeps the
-    scaffold that later prompts dropped: from index ``aligned_start`` on, transcript token ``i`` is the previous call's
-    token ``i - offset``.
-    Purpose: ``make_multi_turn_policy_trajectory`` makes one for each rollout and reads its lists into the sample.
+    Values: ``calls`` are the calls whose outputs the row holds, in order. ``tokens``, ``token_mask`` and, when
+    ``retain_log_probs``, ``token_log_probs`` have one entry for each token of the row; so does ``token_topk`` when it
+    is not None. A context token has mask 0, log probability 0.0 and an empty top-k row. The first ``prompt_length``
+    tokens are the whole prompt of the first call. ``previous_call`` is the last call as its sampler saw it: its first
+    ``previous_prompt_length`` tokens are the prompt, and the rest are the output.
+    Purpose: a row only grows, at its end. So the output of each call stays behind the prompt that its sampler read,
+    and every sampled token keeps its loss mask.
     """
 
-    def __init__(self, retain_log_probs: bool, retain_topk: bool) -> None:
+    def __init__(
+        self,
+        item: AgentRecord,
+        turn: PolicyTensors,
+        prompt: list[int],
+        output: list[int],
+        *,
+        retain_log_probs: bool,
+        retain_topk: bool,
+    ) -> None:
         self.retain_log_probs = retain_log_probs
+        self.calls: list[AgentRecord] = []
         self.tokens: list[int] = []
         self.token_mask: list[int] = []
         self.token_log_probs: list[float] = []
         self.token_topk: list[TopkRow] | None = [] if retain_topk else None
-        self.previous_call: list[int] = []
-        self.previous_prompt_length = 0
-        self.offset = 0
-        self.aligned_start = 0
+        self.prompt_length = len(prompt)
+        self.append_call(item, turn, prompt, output)
 
-    def append_context(self, context: list[int]) -> None:
-        """Append ``context``, such as the tokens that a new prompt adds after the history that it repeats, as masked
-        context."""
-        self.tokens.extend(context)
-        self.token_mask.extend([0] * len(context))
+    def continuation(self, prompt: list[int], scaffold_tolerance: int) -> list[int] | None:
+        """The tokens that a later call's ``prompt`` adds after this row, or None when it does not continue the row.
+
+        A prompt that repeats the whole previous call continues the row. So does a prompt that drops 1 to
+        ``scaffold_tolerance`` tokens at the end of the previous prompt and then repeats the previous output: the row
+        keeps the dropped tokens.
+        """
+        common_prefix = common_prefix_length(self.previous_call, prompt)
+        if common_prefix == len(self.previous_call):
+            return prompt[common_prefix:]
+        previous_output = self.previous_call[self.previous_prompt_length :]
+        history_end = common_prefix + len(previous_output)
+        dropped = self.previous_prompt_length - common_prefix
+        if 0 < dropped <= scaffold_tolerance and prompt[common_prefix:history_end] == previous_output:
+            return prompt[history_end:]
+        return None
+
+    def append_call(self, item: AgentRecord, turn: PolicyTensors, context: list[int], output: list[int]) -> None:
+        """Append ``context``, the tokens of the call's prompt that the row does not hold yet, as masked context, and
+        then the ``output`` of the call ``turn`` with its loss mask, log probabilities and top-k rows."""
+        self.calls.append(item)
+        self.previous_call, self.previous_prompt_length = turn.tokens, len(turn.tokens) - len(output)
+        self.tokens += context + output
+        self.token_mask += [0] * len(context) + turn.loss_mask
         if self.retain_log_probs:
-            self.token_log_probs.extend([0.0] * len(context))
+            self.token_log_probs += [0.0] * len(context) + turn.rollout_log_probs
         if self.token_topk is not None:
             self.token_topk.extend(([], []) for _ in context)
-
-    def append_prompt(self, prompt: list[int], realign_threshold: int, scaffold_tolerance: int) -> bool:
-        """Add the part of a later call's ``prompt`` that the transcript does not hold yet, as masked context.
-
-        Input: the prompt of the call after ``previous_call``. Output: True when the prompt continues the transcript,
-        False when it is a fork. A prompt that repeats the whole previous call appends the rest. A prompt that drops 1
-        to ``scaffold_tolerance`` tokens at the end of the previous prompt and then repeats the previous output also
-        appends only the rest: the transcript keeps the dropped tokens. Other drift that ``drift_is_realignable``
-        accepts replaces the end of the transcript, from the first difference or from the latest output, whichever
-        comes first, with the prompt's tokens as masked context. Any other drift, or drift that reaches tokens which an
-        earlier prompt dropped, is a fork.
-        """
-        previous_output = self.previous_call[self.previous_prompt_length :]
-        common_prefix = common_prefix_length(self.previous_call, prompt)
-        dropped = self.previous_prompt_length - common_prefix
-        history_end = common_prefix + len(previous_output)
-        if common_prefix == len(self.previous_call):
-            self.append_context(prompt[common_prefix:])
-            return True
-        if 0 < dropped <= scaffold_tolerance and prompt[common_prefix:history_end] == previous_output:
-            # The history dropped the end of the previous prompt and repeats its output: keep both, so the output
-            # trains.
-            self.aligned_start = self.offset + self.previous_prompt_length
-            self.offset += dropped
-            self.append_context(prompt[history_end:])
-            return True
-        realign_start = min(self.previous_prompt_length, common_prefix)
-        if self.offset + realign_start < self.aligned_start or not drift_is_realignable(
-            common_prefix, self.previous_prompt_length, len(self.previous_call), realign_threshold, scaffold_tolerance
-        ):
-            # A genuine fork: the divergence reaches further back than the tolerance, into scaffold that an earlier
-            # prompt dropped, or past the realign budget.
-            return False
-        # The latest response, and at most the scaffold tolerance of context before it, become the new prompt's
-        # rendering of it as masked context: that response does not train.
-        replacement = prompt[realign_start:]
-        start = self.offset + realign_start
-        self.tokens[start:] = replacement
-        self.token_mask[start:] = [0] * len(replacement)
-        if self.retain_log_probs:
-            self.token_log_probs[start:] = [0.0] * len(replacement)
-        if self.token_topk is not None:
-            self.token_topk[start:] = [([], []) for _ in replacement]
-        return True
-
-    def append_output(self, turn: PolicyTensors, output: list[int]) -> None:
-        """Append the ``output`` of the call ``turn`` with its loss mask, log probabilities and top-k rows, and make
-        the call the previous call."""
-        self.previous_call, self.previous_prompt_length = turn.tokens, len(turn.tokens) - len(output)
-        self.tokens.extend(output)
-        self.token_mask.extend(turn.loss_mask)
-        if self.retain_log_probs:
-            self.token_log_probs.extend(turn.rollout_log_probs)
-        if self.token_topk is not None:
             self.token_topk.extend(zip(turn.topk_indices, turn.topk_log_probs, strict=True))
+
+    def sample(self, reward: float, source_agent_record_id: str, artifact_id: str) -> TrajectorySample:
+        """The row as a sample that holds its own calls and the rollout's ``reward``."""
+        topk = [] if self.token_topk is None else self.token_topk[self.prompt_length :]
+        return (
+            make_trajectory(self.calls, reward)
+            .with_metadata(source_agent_record_id=source_agent_record_id)
+            .with_training(
+                tokens=self.tokens,
+                loss_mask=self.token_mask[self.prompt_length :],
+                rollout_log_probs=self.token_log_probs[self.prompt_length :],
+                artifact_id=artifact_id,
+                turn_count=len(self.calls),
+                topk_indices=[list(indices) for indices, _ in topk],
+                topk_log_probs=[list(log_probs) for _, log_probs in topk],
+            )
+        )
 
 
 def make_policy_trajectory(
@@ -280,82 +255,69 @@ def make_policy_trajectory(
     )
 
 
-def make_multi_turn_policy_trajectory(
+def make_policy_rows(
     items: Sequence[AgentRecord],
     reward: float,
     *,
     source_agent_record_id: str,
-    realign_threshold: int = 1024,
     scaffold_tolerance: int = 0,
-) -> TrajectorySample | None:
-    """Assemble one linear, terminally selected rollout into one sample.
+) -> tuple[TrajectorySample, ...]:
+    """Assemble the ordered calls of one rollout into one or more training rows, which share the rollout's reward.
 
-    Each call's prompt is compared with the previous call as its sampler saw it: the previous prompt and output. A
-    prompt that repeats the whole previous call appends the rest of it as masked context. A prompt that drops at most
-    ``scaffold_tolerance`` tokens at the end of the previous prompt and then repeats the previous output exactly also
-    appends only the rest of it: the sample keeps the dropped tokens and the sampled output, and that output trains.
-    Qwen3.5 with thinking off needs this, because each generation prompt ends with an empty think block that the next
-    call's history drops. A later output then trains in a context that holds the dropped tokens, which its sampler did
-    not see.
+    A call whose prompt continues the row of the call before it (``PolicyRow.continuation``) appends to that row: the
+    rest of its prompt as masked context, and its output. Any other call starts a row with its full prompt, as after a
+    chat template that drops earlier thinking or an agent that compacts its history. So each sampled token trains
+    exactly once, in the row of its own call and after the prompt that its sampler read. ``n >= 2`` rows are
+    consecutive samples marked ``segment``: ``{"index": i, "count": n}``, which ``group_attempts`` reads as one attempt.
 
-    Other drift that starts at most ``scaffold_tolerance`` tokens before the previous output, and at most
-    ``realign_threshold`` tokens before the previous call's end, realigns as in slime's trajectory builder: the
-    prompt's tokens from the first difference or from the latest output, whichever comes first, replace the end of the
-    sample as masked context, so the latest output does not train. Any other prompt is a fork and returns ``None``, as
-    does drift that reaches tokens which an earlier prompt dropped; Reef never reconstructs training tokens or log
-    probabilities from decoded text. With the default ``scaffold_tolerance`` 0, a prompt that does not repeat the whole
-    previous prompt is a fork.
+    With a ``scaffold_tolerance``, a prompt may also drop that many tokens at the end of the previous prompt, when it
+    then repeats the previous output exactly. Qwen3.5 with thinking off needs this, because each generation prompt
+    ends with an empty think block that the next call's history drops. The row keeps the dropped tokens, so a later
+    output then trains in a context that holds them, which its sampler did not see.
+
+    Reef never reconstructs training tokens or log probabilities from decoded text. ``ValueError``: the rollout has no
+    call, a reward that is not finite, or no trained token; its calls name no artifact, or several; a call cannot train
+    (``policy_turn_tokens``); only some calls have log probabilities; or the tolerance is negative.
     """
-    if not items or not math.isfinite(reward) or realign_threshold < 0 or scaffold_tolerance < 0:
-        return None
-
+    if not items:
+        raise ValueError("a rollout needs at least one model call")
+    if not math.isfinite(reward):
+        raise ValueError(f"a rollout needs a finite reward, got {reward!r}")
+    if scaffold_tolerance < 0:
+        raise ValueError("scaffold_tolerance must be non-negative")
     turns = [recorded_tensors(item) for item in items]
     # One rollout is one policy: every turn must come from the same artifact.
     versions = {turn.artifact_id for turn in turns}
-    if len(versions) != 1 or None in versions:
-        return None
-    has_log_probs = [bool(turn.rollout_log_probs) for turn in turns]
-    if any(has_log_probs) and not all(has_log_probs):
-        return None
-    retain_log_probs = all(has_log_probs)
+    artifact_id = versions.pop()
+    if versions or artifact_id is None:
+        raise ValueError("the model calls of a rollout must name one artifact")
+    retain_log_probs = bool(turns[0].rollout_log_probs)
+    if any(bool(turn.rollout_log_probs) != retain_log_probs for turn in turns):
+        raise ValueError("only some model calls of the rollout recorded log probabilities")
     # Sampler top-k rows ride along only when every turn recorded them, one
     # row per response token; a masked context position gets an empty row.
     retain_topk = all(0 < len(turn.topk_indices) == len(turn.topk_log_probs) == len(turn.loss_mask) for turn in turns)
 
-    transcript = PolicyTranscript(retain_log_probs, retain_topk)
-    leading_prompt_length = 0
-    for turn_index, turn in enumerate(turns):
+    rows: list[PolicyRow] = []
+    for index, (item, turn) in enumerate(zip(items, turns, strict=True)):
         prompt_and_output = policy_turn_tokens(turn)
         if prompt_and_output is None:
-            return None
+            raise ValueError(f"model call {index} of the rollout has no tensors that can train")
         prompt, output = prompt_and_output
-        if turn_index == 0:
-            transcript.append_context(prompt)
-            leading_prompt_length = len(prompt)
-        elif not transcript.append_prompt(prompt, realign_threshold, scaffold_tolerance):
-            return None
+        context = rows[-1].continuation(prompt, scaffold_tolerance) if rows else None
+        if context is None:
+            rows.append(
+                PolicyRow(item, turn, prompt, output, retain_log_probs=retain_log_probs, retain_topk=retain_topk)
+            )
         else:
-            # A rewrite can shorten even the initial prompt. The next output starts at the new end of the
-            # transcript, including any scaffolding kept from earlier turns. Keep every response tensor aligned.
-            leading_prompt_length = min(leading_prompt_length, len(transcript.tokens))
-        transcript.append_output(turn, output)
-
-    loss_mask = transcript.token_mask[leading_prompt_length:]
-    if not loss_mask or sum(loss_mask) == 0:
-        return None
-    response_topk = [] if transcript.token_topk is None else transcript.token_topk[leading_prompt_length:]
-    return (
-        make_trajectory(items, reward)
-        .with_metadata(source_agent_record_id=source_agent_record_id)
-        .with_training(
-            tokens=transcript.tokens,
-            loss_mask=loss_mask,
-            rollout_log_probs=transcript.token_log_probs[leading_prompt_length:] if retain_log_probs else [],
-            artifact_id=versions.pop(),
-            turn_count=len(turns),
-            topk_indices=[list(indices) for indices, _ in response_topk],
-            topk_log_probs=[list(log_probs) for _, log_probs in response_topk],
-        )
+            rows[-1].append_call(item, turn, context, output)
+    if not any(any(row.token_mask) for row in rows):
+        raise ValueError("no token of the rollout trains")
+    samples = tuple(row.sample(reward, source_agent_record_id, artifact_id) for row in rows)
+    if len(samples) == 1:
+        return samples
+    return tuple(
+        sample.with_training(segment={"index": index, "count": len(samples)}) for index, sample in enumerate(samples)
     )
 
 
@@ -363,31 +325,26 @@ def make_multi_turn_policy_trajectory(
 class SampleAssemblySettings(PluginSettings):
     """How ``SampleAssembly`` makes samples.
 
-    Values: ``realign_threshold`` and ``scaffold_tolerance`` are non-negative; the constructor refuses other values.
+    Values: ``scaffold_tolerance`` is non-negative; the constructor refuses another value.
     Purpose: the code that builds policy samples gives it to ``SampleAssembly``.
     """
 
     accept_multi_turn_policy_samples: bool = config_option(
         False,
         help=(
-            "Train a report's trajectory of several model calls as one multi-turn sample; otherwise the report "
-            "trains only the last call of its trajectory."
+            "Train every model call of a report's trajectory; otherwise the report trains only the last call of its "
+            "trajectory."
         ),
-    )
-    realign_threshold: int = config_option(
-        1024, help="Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response."
     )
     scaffold_tolerance: int = config_option(
         0,
         help=(
             "Tokens at the end of a prompt that the next prompt's history may drop, such as a thinking template's "
-            "scaffold; the sample keeps them, and the response after them trains."
+            "scaffold; the training row keeps them and continues."
         ),
     )
 
     def __post_init__(self) -> None:
-        if self.realign_threshold < 0:
-            raise ValueError("realign_threshold must be non-negative")
         if self.scaffold_tolerance < 0:
             raise ValueError("scaffold_tolerance must be non-negative")
 
@@ -397,36 +354,32 @@ class SampleAssembly:
 
     ``build`` makes the ATIF sample of a report that serving recorded, which the training component renders: the
     trajectory's last call, or with ``accept_multi_turn_policy_samples`` every call. ``assemble`` builds the tensor
-    sample of the calls of a training component's own task rollout, which carry the tokens that its engine sampled:
-    one call becomes one sample (``single_sample``), and the ordered calls of a trajectory one multi-turn sample
-    (``make_multi_turn_policy_trajectory`` with ``realign_threshold`` and ``scaffold_tolerance``). An unassemblable
-    trajectory raises a training data error.
+    samples of the calls of a training component's own task rollout, which carry the tokens that its engine sampled:
+    one call becomes one sample (``single_sample``), and the ordered calls of a rollout one or more training rows
+    (``make_policy_rows`` with ``scaffold_tolerance``). Calls that cannot train raise a training data error.
     """
 
     def __init__(self, settings: SampleAssemblySettings) -> None:
         self.settings = settings
 
-    def assemble(self, inferences: tuple[AgentRecord, ...], score: float, *, source_id: str) -> TrajectorySample:
-        """Assemble ordered model calls and their score into one sample, raising if they cannot be used.
+    def assemble(
+        self, inferences: tuple[AgentRecord, ...], score: float, *, source_id: str
+    ) -> tuple[TrajectorySample, ...]:
+        """Assemble ordered model calls and their score into one or more training rows, raising if they cannot be used.
 
         ``source_id`` names what the calls came from: a report, or a rollout, whose calls are
         in-memory values that Reef never stored.
         """
         if len(inferences) == 1:
-            sample: TrajectorySample | None = self.single_sample(inferences[0], score)
-        else:
-            sample = make_multi_turn_policy_trajectory(
-                inferences,
-                score,
-                source_agent_record_id=source_id,
-                realign_threshold=self.settings.realign_threshold,
-                scaffold_tolerance=self.settings.scaffold_tolerance,
-            )
-        if sample is None:
-            raise ValueError("training data cannot assemble the recorded multi-turn trajectory")
-        if sample.training.get("turn_count", 1) > 1 and not self.settings.accept_multi_turn_policy_samples:
+            return (self.single_sample(inferences[0], score),)
+        if not self.settings.accept_multi_turn_policy_samples:
             raise ValueError("training data requires accept_multi_turn_policy_samples for this trajectory")
-        return sample
+        return make_policy_rows(
+            inferences,
+            score,
+            source_agent_record_id=source_id,
+            scaffold_tolerance=self.settings.scaffold_tolerance,
+        )
 
     def single_sample(self, record: AgentRecord, score: float) -> TrajectorySample:
         """One model call as one sample: the shared tensor reader."""

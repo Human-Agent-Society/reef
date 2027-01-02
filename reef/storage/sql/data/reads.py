@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
-from sqlalchemy import FromClause, Table, and_, cast, exists, func, select
+from sqlalchemy import FromClause, Select, Table, and_, cast, exists, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, RowMapping
 from sqlalchemy.sql.elements import ColumnElement
@@ -12,10 +13,34 @@ from sqlalchemy.sql.elements import ColumnElement
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind, check_owner
 from reef.storage.data.items import ItemGroup, StoredItem
-from reef.storage.data.queries import ItemFilter, check_groups, check_page
-from reef.storage.sql.data.database import SQLDataDatabase, stored_items
+from reef.storage.data.queries import ItemFilter, check_groups, check_max_bytes, check_page
+from reef.storage.sql.data.database import SQLDataDatabase, row_line, stored_items
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import batches
+
+#: The most rows that a page with ``max_bytes`` reads from PostgreSQL at a time, so at most this many too many.
+BYTE_PAGE_ROWS = 16
+
+
+def rows_within(connection: Connection, page: Select[Any], max_bytes: int) -> list[RowMapping]:
+    """The first rows of ``page``, which selects whole ``data_item`` rows: the first one, and then each next one while
+    the content of all of them has at most ``max_bytes`` UTF-8 bytes.
+
+    The size comes from the row that holds the content or names its segment line, so it is the size of what the page
+    returns. The rows come from the database a few at a time, and no segment is read, so a small ``max_bytes`` does
+    not load the content of a whole ``limit``."""
+    rows: list[RowMapping] = []
+    left = max_bytes
+    options = {"stream_results": True, "max_row_buffer": BYTE_PAGE_ROWS}
+    with connection.execute(page, execution_options=options) as result:
+        for row in result.mappings():
+            line = row_line(row)
+            size = len((row["content_json"] or "").encode("utf-8")) if line is None else line.length
+            if rows and size > left:
+                break
+            left -= size
+            rows.append(row)
+    return rows
 
 
 class ItemReads:
@@ -84,8 +109,10 @@ class ItemReads:
         content: bool = True,
         before: int | None = None,
         rollout: tuple[int, int] | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[StoredItem, ...]:
         check_page(owner, after, limit, before)
+        check_max_bytes(item_filter, content, max_bytes)
         items = self.database.items_table
         # Without content, read only the columns of the metadata: content_json can be large.
         columns = (
@@ -130,9 +157,13 @@ class ItemReads:
             with self.database.transaction(single_read=True) as connection:
                 rows = connection.execute(page).mappings().all()
             return stored_items(rows)
-        return stored_items(
-            *self.database.read_rows(owner, lambda connection: connection.execute(page).mappings().all(), content=True)
-        )
+
+        def page_rows(connection: Connection) -> Sequence[RowMapping]:
+            if max_bytes is None:
+                return connection.execute(page).mappings().all()
+            return rows_within(connection, page, max_bytes)
+
+        return stored_items(*self.database.read_rows(owner, page_rows, content=True))
 
     def count(self, owner: str, item_filter: ItemFilter, *, after: int = 0) -> int:
         check_page(owner, after, MAX_QUERY_LIMIT)

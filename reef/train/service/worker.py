@@ -18,7 +18,7 @@ What only the component can answer, control asks through the ``training_checks``
   an ``ArchiveCheckPayload`` for ``TrainingComponent.archive_scenario`` of the item's scenario, which control adds
   when it deletes the scenario and whose answer nobody reads;
 - ``result`` is a ``CheckResult``: the message of the component's ``ValueError``, or null, and the
-  ``modalities`` of an accepted draft;
+  ``modalities`` of an accepted draft or the resolved ``parameters`` of an accepted job;
 - ``id`` is the ``item_id`` of the payload for a draft and for a job check, so control finds the check of a job in the queue,
   ``artifact:<random>`` for an artifact check, and ``archive_item_id`` for an archive;
 - ``metadata["asked_at"]`` is the time in seconds when control last asked for the answer, and
@@ -126,6 +126,7 @@ from reef.train.service.job_queue import (
     UNASKED_CHECK_SECONDS,
     JobQueueComponent,
     checkpoint_content,
+    job_to_check,
     resolved_job,
 )
 
@@ -470,7 +471,7 @@ class TrainingJobWorker(QueueWorker):
                             JOBS_QUEUE,
                             item.id,
                             self.worker_id,
-                            StoredCheckpoint(stored).to_json(),
+                            StoredCheckpoint.of(stored).to_json(),
                             number=progress_count,
                             claim=item,
                         )
@@ -605,7 +606,8 @@ class TrainingCheckWorker(QueueWorker):
 
     ``run_item`` answers ``{"refusal": None}`` when the component accepted and ``{"refusal": message}`` when it
     raised ``ValueError(message)``: ``check_job`` of the job with its own start (``resolved_job``) for a ``job``
-    check, ``check_remote_artifact`` for an ``artifact`` check, and ``check_draft`` for a ``draft`` check, whose
+    check, whose accepted answer also holds the ``parameters`` that a ``JobParameterResolver`` resolved before it,
+    ``check_remote_artifact`` for an ``artifact`` check, and ``check_draft`` for a ``draft`` check, whose
     accepted answer also holds ``modalities``. An ``archive`` runs ``archive_scenario`` of the
     item's scenario, drops this service's backend of the scenario (``ArtifactBackend.forget_scenario``), and
     answers ``{"refusal": None}``, however old it is. A payload that is no ``CheckPayload`` fails the item. So does a
@@ -659,14 +661,15 @@ class TrainingCheckWorker(QueueWorker):
             job = check.job.training_job(check.job_id, item.scenario, self.data_store.job_directories)
             try:
                 self.component.check_modalities(job)
-                self.component.check_job(resolved_job(self.component, job, self.backends, self.local_artifact_dir))
+                checked = job_to_check(self.component, job)
+                self.component.check_job(resolved_job(self.component, checked, self.backends, self.local_artifact_dir))
             except ValueError as exc:
                 return CheckResult(str(exc)).to_json()
-        else:
-            try:
-                self.component.check_remote_artifact(check.names)
-            except ValueError as exc:
-                return CheckResult(str(exc)).to_json()
+            return CheckResult(None, parameters=None if checked is job else checked.parameters).to_json()
+        try:
+            self.component.check_remote_artifact(check.names)
+        except ValueError as exc:
+            return CheckResult(str(exc)).to_json()
         return CheckResult(None).to_json()
 
 

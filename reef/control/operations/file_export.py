@@ -25,7 +25,7 @@ from reef.core.plain_files import open_plain
 from reef.core.work.data import ExportResult
 from reef.storage.durable_files import fsync_dir
 
-#: Global PAX header storing the export work item ID so retries recognize their own completed archive.
+#: Global PAX header storing the export work item's ID and creation sequence so retries recognize their own completed archive.
 EXPORT_HEADER = "REEF.export"
 #: ``os.link`` error codes indicating a filesystem cannot publish a hard link, so ``FileWriter`` falls back to
 #: exclusive create + copy + fsync (without swallowing permission or space errors such as ``EACCES`` or ``ENOSPC``).

@@ -4,7 +4,6 @@ dispatcher, and ``create_harness_app`` the app of the harness service alone."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import tempfile
@@ -24,17 +23,18 @@ from reef.control.api.routes.records import register_record_routes
 from reef.control.data_access import maintain_training_data
 from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
-from reef.control.evaluations.accepted import AcceptedEvaluations
-from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
-from reef.control.evaluations.automatic import NewArtifacts
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.activation.automatic import NewArtifacts
+from reef.control.evaluations.admission.accepted import AcceptedEvaluations
+from reef.control.evaluations.admission.admission import EvaluationAdmission
+from reef.control.evaluations.service import ArtifactEvaluations
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.control.scenario.live_objects import harness_adapter
 from reef.control.scenario.registry import ScenarioDirectory
 from reef.control.workers.serving import ServingWorker
+from reef.core.cancellation import cancel_and_wait
 from reef.core.http.auth import RequestAuthorizer, normalize_tokens
 from reef.core.http.cors import configure_browser_access
 from reef.core.http.errors import MODEL_ROUTES, error_response, raised_answer
@@ -416,9 +416,7 @@ def open_local_cycles_once_listening(app: web.Application, dispatcher: Dispatche
         try:
             yield
         finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await cancel_and_wait(task)
 
     app.cleanup_ctx.append(open_local_cycles)
 
@@ -441,7 +439,10 @@ def assemble_evaluations(
     if not isinstance(require_pinned_inputs, bool):
         raise TypeError("require_pinned_inputs is a bool")
     results = EvaluationResults(
-        dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, dispatcher.work_retention_seconds
+        dispatcher.lifecycle.access,
+        dispatcher.evaluation_reads.work,
+        dispatcher.serving,
+        dispatcher.work_retention_seconds,
     )
     admission = EvaluationAdmission(
         dispatcher.lifecycle.candidates,

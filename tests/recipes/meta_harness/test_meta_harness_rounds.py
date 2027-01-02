@@ -40,7 +40,7 @@ from hypothesis import strategies as st
 
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import assemble_evaluations, create_app
-from reef.control.evaluations.admission import ModelNotReadyError
+from reef.control.evaluations.admission.admission import ModelNotReadyError
 from reef.control.operations import recipe_evaluations
 from reef.control.operations.recipe_actions import ActionConflictError
 from reef.control.recipe.rounds.loop import RoundLoop
@@ -1136,6 +1136,8 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
     assert connected == ["192.0.2.1"] and endpoint.requests == []
     assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
     working = found[-1]
+    # These calls must succeed, so a slow machine gets more than the one second that the hang above used up.
+    patient = models.Model("round-token", "proposer", 30.0)
 
     @settings(max_examples=10, deadline=None)
     @example([])
@@ -1148,7 +1150,7 @@ def test_the_deadline_of_a_call_covers_every_address_of_its_host(endpoint: Endpo
         found[:] = [(*working[:-1], (host, port)) for host in endpoints] + [working]
         endpoint.replies = ["{}"]
         count = len(endpoint.requests)
-        assert model.chat("Be brief.", "Propose.") == "{}"
+        assert patient.chat("Be brief.", "Propose.") == "{}"
         assert connected == [*endpoints, "127.0.0.1"]
         assert len(endpoint.requests) == count + 1
         assert signal.getsignal(signal.SIGALRM) is before and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)

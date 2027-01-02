@@ -34,7 +34,7 @@ from reef.harness.adapters.descriptor import (
     TaskMcpServers,
 )
 from reef.harness.adapters.matchers import KeyDefault, parse_matcher, select
-from reef.harness.adapters.parts import TreeLayoutError, layout_from_evolve
+from reef.harness.adapters.parts import TreeLayoutError, is_normal_relative, layout_from_evolve
 from reef.harness.deps import dependency_names
 
 #: The changes to a relayed model stream that ``run.stream_rewrites`` can name (``reef.inference.api.streaming``).
@@ -360,6 +360,12 @@ def parse_model_binding(
     return parsed
 
 
+def require_pin(pin: str, where: str) -> None:
+    """DescriptorError unless ``pin`` has a digit, which a floating name such as ``latest`` or ``main`` does not."""
+    if not any(character in "0123456789" for character in pin):
+        raise DescriptorError(f"{where} {pin!r} must be a pin that has a digit, not a floating name such as 'latest'")
+
+
 def parse_install(raw: Any, where: str) -> InstallSpec | None:
     if raw is None:
         return None
@@ -375,6 +381,12 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
     version = require_str(raw, "version", f"{where} install")
     if not _INSTALL_VERSION_PATTERN.fullmatch(version):
         raise DescriptorError(f"{where} install 'version' {version!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
+    require_pin(version, f"{where} install 'version'")
+    binary_path = require_str(raw, "binary_path", f"{where} install")
+    if binary_path == "." or not is_normal_relative(binary_path):
+        raise DescriptorError(
+            f"{where} install 'binary_path' {binary_path!r} must be a normal relative path below the install prefix"
+        )
     repository = ref = ""
     if kind == "git":
         repository = require_str(raw, "repository", f"{where} install")
@@ -385,6 +397,7 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         ref = require_str(raw, "ref", f"{where} install")
         if not _INSTALL_VERSION_PATTERN.fullmatch(ref):
             raise DescriptorError(f"{where} install 'ref' {ref!r} must match {_INSTALL_VERSION_PATTERN.pattern}")
+        require_pin(ref, f"{where} install 'ref'")
     extras = raw.get("extras", [])
     if extras and kind != "git":
         raise DescriptorError(f"{where} install 'extras' is only for the git kind")
@@ -407,6 +420,8 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         isinstance(spec, str) and _INSTALL_PACKAGE_SPEC_PATTERN.fullmatch(spec) for spec in packages
     ):
         raise DescriptorError(f"{where} install 'packages' must be a list of npm packages as name@version")
+    for spec in packages:
+        require_pin(spec.rpartition("@")[2], f"{where} install 'packages' version of {spec!r}:")
     if not isinstance(commands, Mapping) or not all(
         isinstance(name, str)
         and isinstance(path, str)
@@ -422,7 +437,7 @@ def parse_install(raw: Any, where: str) -> InstallSpec | None:
         kind=kind,
         package=package,
         version=version,
-        binary_path=require_str(raw, "binary_path", f"{where} install"),
+        binary_path=binary_path,
         repository=repository,
         ref=ref,
         packages=tuple(packages),

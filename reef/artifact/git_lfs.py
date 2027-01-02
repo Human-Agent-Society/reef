@@ -186,9 +186,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         manifest = snapshot.components
         prefix = "" if component is None or manifest is None or manifest.single else f"{component}/"
         files: dict[str, str] = {}
-        for entry in self._workspace.client.git("ls-tree", "-r", "-z", commit).split("\0"):
-            if not entry:
-                continue
+        client = self._workspace.client
+        for entry in client.records(("git", "ls-tree", "-r", "-z", commit), cwd=client.clone_dir):
             descriptor, path = entry.split("\t", 1)
             if path in (MANIFEST_FILE, ".gitattributes") or not path.startswith(prefix):
                 continue
@@ -384,7 +383,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
     ) -> Artifact:
         """The component ``name`` of the snapshot ``ref`` (the snapshot itself when it is flat) from a sparse
         checkout of the files ``paths`` alone: no other file, and no other LFS object, is fetched. ``paths`` None is
-        ``materialize_component``. A snapshot that is local as a whole answers from its whole checkout."""
+        ``materialize_component``. A snapshot or a component that is local as a whole answers from that
+        checkout."""
         if paths is None:
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         whole = self.checkout_path(ref.revision)
@@ -392,7 +392,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if snapshot is None:
             self._workspace.ensure_commit(ref.revision)
             snapshot = self.stored_snapshot(ref.revision)
-        if whole.is_dir():
+        if whole.is_dir() or (name is not None and self.checkout_path(ref.revision, f".{name}").is_dir()):
             return self.materialize(ref) if name is None else self.materialize_component(ref, name)
         manifest = snapshot.components
         component = None if manifest is None or manifest.single else name

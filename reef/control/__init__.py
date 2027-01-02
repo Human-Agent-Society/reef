@@ -9,8 +9,7 @@ hold the dispatcher, the process-wide owner of every scenario:
 - ``dispatcher_settings`` manages scenario settings, ownership, item sync and contracts.
 - ``artifacts`` imports and syncs artifacts and selects the starting artifact for training.
 - ``assembly`` builds the service workers of each service role for the dispatcher.
-- ``evaluation_reads`` and ``evaluation_reads_calls`` query evaluations, rollouts and stored calls.
-  ``evaluation_trajectories`` assembles their trajectories. ``evaluation_progress`` computes rollout state and scores.
+- ``evaluations`` starts, settles, runs again, activates and reads artifact evaluations.
 - ``data_access`` defines the stores and image policy that data operations share.
 - ``candidates`` answers the evaluation service's reads of a scenario: the candidate artifact and the tasks of a
   rollout. It also keeps the model calls and verifier trajectories of the rollouts.

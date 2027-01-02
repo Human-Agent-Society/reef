@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import delete, func, insert, select, tuple_, update
+from sqlalchemy import Select, and_, delete, func, insert, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
@@ -18,11 +18,64 @@ from reef.protocol.base import ReefError
 from reef.storage.data.call_totals import EvaluationCallTotalStore
 from reef.storage.data.metadata import RolloutCallTotals, sum_evaluation_calls
 from reef.storage.sql.data.database import SQLDataDatabase
-from reef.storage.sql.data.schema import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
+from reef.storage.sql.data.tables import CALL_TOTAL_COLUMNS, CALL_TOTAL_KEY
 from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
 CALL_TOTAL_FILL_SEQUENCES = 20_000
+
+
+def rollout_queries(
+    database: SQLDataDatabase,
+    owner: str,
+    scenario: str,
+    evaluation_id: str,
+    rollouts: Sequence[tuple[int, int]] | None,
+) -> Iterable[Select]:
+    """Read exact rollout positions, or all positions for an unpaged read."""
+    table = database.call_totals_table
+    c = table.c
+    statement = select(c.task_index, c.repeat, c.attempt, c.caller, *(c[name] for name, _ in CALL_TOTAL_COLUMNS))
+    evaluation = and_(c.owner == owner, c.scenario == scenario, c.evaluation_id == evaluation_id)
+    if rollouts is None:
+        yield statement.where(evaluation)
+        return
+    # A larger coordinate cannot be stored in an integer column or bound as a SQLite parameter.
+    positions = sorted(
+        {(task, repeat) for task, repeat in rollouts if -(2**63) <= task < 2**63 and -(2**63) <= repeat < 2**63}
+    )
+    if not positions:
+        return
+    (first, low), (last, high) = positions[0], positions[-1]
+    if first == last and high - low + 1 == len(positions):
+        # One run of repeats fits in one index range regardless of the size of the page.
+        yield statement.where(evaluation, c.task_index == first, c.repeat.between(low, high))
+        return
+    for batch in batches(positions, IN_LIST_SIZE // 2):
+        if database.sqlite:
+            # SQLite 3.40 can scan the table for (task_index, repeat) IN (VALUES ...). Keep the
+            # requested pairs on the left of an outer join so each one drives a full key lookup.
+            pairs = func.json_each(json.dumps(batch)).table_valued("value")
+            match = and_(
+                evaluation,
+                c.task_index == func.json_extract(pairs.c.value, "$[0]"),
+                c.repeat == func.json_extract(pairs.c.value, "$[1]"),
+            )
+            yield statement.select_from(pairs.outerjoin(table, match))
+        else:
+            yield statement.where(evaluation, tuple_(c.task_index, c.repeat).in_(batch))
+
+
+def start_call_total_fill(connection: Connection, database: SQLDataDatabase) -> None:
+    """Give ``data_evaluation_call_total_fill`` its row when it has none: the store keeps the call totals from now
+    on, and ``CallTotals.fill_call_totals`` counts the calls up to the largest sequence that the database holds now. A
+    new database holds none, so its row is complete at once. The caller holds the lock of the stores that open the
+    database together."""
+    fill = database.call_total_fill_table
+    if connection.execute(select(fill.c.id)).first() is not None:
+        return
+    end = int(connection.execute(select(func.coalesce(func.max(database.items_table.c.sequence), 0))).scalar_one())
+    connection.execute(insert(fill).values(id=1, end_sequence=end, through_sequence=0))
 
 
 class CallTotals(EvaluationCallTotalStore):
@@ -39,19 +92,6 @@ class CallTotals(EvaluationCallTotalStore):
 
     def __init__(self, database: SQLDataDatabase) -> None:
         self.database = database
-
-    def start_call_total_fill(self, connection: Connection) -> None:
-        """Give ``data_evaluation_call_total_fill`` its row when it has none: the store keeps the call totals from now
-        on, and ``fill_call_totals`` counts the calls up to the largest sequence that the database holds now. A new
-        database holds none, so its row is complete at once. The caller holds the lock of the stores that open the
-        database together."""
-        fill = self.database.call_total_fill_table
-        if connection.execute(select(fill.c.id)).first() is not None:
-            return
-        end = int(
-            connection.execute(select(func.coalesce(func.max(self.database.items_table.c.sequence), 0))).scalar_one()
-        )
-        connection.execute(insert(fill).values(id=1, end_sequence=end, through_sequence=0))
 
     def call_fill_state(self, connection: Connection, *, lock: bool = False) -> tuple[int, int]:
         """``(end_sequence, through_sequence)`` of ``data_evaluation_call_total_fill``. With ``lock``, the row stays
@@ -146,30 +186,19 @@ class CallTotals(EvaluationCallTotalStore):
         self, owner: str, scenario: str, evaluation_id: str, rollouts: Sequence[tuple[int, int]] | None
     ) -> dict[tuple[int, int], RolloutCallTotals] | None:
         check_owner(owner)
-        table = self.database.call_totals_table
-        statement = select(table).where(
-            table.c.owner == owner, table.c.scenario == scenario, table.c.evaluation_id == evaluation_id
-        )
-        wanted = None if rollouts is None else set(rollouts)
+        found: dict[tuple[int, int], RolloutCallTotals] = {}
         with self.database.transaction(read_only=True) as connection:
             end, through = self.call_fill_state(connection)
             if through < end:
                 return None
-            if wanted is None:
-                rows = connection.execute(statement).mappings().all()
-            else:
-                rows = []
-                for task_indices in batches(sorted({task_index for task_index, _ in wanted})):
-                    rows.extend(
-                        connection.execute(statement.where(table.c.task_index.in_(task_indices))).mappings().all()
-                    )
-        found: dict[tuple[int, int], RolloutCallTotals] = {}
-        for row in rows:
-            rollout = (int(row["task_index"]), int(row["repeat"]))
-            if wanted is None or rollout in wanted:
-                found.setdefault(rollout, {})[(int(row["attempt"]), row["caller"])] = EvaluationCallTotals(
-                    *(int(row[name]) for name, _ in CALL_TOTAL_COLUMNS)
-                )
+            for statement in rollout_queries(self.database, owner, scenario, evaluation_id, rollouts):
+                with connection.execute(statement) as rows:
+                    for task, repeat, attempt, caller, *counts in rows:
+                        if task is None:  # A requested pair without totals in the SQLite outer join.
+                            continue
+                        found.setdefault((task, repeat), {})[(attempt, caller)] = EvaluationCallTotals(
+                            *map(int, counts)
+                        )
         return found
 
     def write(

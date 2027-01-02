@@ -136,10 +136,6 @@ class ArtifactChanges:
         every engine still holds another artifact.
         """
         with self.commits.lock, self.commits.publication_lock:
-            if not self.commits.store.durable:
-                raise ReefError(
-                    f"scenario {self.commits.name!r} keeps no durable commit history, so it serves its active selection alone"
-                )
             selected, snapshot = self.artifacts.resolve_artifact(artifact_id, component)
             served = self.commits.snapshot_queries.served_beside(
                 self.commits.commit_number, self.artifacts.component_names()
@@ -147,25 +143,9 @@ class ArtifactChanges:
             if served is not None:
                 return selected
             self.artifacts.require_no_pending_commit("serve an artifact")
+            self.require_serves_beside(selected)
             components = self.artifacts.binding.components
             current = Artifact(self.commits.repository.require_current_artifact(), self.commits.repository)
-            loaded = components.loaded_component
-            runtime = self.artifacts.binding.runtime
-            # The calls use the artifact's own weights, or the active selection's weights for an artifact of another
-            # component. The runtime must answer each call from the snapshot that the call names, or load the
-            # artifact's weights beside the active ones.
-            if loaded is not None and runtime is not None and not runtime.serves_any_artifact:
-                if runtime.served_artifact_capacity == 1:
-                    raise ReefError(
-                        f"scenario {self.commits.name!r}'s runtime answers only from the snapshot it has loaded, so it "
-                        f"cannot serve artifact {selected.artifact_id!r} beside the active selection"
-                    )
-                if selected.component != loaded:
-                    raise ReefError(
-                        f"scenario {self.commits.name!r}'s runtime answers only from the artifacts of component "
-                        f"{loaded!r} that it has loaded, so it cannot serve artifact {selected.artifact_id!r} of "
-                        f"component {selected.component!r} beside the active selection"
-                    )
             target = self.artifacts.snapshot_with(current, selected, snapshot)
             record = self.append_operation_record(
                 "serve",
@@ -175,6 +155,32 @@ class ArtifactChanges:
             )
             self.commits.advance_to(record)
             return selected
+
+    def require_serves_beside(self, selected: ComponentArtifact) -> None:
+        """Raise ``ReefError`` when the scenario cannot serve ``selected`` beside its active selection, for the
+        reasons that :meth:`serve` names: no durable commit history, or a runtime that cannot answer for it."""
+        if not self.commits.store.durable:
+            raise ReefError(
+                f"scenario {self.commits.name!r} keeps no durable commit history, so it serves its active selection alone"
+            )
+        loaded = self.artifacts.binding.components.loaded_component
+        runtime = self.artifacts.binding.runtime
+        # The calls use the artifact's own weights, or the active selection's weights for an artifact of another
+        # component. The runtime must answer each call from the snapshot that the call names, or load the
+        # artifact's weights beside the active ones.
+        if loaded is None or runtime is None or runtime.serves_any_artifact:
+            return
+        if runtime.served_artifact_capacity == 1:
+            raise ReefError(
+                f"scenario {self.commits.name!r}'s runtime answers only from the snapshot it has loaded, so it "
+                f"cannot serve artifact {selected.artifact_id!r} beside the active selection"
+            )
+        if selected.component != loaded:
+            raise ReefError(
+                f"scenario {self.commits.name!r}'s runtime answers only from the artifacts of component "
+                f"{loaded!r} that it has loaded, so it cannot serve artifact {selected.artifact_id!r} of "
+                f"component {selected.component!r} beside the active selection"
+            )
 
     def stop_serving(self, artifact_id: str) -> ServedBesideArtifact:
         """Stop serving ``artifact_id`` beside the active selection; return it with the snapshot that served it.

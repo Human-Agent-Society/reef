@@ -64,12 +64,15 @@ def test_resuming_an_archive_keeps_the_last_transaction_with_its_database(stop_a
 
 # Fixes: 44970c807
 @settings(deadline=None)
-@given(st.sampled_from(["create_engine", "upgrade_schema"]), st.sampled_from([OSError, RuntimeError, SystemExit]))
+@given(
+    st.sampled_from(["sqlite.create_engine", "sqlite.upgrade_schema", "store.JobDirectories"]),
+    st.sampled_from([OSError, RuntimeError, SystemExit]),
+)
 def test_failed_sqlite_open_cleans_up_its_private_job_directory(stage, error):
     with TemporaryDirectory() as root, closing(LocalTaskFileStore()) as files:
         with (
             patch("tempfile.tempdir", root),
-            patch(f"reef.storage.sql.data.store.{stage}", side_effect=error("failed")),
+            patch(f"reef.storage.sql.data.{stage}", side_effect=error("failed")),
             pytest.raises(error, match="failed"),
         ):
             SQLiteDataStore(None, files)
@@ -172,16 +175,16 @@ def test_one_missing_segment_prevents_publication_even_while_the_catalog_entry_s
         segments = LocalSegmentStore(Path(root))
         with closing(SQLiteDataStore(None, files, segments)) as store:
             partition = SegmentPartition(segments, "owner")
-            ids = [store.write_segment(partition, ["{}"])[0].segment_id for _ in reclaimed]
+            ids = [store.database.write_segment(partition, ["{}"])[0].segment_id for _ in reclaimed]
             for segment_id, gone in zip(ids, reclaimed, strict=True):
                 if gone:
                     segments.delete("owner", segment_id)
-            with store.transaction() as connection:
+            with store.database.transaction() as connection:
                 if any(reclaimed):
                     with pytest.raises(SegmentNotFoundError):
-                        store.check_segments(connection, "owner", ids)
+                        store.database.check_segments(connection, "owner", ids)
                 else:
-                    store.check_segments(connection, "owner", ids)
+                    store.database.check_segments(connection, "owner", ids)
 
 
 # Fixes: 4b33acbfa
@@ -406,8 +409,8 @@ def test_pruning_compensates_for_concurrent_restore_or_purge_and_preserves_the_n
                     def mutate():
                         actor.deleted_items.restore("acme", [child_inactive.item_id])
 
-                with store.transaction(read_only=True) as connection:
-                    items, nodes = store.items_table, store.nodes_table
+                with store.database.transaction(read_only=True) as connection:
+                    items, nodes = store.database.items_table, store.database.nodes_table
                     survivor_bytes = int(
                         connection.execute(
                             select(func.length(items.c.content_json) + nodes.c.body_bytes)

@@ -106,6 +106,15 @@ class Repository(ArtifactRepository):
             return None
         return self.backend.file_downloads(ref, expires_in_seconds)
 
+    def component_downloads(
+        self, ref: SnapshotRef, prefix: str, expires_in_seconds: int
+    ) -> tuple[FileDownload, ...] | None:
+        """The backend's ``component_downloads`` of the durable snapshot ``ref``; None for a snapshot staged on this
+        host, which only the local copy holds."""
+        if ref.revision in self._local_artifacts:
+            return None
+        return self.backend.component_downloads(ref, prefix, expires_in_seconds)
+
     def snapshot_uri(self, ref: SnapshotRef) -> str | None:
         """The backend's ``snapshot_uri`` of the durable snapshot ``ref``; None for a snapshot staged on this host.
 

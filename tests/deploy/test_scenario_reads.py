@@ -19,6 +19,7 @@ from hypothesis import strategies as st
 
 from reef.assembly import ScenarioReads, ServiceSettings, build_dispatcher, open_coordination
 from reef.control.scenario.registration import ModelStart
+from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.work.evaluation import RETRY_WAIT_METADATA, item_position
 from reef.plugins.data_store import evaluation_call_item
 from reef.plugins.evaluation import ArtifactEvaluationRequest, EvaluationReads, PolicyModel
@@ -187,7 +188,7 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
                 whole_reads.reset_mock()
                 (status,) = reader.status_json("math", [stored], score_levels=score_levels)
                 whole_reads.assert_not_called()
-                assert reader.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
+                assert reader.work.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
                 current = status["progress"]
                 assert isinstance(current, dict)
                 return current
@@ -198,10 +199,12 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             assert progress()["running"] == 1
             finished = queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(score).to_json()})
             assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, score)
+            scored = reader.rollouts("e1", "math", payload=False, states=(finished.state,))
+            assert [item.id for item in scored] == [finished.id]
             # The last completion counts exactly at the window edge, then ages out without a queue write.
             with monkeypatch.context() as poll:
                 clock = Mock()
-                poll.setattr("reef.control.evaluation_reads.time", clock)
+                poll.setattr("reef.control.evaluations.reads.reads.time", clock)
                 clock.time.return_value = finished.ended_at + 1200
                 first = progress(score_levels=True)
                 assert first["eta_seconds"] == 3600
@@ -217,7 +220,7 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             # A rollout that comes later takes its place in the order.
             add(1, 1)
             assert progress()["ended"] == 1
-            assert [item_position(item.id)[1:] for item in reader.running_rollouts("e1", "math")] == [
+            assert [item_position(item.id)[1:] for item in reader.work.running_rollouts("e1", "math")] == [
                 (0, 0),
                 (0, 1),
                 (1, 0),
@@ -226,24 +229,24 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             # A removed rollout changes no other one: the reader counts them and reads them all again.
             changes = Mock(wraps=queue.prefix_changes)
             monkeypatch.setattr(queue, "prefix_changes", changes)
-            rollouts = reader.rollouts
+            rollouts = reader.work.rollouts
 
             def changed_before_the_whole_read(*args, **kwargs):
                 # A rollout changes after the reader read the changes and before the whole read.
                 queue.write_metadata(EVALUATIONS_QUEUE, rollout_ids[0], "note", 1)
                 return rollouts(*args, **kwargs)
 
-            rollout_ids = [item.id for item in reader.running_rollouts("e1", "math") if item.id != taken.id]
+            rollout_ids = [item.id for item in reader.work.running_rollouts("e1", "math") if item.id != taken.id]
             assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
-            monkeypatch.setattr(reader, "rollouts", changed_before_the_whole_read)
-            assert len(reader.running_rollouts("e1", "math")) == 3
-            monkeypatch.setattr(reader, "rollouts", rollouts)
+            monkeypatch.setattr(reader.work, "rollouts", changed_before_the_whole_read)
+            assert len(reader.work.running_rollouts("e1", "math")) == 3
+            monkeypatch.setattr(reader.work, "rollouts", rollouts)
             assert progress()["ended"] == 0
             # The whole read gives no cursor: a queue can read it in pages, one after the other. The next read goes on
             # after the changes that the reader read before it.
             cursors = [call.args[1] for call in changes.call_args_list]
             assert cursors[-2] == cursors[-3]
-            assert [item.id for item in reader.running_rollouts("e1", "math")] == rollout_ids
+            assert [item.id for item in reader.work.running_rollouts("e1", "math")] == rollout_ids
             another = queue.take(EVALUATIONS_QUEUE, "second", [kind.kind])
             assert another is not None and progress()["running"] == 1
             queue.finish(EVALUATIONS_QUEUE, another.id, "second", {"score": RolloutScore(1.0 - score).to_json()})
@@ -356,7 +359,12 @@ def test_mismatched_and_borrowed_reads_never_close_the_owner_and_plain_reads_can
 def ended_rollouts(tmp_path):
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest(
-        "artifact-1", "weights", {"name": "native"}, task_names=("a", "b", "c"), rollouts_per_task=500
+        "artifact-1",
+        "weights",
+        {"name": "native"},
+        task_names=("a", "b", "c"),
+        rollouts_per_task=500,
+        collection=EvaluationCollection("sample", "task", (("first", ("a", "b")), ("last", ("c",)))),
     )
     with scenario_session(deployment, "math", owner="acme") as session:
         session.evaluations.create(evaluation_id="e1", request=request, owner="worker", created_at=1)
@@ -409,7 +417,7 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
                 lowest_first=not failed,
             )
 
-        add(1, 12, "failed")
+        later = add(1, 12, "failed")
         first = add(1, 0, "failed")
         add(2, 0, 0.5)
         add(0, 0, 0.5)
@@ -429,6 +437,18 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         fetched.clear()
         assert page(True)["total"] == 2
         assert fetched == [first]
+        fetched.clear()
+        subset = reader.rollout_page_json(
+            "math", "e1", offset=1, limit=1, calls=False, state="failed", benchmark="first", lowest_first=True
+        )
+        assert subset["total"] == 2 and subset["rollouts"][0]["repeat"] == 12
+        assert fetched == [later]
+        fetched.clear()
+        last = reader.rollout_page_json(
+            "math", "e1", offset=0, limit=1, calls=False, benchmark="last", lowest_first=True
+        )
+        assert last["total"] == 500 and last["rollouts"][0]["task"] == "c"
+        assert len(fetched) == 1
         projected.assert_called_once()
         # Remote reads advance a queue-wide cursor even for changes to another evaluation.
         other = add(0, 0, 0.5, "e2")
@@ -468,6 +488,31 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         monkeypatch.setattr(queue, "read_items", expire)
         assert page(True)["total"] == 0
         assert page()["rollouts"][0]["state"] == "waiting"
+
+
+def test_failure_page_reloads_when_a_new_repeat_masks_retention_during_lookup(tmp_path, monkeypatch):
+    with ended_rollouts(tmp_path) as (reads, queue, add):
+        reader = EvaluationReads(reads, queue, reads.data)
+        old = add(1, 0, "failed")
+        read_items, prefix_changes = queue.read_items, queue.prefix_changes
+
+        def expire(name, ids, *, payload):
+            assert list(ids) == [old]
+            assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
+            return read_items(name, ids, payload=payload)
+
+        def insert_before_count(name, sequence, **kwargs):
+            # SQL reads changed rows and the prefix count in different statements.
+            delta = prefix_changes(name, sequence, **kwargs)
+            assert delta.count == 0
+            add(1, 1, "failed")
+            return replace(delta, count=prefix_changes(name, sequence, **kwargs).count)
+
+        monkeypatch.setattr(queue, "read_items", expire)
+        monkeypatch.setattr(queue, "prefix_changes", insert_before_count)
+        page = reader.rollout_page_json("math", "e1", offset=0, limit=1, calls=False, state="failed")
+        assert page["total"] == 1
+        assert page["rollouts"][0]["repeat"] == 1
 
 
 @pytest.mark.property

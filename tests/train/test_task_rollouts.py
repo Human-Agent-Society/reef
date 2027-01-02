@@ -22,6 +22,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core.evaluation.policy import PolicyModel, RolloutRequest
+from reef.harness.harbor.capture_mode import UnrecordedTurns
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError, TaskRolloutRunner
 from reef.protocol.samples import TaskSample
 from reef.protocol.samples.generator import TaskRollout
@@ -249,7 +250,8 @@ def test_configured_runner_filters_capture_only_aborts_in_the_training_job(tmp_p
         assert (runner.agent, runner.environment, runner.agent_host) == (agent, "modal", "127.0.0.1")
         assert (runner.concurrency, runner.verifier_timeout_reward) == (3, 0.5)
         assert runner.policy_model == PolicyModel("m", "a")
-        assert (runner.is_reporting, runner.is_unrecorded, runner.keeps_turns) == (False, True, True)
+        assert not runner.is_reporting
+        assert isinstance(runner.capture_mode, UnrecordedTurns)
         with runner.shared_capture_proxy():
             rollout = runner.run(task)
         assert endpoint.captures.rollouts == {}

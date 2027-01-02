@@ -111,9 +111,9 @@ class KeyRedaction:
         else:
             if sse_failure(frame, payload=value) is None:
                 return frame
-        lines = frame.decode(errors="replace").splitlines()
-        named = [line for line in lines if line.startswith("event:")]
-        return sse_frame(self.value(value), event=self.text(named[-1][6:].strip()) if named else None)
+        named = [line for line in frame.splitlines() if line.startswith(b"event:")]
+        event = named[-1][6:].decode(errors="replace").strip() if named else None
+        return sse_frame(self.value(value), event=None if event is None else self.text(event))
 
 
 __all__ = ["HIDDEN_KEY", "LEFT_OUT", "KeyRedaction"]

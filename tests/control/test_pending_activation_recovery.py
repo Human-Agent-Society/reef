@@ -13,8 +13,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
-from reef.control.evaluation_progress import rollout_work
-from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.activation.activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.progress import rollout_work
 from reef.core.errors import CommitPendingError, ServiceUnavailableError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
@@ -517,10 +517,10 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
 
     dispatcher.lifecycle.create_scenario("active")
     item_id = rollout_item_id("e-wait", 0, 0)
-    results.reads.queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "active", EVALUATION_ROLLOUT_KIND, {}))
-    results.reads.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_WAIT_METADATA, True)
-    results.reads.queue.cancel_items(EVALUATIONS_QUEUE, [item_id], "cancelled")
-    updated = results.cleanup.clear_wait_marks("active", "e-wait", "cancelled")
+    results.queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "active", EVALUATION_ROLLOUT_KIND, {}))
+    results.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_WAIT_METADATA, True)
+    results.queue.cancel_items(EVALUATIONS_QUEUE, [item_id], "cancelled")
+    updated = results.cleanup.clear_wait_marks("active", "e-wait", "cancelled", "cancelled")
     assert len(updated) == 1
     assert updated[0].metadata[RETRY_WAIT_METADATA] is False
 
@@ -546,7 +546,7 @@ def test_startup_reconciliation_retries_a_failed_scenario_list(dispatcher_stack,
         return names()
 
     monkeypatch.setattr(results.access.registry.directory, "names", interrupted)
-    monkeypatch.setattr("reef.control.evaluations.polling.DUE_SETTLE_RETRY_SECONDS", 0.02)
+    monkeypatch.setattr("reef.control.evaluations.settlement.polling.DUE_SETTLE_RETRY_SECONDS", 0.02)
     results.open()
     try:
         assert listed.wait(timeout=4)
@@ -634,8 +634,8 @@ def test_a_failed_marker_scan_and_temporary_activation_error_retry_on_the_live_r
 
     monkeypatch.setattr(evaluations, "pending_activations", marker_read)
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RECONCILE_SECONDS", 0.01)
-    monkeypatch.setattr("reef.control.evaluations.polling.RESULT_POLL_SECONDS", 0.005)
+    monkeypatch.setattr("reef.control.evaluations.activation.activations.ACTIVATION_RECONCILE_SECONDS", 0.01)
+    monkeypatch.setattr("reef.control.evaluations.settlement.polling.RESULT_POLL_SECONDS", 0.005)
     results.open()
     try:
         assert activated.wait(5)
@@ -655,7 +655,7 @@ def test_a_lost_evaluation_finish_reply_reconciles_unless_control_stopped(dispat
     request = _request("candidate")
     calls = []
     monkeypatch.setattr(dispatcher.serving, "activate", lambda s, a, c: calls.append(a))
-    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RECONCILE_SECONDS", 0.0)
+    monkeypatch.setattr("reef.control.evaluations.activation.activations.ACTIVATION_RECONCILE_SECONDS", 0.0)
     with dispatcher.lifecycle.access.locked("s") as current:
         current.set_activation_rule(EvaluatedActivation(0.5))
         evaluations = current.store.evaluations

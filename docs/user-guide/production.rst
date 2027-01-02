@@ -267,7 +267,8 @@ A service that stops loses no work: its work waits in the queues until a process
    * - control
      - Inference and queued work go on. New work and data sync wait. After 30 seconds, a data write returns
        ``synced: false`` and a harness import returns 503; both stay queued
-     - A standby takes over. To upgrade, start the new standby before you stop the active one
+     - A standby takes over. To upgrade, start the new standby before you stop the active one, except for
+       `this upgrade <../reference/data-service-rest/overview.rst#upgrade-to-a-counter-for-each-queue>`__
    * - inference
      - Requests in flight end
      - Another replica starts the engines again, local and remote. Poll
@@ -735,8 +736,9 @@ An evaluation can name another provider in ``sandbox``:
      "$REEF_URL/reef/scenarios/demo/evaluations" \
      -d '{"artifact_id": "<artifact_id>", "harness": {"name": "terminus-2"}, "sandbox": "e2b"}'
 
-One evaluation process runs ``evaluation.max-sandboxes`` sandboxes at once, 4 by default. Set it to the provider's
-quota divided by the number of evaluation processes. `Evaluation
+One evaluation process runs at most ``evaluation.max-sandboxes`` sandboxes at once, 4 by default. Set it to the
+provider's quota divided by the number of evaluation processes. When the provider refuses a sandbox for want of
+capacity, the process goes on with the sandboxes that it has, or with one, and tries more after 15 seconds to 2 minutes. `Evaluation
 <../reference/http-api-evaluation.rst>`__ gives the request in full, and
 `Sandboxes <../developer-guide/production-interfaces.rst#sandbox>`__ the base class for another provider.
 

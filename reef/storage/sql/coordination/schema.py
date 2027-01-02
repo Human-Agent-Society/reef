@@ -8,7 +8,8 @@ The services of a deployment hand work to each other through these tables:
 - ``work_item`` holds the work queues (``reef.storage.coordination.work_queue``). In PostgreSQL the view
   ``reef_queue_backlog_v1`` counts their open items (``backlog_view_query``);
 - ``job_record_selection`` keeps the winning training records for the lifetime of the scenario history;
-- ``coordination_sequence`` holds the two change counters of ``reef.storage.sql.coordination.database``.
+- ``work_queue_sequence`` holds the change counter of each work queue, and ``coordination_sequence`` that of
+  ``served_models`` (``reef.storage.sql.coordination.database``).
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ class CoordinationTables:
     """
 
     sequence: Table
+    queue_sequence: Table
     served_model: Table
     serving_request: Table
     serving_config: Table
@@ -138,6 +140,12 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
         "coordination_sequence",
         metadata,
         Column("id", Integer, primary_key=True),
+        Column("value", BigInteger, nullable=False),
+    )
+    queue_sequence = Table(
+        "work_queue_sequence",
+        metadata,
+        Column("queue", Text, primary_key=True),
         Column("value", BigInteger, nullable=False),
     )
     served_model = Table(
@@ -320,6 +328,7 @@ def coordination_tables(metadata: MetaData, *, sqlite: bool) -> CoordinationTabl
     )
     return CoordinationTables(
         sequence,
+        queue_sequence,
         served_model,
         serving_request,
         serving_config,

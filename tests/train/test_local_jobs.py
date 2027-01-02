@@ -87,7 +87,7 @@ def test_retry_writes_the_original_result_once_and_the_worker_keeps_serving(
         path = str(component.job_directory("a") / f"step-{step}")
         assert checkpoint == SavedCheckpoint(step, path, path, {"loss": 1.0 / step})
     assert len(status.checkpoints) == 2
-    assert status.metrics == {"steps": 2}
+    assert status.metrics == {"trained_steps": 2, "steps": 2}
     assert component.runs == ["a", "b"]
     assert component.status("b").state == "finished"
 
@@ -211,7 +211,7 @@ def test_a_retry_owns_the_original_result_until_publication_and_rejects_duplicat
     assert not component.unwritten_results and not component.adopted_submissions
     assert component.runs == ["a", "b"]
     assert component.status("a").state == component.status("b").state == "finished"
-    assert attempts == [{"state": "finished", "metrics": {"steps": 1}}] * len(attempts)
+    assert attempts == [{"state": "finished", "metrics": {"trained_steps": 1, "steps": 1}}] * len(attempts)
     assert read_json(result) == attempts[0]
 
 

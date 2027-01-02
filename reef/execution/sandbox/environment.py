@@ -17,7 +17,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.paths import TrialPaths
 
-from reef.core.cancellation import wait_ended
+from reef.core.cancellation import await_shared, run_to_end, wait_ended
 from reef.execution.lifecycle import Execution, validate_wait_timeout
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.process import (
@@ -110,20 +110,13 @@ class ExecutorEnvironment(BaseEnvironment):
             return
         if force_build:
             raise ValueError("Reef executors do not support forced template rebuilding")
-        checking = asyncio.create_task(asyncio.to_thread(self.executor.preflight))
-        try:
-            await asyncio.shield(checking)
-        except asyncio.CancelledError:
-            # A preflight can open a sandbox of its own, which it closes at its end.
-            await wait_ended(checking)
-            checking.exception()
-            raise
+        # A preflight can open a sandbox of its own, which it closes at its end.
+        await run_to_end(asyncio.to_thread(self.executor.preflight))
         executor = self.executor
         opening = asyncio.create_task(asyncio.to_thread(executor.open_session, timeout_s=self.timeout_seconds))
         try:
-            opened = await asyncio.shield(opening)
+            opened = await run_to_end(opening)
         except asyncio.CancelledError:
-            await wait_ended(opening)
             opened = opening.result()
             self.executor = opened
             self.owns_session = opened is not executor
@@ -194,7 +187,7 @@ class ExecutorEnvironment(BaseEnvironment):
                 )
             )
             try:
-                outcome = await asyncio.shield(pending)
+                outcome = await await_shared(pending)
             except asyncio.CancelledError:
                 self.process_owner.stop()
                 self.started = False
@@ -353,9 +346,8 @@ class ProgramExecution(Execution):
             cleanup = asyncio.create_task(self.environment.stop(delete=True))
             try:
                 try:
-                    await asyncio.shield(cleanup)
+                    await run_to_end(cleanup)
                 except asyncio.CancelledError:
-                    await wait_ended(cleanup)
                     cleanup.result()
                     raise
             except Exception as exc:

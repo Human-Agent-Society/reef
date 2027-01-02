@@ -35,7 +35,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 2
    * - `inference_runtime`_
      - A serving runtime: what answers the model calls of a scenario and serves its artifacts.
-     - 6
+     - 7
    * - `recipe_host`_
      - The recipe directories of a deployment: where Reef keeps each one that a client uploads.
      - 1
@@ -44,7 +44,7 @@ This page is generated from ``reef/plugins`` (``python .github/scripts/check_plu
      - 4
    * - `training_backend`_
      - A training backend: what turns a job of samples into a new artifact.
-     - 6
+     - 7
    * - `work_queue`_
      - The work queues between the services, their messages, and the workers that take their items.
      - 1
@@ -166,19 +166,19 @@ Import from ``reef.plugins.data_store``.
 
 **Functions**
 
-``check_expected_generation``, ``check_expected_instance_id``, ``check_expected_instances``, ``check_expected_revisions``, ``check_owner``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
+``check_expected_digest``, ``check_expected_generation``, ``check_expected_instance_id``, ``check_expected_instances``, ``check_expected_revisions``, ``check_owner``, ``check_publication``, ``check_replacement_condition``, ``copied_record``, ``created_metadata``, ``directory_key``, ``evaluation_call_item``, ``files_digest``, ``held_sets``, ``patched_metadata``, ``record_item``, ``run_call_summary``, ``run_session_trajectories``, ``segment_lines``, ``task_directory_digest``, ``task_file_order``, ``task_limit_errors``, ``task_partition``.
 
 **Other classes and values**
 
-``DataStore``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``EvaluationTaskPins``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemLifecycle``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``SetMembers``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``, ``TrajectoryPublisher``, ``TrajectoryReceipt``.
+``DataStore``, ``DeclarativeMessage``, ``DeletedItem``, ``DeletedItems``, ``Dispatcher``, ``EvaluationCallTotalStore``, ``EvaluationCallTotals``, ``EvaluationTaskPins``, ``FilesDigest``, ``ItemFilter``, ``ItemGroup``, ``ItemLifecycle``, ``ItemUse``, ``ItemUses``, ``JobDataReader``, ``JobDataRef``, ``JobDirectories``, ``JobDirectoryUses``, ``JobLoader``, ``JobPayload``, ``JobRequestSummary``, ``JobSource``, ``ListChange``, ``ListedSet``, ``LocalJobData``, ``Message``, ``NewItem``, ``Plugin``, ``PluginReference``, ``PostgresDataStore``, ``RecordLink``, ``RecordLoss``, ``RecordRetentionStore``, ``RunCallStore``, ``SQLiteDataStore``, ``SampleBatches``, ``ScenarioHold``, ``ScenarioHolds``, ``ScenarioUses``, ``SegmentLine``, ``SetMembers``, ``StoredItem``, ``StoredSet``, ``StoredSets``, ``TaskCollection``, ``TaskCollectionStore``, ``TaskDirectoryDigest``, ``TaskFilesReference``, ``TaskLimitChecker``, ``TaskLimitError``, ``TrainingJob``, ``TrajectoryPublication``, ``TrajectoryPublisher``, ``TrajectoryReceipt``, ``TrajectoryWrites``.
 
 **Constants**
 
-``MAX_ITEMS_PER_CREATE``, ``MAX_QUERY_LIMIT``, ``MAX_TASK_DIRECTORY_ENTRIES``, ``MAX_TASK_FILES``, ``MAX_TASK_FILE_BYTES``, ``TASK_PARTITION_PREFIX``.
+``MAX_ITEMS_PER_CREATE``, ``MAX_QUERY_LIMIT``, ``MAX_TASK_DIRECTORY_ENTRIES``, ``MAX_TASK_FILES``, ``MAX_TASK_FILE_BYTES``, ``TASK_PARTITION_PREFIX``, ``ContentReplacement``.
 
 **Errors**
 
-``CollectionNotFoundError``, ``HoldPreconditionError``, ``ItemConflictError``, ``ItemNotFoundError``, ``ItemRevisionConflictError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
+``CollectionNotFoundError``, ``HoldPreconditionError``, ``ItemConflictError``, ``ItemDigestConflictError``, ``ItemNotFoundError``, ``ItemRevisionConflictError``, ``PluginConfigError``, ``ScenarioArchivedError``, ``SegmentNotFoundError``, ``SetInUseError``, ``SetNotFoundError``, ``SetRevisionConflictError``, ``TaskFilesNotFoundError``, ``TaskStoreError``.
 
 evaluation
 ----------
@@ -206,7 +206,7 @@ Import from ``reef.plugins.evaluation``.
 
 **Other classes and values**
 
-``AlwaysActivate``, ``ArtifactEvaluationRequest``, ``ConfiguredPlugin``, ``EvaluationReads``, ``EvaluationRollout``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``Message``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``PreparedImage``, ``PreparedRollout``, ``ReefEvalLab``, ``RolloutRow``, ``ServedArtifact``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``TreeHarnessSpec``, ``VerifierRewardScorer``.
+``AlwaysActivate``, ``ArtifactEvaluationRequest``, ``ConfiguredPlugin``, ``DeclarativeMessage``, ``EvaluationReads``, ``EvaluationRollout``, ``EvaluationTrial``, ``LocalCandidateEndpoints``, ``Message``, ``NeverActivate``, ``Plugin``, ``PluginReference``, ``PolicyEvaluation``, ``PolicyHarness``, ``PolicyModel``, ``PreparedImage``, ``PreparedRollout``, ``ReefEvalLab``, ``RolloutRow``, ``ServedArtifact``, ``TaskImages``, ``TaskLab``, ``TreeHarness``, ``TreeHarnessSpec``, ``VerifierRewardScorer``.
 
 **Constants**
 
@@ -214,7 +214,7 @@ Import from ``reef.plugins.evaluation``.
 
 **Errors**
 
-``ItemDeferredError``, ``ItemFailedError``, ``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
+``ItemDeferredError``, ``ItemFailedError``, ``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``, ``TemplatePendingError``.
 
 harbor_task
 -----------
@@ -273,7 +273,7 @@ Import from ``reef.plugins.harness``.
 inference_runtime
 -----------------
 
-The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``. When control admits an artifact evaluation, ``InferenceRuntime.evaluation_serving_config`` selects the settings to keep with the candidate. Override ``evaluation_model`` if the harness needs a model name that depends on those settings. The default calls ``artifact_model``. Each rollout gives the saved settings to both ``InferenceHandler.request_payload`` and ``InferenceArtifact.serving_config``, even if the scenario changes while the evaluation waits. An ``HttpInferenceHandler`` takes the headers of each call from an ``UpstreamRequestHeaders``, and starts each call under an ``UpstreamCallPolicy`` when it has one.
+The inference service asks the deployment's ``InferenceRuntime`` to serve an artifact, and sends each model call through an ``InferenceHandler`` to the engine that serves it. A deployment names a ``RuntimeFactory`` in ``inference.serving``. A runtime reads the context of its serving work with ``stopping``, ``redeploying`` and ``serving_evaluation``, and reports its progress with ``report_startup``. A serving worker of a deployment, or a test of a runtime, gives that context with ``serving_work`` and ``reporting_startup``. When control admits an artifact evaluation, ``InferenceRuntime.evaluation_serving_config`` selects the settings to keep with the candidate. Override ``evaluation_model`` if the harness needs a model name that depends on those settings. The default calls ``artifact_model``. Each rollout gives the saved settings to both ``InferenceHandler.request_payload`` and ``InferenceArtifact.serving_config``, even if the scenario changes while the evaluation waits. A runtime whose engine fields depend on the artifact also implements ``ArtifactServingConfigurer``, which gets the artifact with the scenario's settings before each activation. An ``HttpInferenceHandler`` takes the headers of each call from an ``UpstreamRequestHeaders``, and starts each call under an ``UpstreamCallPolicy`` when it has one.
 
 Import from ``reef.plugins.inference_runtime``.
 
@@ -285,6 +285,8 @@ Import from ``reef.plugins.inference_runtime``.
   Abstract: ``__call__``.
 - ``InferenceHandler``: Execute inference for a selected artifact without implicitly materializing it.
   Abstract: ``inference``.
+- ``ArtifactServingConfigurer``: What an ``InferenceRuntime`` also implements when its engine fields depend on the artifact that it serves.
+  Abstract: ``apply_artifact_serving_config``.
 - ``UpstreamRequestHeaders``: Produce request headers for one artifact-bound upstream call.
   Abstract: ``headers``.
 - ``UpstreamCallPolicy``: Decide when each upstream call of an ``HttpInferenceHandler`` starts, and learn when and how it ends.
@@ -302,7 +304,7 @@ Import from ``reef.plugins.inference_runtime``.
 
 **Other classes and values**
 
-``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``FixedEngineClients``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeEndpoint``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
+``Artifact``, ``ArtifactRepository``, ``ComponentEntry``, ``ConfiguredFactory``, ``DeclarativeMessage``, ``EngineReplica``, ``EngineReplicaLoad``, ``EngineReplicas``, ``FixedEngineClients``, ``InferenceAdmissionController``, ``InferenceAdmissionHandle``, ``InferenceArtifact``, ``InferenceStream``, ``Message``, ``Plugin``, ``PluginReference``, ``PolicyModel``, ``ProviderConnections``, ``RuntimeEndpoint``, ``RuntimeLoadId``, ``ServedArtifact``, ``SnapshotComponents``, ``SnapshotRef``, ``StartupReport``, ``StartupStep``, ``StartupSteps``, ``UpstreamLimit``, ``WeightFiles``.
 
 **Constants**
 
@@ -347,7 +349,7 @@ Import from ``reef.plugins.recipe_host``.
 sandbox
 -------
 
-A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts. ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. ``sandbox.recipe-rounds.provider`` names one that sets ``limits_network``, and each recipe round then runs in a session of its own. A session's ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``. On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
+A rollout runs its agent and its task in sandboxes of a provider. A trial of a Harbor task on E2B runs in an ``E2BTrialEnvironment``: a deployment on another E2B-compatible service subclasses it and overrides the methods that its docstring names, and tags its sandboxes with ``trial_sandbox_metadata`` as the base class does. Its ``template_plan`` is the ``TemplatePlan`` of the environment: the alias, the resources and the source of its template, for a plugin that prepares templates separately. It calls no provider, and it is valid while the task directory exists. An environment with a prepared image builds nothing, and its plan says what a build would use. ``SandboxHandoff`` lets a deployment follow the sandboxes of each attempt of a rollout (``AttemptSandboxes``) and stop or recover them when the worker that ran the attempt is gone. The run of a harness job, or its coding agent, runs in the ``RemoteSession`` that ``RemoteExecutor.open`` starts. ``sandbox.harness-runs.provider`` and ``sandbox.harness-agent.provider`` name a ``RemoteExecutor`` class. ``sandbox.recipe-rounds.provider`` names one that sets ``limits_network``, and each recipe round then runs in a session of its own. A session's ``launch`` runs the process in a jail: the command of ``protected_command`` for the result of ``remote_command``. On E2B, the session is an ``E2BSession`` that ``E2BExecutor.open`` starts. A deployment on another E2B-compatible service subclasses ``E2BExecutor`` and overrides the methods that ``open`` calls, in this order: ``sandbox_options`` for the extra arguments of ``Sandbox.create``, ``check_sandbox`` to refuse a new sandbox, and ``new_session`` to return its own subclass of ``E2BSession``. Their docstrings give the rules.
 
 Import from ``reef.plugins.sandbox``.
 
@@ -372,7 +374,7 @@ Import from ``reef.plugins.sandbox``.
 
 **Other classes and values**
 
-``E2BTrialEnvironment``, ``PreflightState``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``RelayDestination``, ``SandboxProgram``.
+``E2BTrialEnvironment``, ``PreflightState``, ``PreparedImage``, ``ProcessOutcome``, ``ProcessScope``, ``ProgramExecutor``, ``RelayDestination``, ``SandboxProgram``, ``TemplatePlan``.
 
 **Constants**
 
@@ -398,6 +400,8 @@ Import from ``reef.plugins.training_backend``.
   Data to set: ``facts``.
 - ``RecoverableTrainingComponent``: A component that can stop external work even after a worker restart.
   Abstract: ``cancel``, ``import_start``, ``status``, ``stop_attempt``, ``submit``, ``submit_attempt``.
+- ``JobParameterResolver``: An optional interface of a ``TrainingComponent`` whose parameters can name something that changes later, such as a preset. A component without it trains each job with the parameters that control submitted.
+  Abstract: ``resolved_parameters``.
 - ``TrainingComponentFactory``: Build the training component that a training deployment's component config describes.
   Abstract: ``__call__``, ``facts``.
 - ``TrainingBackendFacts``: What a training backend states about itself from its configuration alone, without a training component.
@@ -416,7 +420,7 @@ Import from ``reef.plugins.training_backend``.
 
 **Other classes and values**
 
-``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``CheckpointFile``, ``CheckpointManifest``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobDraft``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingAttempt``, ``TrainingJob``, ``WrittenJobData``.
+``AgentMethod``, ``Artifact``, ``ArtifactFiles``, ``ArtifactFormat``, ``ArtifactLayout``, ``ArtifactRepository``, ``ArtifactValidator``, ``CheckpointFile``, ``CheckpointManifest``, ``ComponentEntry``, ``ComponentSpec``, ``ConfiguredFactory``, ``DeclarativeMessage``, ``DefaultStart``, ``EngineWeights``, ``FileTree``, ``JobDataReader``, ``JobDataRef``, ``JobDraft``, ``JobPayload``, ``JobRequestSummary``, ``JobRow``, ``JobSource``, ``JobStatus``, ``JobTask``, ``Message``, ``RenderedTrajectory``, ``RootSource``, ``SaveRoot``, ``SavedCheckpoint``, ``ScenarioRoot``, ``SlimeJobParameters``, ``SnapshotComponents``, ``SnapshotRef``, ``SourceFiles``, ``TeacherRequest``, ``TinkerArtifact``, ``TinkerSamplerWeights``, ``TrainingAttempt``, ``TrainingJob``, ``WrittenJobData``.
 
 **Constants**
 
@@ -448,7 +452,7 @@ Import from ``reef.plugins.work_queue``.
 
 **Other classes and values**
 
-``DataExportRequest``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``PrefixChanges``, ``RolloutResult``, ``SQLiteDataStore``, ``ServiceWorker``, ``StartupReport``, ``TrainingAttempt``, ``TrainingJob``, ``TrainingRequest``, ``TrainingStops``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
+``DataExportRequest``, ``DeclarativeMessage``, ``DeletedScenarioFollower``, ``EvaluationCall``, ``EvaluationCallSummary``, ``EvaluationRollout``, ``ItemCount``, ``JobPayload``, ``JobRequestSummary``, ``Message``, ``NewWork``, ``PostgresDataStore``, ``PrefixChanges``, ``RolloutResult``, ``SQLiteDataStore``, ``ServiceWorker``, ``StartupReport``, ``TrainingAttempt``, ``TrainingJob``, ``TrainingRequest``, ``TrainingStops``, ``WorkBacklog``, ``WorkItem``, ``WorkLogLine``, ``WorkLogs``, ``WorkMaintenance``, ``WorkQueue``.
 
 **Constants**
 
@@ -456,4 +460,4 @@ Import from ``reef.plugins.work_queue``.
 
 **Errors**
 
-``ItemAttemptFailedError``, ``ItemDeferredError``, ``ItemFailedError``, ``ItemHandedBackError``, ``WorkConflictError``, ``WorkLeaseLostError``, ``WorkerStoppedError``.
+``ItemAttemptFailedError``, ``ItemDeferredError``, ``ItemFailedError``, ``ItemHandedBackError``, ``ItemPendingError``, ``WorkConflictError``, ``WorkLeaseLostError``, ``WorkerStoppedError``.

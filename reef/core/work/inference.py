@@ -17,23 +17,31 @@ configured model. The value of each artifact that it serves names that artifact 
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Self
 
 from reef.core.artifact_selection import ArtifactSelection, validate_component_name
+from reef.core.message_fields import (
+    INTEGER,
+    NUMBER,
+    OBJECT,
+    STRING,
+    TEXT,
+    FieldCodec,
+    TypeCodec,
+    choice,
+    listed,
+    nullable,
+)
 from reef.core.messages import (
+    DeclarativeMessage,
     EmptyMessage,
     Message,
-    read_int,
-    read_number,
+    ReferenceKey,
+    message_field,
     read_object,
-    read_optional_number,
-    read_optional_object,
-    read_string,
     read_text,
-    read_texts,
     stored_object,
 )
 from reef.core.serving import PHASES, ServedArtifact, StartupPhase
@@ -89,39 +97,44 @@ class ServedBesideArtifact:
             raise ValueError("a served artifact must occur in its selection")
 
 
-@dataclass(frozen=True)
-class ScheduledStop(Message):
+class SelectionCodec(TypeCodec[ArtifactSelection]):
+    """A JSON object of component name to artifact ID."""
+
+    def decode(self, value: object) -> ArtifactSelection:
+        return ArtifactSelection.from_dict(value)
+
+    def write(self, value: ArtifactSelection) -> JsonValue:
+        return dict[str, JsonValue](value.components)
+
+
+class ServedArtifactCodec(TypeCodec[ServedArtifact]):
+    """The JSON object of a ``ServedArtifact``, with exactly its keys."""
+
+    def decode(self, value: object) -> ServedArtifact:
+        return ServedArtifact.from_json(value)
+
+    def write(self, value: ServedArtifact) -> JsonValue:
+        return dict[str, JsonValue](value.to_json())
+
+
+SELECTION = SelectionCodec(ArtifactSelection, "object")
+SERVED_ARTIFACT = ServedArtifactCodec(ServedArtifact, "object, a ``ServedArtifact``")
+
+
+class ScheduledStop(DeclarativeMessage):
     """The payload of a ``stop_serving`` item: a withdrawn artifact and its fallback deadline.
-
-    JSON keys:
-
-    - ``served`` (object, a ``ServedArtifact``): the served artifact to stop, with exactly the keys ``artifact_id``,
-      ``url`` and ``model_name`` (non-empty strings).
-    - ``stop_after`` (number): the fallback stop deadline in seconds since the epoch.
 
     Purpose: the serving worker keeps a withdrawn endpoint until this deadline. A runtime that opts in can
     release it earlier once no route or registered call uses it.
     """
 
-    served: ServedArtifact
-    stop_after: float
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.served, ServedArtifact):
-            raise TypeError("a scheduled stop's served value is a ServedArtifact")
-        if isinstance(self.stop_after, bool) or not isinstance(self.stop_after, (int, float)):
-            raise TypeError("stop_after is a number of seconds")
-        if not math.isfinite(self.stop_after):
-            raise ValueError("stop_after is a finite time")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"served": dict(self.served.to_json()), "stop_after": self.stop_after}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        # The number is checked before the value is made: a stored boolean is no time.
-        stop_after = read_number(value, "stop_after")
-        return cls(ServedArtifact.from_json(value.get("served")), stop_after)
+    served: ServedArtifact = message_field(
+        "served",
+        SERVED_ARTIFACT,
+        "the served artifact to stop, with exactly the keys ``artifact_id``, ``url`` and ``model_name`` (non-empty "
+        "strings).",
+    )
+    stop_after: float = message_field("stop_after", NUMBER, "the fallback stop deadline in seconds since the epoch.")
 
 
 SERVING_QUEUE = "serving"
@@ -167,107 +180,90 @@ def is_recovery(item: WorkItem) -> bool:
     return bool(item.metadata.get(RECOVERY))
 
 
-def read_selection(value: Mapping[str, JsonValue], key: str) -> ArtifactSelection:
-    """The ``ArtifactSelection`` of the JSON object at ``key``, which maps component names to artifact IDs."""
-    try:
-        return ArtifactSelection.from_dict(value.get(key))
-    except ValueError as error:
-        raise MessageError(f"{key} must be an artifact selection: {error}") from error
+class BesideCodec(FieldCodec[dict[str, ServedBesideArtifact]]):
+    """The artifacts served beside the active one: each artifact ID to its ``selection`` and ``component``."""
+
+    json_type = "object"
+
+    def read(self, value: object, key: str) -> dict[str, ServedBesideArtifact]:
+        beside: dict[str, ServedBesideArtifact] = {}
+        for artifact_id, stored in OBJECT.read(value, key).items():
+            entry = stored_object(stored, f"{key} {artifact_id}")
+            component = read_text(entry, "component")
+            selection = SELECTION.read(entry.get("selection"), "selection")
+            try:
+                beside[artifact_id] = ServedBesideArtifact(component, artifact_id, selection)
+            except ValueError as error:
+                raise MessageError(f"{key} {artifact_id} is not valid: {error}", key=key) from error
+        return beside
+
+    def write(self, value: dict[str, ServedBesideArtifact]) -> JsonValue:
+        return {
+            artifact_id: {"selection": SELECTION.write(served.selection), "component": served.component}
+            for artifact_id, served in value.items()
+        }
+
+    def check(self, value: object, key: str) -> None:
+        if not isinstance(value, Mapping) or not all(
+            isinstance(served, ServedBesideArtifact) and served.artifact_id == artifact_id
+            for artifact_id, served in value.items()
+        ):
+            raise MessageError(f"{key} maps artifact IDs to the ServedBesideArtifact of that ID", key=key)
 
 
-@dataclass(frozen=True)
-class ServeRequest(Message):
+class ServeRequest(DeclarativeMessage):
     """What one scenario serves: the JSON of a ``serve`` payload that is not a withdrawal.
 
     Each key of ``beside`` is the artifact ID that its ``selection`` maps its ``component`` to.
-
-    JSON keys:
-
-    - ``artifact_id`` (string): the non-empty ID of the artifact that the scenario's model name ``active`` serves.
-    - ``selection`` (object): the artifact selection that loads ``artifact_id``: each component name mapped to an
-      artifact ID (a string).
-    - ``aliases`` (list of string): more non-empty model names that serve ``artifact_id``; can be empty.
-    - ``beside`` (object): each artifact that the scenario serves at its own route, under its ID as model name. It maps
-      the artifact ID to an object with ``selection`` (an object of component name to artifact ID, the selection that
-      loads the artifact) and ``component`` (string, the component name of the artifact); can be empty.
-    - ``serving_config`` (object): the serving fields of the served component (RFC #1097); ``{}`` when the scenario
-      sets none. Missing or null reads as ``{}``.
-    - ``redeploy`` (integer): a number from 0, ``time.time_ns()``, that makes the request new when a person asked to
-      deploy the engines again (RFC #1299); the engines then start again for the same selection too. Left out when
-      null. Readers check only whether it is present; a comparison of payloads leaves it out.
-    - ``model`` (string): the non-empty model that the scenario named when it was created (``Scenario.named_model``):
-      it answers a snapshot without weights, and the runtime serves a snapshot's weights with it. Left out for a
-      scenario that uses the deployment's model.
 
     Purpose: control makes it in ``ServedModelsPublisher.desired``; inference's ``ServingWorker`` starts it and
     publishes its routes, and the startup status (``StartupStatus``) reads the models that it serves.
     """
 
-    artifact_id: str
-    selection: ArtifactSelection
-    aliases: tuple[str, ...]
-    beside: Mapping[str, ServedBesideArtifact]
-    serving_config: Mapping[str, JsonValue]
-    redeploy: int | None = None
-    model: str | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.artifact_id, str) or not self.artifact_id:
-            raise ValueError("artifact_id must be a non-empty string")
-        if not isinstance(self.selection, ArtifactSelection):
-            raise TypeError("selection is an ArtifactSelection")
-        if not isinstance(self.aliases, tuple) or not all(isinstance(name, str) and name for name in self.aliases):
-            raise ValueError("aliases are a tuple of non-empty model names")
-        if not isinstance(self.beside, Mapping) or not all(
-            isinstance(served, ServedBesideArtifact) and served.artifact_id == artifact_id
-            for artifact_id, served in self.beside.items()
-        ):
-            raise ValueError("beside maps artifact IDs to the ServedBesideArtifact of that ID")
-        if not isinstance(self.serving_config, Mapping):
-            raise TypeError("serving_config is a JSON object")
-        if self.redeploy is not None and (
-            isinstance(self.redeploy, bool) or not isinstance(self.redeploy, int) or self.redeploy < 0
-        ):
-            raise ValueError("redeploy is None or an integer from 0")
-        if self.model is not None and (not isinstance(self.model, str) or not self.model):
-            raise ValueError("model is None or a non-empty string")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        value: dict[str, JsonValue] = {
-            "artifact_id": self.artifact_id,
-            "selection": dict(self.selection.components),
-            "aliases": list(self.aliases),
-            "beside": {
-                artifact_id: {"selection": dict(served.selection.components), "component": served.component}
-                for artifact_id, served in self.beside.items()
-            },
-            "serving_config": dict(self.serving_config),
-        }
-        if self.redeploy is not None:
-            value[REDEPLOY] = self.redeploy
-        if self.model is not None:
-            value["model"] = self.model
-        return value
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        beside: dict[str, ServedBesideArtifact] = {}
-        for artifact_id, stored in read_object(value, "beside").items():
-            entry = stored_object(stored, f"beside {artifact_id}")
-            component, selection = read_text(entry, "component"), read_selection(entry, "selection")
-            try:
-                beside[artifact_id] = ServedBesideArtifact(component, artifact_id, selection)
-            except ValueError as error:
-                raise MessageError(f"beside {artifact_id} is not valid: {error}") from error
-        return cls(
-            read_text(value, "artifact_id"),
-            read_selection(value, "selection"),
-            read_texts(value, "aliases"),
-            beside,
-            read_object(value, "serving_config", {}),
-            None if REDEPLOY not in value else read_int(value, REDEPLOY),
-            None if "model" not in value else read_text(value, "model"),
-        )
+    artifact_id: str = message_field(
+        "artifact_id", TEXT, "the non-empty ID of the artifact that the scenario's model name ``active`` serves."
+    )
+    selection: ArtifactSelection = message_field(
+        "selection",
+        SELECTION,
+        "the artifact selection that loads ``artifact_id``: each component name mapped to an artifact ID (a string).",
+    )
+    aliases: tuple[str, ...] = message_field(
+        "aliases", listed(TEXT), "more non-empty model names that serve ``artifact_id``; can be empty."
+    )
+    beside: Mapping[str, ServedBesideArtifact] = message_field(
+        "beside",
+        BesideCodec(),
+        "each artifact that the scenario serves at its own route, under its ID as model name. It maps the artifact "
+        "ID to an object with ``selection`` (an object of component name to artifact ID, the selection that loads "
+        "the artifact) and ``component`` (string, the component name of the artifact); can be empty.",
+    )
+    serving_config: Mapping[str, JsonValue] = message_field(
+        "serving_config",
+        OBJECT,
+        "the serving fields of the served component (RFC #1097); ``{}`` when the scenario sets none. Missing or null "
+        "reads as ``{}``.",
+        missing={},
+        null_is_missing=True,
+    )
+    redeploy: int | None = message_field(
+        REDEPLOY,
+        INTEGER,
+        "a number from 0, ``time.time_ns()``, that makes the request new when a person asked to deploy the engines "
+        "again (RFC #1299); the engines then start again for the same selection too. Left out when null. Readers "
+        "check only whether it is present; a comparison of payloads leaves it out.",
+        default=None,
+        omit_default=True,
+    )
+    model: str | None = message_field(
+        "model",
+        TEXT,
+        "the non-empty model that the scenario named when it was created (``Scenario.named_model``): it answers a "
+        "snapshot without weights, and the runtime serves a snapshot's weights with it. Left out for a scenario that "
+        "uses the deployment's model.",
+        default=None,
+        omit_default=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -276,23 +272,6 @@ class ServePayload(Message):
 
     The JSON is either the JSON of a ``ServeRequest`` or the empty object ``{}``, a withdrawal: the scenario serves
     nothing. A reader parses any object that has a key as a ``ServeRequest``, which checks these keys.
-
-    JSON keys:
-
-    - ``artifact_id`` (string): the non-empty ID of the artifact that the scenario's model name ``active`` serves.
-    - ``selection`` (object): the artifact selection that loads ``artifact_id``: each component name mapped to an
-      artifact ID (a string).
-    - ``aliases`` (list of string): more non-empty model names that serve ``artifact_id``; can be empty.
-    - ``beside`` (object): each artifact that the scenario serves at its own route, under its ID as model name. It maps
-      the artifact ID to an object with ``selection`` (component name to artifact ID) and ``component`` (string);
-      can be empty.
-    - ``serving_config`` (object): the serving fields of the served component; ``{}`` when the scenario sets none.
-    - ``redeploy`` (integer): left out unless a person asked to deploy the engines again; then a number that makes
-      the request new, so that the engines start again for the same selection.
-    - ``model`` (string): the non-empty model that the scenario named when it was created. Left out for a scenario
-      that uses the deployment's model.
-
-    A withdrawal has none of these keys.
 
     Purpose: control stores it as the scenario's newest serving request (``ServingRequests.request``), and the
     inference owner adds a copy when it takes over; inference's ``ServingWorker``, its recovery and the startup status
@@ -321,6 +300,10 @@ class ServePayload(Message):
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
         return cls(ServeRequest.from_json(value) if value else None)
 
+    @classmethod
+    def reference_keys(cls) -> tuple[ReferenceKey, ...]:
+        return ServeRequest.reference_keys()
+
 
 #: The payload of a withdrawal: the scenario serves nothing.
 WITHDRAWAL = ServePayload(None)
@@ -330,7 +313,8 @@ WITHDRAWAL = ServePayload(None)
 class ServeResult(Message):
     """The result of a finished ``serve`` item: the routes that it published.
 
-    The object is empty for a withdrawal and for a request that a newer one replaced before it published.
+    The object is empty for a withdrawal and for a request that a newer one replaced before it published. A
+    replaced request still publishes when its routes drop a published one.
 
     JSON keys:
 
@@ -359,156 +343,110 @@ class ServeResult(Message):
         return cls({name: ServedArtifact.from_json(served) for name, served in value.items()})
 
 
-@dataclass(frozen=True)
-class StartupReport(Message):
+class StartupReport(DeclarativeMessage):
     """A progress entry of a ``serve`` item: one report of an artifact's startup (RFC #1283).
 
-    JSON keys:
-
-    - ``startup`` (object): the report. Its keys are ``artifact_id`` (string), the non-empty ID of the artifact that
-      starts, the selected one or one served beside it; ``phase`` (string), ``"prepare"``, ``"start"`` or ``"load"``
-      (``PHASES``); ``detail`` (string or null), a short note of what the phase does now, such as "Quantizing to
-      NVFP4"; ``estimate_seconds`` (number or null), a finite guess of the seconds until the engine is warm; and
-      ``at`` (number), the finite time of the report, in seconds since the epoch. A missing ``detail`` or
-      ``estimate_seconds`` reads as null.
+    The JSON holds the fields in one object at the key ``startup``.
 
     Purpose: an inference runtime reports it (``reef.inference.startup.report_startup``), and inference's
     ``ServingWorker`` adds it to the item's progress; the startup status (``StartupStatus``) reads the reports back as
     phases (``reported_steps``).
     """
 
-    artifact_id: str
-    phase: StartupPhase
-    detail: str | None
-    estimate_seconds: float | None
-    at: float
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.artifact_id, str) or not self.artifact_id:
-            raise ValueError("artifact_id must be a non-empty string")
-        if self.phase not in PHASES:
-            raise ValueError(f"a startup phase is one of {PHASES}, not {self.phase!r}")
-        if self.detail is not None and not isinstance(self.detail, str):
-            raise ValueError("a startup report's detail is text or None")
-        numbers = (self.at,) if self.estimate_seconds is None else (self.at, self.estimate_seconds)
-        if any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) for n in numbers):
-            raise ValueError("a startup report's at and estimate_seconds are finite numbers")
+    artifact_id: str = message_field(
+        "artifact_id",
+        TEXT,
+        "the non-empty ID of the artifact that starts, the selected one or one served beside it.",
+    )
+    phase: StartupPhase = message_field(
+        "phase", choice(PHASES), '``"prepare"``, ``"start"`` or ``"load"`` (``PHASES``).'
+    )
+    detail: str | None = message_field(
+        "detail",
+        nullable(STRING),
+        'a short note of what the phase does now, such as "Quantizing to NVFP4". Missing reads as null.',
+        missing=None,
+    )
+    estimate_seconds: float | None = message_field(
+        "estimate_seconds",
+        nullable(NUMBER),
+        "a finite guess of the seconds until the engine is warm. Missing reads as null.",
+        missing=None,
+    )
+    at: float = message_field("at", NUMBER, "the finite time of the report, in seconds since the epoch.")
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {
-            STARTUP_KEY: {
-                "artifact_id": self.artifact_id,
-                "phase": self.phase,
-                "detail": self.detail,
-                "estimate_seconds": self.estimate_seconds,
-                "at": self.at,
-            }
-        }
+        return {STARTUP_KEY: super().to_json()}
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        entry = read_object(value, STARTUP_KEY)
-        phase = next((name for name in PHASES if name == entry.get("phase")), None)
-        if phase is None:
-            raise MessageError(f"phase must be one of {PHASES}")
-        return cls(
-            read_text(entry, "artifact_id"),
-            phase,
-            None if entry.get("detail") is None else read_string(entry, "detail"),
-            read_optional_number(entry, "estimate_seconds"),
-            read_number(entry, "at"),
+        return super().from_json(read_object(value, STARTUP_KEY))
+
+    @classmethod
+    def reference_keys(cls) -> tuple[ReferenceKey, ...]:
+        keys = "; ".join(
+            f"``{key}`` ({json_type}), {text.rstrip('.')}" for key, json_type, text in super().reference_keys()
         )
+        return ((STARTUP_KEY, "object", f"the report. Its keys are {keys}."),)
 
 
-@dataclass(frozen=True)
-class ServeArtifactRequest(Message):
+class ServeArtifactRequest(DeclarativeMessage):
     """The payload of a ``serve_artifact`` item: an artifact to serve with no route, such as an evaluation candidate.
-
-    JSON keys:
-
-    - ``selection`` (object): the artifact selection that loads the artifact: each component name mapped to an
-      artifact ID (a string).
-    - ``component`` (string): the non-empty name of the component of the selection to serve.
-
-    - ``serving_config`` (object): the serving fields at admission. An empty object selects deployment defaults.
-      Older items omit it and use the current serving request.
-    - ``evaluation_id`` (string): the non-empty ID of the evaluation. Older items omit it.
-
-    - ``rollout_seed`` (object): the first planned ``EvaluationRollout``, only when control prepares a dedicated
-      evaluation. Control uses it to admit the first tasks once inference finishes this item.
 
     Purpose: control prepares one dedicated server before admitting rollouts. Otherwise the evaluation service
     adds a request in ``EvaluationRolloutWorker.served_candidate``. Inference's
     ``ServingWorker`` starts the artifact.
     """
 
-    selection: ArtifactSelection
-    component: str
-    serving_config: Mapping[str, JsonValue] | None = None
-    evaluation_id: str | None = None
-    rollout_seed: Mapping[str, JsonValue] | None = None
+    selection: ArtifactSelection = message_field(
+        "selection",
+        SELECTION,
+        "the artifact selection that loads the artifact: each component name mapped to an artifact ID (a string).",
+    )
+    component: str = message_field("component", TEXT, "the non-empty name of the component of the selection to serve.")
+    serving_config: Mapping[str, JsonValue] | None = message_field(
+        "serving_config",
+        OBJECT,
+        "the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use "
+        "the current serving request.",
+        default=None,
+        omit_default=True,
+    )
+    rollout_seed: Mapping[str, JsonValue] | None = message_field(
+        "rollout_seed",
+        nullable(OBJECT),
+        "the first planned ``EvaluationRollout``, only when control prepares a dedicated evaluation. Control uses it "
+        "to admit the first tasks once inference finishes this item.",
+        default=None,
+        omit_default=True,
+    )
+    evaluation_id: str | None = message_field(
+        "evaluation_id",
+        TEXT,
+        "the non-empty ID of the evaluation. Older items omit it.",
+        default=None,
+        omit_default=True,
+    )
 
-    def __post_init__(self) -> None:
-        if self.rollout_seed is not None and (not self.evaluation_id or not isinstance(self.rollout_seed, Mapping)):
-            raise ValueError("rollout_seed needs an evaluation ID and an object")
-        if self.serving_config is not None and not isinstance(self.serving_config, Mapping):
-            raise TypeError("serving_config must be an object")
-        if self.evaluation_id is not None and (not isinstance(self.evaluation_id, str) or not self.evaluation_id):
-            raise ValueError("evaluation_id must be a non-empty string")
-        if not isinstance(self.selection, ArtifactSelection):
-            raise TypeError("selection is an ArtifactSelection")
-        if not isinstance(self.component, str) or not self.component:
-            raise ValueError("component must be a non-empty string")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "selection": dict(self.selection.components),
-            "component": self.component,
-            **({"serving_config": dict(self.serving_config)} if self.serving_config is not None else {}),
-            **({"rollout_seed": dict(self.rollout_seed)} if self.rollout_seed is not None else {}),
-            **({"evaluation_id": self.evaluation_id} if self.evaluation_id is not None else {}),
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        return cls(
-            read_selection(value, "selection"),
-            read_text(value, "component"),
-            read_object(value, "serving_config") if "serving_config" in value else None,
-            read_text(value, "evaluation_id") if "evaluation_id" in value else None,
-            read_optional_object(value, "rollout_seed"),
-        )
+    def check_values(self) -> None:
+        if self.rollout_seed is not None and self.evaluation_id is None:
+            raise MessageError("rollout_seed needs an evaluation ID", key="evaluation_id")
 
 
-@dataclass(frozen=True)
-class ServeArtifactResult(Message):
+class ServeArtifactResult(DeclarativeMessage):
     """The result of a ``serve_artifact`` item: how to reach the served artifact.
-
-    JSON keys:
-
-    - ``served`` (object, a ``ServedArtifact``, or null): the route of the started artifact, with exactly the keys
-      ``artifact_id``, ``url`` and ``model_name`` (non-empty strings); null for a runtime with no address that another
-      process can call. The key must be present.
 
     Purpose: inference's ``ServingWorker`` stores it (``serve_artifact``); the evaluation service's
     ``EvaluationRolloutWorker.served_candidate`` that asked reads it.
     """
 
-    served: ServedArtifact | None
-
-    def __post_init__(self) -> None:
-        if self.served is not None and not isinstance(self.served, ServedArtifact):
-            raise TypeError("served is a ServedArtifact or None")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"served": None if self.served is None else dict(self.served.to_json())}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        if "served" not in value:
-            raise MessageError("served must be a served artifact or null")
-        served = value["served"]
-        return cls(None if served is None else ServedArtifact.from_json(served))
+    served: ServedArtifact | None = message_field(
+        "served",
+        nullable(SERVED_ARTIFACT),
+        "the route of the started artifact, with exactly the keys ``artifact_id``, ``url`` and ``model_name`` "
+        "(non-empty strings); null for a runtime with no address that another process can call. The key must be "
+        "present.",
+    )
 
 
 SERVE_KIND_CONTRACT = WorkKind(

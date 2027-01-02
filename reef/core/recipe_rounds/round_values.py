@@ -124,7 +124,7 @@ class RoundSummary:
             raise RoundValueError("a round summary names a served artifact exactly when its outcome is served")
         if self.served_artifact is not None and self.served_artifact not in self.candidates:
             raise RoundValueError("the served artifact of a round is one of its candidates")
-        if not all(isinstance(value, float | int) and math.isfinite(value) for value in self.metrics.values()):
+        if not all(finite_number(value) for value in self.metrics.values()):
             raise RoundValueError("a round summary's metrics are finite numbers")
 
     def document(self, *, for_tests: bool) -> dict[str, JsonValue]:
@@ -167,11 +167,7 @@ class RoundSummary:
             raise RoundValueError("a round summary's served artifact is an artifact ID or null")
         if not isinstance(feedback, dict) or not isinstance(metrics, dict) or not isinstance(reason, str):
             raise RoundValueError("a round summary's feedback and metrics are objects and its reason a string")
-        numbers = {
-            str(name): float(item)
-            for name, item in metrics.items()
-            if isinstance(item, int | float) and not isinstance(item, bool)
-        }
+        numbers = {str(name): float(item) for name, item in metrics.items() if finite_number(item)}
         if len(numbers) != len(metrics):
             raise RoundValueError("a round summary's metrics are finite numbers")
         names = tuple(item for item in candidates if isinstance(item, str))
@@ -179,5 +175,9 @@ class RoundSummary:
 
 
 def finite_number(value: object) -> TypeGuard[int | float]:
-    """Whether ``value`` is an int or a float, not a bool, and finite."""
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    """Whether ``value`` is an int or a float, not a bool, and finite as a float."""
+    try:
+        return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        # An integer beyond the range of a float.
+        return False

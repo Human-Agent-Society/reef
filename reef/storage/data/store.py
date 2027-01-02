@@ -39,6 +39,7 @@ from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ListedSet, ScenarioHolds, StoredSet, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.data.trajectory_writes import TrajectoryWrites
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,10 @@ class DataStore(ABC):
       int, it returns the items with ``after < sequence < before`` newest first: the last ``limit`` of them, so that
       a reader pages backward. Without ``content``, each item's ``content`` is None, and the store does not read it.
       ``limit`` is from 1 to ``MAX_QUERY_LIMIT``. A bad ``owner``, ``after``, ``limit`` or ``before`` is a
-      ``ValueError``.
+      ``ValueError``. With ``max_bytes`` (RFC #1542), which needs ``content`` and a kind other than ``record``
+      (``check_max_bytes``), the page ends before the item that would bring the UTF-8 bytes of the stored JSON content
+      above it. The first item always comes, so a page is empty only when no item is left. Reef gives the keyword only
+      when a client sends one.
     * ``count(owner, item_filter, after)`` returns the number of items of ``owner`` in ``item_filter`` with
       ``sequence > after``: the number of items that a reader gets when it pages through ``query(owner,
       item_filter, after=after)`` to the end, each page from the ``after`` of the last item of the page before.
@@ -144,6 +148,8 @@ class DataStore(ABC):
       source key. With ``scenario``, a set has only the items that the scenario uses, and a set without one is left
       out, also a stored set.
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
+    * ``trajectory_writes`` changes trajectories and their sets in one transaction (``TrajectoryWrites``, RFC #1519), and
+      replaces content under a condition (RFC #3386). It is None in a store without that capability. SQLite and PostgreSQL have it.
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``update_lists(owner, item_ids, changes)`` applies each ``ListChange`` of ``changes`` to the list under its key
@@ -165,6 +171,9 @@ class DataStore(ABC):
       content. An unknown ID is an ``ItemNotFoundError``; an item of another kind, or a directory of another name, is
       a ``ValueError``; a reference that the partition does not hold is a ``TaskFilesNotFoundError``. Nothing changes
       then. The files of the old digest stay, so a reader that opened them can go on.
+      ``replace_task(owner, item_id, files, expected_digest=...)`` replaces the files only while the item has that
+      digest (RFC #1557). Else, also for an unknown ID and when ``files`` are the item's files already, it raises
+      ``ItemDigestConflictError`` and changes nothing. The check and the write are one step.
     * ``derive_task(owner, source_item_id, item_id, files, metadata)`` creates the task item ``item_id`` with the
       files of the task item ``source_item_id`` and the text files ``files``, which add to them or take their place.
       It is a ``create`` of the new directory, so the source does not change.
@@ -280,6 +289,7 @@ class DataStore(ABC):
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
         before: int | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[StoredItem, ...]: ...
 
     @abstractmethod
@@ -363,7 +373,9 @@ class DataStore(ABC):
         raise NotImplementedError("the data store does not support adding items to a set")
 
     @abstractmethod
-    def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem: ...
+    def replace_task(
+        self, owner: str, item_id: str, files: Path | TaskFilesReference, *, expected_digest: str | None = None
+    ) -> StoredItem: ...
 
     @abstractmethod
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem: ...
@@ -617,6 +629,8 @@ class DataStore(ABC):
     holds: ScenarioHolds
     #: The stored sets of items.
     stored_sets: StoredSets
+    #: The writes that change trajectories and their sets in one transaction, or None when the store has none.
+    trajectory_writes: TrajectoryWrites | None = None
     #: The retention of record items.
     record_retention: RecordRetentionStore
     #: The call totals of evaluation rollouts.

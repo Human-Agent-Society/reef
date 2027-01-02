@@ -1,43 +1,28 @@
 """The rows of the ``work_item`` table, and what the parts of ``SQLWorkQueue`` share.
 
 ``item_columns`` and ``item_from_row`` read an item row. ``queue_operation`` guards each operation of a part.
-``SQLWorkQueueBase`` implements queue reads and the row updates that the queue and its maintenance sweeps share.
+``SQLWorkRows`` reads and writes single rows in the transaction of its caller.
 """
 
 from __future__ import annotations
 
 import json
-from abc import abstractmethod
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import wraps
-from typing import Concatenate, cast
+from typing import Concatenate, Literal, cast
 
-import sqlalchemy
-from sqlalchemy import ColumnElement, Select, Table, case, delete, exists, func, literal, select, update
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import CTE, ColumnElement, Select, Table, delete, insert, literal, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
-from reef.core.work.queue import WORK_STATES, WorkItem, WorkOutcome
+from reef.core.work.queue import HELD_STATES, NewWork, WorkItem
 from reef.core.work.training import JOBS_QUEUE
-from reef.protocol.base import ReefError, canonical_json, require_integer
-from reef.storage.coordination.work_queue import (
-    PrefixChanges,
-    QueueOutcomes,
-    WorkQueue,
-    check_id_prefix,
-    check_page,
-    check_prefix_changes,
-    check_prefix_state_counts,
-    check_states,
-)
+from reef.protocol.base import JsonValue, ReefError, canonical_json, require_text
+from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.database import (
     CoordinationDatabase,
-    SequenceCounter,
+    QueueCounters,
     TransactionCoordinationDatabase,
 )
-from reef.storage.sql.setup import prefix_range
-from reef.storage.sql.tables import batches
 
 
 def item_columns(table: Table, payload: bool) -> Select[tuple[object, ...]]:
@@ -75,6 +60,37 @@ def item_from_row(row: RowMapping) -> WorkItem:
         submission_mode=row["submission_mode"],
         cancelled=row["cancelled"],
     )
+
+
+def changed_values(sequence: object, moment: float, changes: Mapping[str, object]) -> dict[str, object]:
+    """The column values that store ``changes`` of an item as the change ``sequence`` at ``moment``.
+
+    The names in ``changes`` are columns, except ``progress`` and ``result``, which are stored as JSON, and
+    ``requeue_at_back``: when it is true, the item goes behind the items that its queue has now.
+    """
+    values: dict[str, object] = {"changed_sequence": sequence, "changed_at": moment}
+    for name, value in changes.items():
+        if name == "progress":
+            values["progress_json"] = canonical_json(list(cast(Sequence[object], value)))
+        elif name == "result":
+            values["result_json"] = None if value is None else canonical_json(value)
+        elif name == "requeue_at_back":
+            if value:
+                values["queue_sequence"] = sequence
+        else:
+            values[name] = value
+    return values
+
+
+def finish_changes(moment: float, result: Mapping[str, JsonValue]) -> dict[str, object]:
+    """The changes that finish an item at ``moment`` with ``result``."""
+    return {
+        "state": "finished",
+        "result": dict(result),
+        "worker_id": None,
+        "lease_expires_at": None,
+        "ended_at": moment,
+    }
 
 
 def queue_operation[S: SQLWorkPart, **P, R](
@@ -134,23 +150,20 @@ class SQLWorkPart:
     database: CoordinationDatabase
 
 
-class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes):
-    """Read work items and update individual rows in one coordination database.
+class SQLWorkRows(SQLWorkPart):
+    """The reads and writes of single ``work_item`` rows that the parts of one ``SQLWorkQueue`` share.
 
-    The concrete queue binds ``database`` to its coordination database and ``table`` to
-    ``database.tables.work_item`` for the queue's lifetime. Each (queue, item ID) pair
-    identifies at most one row. The row helpers use a connection from that database
-    and leave the transaction to the caller.
+    Values: ``database`` is the coordination database of the queue, and ``table`` its item table. Each
+    (queue, item ID) pair identifies at most one row. Each operation uses a connection from ``database`` and leaves the
+    transaction to the caller. A write of a numbered change takes the next sequence of its queue.
 
-    ``key`` returns both equality predicates for the pair. ``row`` returns the matching
-    item or None and requests a row lock only when the caller asks and the database
-    supports it. ``locked_item`` holds the write transaction open across the caller's
-    block. ``write_item`` applies changes to an existing item with the transaction's
-    next sequence and the supplied timestamp. It returns the stored item or raises
-    ``ReefError`` if the row disappeared.
+    Purpose: ``SQLWorkQueue.rows``. The other parts of the queue, and the changes that store an item with other
+    tables, such as ``SQLServedModels``, use it.
     """
 
-    table: Table
+    def __init__(self, database: CoordinationDatabase) -> None:
+        self.database = database
+        self.table = database.tables.work_item
 
     def key(self, queue: str, item_id: str) -> tuple[ColumnElement[bool], ...]:
         return (self.table.c.queue == queue, self.table.c.item_id == item_id)
@@ -162,7 +175,6 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes):
         found = connection.execute(query).mappings().first()
         return None if found is None else item_from_row(found)
 
-    @abstractmethod
     def held(
         self,
         connection: Connection,
@@ -174,20 +186,44 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes):
         claim: WorkItem | None = None,
     ) -> WorkItem:
         """Lock and return a work item only while the worker holds its lease and any supplied claim."""
+        item = self.row(connection, queue, item_id, lock=True)
+        return self.check_holder(item, queue, item_id, worker_id, now, attempt, claim)
+
+    @staticmethod
+    def check_holder(
+        item: WorkItem | None,
+        queue: str,
+        item_id: str,
+        worker_id: str,
+        now: float,
+        attempt: int | None = None,
+        claim: WorkItem | None = None,
+    ) -> WorkItem:
+        """Check a locked work row against its worker and optional claim at the supplied time."""
+        if (
+            item is None
+            or item.state not in HELD_STATES
+            or item.worker_id != worker_id
+            or (attempt is not None and item.attempt_count != attempt)
+            or (item.lease_expires_at is not None and item.lease_expires_at < now)
+        ):
+            raise WorkLeaseLostError(f"worker {worker_id!r} does not hold {queue}/{item_id}")
+        if claim is not None and (claim.created_sequence, claim.attempt_count) != (
+            item.created_sequence,
+            item.attempt_count,
+        ):
+            raise WorkLeaseLostError(f"a later attempt holds {queue}/{item_id}")
+        return item
 
     def write_item(
-        self, connection: Connection, counter: SequenceCounter, item: WorkItem, moment: float, **changes: object
+        self, connection: Connection, counters: QueueCounters, item: WorkItem, moment: float, **changes: object
     ) -> WorkItem:
         """Write ``changes`` to ``item`` as the change ``moment``, with the next change sequence."""
-        values: dict[str, object] = {"changed_sequence": counter.next(), "changed_at": moment}
-        for name, value in changes.items():
-            if name == "progress":
-                values["progress_json"] = canonical_json(list(cast(Sequence[object], value)))
-            elif name == "result":
-                values["result_json"] = None if value is None else canonical_json(value)
-            else:
-                values[name] = value
-        connection.execute(update(self.table).where(*self.key(item.queue, item.id)).values(**values))
+        values = changed_values(counters.next(item.queue), moment, changes)
+        written = update(self.table).where(*self.key(item.queue, item.id)).values(**values).returning(*self.table.c)
+        saved = connection.execute(written).mappings().first()
+        if saved is None:
+            raise ReefError(f"work item {item.queue}/{item.id} disappeared")
         if changes.get("state") in ("failed", "finished"):
             settle_training_stops(
                 connection,
@@ -197,197 +233,94 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes):
                 now=moment,
                 finished=item if changes["state"] == "finished" else None,
             )
-        saved = self.row(connection, item.queue, item.id)
-        if saved is None:
-            raise ReefError(f"work item {item.queue}/{item.id} disappeared")
-        return saved
+        return item_from_row(saved)
 
-    @queue_operation
-    def read(self, queue: str, item_id: str) -> WorkItem | None:
-        with self.database.read() as connection:
-            return self.row(connection, queue, item_id)
+    def write_unchanged_item(
+        self, connection: Connection, item: WorkItem, moment: float, changes: Mapping[str, object]
+    ) -> WorkItem | None:
+        """Write ``changes`` to ``item`` in one statement, if no numbered change came after the read of ``item``.
 
-    @contextmanager
-    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
-        with self.database.connection(write=True) as connection:
-            yield self.row(connection, queue, item_id, lock=True)
-
-    @queue_operation
-    def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
-        if not item_ids:
-            return ()
-        found = {}
-        query = item_columns(self.table, payload).where(self.table.c.queue == queue)
-        with self.database.read() as connection:
-            for batch in batches(dict.fromkeys(item_ids)):
-                rows = connection.execute(query.where(self.table.c.item_id.in_(batch))).mappings()
-                for row in rows:
-                    item = item_from_row(row)
-                    found[item.id] = item
-        return tuple(found[item_id] for item_id in item_ids if item_id in found)
-
-    @queue_operation
-    def read_changes(
-        self, queue: str, after_sequence: int, *, limit: int = 1000, payload: bool = True
-    ) -> tuple[WorkItem, ...]:
-        query = (
-            item_columns(self.table, payload)
-            .where(self.table.c.queue == queue, self.table.c.changed_sequence > after_sequence)
-            .order_by(self.table.c.changed_sequence)
-            .limit(limit)
-        )
-        with self.database.read() as connection:
-            return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
-
-    @queue_operation
-    def items(
-        self,
-        queue: str,
-        *,
-        scenario: str | None = None,
-        kind: str | None = None,
-        id_prefix: str | None = None,
-        states: Collection[str] | None = None,
-        payload: bool = True,
-        after_sequence: int = 0,
-        limit: int | None = None,
-    ) -> tuple[WorkItem, ...]:
-        """Read matching items in creation order, optionally after a creation sequence and with a positive limit.
-
-        The default reads every match. Resume a bounded read after its last item's ``created_sequence``;
-        changes to an existing item do not move it between pages. These are live reads, not a snapshot.
+        The statement takes the next number, and with it the lock of the counter, before it locks the item. Return None
+        when it wrote nothing: the item changed or went, or its queue has no counter yet. A number that it took then
+        belongs to no change.
         """
-        require_integer(after_sequence, "after_sequence", minimum=0)
-        if limit is not None:
-            require_integer(limit, "limit", minimum=1)
-        conditions = [self.table.c.queue == queue, self.table.c.created_sequence > after_sequence]
-        if scenario is not None:
-            conditions.append(self.table.c.scenario == scenario)
-        if kind is not None:
-            conditions.append(self.table.c.kind == kind)
-        if id_prefix is not None:
-            check_id_prefix(id_prefix)
-            conditions.append(prefix_range(self.database.code_point_order(self.table.c.item_id), id_prefix))
-        if states is not None:
-            conditions.append(self.table.c.state.in_(check_states(states)))
-        query = item_columns(self.table, payload).where(*conditions).order_by(self.table.c.created_sequence)
-        if limit is not None:
-            query = query.limit(limit)
-        with self.database.read() as connection:
-            return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
-
-    @queue_operation
-    def prefix_state_counts(
-        self, queue: str, *, scenario: str, kind: str, id_prefix: str, marker: str
-    ) -> dict[str, tuple[int, str, bool]]:
-        check_prefix_state_counts(queue, scenario, kind, id_prefix, marker)
-        item_id = self.database.code_point_order(self.table.c.item_id)
-        with self.database.read() as connection:
-            marked: ColumnElement[bool]
-            if connection.dialect.name == "sqlite":
-                keys = func.json_each(self.table.c.metadata_json).table_valued("key", "type")
-                marked = exists(select(1).select_from(keys).where(keys.c.key == marker, keys.c.type == "true"))
-            else:
-                marked = sqlalchemy.cast(self.table.c.metadata_json, JSONB).contains({marker: True})
-            query = (
-                select(self.table.c.state, func.count(), func.max(item_id), func.max(case((marked, 1), else_=0)))
-                .where(
-                    self.table.c.queue == queue,
-                    self.table.c.scenario == scenario,
-                    self.table.c.kind == kind,
-                    prefix_range(item_id, id_prefix),
-                )
-                .group_by(self.table.c.state)
+        step = self.next_number(item.queue)
+        written = (
+            update(self.table)
+            .where(
+                *self.key(item.queue, item.id),
+                self.table.c.changed_sequence == item.changed_sequence,
+                self.table.c.changed_sequence < step.c.value,
             )
-            return {
-                state: (count, largest, bool(has_marker))
-                for state, count, largest, has_marker in connection.execute(query)
-            }
-
-    @queue_operation
-    def prefix_outcomes(self, queue: str, *, scenario: str, kind: str, id_prefix: str) -> tuple[WorkOutcome, ...]:
-        check_prefix_changes(queue, 0, scenario=scenario, kind=kind, id_prefix=id_prefix)
-        c = self.table.c
-        query = select(c.item_id, c.state, c.result_json, c.error, c.metadata_json, c.changed_sequence).where(
-            c.queue == queue,
-            c.scenario == scenario,
-            c.kind == kind,
-            prefix_range(self.database.code_point_order(c.item_id), id_prefix),
+            .values(**changed_values(step.c.value, moment, changes))
+            .returning(*self.table.c)
         )
-        with self.database.read() as connection, connection.execute(query) as rows:
-            return tuple(
-                WorkOutcome(
-                    item_id,
-                    kind,
-                    state,
-                    None if result is None else json.loads(result),
-                    error,
-                    json.loads(metadata),
-                    sequence,
-                )
-                for item_id, state, result, error, metadata, sequence in rows
-            )
+        saved = connection.execute(written).mappings().first()
+        return None if saved is None else item_from_row(saved)
 
-    @queue_operation
-    def prefix_changes(
-        self, queue: str, after_sequence: int, *, scenario: str, kind: str, id_prefix: str
-    ) -> PrefixChanges:
-        check_prefix_changes(queue, after_sequence, scenario, kind, id_prefix)
-        matches = (
-            self.table.c.queue == queue,
-            self.table.c.scenario == scenario,
-            self.table.c.kind == kind,
-            prefix_range(self.database.code_point_order(self.table.c.item_id), id_prefix),
+    def next_number(self, queue: str) -> CTE:
+        """The part of a statement that locks the counter of ``queue`` and takes its next number, ``value``."""
+        counter = self.database.tables.queue_sequence
+        return (
+            update(counter)
+            .where(counter.c.queue == queue)
+            .values(value=counter.c.value + 1)
+            .returning(counter.c.value)
+            .cte("step")
         )
-        changed = (
-            item_columns(self.table, payload=False)
-            .where(*matches, self.table.c.changed_sequence > after_sequence)
-            .order_by(self.table.c.created_sequence)
-        )
-        with self.database.read() as connection:
-            items = tuple(item_from_row(row) for row in connection.execute(changed).mappings().all())
-            # The count comes last: PostgreSQL reads each statement from a state of its own.
-            count = connection.execute(select(func.count()).select_from(self.table).where(*matches)).scalar_one()
-        return PrefixChanges(count, items, max((item.changed_sequence for item in items), default=after_sequence))
 
-    @queue_operation
-    def page(
+    def append_item(
         self,
-        queue: str,
+        connection: Connection,
+        work: NewWork,
+        sequence: int,
+        moment: float,
         *,
-        scenario: str,
-        state: str | None = None,
-        before_sequence: int | None = None,
-        limit: int = 50,
-        kind: str | None = None,
-    ) -> tuple[WorkItem, ...]:
-        check_page(state, before_sequence, limit)
-        conditions = [self.table.c.queue == queue, self.table.c.scenario == scenario]
-        if state is not None:
-            conditions.append(self.table.c.state == state)
-        if kind is not None:
-            conditions.append(self.table.c.kind == kind)
-        if before_sequence is not None:
-            conditions.append(self.table.c.created_sequence < before_sequence)
-        query = select(self.table).where(*conditions).order_by(self.table.c.created_sequence.desc()).limit(limit)
-        with self.database.read() as connection:
-            return tuple(item_from_row(row) for row in connection.execute(query).mappings().all())
+        submission_mode: Literal["append", "coalesce"] = "append",
+    ) -> WorkItem:
+        """Insert ``work`` as a queued item created at ``moment`` with the change sequence ``sequence``."""
+        connection.execute(
+            insert(self.table).values(
+                queue=require_text(work.queue, "queue"),
+                item_id=require_text(work.id, "id"),
+                scenario=require_text(work.scenario, "scenario"),
+                kind=require_text(work.kind, "kind"),
+                payload_json=canonical_json(dict(work.payload)),
+                state="queued",
+                submission_mode=submission_mode,
+                serial_key=work.serial_key,
+                available_at=moment if work.available_at is None else work.available_at,
+                created_at=moment,
+                changed_at=moment,
+                attempt_count=0,
+                progress_json="[]",
+                metadata_json="{}",
+                created_sequence=sequence,
+                changed_sequence=sequence,
+            )
+        )
+        added = self.row(connection, work.queue, work.id)
+        if added is None:
+            raise ReefError(f"work item {work.queue}/{work.id} was not added")
+        return added
 
-    @queue_operation
-    def counts(self, queue: str, *, scenario: str, kind: str | None = None) -> Mapping[str, int]:
-        conditions = [self.table.c.queue == queue, self.table.c.scenario == scenario]
-        if kind is not None:
-            conditions.append(self.table.c.kind == kind)
-        query = select(self.table.c.state, func.count()).where(*conditions).group_by(self.table.c.state)
-        counts: dict[str, int] = dict.fromkeys(WORK_STATES, 0)
-        with self.database.read() as connection:
-            counts.update(connection.execute(query).tuples().all())
-        return counts
+    def finish_item(
+        self,
+        connection: Connection,
+        counters: QueueCounters,
+        item: WorkItem,
+        moment: float,
+        result: Mapping[str, JsonValue],
+    ) -> WorkItem:
+        """Finish an item in its caller's transaction after the caller has checked its claim or created it."""
+        return self.write_item(connection, counters, item, moment, **finish_changes(moment, result))
 
 
 __all__ = [
     "SQLWorkPart",
-    "SQLWorkQueueBase",
+    "SQLWorkRows",
+    "changed_values",
+    "finish_changes",
     "item_columns",
     "item_from_row",
     "queue_operation",

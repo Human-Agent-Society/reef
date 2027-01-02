@@ -1,13 +1,23 @@
 """The database that holds the coordination tables, and its transactions, for SQLite and PostgreSQL.
 
-``coordination_sequence`` holds two counters: ``WORK_SEQUENCE`` numbers the changes of the work queues, and
-``SERVED_SEQUENCE`` the changes of ``served_models`` and its stops.
+``work_queue_sequence`` holds one counter for each work queue (``QueueCounters``), and the ``SERVED_SEQUENCE`` row of
+``coordination_sequence`` numbers the changes of ``served_models`` and its stops.
 
 A write that numbers its change takes its counter's row first. So the writes of one counter are serialized, and
 the sequence order of their changes is the order in which they commit: a reader that reads the changes after a
-sequence never misses a later commit. A write that numbers nothing (a lease extension) takes no counter, so
-the counter does not delay it. It can still wait for the write of another transaction: for the writer lock
-of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
+sequence never misses a later commit. The changes of two queues have no common order. A write that numbers nothing
+(a lease extension) takes no counter, so the counter does not delay it. It can still wait for the write of another
+transaction: for the writer lock of a SQLite database, or for a row that a numbered write holds in PostgreSQL.
+
+On PostgreSQL, a change of one item is one statement, which takes the next number and writes the item if the item did
+not change since an earlier read without a lock. So the queue waits for that statement only, and not for the reads and
+the client. A number whose statement wrote nothing belongs to no change: readers must accept gaps.
+
+A transaction takes its locks in one order, so no two wait for each other: the counters of its queues by name, the
+rows of work items, the served counter, and then the control lease.
+
+An earlier Reef numbered the changes of all queues from the ``RETIRED_WORK_SEQUENCE`` row. ``create`` makes that value
+negative, which an earlier Reef refuses: each queue write of a process that still runs it fails and stores nothing.
 """
 
 from __future__ import annotations
@@ -15,13 +25,15 @@ from __future__ import annotations
 import logging
 import time
 from abc import abstractmethod
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock, RLock, Thread
 
 import sqlalchemy
-from sqlalchemy import URL, ColumnElement, MetaData, create_engine, func, insert, select, update
+from sqlalchemy import URL, ColumnElement, MetaData, create_engine, delete, func, insert, select, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
@@ -53,8 +65,9 @@ logger = logging.getLogger(__name__)
 SAMPLE_RETRY_SECONDS = 5.0
 
 
-#: The counter row that numbers the changes of the work queues.
-WORK_SEQUENCE = 1
+#: The row that numbered the changes of all work queues in an earlier Reef. Its value is now ``-1 - n``, where ``n`` is
+#: the last number that it gave: the counter of a queue starts after ``n``.
+RETIRED_WORK_SEQUENCE = 1
 
 
 #: The counter row that numbers the changes of ``served_models`` and its scheduled stops.
@@ -64,13 +77,15 @@ SERVED_SEQUENCE = 2
 class CoordinationDatabase(CoordinationResource):
     """One database that holds the coordination tables, and its transactions.
 
-    Values: ``tables`` are the coordination tables in this database; the one row of the ``coordination_sequence``
-    table holds the last change number. A subclass gives transactions (``connection``) and whether a read must
+    Values: ``tables`` are the coordination tables in this database. ``open_queues`` is None, or in a transaction of
+    ``SQLWorkQueue.transaction`` the queues whose counters it holds. A subclass gives transactions (``connection``) and whether a read must
     lock rows to serialize writers (``locks_rows``).
 
     Purpose: ``SQLServedModels``, ``SQLWorkQueue`` and ``SQLControlLease`` share one database object, so a
     deployment opens one engine for all three.
     """
+
+    open_queues: frozenset[str] | None = None
 
     def __init__(self, tables: CoordinationTables) -> None:
         self.tables = tables
@@ -87,6 +102,12 @@ class CoordinationDatabase(CoordinationResource):
     def locks_rows(self) -> bool:
         """Whether ``SELECT ... FOR UPDATE`` is needed to serialize transactions (it is for PostgreSQL)."""
 
+    @property
+    def commits_statements(self) -> bool:
+        """Whether each statement of ``connection()`` is a transaction of its own, which can change rows while other
+        connections write. Then a change of one item can hold its counter for one statement only."""
+        return False
+
     def current_time(self) -> float:
         """The time that the work items of this database are compared with, in seconds since the epoch. The default is
         this process's clock, for a database that one host uses."""
@@ -97,16 +118,23 @@ class CoordinationDatabase(CoordinationResource):
         return self.current_time() if now is None else float(now)
 
     @contextmanager
-    def write(self, sequence: int) -> Iterator[tuple[Connection, SequenceCounter]]:
-        """A write transaction that holds the counter ``sequence`` (``WORK_SEQUENCE`` or ``SERVED_SEQUENCE``) until
-        it ends."""
-        with self.connection(write=True) as connection, self.counter(connection, sequence) as counter:
+    def write_queues(self, queues: Collection[str]) -> Iterator[tuple[Connection, QueueCounters]]:
+        """A write transaction that holds the counter of each of ``queues`` until it ends."""
+        with self.connection(write=True) as connection:
+            counters = QueueCounters(connection, self.tables, queues)
+            yield connection, counters
+            counters.store()
+
+    @contextmanager
+    def write_served(self) -> Iterator[tuple[Connection, SequenceCounter]]:
+        """A write transaction that holds the counter of ``served_models`` until it ends."""
+        with self.connection(write=True) as connection, self.served_counter(connection) as counter:
             yield connection, counter
 
     @contextmanager
-    def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
-        """Hold one change counter in ``connection``. Transactions using both counters take work before serving."""
-        query = select(self.tables.sequence.c.value).where(self.tables.sequence.c.id == sequence)
+    def served_counter(self, connection: Connection) -> Iterator[SequenceCounter]:
+        """Hold the counter of ``served_models`` in ``connection``, after the counters of its queues."""
+        query = select(self.tables.sequence.c.value).where(self.tables.sequence.c.id == SERVED_SEQUENCE)
         if self.locks_rows:
             query = query.with_for_update()
         value = connection.execute(query).scalar_one()
@@ -114,7 +142,9 @@ class CoordinationDatabase(CoordinationResource):
         yield counter
         if counter.value != value:
             connection.execute(
-                update(self.tables.sequence).where(self.tables.sequence.c.id == sequence).values(value=counter.value)
+                update(self.tables.sequence)
+                .where(self.tables.sequence.c.id == SERVED_SEQUENCE)
+                .values(value=counter.value)
             )
 
     @contextmanager
@@ -123,6 +153,9 @@ class CoordinationDatabase(CoordinationResource):
             yield connection
 
     def create(self, connection: Connection, metadata: MetaData) -> None:
+        # First, before this transaction locks ``work_item``: a write of an earlier Reef holds the old counter while it
+        # waits for that table.
+        self.create_counters(connection, metadata)
         metadata.create_all(connection)
         columns = sqlalchemy.inspect(connection).get_columns("work_item", schema=self.tables.work_item.schema)
         table_name = connection.dialect.identifier_preparer.format_table(self.tables.work_item)
@@ -146,10 +179,24 @@ class CoordinationDatabase(CoordinationResource):
         for index in self.tables.work_item.indexes:
             if index.name in ADDED_INDEXES:
                 index.create(connection, checkfirst=True)
-        present = set(connection.execute(select(self.tables.sequence.c.id)).scalars())
-        for sequence in (WORK_SEQUENCE, SERVED_SEQUENCE):
-            if sequence not in present:
-                connection.execute(insert(self.tables.sequence).values(id=sequence, value=0))
+
+    def create_counters(self, connection: Connection, metadata: MetaData) -> None:
+        """Make the tables of the counters and retire the one of an earlier Reef (``RETIRED_WORK_SEQUENCE``)."""
+        metadata.create_all(connection, tables=[self.tables.sequence, self.tables.queue_sequence])
+        sequence = self.tables.sequence
+        present = set(connection.execute(select(sequence.c.id)).scalars())
+        for row, value in ((RETIRED_WORK_SEQUENCE, -1), (SERVED_SEQUENCE, 0)):
+            if row not in present:
+                connection.execute(insert(sequence).values(id=row, value=value))
+        # The update waits for the open writes of an earlier Reef, and its later ones read the negative value.
+        retire = (
+            update(sequence)
+            .where(sequence.c.id == RETIRED_WORK_SEQUENCE, sequence.c.value >= 0)
+            .values(value=-1 - sequence.c.value)
+        )
+        if connection.execute(retire).rowcount:
+            # Counters from before a return to an earlier Reef are behind the changes that it made.
+            connection.execute(delete(self.tables.queue_sequence))
 
     @abstractmethod
     def code_point_order(self, column: ColumnElement[str]) -> ColumnElement[str]:
@@ -161,13 +208,61 @@ class CoordinationDatabase(CoordinationResource):
         """Release the connections."""
 
 
+class QueueCounters:
+    """The change counters of some work queues during one write transaction, which holds their rows.
+
+    Values: ``stored`` maps each of the queues to the value of its row, and ``values`` to the last number given out
+    for it. They start one apart: the row already holds the first number. ``next`` refuses a queue that the
+    transaction did not open, so a change cannot have a number whose order is not its commit order.
+
+    Purpose: ``CoordinationDatabase.write_queues`` makes one. The queue numbers each change of an item with ``next``.
+    """
+
+    def __init__(self, connection: Connection, tables: CoordinationTables, queues: Collection[str]) -> None:
+        self.connection = connection
+        self.table = tables.queue_sequence
+        self.sequence = tables.sequence
+        # One order for all transactions: two that need the same two queues cannot wait for each other. The step
+        # comes with the lock, so that a transaction with one change, the usual one, needs no other statement.
+        self.stored = {queue: self.step(queue) for queue in sorted(set(queues))}
+        self.values = {queue: value - 1 for queue, value in self.stored.items()}
+
+    def step(self, queue: str) -> int:
+        """Lock the counter of ``queue``, add one to it and return it. Make the counter for the first change."""
+        table = self.table
+        step = update(table).where(table.c.queue == queue).values(value=table.c.value + 1).returning(table.c.value)
+        value = self.connection.execute(step).scalar()
+        if value is None:
+            insert_row = sqlite_insert if self.connection.dialect.name == "sqlite" else postgresql_insert
+            last = select(sqlalchemy.literal(queue), -1 - self.sequence.c.value).where(
+                self.sequence.c.id == RETIRED_WORK_SEQUENCE
+            )
+            self.connection.execute(insert_row(table).from_select(["queue", "value"], last).on_conflict_do_nothing())
+            value = self.connection.execute(step).scalar_one()
+        return int(value)
+
+    def next(self, queue: str) -> int:
+        """The number of the next change of ``queue``."""
+        if queue not in self.values:
+            raise ReefError(f"the transaction did not open the queue {queue!r}")
+        self.values[queue] += 1
+        return self.values[queue]
+
+    def store(self) -> None:
+        """Store the last number of each queue, at the end of the transaction, where the row does not hold it: after
+        several changes, or after none."""
+        for queue, value in self.values.items():
+            if value != self.stored[queue]:
+                self.connection.execute(update(self.table).where(self.table.c.queue == queue).values(value=value))
+
+
 class SequenceCounter:
-    """The change counter during one write transaction.
+    """The change counter of ``served_models`` during one write transaction.
 
     Values: ``value`` is a non-negative integer, the last change number that the transaction has given out; it
     starts at the stored counter and increases by one at each ``next``.
 
-    Purpose: ``CoordinationDatabase.write`` makes one per transaction and stores ``value`` when the transaction
+    Purpose: ``CoordinationDatabase.write_served`` makes one per transaction and stores ``value`` when the transaction
     ends; the stores number each change with ``next``, so the change order is the commit order.
     """
 
@@ -182,24 +277,26 @@ class SequenceCounter:
 
 
 class TransactionCoordinationDatabase(CoordinationDatabase):
-    """A queue's view of one open transaction, with its already-locked work counter.
+    """A queue's view of one open transaction, with the counters of its queues already locked.
 
-    ``opened`` is the parent's active connection and ``work_counter`` is its WORK_SEQUENCE counter.
+    ``opened`` is the parent's active connection, and ``counters`` holds the counters of ``open_queues``, the only
+    queues that an operation can change here.
     ``active`` is true only inside SQLWorkQueue.transaction; every operation then reuses that connection.
-    ``served_counter`` is None outside a serving-counter context, or that context's shared counter inside it.
-    Serving writes acquire their counter after the work counter and reuse it for nested operations.
+    ``held_served_counter`` is None outside a serving-counter context, or that context's shared counter inside it.
+    Serving writes acquire their counter after the queue counters and reuse it for nested operations.
     An exception in a nested operation sets ``failed`` and prevents a caller from committing partial work.
     This view never begins, commits, closes or borrows another connection.
     """
 
-    def __init__(self, parent: CoordinationDatabase, opened: Connection, work_counter: SequenceCounter) -> None:
+    def __init__(self, parent: CoordinationDatabase, opened: Connection, counters: QueueCounters) -> None:
         super().__init__(parent.tables)
         if not opened.in_transaction():
             raise ValueError("a queue transaction requires an open database transaction")
         self.parent = parent
         self.opened = opened
-        self.work_counter = work_counter
-        self.served_counter: SequenceCounter | None = None
+        self.counters = counters
+        self.open_queues = frozenset(counters.values)
+        self.held_served_counter: SequenceCounter | None = None
         self.active = True
         self.failed = False
 
@@ -218,24 +315,28 @@ class TransactionCoordinationDatabase(CoordinationDatabase):
             raise
 
     @contextmanager
-    def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
+    def write_queues(self, queues: Collection[str]) -> Iterator[tuple[Connection, QueueCounters]]:
+        with self.connection(write=True) as connection:
+            if unopened := set(queues) - self.counters.values.keys():
+                # To lock another counter now could wait for a transaction that waits for this one.
+                raise ReefError(f"the transaction did not open the queues {sorted(unopened)}")
+            yield connection, self.counters
+
+    @contextmanager
+    def served_counter(self, connection: Connection) -> Iterator[SequenceCounter]:
         if connection is not self.opened or not self.active:
             raise ValueError("the counter requires the active transaction's connection")
-        if sequence == WORK_SEQUENCE:
-            yield self.work_counter
-        elif sequence != SERVED_SEQUENCE:
-            raise ValueError("unknown coordination counter")
-        elif self.served_counter is not None:
-            yield self.served_counter
-        else:
-            # The transaction already holds the work counter. Acquire the serving counter
-            # second and reuse it across nested domain operations on this connection.
-            with self.parent.counter(connection, sequence) as counter:
-                self.served_counter = counter
-                try:
-                    yield counter
-                finally:
-                    self.served_counter = None
+        if self.held_served_counter is not None:
+            yield self.held_served_counter
+            return
+        # The transaction already holds the queue counters. Acquire the serving counter
+        # second and reuse it across nested domain operations on this connection.
+        with self.parent.served_counter(connection) as counter:
+            self.held_served_counter = counter
+            try:
+                yield counter
+            finally:
+                self.held_served_counter = None
 
     def current_time(self) -> float:
         return self.parent.current_time()
@@ -253,7 +354,7 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
     Values: ``parent`` is the underlying ``CoordinationDatabase``; ``opened`` is its active read-only
     connection; ``active`` is true only inside ``SQLWorkQueue.read_transaction``.
     Purpose: ``SQLWorkQueue.read_transaction`` yields a queue bound to one snapshot (for example
-    ``GET /read-logs``) without holding ``WORK_SEQUENCE``.
+    ``GET /read-logs``) without holding a counter.
     """
 
     def __init__(self, parent: CoordinationDatabase, opened: Connection) -> None:
@@ -275,7 +376,7 @@ class ReadTransactionCoordinationDatabase(CoordinationDatabase):
         yield self.opened
 
     @contextmanager
-    def counter(self, connection: Connection, sequence: int) -> Iterator[SequenceCounter]:
+    def served_counter(self, connection: Connection) -> Iterator[SequenceCounter]:
         raise ReefError("cannot acquire a coordination counter inside a read-only queue transaction")
 
     def current_time(self) -> float:
@@ -404,6 +505,10 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
 
     @property
     def locks_rows(self) -> bool:
+        return True
+
+    @property
+    def commits_statements(self) -> bool:
         return True
 
     def current_time(self) -> float:

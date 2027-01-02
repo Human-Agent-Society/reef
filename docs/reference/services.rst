@@ -187,13 +187,13 @@ Serve a scenario's selected artifact and the artifacts beside it, and publish th
    ``aliases`` : list of string
        more non-empty model names that serve ``artifact_id``; can be empty.
    ``beside`` : object
-       each artifact that the scenario serves at its own route, under its ID as model name. It maps the artifact ID to an object with ``selection`` (component name to artifact ID) and ``component`` (string); can be empty.
+       each artifact that the scenario serves at its own route, under its ID as model name. It maps the artifact ID to an object with ``selection`` (an object of component name to artifact ID, the selection that loads the artifact) and ``component`` (string, the component name of the artifact); can be empty.
    ``serving_config`` : object
-       the serving fields of the served component; ``{}`` when the scenario sets none.
+       the serving fields of the served component (RFC #1097); ``{}`` when the scenario sets none. Missing or null reads as ``{}``.
    ``redeploy`` : integer
-       left out unless a person asked to deploy the engines again; then a number that makes the request new, so that the engines start again for the same selection.
+       a number from 0, ``time.time_ns()``, that makes the request new when a person asked to deploy the engines again (RFC #1299); the engines then start again for the same selection too. Left out when null. Readers check only whether it is present; a comparison of payloads leaves it out.
    ``model`` : string
-       the non-empty model that the scenario named when it was created. Left out for a scenario that uses the deployment's model.
+       the non-empty model that the scenario named when it was created (``Scenario.named_model``): it answers a snapshot without weights, and the runtime serves a snapshot's weights with it. Left out for a scenario that uses the deployment's model.
 
 **Result**
 
@@ -207,7 +207,7 @@ Serve a scenario's selected artifact and the artifacts beside it, and publish th
 .. container:: config
 
    ``startup`` : object
-       the report. Its keys are ``artifact_id`` (string), the non-empty ID of the artifact that starts, the selected one or one served beside it; ``phase`` (string), ``"prepare"``, ``"start"`` or ``"load"`` (``PHASES``); ``detail`` (string or null), a short note of what the phase does now, such as "Quantizing to NVFP4"; ``estimate_seconds`` (number or null), a finite guess of the seconds until the engine is warm; and ``at`` (number), the finite time of the report, in seconds since the epoch. A missing ``detail`` or ``estimate_seconds`` reads as null.
+       the report. Its keys are ``artifact_id`` (string), the non-empty ID of the artifact that starts, the selected one or one served beside it; ``phase`` (string), ``"prepare"``, ``"start"`` or ``"load"`` (``PHASES``); ``detail`` (string or null), a short note of what the phase does now, such as "Quantizing to NVFP4". Missing reads as null; ``estimate_seconds`` (number or null), a finite guess of the seconds until the engine is warm. Missing reads as null; ``at`` (number), the finite time of the report, in seconds since the epoch.
 
 ``stop_serving`` items
 ^^^^^^^^^^^^^^^^^^^^^^
@@ -240,10 +240,10 @@ Serve one artifact with no route, such as an evaluation candidate, and give the 
        the non-empty name of the component of the selection to serve.
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
+   ``rollout_seed`` : object or null
+       the first planned ``EvaluationRollout``, only when control prepares a dedicated evaluation. Control uses it to admit the first tasks once inference finishes this item.
    ``evaluation_id`` : string
        the non-empty ID of the evaluation. Older items omit it.
-   ``rollout_seed`` : object
-       the first planned ``EvaluationRollout``, only when control prepares a dedicated evaluation. Control uses it to admit the first tasks once inference finishes this item.
 
 **Result**
 
@@ -323,7 +323,7 @@ Train once on what the person asked for; the item ID is the request ID, and the 
 .. container:: config
 
    ``consumed`` : boolean
-       always true. No code reads it; the item's state ``finished`` says the same.
+       always ``true``.
 
 ``jobs``
 ~~~~~~~~
@@ -358,8 +358,6 @@ Run one training job on the named training component, and record each checkpoint
        the job data directory in the data store (``JobDataRef.to_dict``), with the keys ``data_id``, ``uri`` and ``key`` (non-empty strings), ``sample_count`` (integer from 0) and ``kind`` (``"trajectory"``, ``"task"``, or null for data without samples). Each of these keys must be present.
    ``parameters`` : object
        the job's training parameters.
-   ``sources`` : list of object
-       the request's selectors (kind, name and scenario when applicable) with a positive ``count`` each. Absent for old jobs and requests with no samples.
    ``request`` : object, a ``JobRequestSummary``, or null
        the training request that the job trains; null for a job that an older Reef made without a request, and in a job check. Missing reads as null.
    ``component`` : string or null
@@ -370,6 +368,8 @@ Run one training job on the named training component, and record each checkpoint
        the non-empty ID of the artifact that the start came from. Missing reads as null.
    ``model`` : string or null
        the non-empty model that the scenario names, or null for the deployment's. Missing reads as null.
+   ``sources`` : list of object
+       the request's selectors (kind, name and scenario when applicable) with a positive ``count`` each. Absent for old jobs and requests with no samples.
 
 **Result**
 
@@ -418,17 +418,19 @@ Ask the named training component whether it can train a job or read an artifact,
 .. container:: config
 
    ``check`` : string
-       ``"draft"``, ``"job"``, ``"artifact"`` or ``"archive"``.
+       one of ``"draft"``, ``"job"``, ``"artifact"``, ``"archive"``.
    ``job_id`` : string
-       only when ``check`` is ``"draft"`` or ``"job"``; see ``DraftCheckPayload`` and ``JobCheckPayload``.
+       only when ``check`` is ``"draft"``: the non-empty ID that the job will have.
    ``parameters`` : object
-       only when ``check`` is ``"draft"``; see ``DraftCheckPayload``.
+       only when ``check`` is ``"draft"``: the parameters that the job will have, with the component's defaults.
    ``sample_kind`` : string
-       only when ``check`` is ``"draft"``; see ``DraftCheckPayload``.
+       only when ``check`` is ``"draft"``: ``"trajectory"`` or ``"task"``, the kind of the samples.
+   ``job_id`` : string
+       only when ``check`` is ``"job"``: the non-empty ID of the job, also in the item's ID (``item_id``).
    ``job`` : object, a ``JobPayload``
-       only when ``check`` is ``"job"``; see ``JobCheckPayload``.
+       only when ``check`` is ``"job"``: the job, whose ``request`` control leaves null.
    ``names`` : object
-       only when ``check`` is ``"artifact"``; see ``ArtifactCheckPayload``.
+       only when ``check`` is ``"artifact"``: the names of the artifact as the import gave them.
 
 **Result**
 
@@ -438,6 +440,8 @@ Ask the named training component whether it can train a job or read an artifact,
        the message of the ``ValueError`` with which the component refused; null when it accepted. An archive always answers null. Missing reads as null.
    ``modalities`` : list of string
        what the job of an accepted draft can train on (``reef.protocol.training.modalities``), sorted; absent for every other answer.
+   ``parameters`` : object or null
+       the parameters of an accepted job with every name resolved (``JobParameterResolver``), with which control queues the job; absent for every other answer, and when the component resolves none.
 
 ``evaluations``
 ~~~~~~~~~~~~~~~
@@ -452,12 +456,15 @@ Metadata keys:
 - ``waits_for_retry``: true on a final rollout item that runs again once max_concurrent_rollouts lets it, else false or missing. Control writes it for a retry or a resume; the evaluation worker writes it when it parks a rollout that found no capacity, whose error is then 'waiting for capacity' and which waits until its available_at. Control reads it.
 - ``retry_stopped``: on the first rollout item and each rollout item that a retry of a failure stop ran again, the number of rollouts that the stop left unstarted, which wait for a resume; false or missing otherwise. Control writes it, reads it, and sets it to false on a resume.
 - ``decided_stop_bypassed``: true on the first rollout item and each resumed rollout item after an explicit resume overrode a decided early stop, else false or missing. Control writes and reads it.
+- ``stop_reason``: {reason, error}: why control cancelled the item or ended its wait, a stop reason of its evaluation, and the item error of that change. The record counts only while the item has that error. Control writes and reads it.
+- ``stop_run_accepted_attempt``: the attempt, from 1, of a rollout whose failure stops the evaluation, when a retry or a resume left that failure in place, else missing. That attempt does not stop the evaluation again. Control writes and reads it.
 - ``retry_stop_reason``: on the first rollout item and each rollout item that a retry of a decided stop ran again, the stop reason that left unstarted rollouts waiting for a resume; false or missing otherwise (defaults to failure_stop when RETRY_STOP_METADATA is set). Control writes it, reads it, and sets it to false on a resume.
 - ``failure_cause``: {attempt, cause}: the last attempt, from 1, that failed with a known cause, and the cause, a name of ROLLOUT_FAILURE_CAUSES; the evaluation worker sets it in the change that fails the attempt, and control reads it for a failed rollout whose last attempt is that attempt and that control did not end for lost rollouts.
 - ``agent_calls``: an object of each attempt, as a decimal string, to the number of agent calls that it captured; the evaluation worker writes it before the attempt ends, and readers of the kept calls check them against it (agent_calls_kept).
 - ``attempts``: an object of each ended attempt, as a decimal string from 1, to its RolloutAttempt JSON object ({outcome, error, cause, score, trial_exception, started_at, ended_at}); the evaluation worker writes it when an attempt fails or is given back, control archives a final attempt before retrying or resuming it, and evaluation reads expose per-attempt outcomes.
 - ``sandbox_requeue_count``: number of times the worker requeued this rollout at the sandbox provider's request without consuming a retry. Defaults to 0.
 - ``sandbox_stop_record``: provider record used to stop the attempt's sandboxes and confirm they are gone before the rollout runs again. Null or absent when no stop is pending.
+- ``attempt_deadline``: on a template item, {attempt, at, waits_for}: the Unix time at which its attempt fails when the templates are not ready, the number of that attempt among those that count, from 1, and, once its builder said that the templates are pending, the builder's reason. The evaluation worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.
 
 ``evaluation_rollout`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -500,9 +507,9 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
-   ``served`` : object
-       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
-   ``task_digest`` : string
+   ``served`` : object, a ``ServedArtifact``
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission: ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
+   ``task_digest`` : string or null
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 
 **Result**
@@ -519,7 +526,7 @@ Run one rollout of an evaluation: run one task once with the candidate's model a
        the class name of the error that ended the trial, as Harbor recorded it, such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with no error and for a trial with no result file. Missing reads as null.
    ``truncated_calls`` : integer or null
        the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), among the calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its null ``trial_exception`` does not mean "no error".
-   ``extra_instructions`` : list of strings
+   ``extra_instructions`` : list of string
        the texts that the rollout added after the task's instruction, in the order the agent received them (``TaskRollout.extra_instructions``). Present only when the rollout added one. Missing reads as an empty list.
 
 ``evaluation_task_template`` items
@@ -563,9 +570,9 @@ Build the e2b sandbox templates of one task of an evaluation before its rollouts
        whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing reads as false.
    ``serving_config`` : object
        the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use the current serving request.
-   ``served`` : object
-       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
-   ``task_digest`` : string
+   ``served`` : object, a ``ServedArtifact``
+       for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that the scenario served at admission: ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
+   ``task_digest`` : string or null
        the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task files.
 
 **Result**
@@ -598,7 +605,7 @@ Store an artifact item in the owner's data store for each artifact that the item
 
 .. container:: config
 
-   ``artifact_ids`` : list of strings, optional
+   ``artifact_ids`` : list of string or null
        when present, copy only those non-empty artifact IDs from the scenario; when omitted or null, copy every artifact that the scenario lists (full repair pass).
 
 **Result**
@@ -623,7 +630,7 @@ Import the files at a URI as task or trajectory items of one owner; each progres
        where the files are, such as ``s3://bucket/prefix`` or ``file:///path``; it holds ``://``.
    ``metadata`` : object
        the metadata of each item that the import stores. Its ``kind`` is ``"task"`` (each Harbor task directory becomes a task item) or ``"trajectory"`` (each line of a JSON Lines file becomes a trajectory item).
-   ``set_instances`` : object, optional
+   ``set_instances`` : object
        the instance ID that the client read for each of some stored sets of the items, by set kind and set name (``check_set_instances``, RFC #2953). Each named set is of the kind of the sets of the items (``IMPORT_SET_KEYS``), and its name is in the list of sets of ``metadata``. Each transaction of the import stores its items only when each named set exists with this instance ID. The key is absent when the client sent none.
 
 **Result**
@@ -774,7 +781,7 @@ Run one attempt of one round of a recipe run as a Harbor trial: src, then the te
        the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
    ``carry`` : string or null
        the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
-   ``output`` : object
+   ``output`` : object or null
        the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
 
 ``recipe_round_isolated`` items
@@ -817,7 +824,7 @@ Run one attempt of one round, as recipe_round, in a cloud sandbox of its own: on
        the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.
    ``carry`` : string or null
        the base64 of the gzip tar of the files that the round carries to the next, at most ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
-   ``output`` : object
+   ``output`` : object or null
        the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, also of a failed round. Left out when Harbor stored none.
 
 ``scenario_deletes``

@@ -342,6 +342,10 @@ class ScenarioHold:
     holds. Otherwise ``kind`` is ``benchmark``, and ``via`` is a collection that the scenario holds in ``split`` and
     that has the benchmark ``name`` (``collection_benchmarks``): the hold that gives the scenario the benchmark.
 
+    ``generation`` is the token of a direct hold, which a conditional release names (``ScenarioHolds.release``). It is
+    None for a hold with ``via``, and for a direct hold that an older Reef made after the upgrade, until
+    ``ScenarioHolds.hold`` holds the same set again and gives it one.
+
     Purpose: ``ScenarioHolds.hold``, ``ScenarioHolds.of_scenario`` and ``ScenarioHolds.holds_of_set`` return it, and
     the routes of a scenario's benchmarks, trajectory sets and collections and of the holds of a set give it to a
     client.
@@ -423,7 +427,8 @@ class ScenarioHolds(ABC):
     ) -> ScenarioHold:
         """Make ``scenario`` hold the set or collection ``name`` of ``kind`` in ``split``, and return the hold. A
         scenario can hold one benchmark or collection in both splits: the two holds are apart, and a hold that
-        exists stays as it is. ``CollectionNotFoundError`` for a collection that the owner does not store.
+        exists stays as it is, but gets a ``generation`` if it has none. ``CollectionNotFoundError`` for a collection
+        that the owner does not store.
 
         ``expected_instance_id`` is None, or the ``instance_id`` of the stored set ``name`` that the caller read
         (RFC #2953), which ``check_expected_instance_id`` takes. With it, the store checks the stored set in the

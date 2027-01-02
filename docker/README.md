@@ -21,7 +21,7 @@ the host's Docker socket.
 docker/
   Dockerfile.reef           the image, with the targets reef (the default) and tttd
   Dockerfile.recipe-round   the image of the one-time sandbox of a recipe round
-  patch/                    fixes to Slime that the build applies
+  patch/                    fixes to Slime and SGLang that the build applies
 ```
 
 `Dockerfile.recipe-round` holds Docker and Harbor. [Run each round in a one-time
@@ -136,10 +136,9 @@ bit-identical to the engine's only when all of these are true:
   unset. In SGLang 1.0.1 this option forces rotary frequencies to be
   computed on CPU, which can round differently from CUDA.
 
-The vision patch accepts Transformers 5.12, 5.13 and 5.19. The Dockerfile
-separately requires the base image's Transformers 5.12.1. CPU tests covered
-SGLang 0.5.21 with Transformers 5.12.1 and SGLang 1.0.1 with Transformers
-5.19.0, plus both SGLang releases with Transformers 5.13.1.
+The vision patch accepts Transformers 5.12, 5.13 and 5.19. The image has
+5.19.0 (see below). CPU tests covered SGLang 0.5.21 and 1.0.1 with
+Transformers 5.19.0.
 
 The build also applies `docker/patch/slime_thd_cp1_indices.patch`. Without it,
 Slime's Qwen3.5 vision-language trainer fails in the first training step.
@@ -147,6 +146,20 @@ This happens when the context parallel size is 1 and a packed sequence has an
 odd length.
 THUDM/slime#2376 fixes the call site. This patch is a helper-side variant
 with the same result.
+
+### Transformers and Tokenizers
+
+The image replaces the base's Transformers 5.12.1 and Tokenizers 0.22.2 with
+5.19.0 and 0.23.2, the versions that SGLang 1.0.1 pins. Training needs
+Tokenizers 0.23 or later to encode only the new text of each turn
+(`copied_prompt_encoder` in `reef/core/prompt_encoding.py`). `docker/patch/sglang_transformers_5_19.patch`
+adds SGLang's own changes for these versions to the base's SGLang 0.5.21. It
+does not cover SGLang's diffusion models.
+
+Qwen3.5 gets other token IDs than in earlier images for text with combining
+marks, such as Hindi, Thai or Arabic with vowel signs. Transformers 5.12.1 split
+such text with Qwen2's rules; 5.19.0 follows the model's `tokenizer.json`. Token
+IDs that an earlier image recorded for such text differ from a new encoding.
 
 ### FlashInfer
 

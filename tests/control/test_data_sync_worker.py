@@ -164,7 +164,7 @@ def test_after_commit_before_queue_or_ack_each_control_recovers_its_own_wake(tmp
             raise OperationalError("read revisions", {}, OSError("disconnected"))
 
         with monkeypatch.context() as patch:
-            patch.setattr(store, "transaction", unavailable)
+            patch.setattr(store.database, "transaction", unavailable)
             sweep(control)
             assert not seen
         sweep(control)

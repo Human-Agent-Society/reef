@@ -146,7 +146,7 @@ def test_the_snapshot_has_the_sets_and_the_uses_of_one_moment(samples, monkeypat
     samples.data.holds.hold("s", "s", "trajectory_set", "one", "train")
     upload(samples, "a", "one", note="before")
     upload(samples, "b", "one")
-    database = samples.data
+    database = samples.data.database
     opened = database.owner_by_sequence
     writes = []
 
@@ -154,12 +154,12 @@ def test_the_snapshot_has_the_sets_and_the_uses_of_one_moment(samples, monkeypat
         # The read of the items asks for this condition after the reads of the sets and the uses.
         if not writes:
             writes.append("done")
-            database.update("s", ["a"], {"note": "after"})
-            database.delete("s", "b")
+            samples.data.update("s", ["a"], {"note": "after"})
+            samples.data.delete("s", "b")
         return opened(owner)
 
     monkeypatch.setattr(database, "owner_by_sequence", write_first)
-    members = database.set_members("s", "s", [("one", None)])
+    members = samples.data.set_members("s", "s", [("one", None)])
     assert writes
     (items,) = members.sets.values()
     assert [(item.item_id, item.metadata.get("note")) for item in items] == [("a", "before"), ("b", None)]
