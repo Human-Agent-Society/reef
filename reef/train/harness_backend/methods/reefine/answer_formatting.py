@@ -44,6 +44,9 @@ REQUEST_ATTEMPTS = 3
 
 #: A data: URI whose content is base64, with its media type and that content.
 DATA_URI = re.compile(r"data:([\w.+/-]*)(?:;[^;:,\s]*)*;base64,([\w+/=-]*)")
+#: A long value without a space in JSON text, which is how a trajectory keeps a part that is no text and no image. A
+#: short one fills no prompt.
+LONG_JSON_VALUE = re.compile(r'(?<=":")[\w+/=-]{1000,}(?=")')
 #: A shell variable name: what an env item's check (else its name) must be, and what an extension reads.
 VARIABLE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 #: The ``$VAR`` and ``${VAR}`` references a shell check makes.
@@ -477,7 +480,8 @@ def media_in_short(value: JsonValue) -> JsonValue:
     """``value``, a provider payload, with each file that it holds as base64 replaced by its type and size. A model
     reads no image from that text, and one screenshot can fill its whole context."""
     if isinstance(value, str):
-        return DATA_URI.sub(lambda uri: file_in_short(uri[1], len(uri[2])), value)
+        text = DATA_URI.sub(lambda uri: file_in_short(uri[1], len(uri[2])), value)
+        return LONG_JSON_VALUE.sub(lambda found: file_in_short("", len(found[0])), text)
     if isinstance(value, list):
         return [media_in_short(item) for item in value]
     if not isinstance(value, dict):

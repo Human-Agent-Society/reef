@@ -318,11 +318,15 @@ def test_a_file_in_a_trace_reaches_the_prompt_as_its_type_and_size(
     assert shown["messages"][0]["content"][0] == parts[0] and shown["messages"][1] == payload["messages"][1]
 
 
-def test_an_image_in_a_failing_request_does_not_fill_the_prompt(tmp_path: Path) -> None:
-    content = [{"type": "text", "text": "read it"}, MEDIA_FORMS["chat"]("AAAA" * 100_000)]
+@pytest.mark.parametrize("form", [*sorted(MEDIA_FORMS), "document"])
+def test_a_file_in_a_failing_request_does_not_fill_the_prompt(tmp_path: Path, form: str) -> None:
+    data = "AAAA" * 100_000
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+    part = pdf if form == "document" else MEDIA_FORMS[form](data)
+    content = [{"type": "text", "text": "read it"}, part]
     sample = recorded_trajectory("a1", {"messages": [{"role": "user", "content": content}]}, 0.0, "wrong")
     prompt = reefine_formatting.failures_section(step_workspace(tmp_path, samples=(sample,)).traces())
-    assert "read it" in prompt and "[image/png, 300000 bytes, not shown]" in prompt and len(prompt) < 2000
+    assert "read it" in prompt and ", 300000 bytes, not shown]" in prompt and len(prompt) < 2000
 
 
 def test_a_request_step_publishes_the_answer_with_its_design_and_review_in_plain_text(tmp_path: Path) -> None:
