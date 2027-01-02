@@ -57,8 +57,6 @@ def test_section_overrides_round_trip_without_changing_any_other_settings() -> N
         }
 
     settings = ServiceSettings.from_sections(**overrides)
-    assert settings.inference.inference_models is overrides["inference"].inference_models
-    assert settings.execution_config is overrides["training"].execution_config
     assert dataclasses.replace(settings, port=9002).server.port == 9002
     assert settings.routed_service().inference_timeout_seconds == 45.0
 

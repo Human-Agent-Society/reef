@@ -335,7 +335,7 @@ class DataSection:
 class EvaluationSection:
     """Evaluation-service and sandbox fields of ``ServiceSettings``.
 
-    Values: matches the ``evaluation.*`` and ``sandbox.*`` fields of
+    Values: matches the 8 ``evaluation.*`` fields and 4 ``sandbox.*`` fields of
     ``ServiceSettings``. ``task_sandbox_provider`` passes
     ``checked_task_environment``. ``harness_run_sandbox``,
     ``harness_agent_sandbox`` and ``recipe_round_sandbox`` are mappings (or None for
