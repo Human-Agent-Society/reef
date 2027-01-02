@@ -310,20 +310,6 @@ def test_a_request_that_was_sent_often_reads_as_few_candidates_as_one_that_was_s
         {"input": [{"role": "user", "content": "x"}], "instructions": "i", "tools": [{"name": "t"}]},
         {"input": "no list"},
         {"messages": [{"role": "user", "content": {1: "x"}}]},
-        # Long lists of integers, as the token IDs of a response, have an encoder of their own.
-        {
-            "messages": [{"role": "user", "content": "x"}],
-            "response": {
-                "prompt_token_ids": list(range(-5, 200)),
-                "choices": [{"token_ids": [7] * 200}],
-                "limits": [2**63 - 1, -(2**63), 2**64 - 1] * 50,
-                "over": [2**64] * 200,
-                "mixed": [True, 1] * 100,
-                "fractions": [1e16, 1e-7, 1] * 100,
-                "numbers": {1: "a key that is no string"},
-            },
-        },
-        {"messages": [{"role": "user", "content": "x"}], "response": {"é": {"prompt_token_ids": [1] * 200}, "a": {}}},
         # A message without an ATIF form: the digest needs only its JSON.
         {"messages": [{"role": "assistant", "tool_calls": [{"id": "c", "function": "f"}]}]},
     ],

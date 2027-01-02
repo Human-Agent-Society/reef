@@ -14,6 +14,9 @@ A runtime whose engine fields depend on the artifact also implements ``ArtifactS
 the artifact with the scenario's settings before each activation.
 An ``HttpInferenceHandler`` takes the headers of each call from an ``UpstreamRequestHeaders``, and starts each call
 under an ``UpstreamCallPolicy`` when it has one.
+A handler that knows the token IDs of a call puts them in the ``training`` object of its answer: ``tokens`` holds the
+IDs of the prompt and then of the reply, and ``prompt_length`` the number of the prompt's. Reef records them and takes
+the object out of the client's answer.
 
 The base classes of this kind: ``InferenceRuntime``, ``RuntimeFactory``, ``InferenceHandler``,
 ``ArtifactServingConfigurer``, ``UpstreamRequestHeaders``, ``UpstreamCallPolicy``, ``StartupReporter``.
