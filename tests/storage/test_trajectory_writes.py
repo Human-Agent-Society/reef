@@ -512,3 +512,84 @@ def test_a_trainer_reads_an_item_that_it_marked_while_a_replacement_began(
         read.extend(other.uses.page("acme", "trainer", kinds=kinds, after=read[-1].sequence))
         assert digest_of(store) != source
         assert [use.item.digest for use in read if use.item.item_id == "t"] == [source, digest_of(store)]
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    st.sets(st.sampled_from("abcd"), min_size=1),
+    st.sets(st.sampled_from("abcd")),
+    st.sets(st.sampled_from("wxyz")),
+)
+@example({"a"}, {"a"}, {"z"})
+def test_a_publication_locks_every_stored_item_in_one_call(items, late, retired):
+    """Another write can store an item of ``items`` after the publication looked for it. A row that is locked after
+    the rows of later IDs can deadlock with a write that locks the same rows in ID order."""
+    with (
+        TemporaryDirectory() as directory,
+        closing(LocalTaskFileStore(Path(directory) / "task-files")) as task_files,
+        closing(SQLiteDataStore(None, task_files)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        store.create("acme", [trajectory(name, trajectory_sets=["s"]) for name in sorted(retired)])
+        store.create("acme", [trajectory(name) for name in sorted(late)])
+        rows, transaction = store.rows, store.transaction
+        looked = False
+        locks: list[set[str]] = []
+
+        def begin(**options):
+            locks.clear()
+            return transaction(**options)
+
+        def rows_before_late(connection, owner, item_ids, *, lock=False, content=True):
+            nonlocal looked
+            found = rows(connection, owner, item_ids, lock=lock, content=content)
+            if lock:
+                locks.append(set(found))
+            elif not looked:
+                looked = True
+                return {item_id: row for item_id, row in found.items() if item_id not in late}
+            return found
+
+        patch.setattr(store, "transaction", begin)
+        patch.setattr(store, "rows", rows_before_late)
+        published = [trajectory(name) for name in sorted(items)]
+        store.trajectory_writes.publish("acme", ["s"], published, [], sorted(retired))
+        assert all(later <= locks[0] for later in locks[1:])
+        patch.undo()
+        assert members(store) == items
+
+
+def test_a_publication_does_not_deadlock_with_an_update_of_an_item_that_it_just_found(
+    postgres_config, tmp_path, monkeypatch
+):
+    url, schema = postgres_config
+    with (
+        closing(LocalTaskFileStore(tmp_path / "task-files")) as task_files,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as other,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        store.create("acme", [trajectory("b", trajectory_sets=["s"])])
+        item_writes = store.trajectory_writes.item_writes
+        lock_uses, write_creates = store.uses.lock_uses, item_writes.write_creates
+        jobs = []
+
+        def store_before_locks(*args):
+            if not jobs:
+                other.create("acme", [trajectory("a")])
+            return lock_uses(*args)
+
+        def update_both(*args):
+            if not jobs:
+                jobs.append(pool.submit(other.update, "acme", ["a", "b"], {"note": "n"}))
+                with suppress(FutureTimeoutError):
+                    jobs[0].result(timeout=0.3)
+            return write_creates(*args)
+
+        monkeypatch.setattr(store.uses, "lock_uses", store_before_locks)
+        monkeypatch.setattr(item_writes, "write_creates", update_both)
+        store.trajectory_writes.publish("acme", ["s"], [trajectory("a")], [], ["b"])
+        # The update runs before the publication, or after it, when ``b`` is deleted.
+        with suppress(ItemNotFoundError):
+            jobs[0].result(timeout=60)
+        assert members(store) == {"a"}
