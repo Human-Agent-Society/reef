@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -116,17 +116,63 @@ def test_only_uncertain_creates_are_recovered_and_a_bad_request_always_ends_the_
     assert query.state == [e2b.SandboxState.RUNNING]
 
 
+class RenewedSandbox:
+    """A sandbox that ends 3600 s after the last renewal that it took. Each request takes the next of ``answers``: its
+    seconds, and whether the connection held. Later ones succeed at once."""
+
+    def __init__(self, clock, answers, gone_at):
+        self.clock = clock
+        self.answers = list(answers)
+        self.gone_at = gone_at
+        self.expires = clock.now + 3600
+        self.asked = []
+
+    def set_timeout(self, seconds):
+        self.asked.append(self.clock.now)
+        duration, held = self.answers.pop(0) if self.answers else (0, True)
+        if self.clock.now >= min(self.gone_at, self.expires):
+            raise e2b.SandboxNotFoundException("gone")
+        if held:
+            self.expires = self.clock.now + seconds
+        self.clock.now += duration
+        if not held:
+            raise ConnectionError("lost")
+
+
 # Fixes: 759312ca6
-@given(st.integers(0, 20), st.booleans())
-def test_keeper_renews_before_expiry_and_stops_after_refusal_or_session_end(renewals, refused):
-    sandbox = Mock()
+@pytest.mark.property
+@given(
+    st.lists(st.tuples(st.integers(0, 30), st.booleans()), max_size=60),
+    st.integers(0, 20_000),
+    st.none() | st.integers(0, 20_000),
+)
+@example([(0, False)], 7200, None)
+@example([(0, True), (30, False), (30, False)], 20_000, None)
+@example([(0, False)] * 60, 20_000, None)
+def test_a_sandbox_lives_as_long_as_its_session_unless_no_renewal_gets_through(answers, length, gone_after):
+    clock = Clock()
+    start = clock.now
+    sandbox = RenewedSandbox(clock, answers, start + (10**9 if gone_after is None else gone_after))
     keeper = executor.SandboxKeeper(sandbox)
     keeper.stopped = Mock()
-    keeper.stopped.wait.side_effect = [False] * renewals + ([False, True] if refused else [True])
-    sandbox.set_timeout.side_effect = [None] * renewals + [RuntimeError("gone")]
-    keeper.run()
-    assert keeper.stopped.wait.call_args_list == [call(3300)] * (renewals + 1)
-    assert sandbox.set_timeout.call_args_list == [call(3600)] * (renewals + int(refused))
+
+    def wait(pause):
+        clock.now += pause
+        return clock.now >= start + length
+
+    keeper.stopped.wait.side_effect = wait
+    with patch.object(executor, "time", clock):
+        keeper.run()
+    if clock.now >= start + length:
+        # The session ended first, and the sandbox was there until then.
+        assert gone_after is not None or sandbox.expires >= start + length
+    elif gone_after is None:
+        # Each request of the whole margin failed.
+        assert len([at for at in sandbox.asked if at >= sandbox.expires - 300]) >= 300 // (10 + 30)
+        assert sandbox.expires - clock.now <= 10
+    else:
+        # A sandbox that is gone gets one request, and no more.
+        assert len([at for at in sandbox.asked if at >= sandbox.gone_at]) <= 1
 
 
 # Fixes: e7685c8c6, b03348665, f82192ee1, 989fa5c6f, af5516e09
