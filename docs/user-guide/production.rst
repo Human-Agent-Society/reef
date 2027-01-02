@@ -432,6 +432,30 @@ start Reef with ``data-store: sqlite``.
 Keep the directory of ``reef.recipe-sources``. A run whose source is missing fails, and its scenario still loads. Start
 a new run with ``reef recipe run``, which uploads the directory again.
 
+Move to one copy of each token ID
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Earlier versions stored the token IDs of the whole prompt with each recorded call. This version stores each ID of a
+conversation once. It refuses a data store that holds recorded calls of an earlier version, also calls without token IDs,
+until you convert them:
+
+1. Stop every Reef service of the deployment. An earlier version that still runs can damage the calls.
+2. Back up the database of the data store and its segment store together.
+3. Run ``reef migrate`` with the configuration and the setting overrides of ``reef serve``, once for the deployment.
+   Leave out ``--service``: the command starts no service.
+4. Start the services of the new version.
+
+The command converts the calls in small transactions and compares each call with the stored one before it commits. When it
+stops early, run it again: it goes on from there, and no service starts before it is done. To roll back, restore both
+backups. Training reads the same token IDs before and after.
+
+Check the free disk space first. A converted call that was in a segment moves back into the database until Reef packs it
+again, so the database can grow by the text of those calls. The segments on disk stay until the services run.
+
+Afterwards the file or the tables keep their size, and Reef fills the free space. To give the space back, run ``VACUUM`` in SQLite or
+``VACUUM FULL data_record_node`` in the schema of the data store in PostgreSQL before you start the services. Reef deletes
+the old segments after it starts.
+
 Check for older queue items before the next upgrade
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

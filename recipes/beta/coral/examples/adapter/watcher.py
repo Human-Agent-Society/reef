@@ -285,6 +285,7 @@ class AttemptWatcher:
                 self._settle(attempt)
                 logger.info("attempt %s has no score (%s); not reported", attempt.commit_hash[:12], attempt.status)
                 continue
+            calls = attempt_calls(attempt, attempts, records)
             try:
                 report = AttemptReport(
                     scenario=self.scenario,
@@ -295,7 +296,8 @@ class AttemptWatcher:
                     parent_hash=attempt.parent_hash,
                     run_id=self.run_id,
                     feedback=attempt.feedback or None,
-                    references=self._conversation_ends(attempt_calls(attempt, attempts, records)),
+                    references=self._conversation_ends(calls),
+                    calls=tuple(calls),
                 )
                 ack = report_attempt(self.reef_url, report, token=self.token)
             except (ReefClientError, OSError, HTTPException) as exc:

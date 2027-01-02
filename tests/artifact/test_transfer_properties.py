@@ -3,6 +3,7 @@
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -12,6 +13,7 @@ from hypothesis import strategies as st
 from reef.artifact.artifact import ArtifactSourceError
 from reef.artifact.git_client import GitClient
 from reef.artifact.sources import S3PrefixFiles
+from reef.control.operations.data_transfer import S3Writer
 
 
 # Fixes: 188a29f7a
@@ -148,3 +150,33 @@ def test_staging_s3_files_reads_as_many_objects_at_once_as_it_has_threads():
             name: f"set/{name}" for name in names
         }
     assert digests.keys() == set(names)
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(
+    st.text(st.characters(exclude_characters="/", exclude_categories=["Cs"]), min_size=1).filter(
+        lambda name: name not in (".", "..")
+    ),
+    st.sampled_from(["", "exports/", "a?b/", "a#b/", "a%23b/"]),
+)
+@example("run#3.tar.gz", "exports/")
+@example("run?3.tar.gz", "exports/")
+@example("run%233.tar.gz", "")
+def test_an_export_to_s3_writes_the_object_that_the_reader_of_its_uri_finds(name, folder):
+    objects = {}
+    client = Mock()
+    client.upload_file.side_effect = lambda file, bucket, key: objects.update({(bucket, key): Path(file).read_bytes()})
+
+    def listed(**query):
+        found = [key for bucket, key in objects if bucket == query["Bucket"] and key.startswith(query["Prefix"])]
+        return [{"Contents": [{"Key": key, "ETag": "tag"} for key in found]}]
+
+    client.get_paginator.return_value.paginate.side_effect = listed
+    boto3 = SimpleNamespace(Session=lambda: SimpleNamespace(client=lambda *args, **kwargs: client))
+    with TemporaryDirectory() as root, patch.dict("sys.modules", boto3=boto3):
+        archive = Path(root) / "archive"
+        archive.write_bytes(b"data")
+        S3Writer().write(f"s3://bucket/{folder}{name}", archive)
+    assert objects == {("bucket", f"{folder}{name}"): b"data"}
+    assert S3PrefixFiles(f"s3://bucket/{folder}", client, ()).paths() == (name,)

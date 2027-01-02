@@ -114,9 +114,9 @@ def open_durable_store(request, tmp_path):
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     if request.param == "postgres":
         url, schema = request.getfixturevalue("postgres_config")
-        yield lambda: PostgresDataStore(url, task_files, schema=schema)
+        yield lambda migrate=False: PostgresDataStore(url, task_files, schema=schema, migrate=migrate)
     else:
-        yield lambda: SQLiteDataStore(tmp_path / "data", task_files)
+        yield lambda migrate=False: SQLiteDataStore(tmp_path / "data", task_files, migrate=migrate)
     task_files.close()
 
 

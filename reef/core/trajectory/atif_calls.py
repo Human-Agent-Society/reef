@@ -148,7 +148,7 @@ def response_metrics(response: Mapping[str, Any]) -> dict[str, Any] | None:
     }
     for key, candidates in sources.items():
         token_ids = next((value for value in candidates if value is not None), None)
-        if isinstance(token_ids, list) and token_ids and all(_integer(token_id) for token_id in token_ids):
+        if isinstance(token_ids, list) and token_ids and set(map(type, token_ids)) == {int}:
             metrics[key] = list(token_ids)
     logprobs = choice.get("logprobs", response.get("logprobs"))
     if isinstance(logprobs, Mapping):
