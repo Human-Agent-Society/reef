@@ -238,8 +238,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
         before: int | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[StoredItem, ...]:
-        return self.item_reads.query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+        return self.item_reads.query(
+            owner, item_filter, after=after, limit=limit, content=content, before=before, max_bytes=max_bytes
+        )
 
     def rollout_trajectory_metadata(
         self, owner: str, scenario: str, evaluation_id: str, task_index: int, repeat: int, *, after: int
