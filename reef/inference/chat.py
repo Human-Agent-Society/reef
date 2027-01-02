@@ -403,6 +403,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """Parse the completed stream sample with a fresh tool parser; run off the event loop."""
         return self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
 
+    def call_sampling_params(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """The engine's sampling parameters for the normalized ``request``. ``ValueError`` for one that it cannot take."""
+        return self._client.sampling_params(request, self._sampling_defaults)
+
     @preparing_request()
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
@@ -422,7 +426,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             payload=payload,
             request=request,
             prompt_ids=self._render_prompt(request),
-            sampling_params=self._client.sampling_params(request, self._sampling_defaults),
+            sampling_params=self.call_sampling_params(request),
             tool_parser=self._configured_tool_parser(request),
         )
 

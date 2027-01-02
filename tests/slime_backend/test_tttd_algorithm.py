@@ -55,11 +55,10 @@ def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -
     fake_loss_module.get_rollout_top_p_logprob_kwargs = lambda *_: {}
     monkeypatch.setitem(sys.modules, module_name, fake_loss_module)
 
-    # All tokens contribute to policy loss, even a masked forced prefill.
     ratios = [0.125, 1.0, 4.0, 32.0]
     advantages = [1.0, 2.0, -3.0, -0.5]
-    expected = [-ratio * value for ratio, value in zip(ratios, advantages, strict=True)]
     for denominator, mask in product((1, 7, 128), product((0, 1), repeat=4)):
+        expected = [-ratio * value * active for ratio, value, active in zip(ratios, advantages, mask, strict=True)]
         logits = torch.tensor([math.log(ratio) - 5 for ratio in ratios], requires_grad=True)
         batch = {
             "log_probs": [torch.full((4,), -5.0)],
@@ -75,6 +74,91 @@ def test_tttd_custom_loss_uses_rollout_log_probs_without_clipping(monkeypatch) -
         assert metrics["importance_ratio"].item() == pytest.approx(sum(ratios) / len(ratios))
         loss.backward()
         assert (logits.grad / denominator).tolist() == pytest.approx(expected)
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(
+    st.lists(
+        st.tuples(
+            st.integers(-20, 20),
+            st.lists(
+                st.tuples(st.integers(0, 1), *[st.integers(-80, -1)] * 3).map(tuple), min_size=1, max_size=6
+            ).filter(lambda tokens: any(token[0] for token in tokens)),
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+@example([(10, [(1, -5, -5, -5), (0, -5, -5, -5), (1, -5, -5, -5)])])  # a tool result between two replies
+def test_tttd_trains_exactly_the_sampled_tokens_alike_on_both_backends(rows) -> None:
+    """Each row is an advantage and its response tokens: the mask, and the log-probabilities under the policy of the
+    job's start, the frozen base and the trained weights. The gradient of a token that the policy did not sample is
+    0. That of a sampled one is the reference's, ``-(p / q) * (advantage + kl * (mean difference - difference))``."""
+    torch = pytest.importorskip("torch")
+    from reef.train.slime_backend.objectives.tttd.worker import tttd_advantages, tttd_loss
+    from reef.train.tinker_backend.objectives.base import TokenRow
+    from reef.train.tinker_backend.objectives.tttd import TttdTinkerAlgorithm
+
+    kl = 0.1
+    columns = [list(zip(*tokens, strict=True)) for _, tokens in rows]
+    masks = [mask for mask, *_ in columns]
+    old, base, new = ([[value / 10 for value in column[i]] for column in columns] for i in (1, 2, 3))
+    sampled = [o - b for m, q, r in zip(masks, old, base, strict=True) for a, o, b in zip(m, q, r, strict=True) if a]
+    mean = sum(sampled) / len(sampled)
+    expected = [
+        -math.exp(p - o) * (advantage + kl * (mean - (o - b))) if active else 0.0
+        for (advantage, _), m, q, r, t in zip(rows, masks, old, base, new, strict=True)
+        for active, o, b, p in zip(m, q, r, t, strict=True)
+    ]
+
+    tinker = TttdTinkerAlgorithm().inputs(
+        [
+            TokenRow(tuple(range(len(mask) + 1)), mask, tuple(logprobs), float(advantage))
+            for (advantage, _), mask, logprobs in zip(rows, masks, old, strict=True)
+        ],
+        base,
+        kl_coef=kl,
+    )
+    on_tinker = [
+        -math.exp(p - q) * advantage
+        for row, trained in zip(tinker, new, strict=True)
+        for p, q, advantage in zip(trained, row["logprobs"], row["advantages"], strict=True)
+    ]
+    assert on_tinker == pytest.approx(expected, rel=1e-6, abs=1e-6)
+
+    lengths = [len(mask) for mask in masks]
+    with pytest.MonkeyPatch.context() as patch:
+        core = SimpleNamespace(
+            mpu=SimpleNamespace(
+                get_context_parallel_world_size=lambda: 1,
+                is_pipeline_last_stage=lambda: True,
+                get_data_parallel_group=lambda: None,
+            )
+        )
+        patch.setitem(sys.modules, "megatron", SimpleNamespace(core=core))
+        patch.setitem(sys.modules, "megatron.core", core)
+        patch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
+        slime_loss = SimpleNamespace(
+            get_log_probs_and_entropy=lambda logits, **_: (torch.empty(0), {"log_probs": list(logits.split(lengths))}),
+            get_rollout_top_p_logprob_kwargs=lambda *_: {},
+        )
+        patch.setitem(sys.modules, "slime.backends.megatron_utils.loss", slime_loss)
+        batch = {
+            "advantages": [torch.full((len(m),), float(a)) for (a, _), m in zip(rows, masks, strict=True)],
+            "log_probs": [torch.tensor(values) for values in old],
+            "ref_log_probs": [torch.tensor(values) for values in base],
+            "loss_masks": [torch.tensor(mask) for mask in masks],
+            "unconcat_tokens": [torch.arange(length + 1) for length in lengths],
+            "total_lengths": [length + 1 for length in lengths],
+            "response_lengths": lengths,
+            "step_global_batch_size": 1,
+        }
+        tttd_advantages(Namespace(kl_coef=kl), batch)
+        logits = torch.tensor([value for values in new for value in values], requires_grad=True)
+        loss, _ = tttd_loss(Namespace(), batch, logits, torch.mean)
+        loss.backward()
+    assert logits.grad.tolist() == pytest.approx(expected, rel=1e-4, abs=1e-4)
 
 
 @pytest.mark.property

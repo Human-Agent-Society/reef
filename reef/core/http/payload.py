@@ -10,7 +10,7 @@ from aiohttp import web
 
 from reef.core.errors import RequestStatusError
 from reef.core.http.errors import model_route
-from reef.core.values import strict_json_object
+from reef.core.values import finite_json, strict_json_object
 
 
 class UploadAcceptance(ABC):
@@ -69,8 +69,8 @@ async def read_body(request: web.Request) -> bytes:
 async def read_object(request: web.Request, *, strict: bool = False) -> dict[str, Any]:
     """The decoded JSON body, which must be an object; anything else is a 400, never a traceback.
 
-    The body is read and decoded once. ``strict`` also refuses repeated keys and non-finite numbers, as
-    routed requests require. In a managed deployment the upload has a deadline, and a request whose upload
+    The body is read and decoded once. NaN and infinite numbers are refused, because JSON has none. ``strict`` also
+    refuses repeated keys, as routed requests require. In a managed deployment the upload has a deadline, and a request whose upload
     ends after the deployment began stopping is refused before it reaches any model.
     """
     data = await read_body(request)
@@ -83,7 +83,7 @@ async def read_object(request: web.Request, *, strict: bool = False) -> dict[str
             ) from exc
     # The body is buffered now, so this decodes it with its declared charset without reading again.
     try:
-        payload = await request.json()
+        payload = await request.json(loads=finite_json)
     except (LookupError, RecursionError) as exc:
         raise web.HTTPBadRequest(text="request body must be valid JSON") from exc
     if not isinstance(payload, dict):

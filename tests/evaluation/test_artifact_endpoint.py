@@ -470,6 +470,35 @@ def test_terminal_refusals_keep_their_own_code_and_header_and_the_next_call_succ
             assert handler.payloads == [CHAT] * len(outcomes)
 
 
+@pytest.mark.property
+@settings(deadline=None, max_examples=30)
+@given(st.integers(0, 12), st.booleans())
+@example(4, False)
+def test_a_call_waits_until_the_engine_holds_its_model_again(refusals, lasting) -> None:
+    """An engine refuses the model name while it loads weights. The agent sees that only when the time runs out."""
+    outcomes = [refused(421)] * (refusals + 1 if lasting else refusals)
+    runtime, handler = scripted(*outcomes, *([] if lasting else [REPLY]))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(artifact_endpoint, "BINDING_FIRST_WAIT_SECONDS", SHORT_WAIT)
+        patch.setattr(artifact_endpoint, "BINDING_MAX_WAIT_SECONDS", SHORT_WAIT)
+        if lasting:
+            patch.setattr(artifact_endpoint, "TRANSIENT_RETRY_SECONDS", 0.05)
+        with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
+            started = time.monotonic()
+            status, body, _ = answered(endpoint.url, CHAT)
+            tried = len(handler.payloads)
+            # After a lasting refusal, a later call is tried once, until the engine answers again.
+            assert answered(endpoint.url, CHAT)[0] == status and len(handler.payloads) == tried + 1
+            handler.outcomes = (REPLY,)
+            assert answered(endpoint.url, CHAT)[0] == 200 and not endpoint.binding_lost
+            assert runtime.inference_admission_status == IDLE
+    if lasting:
+        assert status == 421 and "busy" in body["error"]["message"] and time.monotonic() - started < 5
+        assert tried > 1
+    else:
+        assert (status, body) == (200, REPLY) and tried == refusals + 1
+
+
 @pytest.mark.integration
 def test_a_processed_or_non_disconnect_failure_never_replays_and_the_caller_retains_its_session(short_waits) -> None:
     import ssl

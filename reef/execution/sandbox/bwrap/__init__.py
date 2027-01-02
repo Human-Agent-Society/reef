@@ -13,6 +13,7 @@ from typing import ClassVar
 from reef.execution.sandbox.process import (
     ISOLATION_ENV,
     ProcessOutcome,
+    ProgramLaunchError,
     SandboxExecutor,
     SandboxUnavailableError,
     inherited_environment,
@@ -56,6 +57,25 @@ TOOL_ISOLATION: tuple[str, ...] = (
 )
 
 
+#: Start the command in its arguments with the caller's stdin as descriptor 3 and an empty stdin. pasta closes the other
+#: descriptors that it inherits, so stdin is the one way to a bwrap behind it.
+STDIN_AS_OPTIONS = ("/bin/sh", "-c", 'exec "$@" 3<&0 </dev/null', "bwrap-options")
+
+
+def environment_options(env: Mapping[str, str]) -> str:
+    """The bwrap options that set ``env`` in a jail, as ``bwrap --args`` reads them: each one ends with a NUL.
+
+    ``env`` maps names to values. Raise ``ProgramLaunchError`` for a NUL in either, which would end the option there
+    and make the rest another option.
+    """
+    options = []
+    for name, value in env.items():
+        if "\0" in name or "\0" in value:
+            raise ProgramLaunchError(f"the environment variable {name!r} of the run holds a NUL character")
+        options += ["--setenv", name, value]
+    return "".join(f"{option}\0" for option in options)
+
+
 @dataclass(frozen=True)
 class BwrapExecutor(SandboxExecutor):
     """Run the binary inside a bubblewrap jail.
@@ -72,7 +92,9 @@ class BwrapExecutor(SandboxExecutor):
     ``forward_ports``, which pasta forwards to the host. The jail also carries
     ``REEF_NATIVE_ENFORCE=bwrap``, so the native loop runs each tool call in
     a nested jail derived from the tool's declared capabilities; preflight
-    proves the host can nest one.
+    proves the host can nest one. bwrap reads the run's environment from a
+    pipe: each user of the host can read a command line, and the environment
+    holds credentials.
     """
 
     kind: ClassVar[str] = "bwrap"
@@ -164,11 +186,11 @@ class BwrapExecutor(SandboxExecutor):
         *,
         root: Path,
         workspace: Path,
-        env: Mapping[str, str],
         writable_paths: Sequence[Path] = (),
         readonly_paths: Sequence[Path] = (),
     ) -> list[str]:
-        cmd = ["bwrap", *ISOLATION]
+        """The command that runs ``argv`` in the jail; its stdin takes the jail's ``environment_options``."""
+        cmd = [*STDIN_AS_OPTIONS, "bwrap", *ISOLATION]
         isolated = self.network == "isolated"
         if isolated:
             # pasta made the network namespace; bwrap stays in it rather than unsharing a disconnected one.
@@ -196,17 +218,19 @@ class BwrapExecutor(SandboxExecutor):
         for path in readonly_paths:
             if any(path == writable or writable in path.parents for writable in opened):
                 cmd += ["--ro-bind", str(path), str(path)]
-        cmd += ["--chdir", str(workspace)]
-        for key, value in {
+        # bwrap applies its options in order, so these follow --clearenv.
+        cmd += ["--chdir", str(workspace), "--args", "3", "--", *argv]
+        return cmd
+
+    def jail_environment(self, env: Mapping[str, str]) -> dict[str, str]:
+        """The whole environment of a program that runs in the jail with ``env``."""
+        return {
             **inherited_environment(),
             **env,
             **self.env,
             "REEF_NATIVE_ENFORCE": "bwrap",
             ISOLATION_ENV: "bwrap",
-        }.items():
-            cmd += ["--setenv", key, value]
-        cmd += ["--", *argv]
-        return cmd
+        }
 
     def launch(
         self,
@@ -223,8 +247,13 @@ class BwrapExecutor(SandboxExecutor):
             argv,
             root=root,
             workspace=workspace,
-            env=env,
             writable_paths=writable_paths,
             readonly_paths=readonly_paths,
         )
-        return self.run_sandboxed(full, cwd=workspace, env={"PATH": os.environ.get("PATH", "")}, timeout=timeout)
+        return self.run_sandboxed(
+            full,
+            cwd=workspace,
+            env={"PATH": os.environ.get("PATH", "")},
+            timeout=timeout,
+            stdin_text=environment_options(self.jail_environment(env)),
+        )

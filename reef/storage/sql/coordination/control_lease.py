@@ -9,12 +9,12 @@ from sqlalchemy.exc import IntegrityError
 
 from reef.protocol.base import require_text
 from reef.storage.coordination.control_lease import ControlLease, ControlLeaseState
-from reef.storage.coordination.work_queue import clock
 from reef.storage.sql.coordination.database import CoordinationDatabase
 
 
 class SQLControlLease(ControlLease):
-    """The control lease as the one row of ``control_lease``."""
+    """The control lease as the one row of ``control_lease``. Its times are those of the database
+    (``CoordinationDatabase.current_time``), so control instances on hosts with different clocks agree on its end."""
 
     def __init__(self, database: CoordinationDatabase, *, lease_seconds: float = 30.0) -> None:
         super().__init__(lease_seconds=lease_seconds)
@@ -40,7 +40,7 @@ class SQLControlLease(ControlLease):
 
     def acquire(self, instance_id: str, *, now: float | None = None) -> ControlLeaseState | None:
         require_text(instance_id, "instance_id")
-        moment = clock(now)
+        moment = self.database.moment(now)
         try:
             with self.database.connection(write=True) as connection:
                 held = self.held(connection)
@@ -57,17 +57,17 @@ class SQLControlLease(ControlLease):
             return None
 
     def extend(self, instance_id: str, *, now: float | None = None) -> ControlLeaseState | None:
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.connection(write=True) as connection:
             held = self.held(connection)
-            if held is None or held.instance_id != instance_id or held.expires_at < moment:
+            if held is None or held.instance_id != instance_id:
                 return None
             return self.write_state(
                 connection, ControlLeaseState(instance_id, held.number, moment + self.lease_seconds), existed=True
             )
 
     def release(self, instance_id: str, *, now: float | None = None) -> bool:
-        moment = clock(now)
+        moment = self.database.moment(now)
         with self.database.connection(write=True) as connection:
             held = self.held(connection)
             if held is None or held.instance_id != instance_id or held.expires_at < moment:

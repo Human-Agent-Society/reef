@@ -115,7 +115,9 @@ Answers an OpenAI Chat Completions request and stores its record.
        The record keeps them, and training then uses these tokens instead of rendering the text of the call again.
 
 Sampling parameters pass through, with the scenario's ``serving_config``. A weight engine replaces ``lora_path`` with
-the served adapter.
+the served adapter. SGLang takes its own fields in ``sglang_sampling_params``, and vLLM in ``vllm_sampling_params``.
+For SGLang, an unknown field or a value that the engine cannot use gives 400. So do ``stop_regex``, ``n``,
+``beam_width`` and ``custom_params``, and more than 20 ``top_logprobs``.
 
 **Response:** 200 with the engine's body and:
 

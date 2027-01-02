@@ -1,7 +1,8 @@
 """The control lease: which control instance is active, and the number its writes carry.
 
 Control runs as one active instance and, optionally, standby instances. The active instance holds the lease and
-extends it. A standby instance takes the lease only after it expires; each take adds one to
+extends it. A standby instance takes the lease only after it expires, and until one does, the holder can still extend
+it: no other instance wrote anything meanwhile. Each take adds one to
 ``control_lease_number``. Control writes to ``served_models`` carry that number, so an instance that lost the
 lease cannot change what is served.
 """
@@ -63,8 +64,8 @@ class ControlLease(ABC):
 
     @abstractmethod
     def extend(self, instance_id: str, *, now: float | None = None) -> ControlLeaseState | None:
-        """Extend the lease when ``instance_id`` holds it and it has not expired; return the new state, or None when
-        the instance lost the lease. The number does not change."""
+        """Extend the lease when ``instance_id`` holds it, also after it expired when no instance took it since; return
+        the new state, or None when another instance took the lease. The number does not change."""
 
     @abstractmethod
     def release(self, instance_id: str, *, now: float | None = None) -> bool:

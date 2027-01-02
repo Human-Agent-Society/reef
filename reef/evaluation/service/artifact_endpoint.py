@@ -65,6 +65,13 @@ TRANSIENT_MAX_WAIT_SECONDS = 16.0
 #: Minimum time left before ``inference_timeout_s`` to start another transient retry; skips a doomed retry that would
 #: otherwise time out and hide the previous transient refusal.
 TRANSIENT_MIN_RETRY_WINDOW_SECONDS = 1.0
+#: The HTTP status of an engine that does not hold the selected model now, as while it loads weights, and refuses the
+#: call before any output. The inference service holds such a call too (``reef.inference.api.service``).
+BINDING_REFUSED_STATUS = 421
+#: The wait before the second try of such a call, and the longest wait, in seconds. These tries cost the engine nothing,
+#: so only ``TRANSIENT_RETRY_SECONDS`` and ``inference_timeout_s`` end them.
+BINDING_FIRST_WAIT_SECONDS = 0.05
+BINDING_MAX_WAIT_SECONDS = 1.0
 TRANSIENT_TRANSPORT_ERRORS = (
     aiohttp.ClientPayloadError,
     aiohttp.ServerDisconnectedError,
@@ -181,8 +188,9 @@ class CallTries:
     of that failure, and ``own_resume_at`` the time before which the next try does not start; both are the arrival
     before the first failure. ``rate_tries`` and ``transient_tries`` count the tries that a rate limit and a
     transient failure refused, and ``rate_wait_seconds`` and ``transient_wait_seconds`` are their next backoffs before
-    jitter. ``sent_tries`` counts the tries sent, ``waited`` is True after any wait, and ``waiting_on_rate_limit`` is
-    True when the last failure was a rate limit. Purpose: ``answer`` makes one for each call (``arriving``);
+    jitter. ``binding_tries`` and ``binding_wait_seconds`` are the same for ``BINDING_REFUSED_STATUS``.
+    ``sent_tries`` counts the tries sent, ``waited`` is True after any wait, and ``waiting_on_rate_limit`` is True
+    when the last failure was a rate limit. Purpose: ``answer`` makes one for each call (``arriving``);
     ``wait_for_route``, ``send_try`` and ``plan_next_try`` read and change it, and ``answer`` builds the final error
     from it.
     """
@@ -199,6 +207,8 @@ class CallTries:
     rate_wait_seconds: float
     transient_tries: int
     transient_wait_seconds: float
+    binding_tries: int
+    binding_wait_seconds: float
     sent_tries: int
     waited: bool
     waiting_on_rate_limit: bool
@@ -220,6 +230,8 @@ class CallTries:
             rate_wait_seconds=RATE_LIMIT_FIRST_WAIT_SECONDS,
             transient_tries=0,
             transient_wait_seconds=TRANSIENT_FIRST_WAIT_SECONDS,
+            binding_tries=0,
+            binding_wait_seconds=BINDING_FIRST_WAIT_SECONDS,
             sent_tries=0,
             waited=False,
             waiting_on_rate_limit=False,
@@ -260,6 +272,8 @@ class ArtifactEndpoint(ArtifactCallResponder):
     must accept those fields, as Reef's token-native handlers and SGLang's and vLLM's OpenAI servers do. SGLang's
     server refuses to stream them: the endpoint then asks for the whole answer and makes the agent's stream from it,
     for that call and each later one (``asks_whole``).
+    ``binding_lost`` is True after a call ended with ``BINDING_REFUSED_STATUS``, as when a publish withdrew the model
+    for good. A later call then gets its first such refusal at once, and an answer clears it.
     ``cooldowns`` holds the rate-limit waits that this endpoint shares with others, or its own when None.
     ``session_key`` is the session key of every call, which the handler reads (``REQUEST_SESSION_KEY``), or None.
     ``closed`` is set from the exit on, so that no call waits or is sent after its rollout ended. ``server`` is the
@@ -296,6 +310,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
         super().__init__(sampled, session_key)
         self.log_probs = log_probs
         self.asks_whole = False
+        self.binding_lost = False
         self.cooldowns = ProviderCooldowns() if cooldowns is None else cooldowns
         self.server = ArtifactEndpointServer(self)
 
@@ -324,8 +339,8 @@ class ArtifactEndpoint(ArtifactCallResponder):
         ``TRANSIENT_TRANSPORT_ERRORS`` before any bytes reach the caller retries at most ``TRANSIENT_ERROR_TRIES``
         times after ``max(retry_after_seconds or 0.0, backoff_seconds)``, within ``TRANSIENT_RETRY_SECONDS`` and
         ``inference_timeout_s`` (skipping a retry that would leave less than ``TRANSIENT_MIN_RETRY_WINDOW_SECONDS``),
-        without holding ``ProviderCooldowns`` for peer calls. When a wait would pass these limits, or a transient
-        retry times out, the endpoint returns the last refusal (``refused``) or transport error at once. It sends no
+        without holding ``ProviderCooldowns`` for peer calls. A ``BINDING_REFUSED_STATUS`` retries within the same
+        times, with no limit on the tries. When a wait would pass these limits, or a transient retry times out, the endpoint returns the last refusal (``refused``) or transport error at once. It sends no
         other failure again. The error body of a refusal names the limit as its ``code`` (``call_limit``). No try
         starts once ``closed`` is set: the call then gets its last refusal, or 503 with ``CLOSED_ERROR`` when the
         provider refused none.
@@ -365,6 +380,8 @@ class ArtifactEndpoint(ArtifactCallResponder):
                 continue
             if outcome is None or not self.plan_next_try(tries, outcome, handler, model):
                 break
+        if tries.refusal is not None and tries.refusal.status == BINDING_REFUSED_STATUS:
+            self.binding_lost = True
         if tries.refusal is None and tries.transport_error is None and self.closed.is_set():
             return 503, {"error": {"message": CLOSED_ERROR}}
         if tries.transport_error is not None:
@@ -446,7 +463,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
         except TRANSIENT_TRANSPORT_ERRORS as exc:
             return exc
         except TimeoutError as exc:
-            if tries.transient_tries > 0 and not tries.waiting_on_rate_limit:
+            if tries.transient_tries + tries.binding_tries > 0 and not tries.waiting_on_rate_limit:
                 return None
             return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
         except RequestRefusedError as exc:
@@ -456,6 +473,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
         if reply is None:
             # The try sent nothing: the rollout ended, or its time ran out while it waited for its admission.
             return None
+        self.binding_lost = False
         return 200, reply
 
     def plan_next_try(self, tries: CallTries, failure: Exception, handler: InferenceHandler, model: str) -> bool:
@@ -468,7 +486,8 @@ class ArtifactEndpoint(ArtifactCallResponder):
         ``RATE_LIMIT_TRIES`` tries were refused. A transient failure (a status of ``TRANSIENT_HTTP_STATUSES`` that is
         not ``is_unusable_answer``, or a transport error) sets the same kind of wait from its own backoff, without
         holding the route. The call tries again while it made fewer than ``TRANSIENT_ERROR_TRIES`` tries and the wait
-        ends within the transient bounds (``CallTries.may_start``). Any other refusal gives False. Each backoff
+        ends within the transient bounds (``CallTries.may_start``). A ``BINDING_REFUSED_STATUS`` has a shorter backoff
+        and no limit on the tries within these bounds. Any other refusal gives False. Each backoff
         doubles after it is used. Raise nothing."""
         if isinstance(failure, UpstreamStatusError):
             tries.refusal, tries.limit, tries.transport_error = failure, call_limit(failure), None
@@ -488,6 +507,18 @@ class ArtifactEndpoint(ArtifactCallResponder):
                 self.sampled_artifact.artifact_id,
             )
             return tries.rate_tries < RATE_LIMIT_TRIES
+        if isinstance(failure, UpstreamStatusError) and failure.status == BINDING_REFUSED_STATUS:
+            tries.binding_tries += 1
+            tries.waiting_on_rate_limit = False
+            tries.own_resume_at = tries.refused_at + tries.binding_wait_seconds * random.uniform(0.5, 1.0)
+            tries.binding_wait_seconds = min(2 * tries.binding_wait_seconds, BINDING_MAX_WAIT_SECONDS)
+            if tries.binding_tries == 1:
+                logger.info(
+                    "the engine does not hold artifact %s now; trying again", self.sampled_artifact.artifact_id
+                )
+            return not self.binding_lost and tries.may_start(
+                tries.own_resume_at, tries.transient_latest_start, rate_bounded=False
+            )
         if isinstance(failure, UpstreamStatusError) and (
             failure.is_unusable_answer or failure.status not in TRANSIENT_HTTP_STATUSES
         ):
@@ -619,6 +650,7 @@ class ArtifactEndpoint(ArtifactCallResponder):
 
 
 __all__ = [
+    "BINDING_REFUSED_STATUS",
     "ArtifactEndpoint",
     "ProviderCooldowns",
     "call_limit",
