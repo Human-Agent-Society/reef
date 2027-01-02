@@ -31,7 +31,7 @@ from reef.artifact.git_lfs_clone import (
     local_directory,
     open_clone,
 )
-from reef.artifact.git_lfs_local import LocalFsyncJournal, checkout_lock, fsync_tree
+from reef.artifact.git_lfs_local import LocalFsyncJournal, checkout_lock
 from reef.artifact.git_lfs_objects import (
     LFS_POINTER,
     LINKS_LOCK_FILE,
@@ -469,7 +469,7 @@ class GitWorkspace:
                     # Git omits empty directories and selections with no matching files.
                     if selection is not None:
                         tree.mkdir(parents=True, exist_ok=True)
-                    fsync_tree(tree)
+                    durable_files.fsync_tree(tree)
                     try:
                         tree.rename(destination)
                     except OSError:

@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlparse
 
 from reef.core.plugins import NoSettings, Plugin
 from reef.protocol.base import ReefError
-from reef.storage.durable_files import fsync_dir, mkdir_durable
+from reef.storage.durable_files import fsync_dir, fsync_tree, mkdir_durable
 from reef.storage.staging import staging_directory, sweep_staging
 
 
@@ -277,14 +277,19 @@ class LocalDirectoryStore(DirectoryStore):
     def write_directory(self, key: str, source: Path) -> str:
         target = self.directory_path(key)
         if not target.is_dir():
-            target.parent.mkdir(parents=True, exist_ok=True)
+            mkdir_durable(target.parent)
             with staging_directory(target.parent) as staging:
+                copied = shutil.copytree(source, staging / target.name)
+                # Before the rename: a name that survives a power loss has all its files.
+                fsync_tree(copied)
                 try:
-                    os.replace(shutil.copytree(source, staging / target.name), target)
+                    os.replace(copied, target)
                 except OSError:
                     # Another writer of the same key renamed its copy into place first.
                     if not target.is_dir():
                         raise
+            # Before the caller stores the URI.
+            fsync_dir(target.parent)
         return target.as_uri()
 
     def open_directory(self, uri: str) -> Path:
