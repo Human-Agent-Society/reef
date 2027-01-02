@@ -42,12 +42,12 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
         lock = owner.root / driver_handoff.DRIVER_LOCK_FILE
         owner_fd = driver_handoff.open_lock_file(lock)
         try:
-            assert owner.take_driver_lock(owner_fd) is not None
+            assert owner.driver_owner.take_driver_lock(owner_fd) is not None
         finally:
             os.close(owner_fd)
         idle = SimpleNamespace(job=SimpleNamespace(scenario="s", job_id="train"), process=Mock(returncode=0))
-        owner.idle_driver = idle
-        owner.is_job_active = busy_polls > 0
+        owner.driver_owner.idle_driver = idle
+        owner.driver_owner.is_job_active = busy_polls > 0
         stops = Mock()
         patch.setattr(driver_handoff, "stop_driver", stops)
         job = SimpleNamespace(job_id="waiting")
@@ -57,48 +57,48 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
 
         def poll(_delay):
             nonlocal polls
-            assert other.driver_lock is None and owner.driver_lock is not None
-            assert owner.is_driver_requested()
+            assert other.driver_owner.driver_lock is None and owner.driver_owner.driver_lock is not None
+            assert owner.driver_owner.is_driver_requested()
             assert polls <= busy_polls
-            owner.is_job_active = polls < busy_polls
+            owner.driver_owner.is_job_active = polls < busy_polls
             if cancel and polls == busy_polls:
                 (folder / RESULT_FILE).touch()
-            owner.hand_over_idle_driver()
+            owner.driver_owner.hand_over_idle_driver()
             if polls < busy_polls:
-                assert owner.idle_driver is idle
+                assert owner.driver_owner.idle_driver is idle
                 stops.assert_not_called()
             polls += 1
 
         patch.setattr(driver_handoff, "time", SimpleNamespace(sleep=poll))
         standby = Mock(lock_file=driver_handoff.open_lock_file(lock))
         try:
-            assert other.wait_for_driver_lock(job, folder, standby) is (not cancel)
+            assert other.driver_owner.wait_for_driver_lock(job, folder, standby) is (not cancel)
             assert polls == busy_polls + 1
-            assert (other.driver_lock is None) == cancel
-            assert (owner.driver_lock is not None) == cancel
+            assert (other.driver_owner.driver_lock is None) == cancel
+            assert (owner.driver_owner.driver_lock is not None) == cancel
             if cancel:
                 stops.assert_not_called()
             else:
                 stops.assert_called_once_with(idle.process)
         finally:
             os.close(standby.lock_file)
-            owner.is_job_active = False
-            owner.stop_idle_driver()
-            owner.drop_driver_lock()
-            other.drop_driver_lock()
-        assert not owner.is_driver_requested()
+            owner.driver_owner.is_job_active = False
+            owner.driver_owner.stop_idle_driver()
+            owner.driver_owner.drop_driver_lock()
+            other.driver_owner.drop_driver_lock()
+        assert not owner.driver_owner.is_driver_requested()
         assert (owner.root / driver_handoff.DRIVER_REQUEST_FILE).read_bytes() == b""
         # A completed or cancelled handoff must leave exactly one slot available again.
         retry = driver_handoff.open_lock_file(lock)
         contender = driver_handoff.open_lock_file(lock)
         try:
-            assert owner.take_driver_lock(retry) is not None
-            assert other.take_driver_lock(contender) is None
+            assert owner.driver_owner.take_driver_lock(retry) is not None
+            assert other.driver_owner.take_driver_lock(contender) is None
         finally:
             os.close(retry)
             os.close(contender)
-            owner.drop_driver_lock()
-            other.drop_driver_lock()
+            owner.driver_owner.drop_driver_lock()
+            other.driver_owner.drop_driver_lock()
 
 
 # Fixes: eba33dac6, f9e4fd1c4

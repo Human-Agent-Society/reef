@@ -16,6 +16,7 @@ from typing import Any
 from aiohttp import web
 from sqlalchemy.exc import SQLAlchemyError
 
+from reef.core.cancellation import await_shared, run_to_end
 from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.errors import ServiceUnavailableError
 from reef.core.http.scenarios import BUCKET_COUNT, TrafficWeights
@@ -171,14 +172,14 @@ class ServedModelsCache:
 
         try:
             try:
-                request_id = await asyncio.shield(admission)
+                request_id = await await_shared(admission)
             except (SQLAlchemyError, ReefError, OSError) as exc:
                 raise ServiceUnavailableError("Cannot register the inference request.") from exc
             if request_id is None:
                 raise RuntimeLoadMismatchError("The selected route was withdrawn.")
             yield
         finally:
-            await asyncio.shield(release())
+            await run_to_end(release())
 
     def lock_for(self, scenario: str) -> threading.Lock:
         with self.locks_lock:

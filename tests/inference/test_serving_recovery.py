@@ -9,7 +9,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
+from reef.core.errors import ReefError
+from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.residency import (
     AdapterResidencyError,
     adapter_name,
@@ -152,6 +156,47 @@ class CountedService(WatchedService):
         with self.checked:
             target = self.checks + 2
             assert self.checked.wait_for(lambda: self.checks >= target, timeout=60)
+
+
+@settings(deadline=None)
+@given(full_weights=st.booleans(), failure=st.sampled_from(["version", "prepare", "watcher"]), retry=st.booleans())
+def test_failed_engine_start_can_close_or_retry_with_a_working_health_watcher(full_weights, failure, retry):
+    backend = Engines()
+    service = CountedService(backend, lost=1)
+    engines = ServiceEngines(backend, service)
+    runtime = (
+        FullWeightServingRuntime(engines, Handler(), health_interval_s=0.01)
+        if full_weights
+        else AdapterServingRuntime(engines, Handler(), adapter_capacity=1, health_interval_s=0.01)
+    )
+    owner = RuntimeLifecycle(runtime)
+    stopped, lost = threading.Event(), threading.Event()
+
+    def unavailable(*args):
+        raise OSError("startup interrupted")
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            if failure == "watcher":
+                patch.setattr(threading.Thread, "start", unavailable)
+            elif failure == "version":
+                patch.setattr(backend, "initialize_version", unavailable)
+            else:
+                patch.setattr(backend, "pause" if full_weights else "resume", unavailable)
+            with pytest.raises(OSError, match="startup interrupted"):
+                owner.open(1, stopped, lost)
+        with pytest.raises(ReefError, match="not open"):
+            _ = runtime.backend
+        if retry:
+            assert owner.open(1, stopped, lost)
+            service.wait_for_a_whole_check()
+            assert not owner.open(1, stopped, lost)
+    finally:
+        owner.shutdown(1)
+        runtime.shutdown()
+    assert service.closed == 1
+    with pytest.raises(ReefError, match="shut down"):
+        runtime.open()
 
 
 @pytest.mark.parametrize(

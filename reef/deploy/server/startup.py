@@ -15,7 +15,6 @@ import ipaddress
 import os
 import signal
 from collections.abc import AsyncIterator, Mapping
-from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar
@@ -36,6 +35,7 @@ from reef.control.recipe.rounds.worker import RoundTrialWorker
 from reef.control.recipe.sources import RecipeSources, recipe_sources
 from reef.control.scenario.admission import ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.live_objects import LiveObjects, ServedEndpoint, close_runtimes, harness_adapter
+from reef.core.cancellation import cancel_and_wait
 from reef.core.closing import CloseErrors, close_after_failure
 from reef.core.http.auth import RequestAuthorizer, evaluation_token_for
 from reef.data.client import RemoteWorkQueue
@@ -694,9 +694,7 @@ class EndOnLeaseLoss:
     async def run(self, app: web.Application) -> AsyncIterator[None]:
         task = asyncio.create_task(self.watch())
         yield
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        await cancel_and_wait(task)
 
     async def watch(self) -> None:
         while not self.dispatcher.lifecycle.lease_lost.is_set():  # noqa: ASYNC110  # threading.Event across threads

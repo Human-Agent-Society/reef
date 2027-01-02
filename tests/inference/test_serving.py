@@ -29,8 +29,6 @@ from tests.support.serving import Engines
 from tests.support.serving_runtimes import (
     Handler,
     PartialFullWeightEngines,
-    Service,
-    ServiceEngines,
     opened,
     published_snapshot,
     saved_adapter,
@@ -214,21 +212,6 @@ def test_a_base_root_stays_bound_until_the_scenarios_adapter_serves(engines, tmp
         "j1", "http://component.example", adapter_name("math", version)
     )
     assert serving.served_artifact("base", "math") is None and serving.base_artifact_ids == {}
-
-
-def test_shutdown_closes_engines_after_version_initialization_fails(engines, monkeypatch):
-    service = Service()
-    serving = AdapterServingRuntime(ServiceEngines(engines, service), Handler(), adapter_capacity=1)
-
-    def fail_version(version):
-        raise OSError("version unavailable")
-
-    monkeypatch.setattr(engines, "initialize_version", fail_version)
-    with pytest.raises(OSError, match="version unavailable"):
-        serving.open()
-    serving.shutdown()
-    serving.shutdown()
-    assert service.closed == 1
 
 
 def test_full_weights_load_under_a_new_version_and_the_same_artifact_loads_nothing(engines, tmp_path):

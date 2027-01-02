@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 
-from reef.core.cancellation import wait_ended
+from reef.core.cancellation import run_to_end, wait_ended
 from reef.core.http import remote
 from reef.core.http.remote import ENGINE_GROUPS_PATH
 from reef.core.http.wire import SERVED_MODEL_HEADER
@@ -509,12 +509,9 @@ class RemoteInferenceServer:
         relay_task = asyncio.create_task(relay_pinned())
         relay_pin = pins.transfer(relay_pin, relay_task)
         relay_task.add_done_callback(pins.release)
-        try:
-            return await asyncio.shield(relay_task)
-        except asyncio.CancelledError:
+
+        def disconnect_running() -> None:
             if not relay_task.done():
                 generation.disconnect(session, upstream_url)
-            await wait_ended(relay_task)
-            if not relay_task.cancelled():
-                relay_task.exception()
-            raise
+
+        return await run_to_end(relay_task, on_cancel=disconnect_running)
