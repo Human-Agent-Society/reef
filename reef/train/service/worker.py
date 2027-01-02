@@ -43,6 +43,8 @@ A jobs-queue item:
 - each ``progress`` entry is one ``StoredCheckpoint``, in step order, with the name of its stored content and the
   parts that it changed (``TrainingComponent.changed_parts``);
 - ``result`` is a ``JobResult``, ``{"state": "finished", "metrics": {...}}``;
+- the metrics of a checkpoint hold ``training_software`` when the component knows it (``checkpoint_software``). Control commits them,
+  so each trained artifact names the software that trained it after its item is gone;
 - ``metadata["progress"]`` is what the component reports about the running job
   (``TrainingComponent.job_progress``), or None; the training worker writes it whenever it changes;
 - ``metadata["experiment"]``, when present, is the ``ExperimentRun`` that records the job, as ``to_dict`` gives
@@ -129,6 +131,7 @@ from reef.train.service.job_queue import (
     job_to_check,
     resolved_job,
 )
+from reef.train.software import TRAINING_SOFTWARE_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -493,10 +496,14 @@ class TrainingJobWorker(QueueWorker):
                         )
                         backend = self.backends(job.scenario)
                         self.store_content(item, content, artifact_dir)
+                    software = self.component.checkpoint_software(job.job_id, checkpoint.step)
                     stored = replace(
                         checkpoint,
                         artifact_path=None,
                         content=content,
+                        metrics=checkpoint.metrics
+                        if software is None
+                        else {TRAINING_SOFTWARE_KEY: dict(software), **checkpoint.metrics},
                         changed_parts=self.component.changed_parts(job.start, checkpoint),
                     )
                     try:

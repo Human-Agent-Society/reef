@@ -22,14 +22,15 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
-from reef.protocol.base import ReefError
+from reef.protocol.base import JsonValue, ReefError
 from reef.storage.data.job_data import JobDataRef, LocalJobData
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.durable_files import fsync_dir, read_json, write_json
 from reef.train.component import JobFailedWithMetricsError, TrainingBackendFacts, TrainingComponent
+from reef.train.software import training_software
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ class LocalJobComponent(TrainingComponent):
     ``jobs_root`` holds one directory per job, named by the job ID, with
     ``job.json`` (the submitted job, whose data is the reference of its job data directory with its local
     ``path`` and the local ``task_paths`` of its tasks), ``checkpoints.json`` (the checkpoints
-    saved so far, each ``{"step", "path", "artifact_path", "metrics", "directory"?}``) and,
+    saved so far, each ``{"step", "path", "artifact_path", "metrics", "directory"?, "software"?}``) and,
     once the job ended, ``result.json`` (``{"state", "metrics", "error"?}``).
     ``jobs_root/.run-scope`` holds the ``run_scope`` of the directory, a UUID that the first reader writes.
     A job's metrics and its checkpoints' metrics must encode as JSON. The job
@@ -225,6 +226,9 @@ class LocalJobComponent(TrainingComponent):
     until then no job runs. Several services can share ``jobs_root``: a ``submit`` of a job that another
     process recorded and left unended runs the job here, from its checkpoints.
     """
+
+    #: The packages that train a job and whose version does not name their source (``training_software``).
+    source_packages: ClassVar[tuple[str, ...]] = ("reef",)
 
     def __init__(self, facts: TrainingBackendFacts, jobs_root: Path) -> None:
         super().__init__(facts)
@@ -273,6 +277,7 @@ class LocalJobComponent(TrainingComponent):
         """
         if self.job_thread is not None:
             return
+        training_software(self.source_packages)
         if resume_existing:
             with self.jobs_lock:
                 unfinished = [
@@ -348,10 +353,17 @@ class LocalJobComponent(TrainingComponent):
                     "path": checkpoint.path,
                     "artifact_path": checkpoint.artifact_path,
                     "metrics": dict(checkpoint.metrics),
+                    "software": training_software(self.source_packages),
                     "directory": str(directory),
                 }
             )
             write_json(directory / CHECKPOINTS_FILE, {"checkpoints": entries})
+
+    def checkpoint_software(self, job_id: str, step: int) -> Mapping[str, JsonValue] | None:
+        """What ``save_checkpoint`` recorded: another process can have saved the checkpoint."""
+        value = read_json(self.job_directory(job_id) / CHECKPOINTS_FILE)
+        entries = () if value is None else value["checkpoints"]
+        return next((entry.get("software") for entry in entries if entry["step"] == step), None)
 
     def stopping(self, directory: Path) -> bool:
         """Whether the job in ``directory`` should stop at its next save: it was cancelled or the component closes."""

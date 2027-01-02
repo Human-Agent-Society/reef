@@ -55,6 +55,7 @@ from reef.train.harness_backend.state import HarnessState
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE
 from reef.train.service.job_queue import cancel_scenario_job
 from reef.train.service.worker import TrainingJobWorker
+from reef.train.software import training_software
 from tests.support.coordination import memory_coordination
 from tests.support.harness_jobs import (
     COMPONENT,
@@ -259,6 +260,7 @@ def test_adopted_outcome_supports_continuation_from_rebased_tree(tmp_path: Path,
                 "artifact_path": str(tree_dir),
                 "metrics": {"score": 1.0},
                 "directory": str(job_dir),
+                "software": training_software(("reef",)),
             }
         ]
     finally:

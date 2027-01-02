@@ -17,6 +17,7 @@ from reef.storage.durable_files import read_json, write_json
 from reef.train import local_jobs
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.local_jobs import CHECKPOINTS_FILE, JOB_FILE, RESULT_FILE, JobPublicationError
+from reef.train.software import training_software
 from tests.support.local_jobs import WAIT_SECONDS, GatedComponent, close_during_run, on_host, training_job, wait_ended
 from tests.support.polling import wait_until
 
@@ -589,6 +590,7 @@ def test_every_relocated_run_reads_the_prior_weights_and_only_appends_its_own_or
                 "artifact_path": str(artifact),
                 "metrics": {"step": step},
                 "directory": str(directory),
+                "software": training_software(("reef",)),
             }
             assert read_json(log) == {"checkpoints": [*prior, entry]}
             if legacy and step == 1:
