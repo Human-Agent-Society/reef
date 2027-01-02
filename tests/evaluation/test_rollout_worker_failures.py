@@ -31,9 +31,10 @@ from reef.core.work.queue import NewWork
 from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, RolloutCalls, verifier_output
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
+from reef.evaluation.service.lease import run_while_held
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder
 from reef.evaluation.service.template_worker import TaskTemplateWorker
-from reef.evaluation.service.worker import EvaluationRolloutWorker, run_while_held
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import ItemFailedError, WorkerStoppedError
 from reef.protocol.base import ReefError
 from reef.protocol.evaluation.scores import RolloutScore
@@ -611,7 +612,7 @@ def test_each_failed_verifier_write_leaves_every_other_index_intact(tmp_path, ca
 
 @pytest.mark.property
 def test_lease_loss_wins_over_shutdown_and_only_unfinished_work_is_cancelled(monkeypatch):
-    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
 
     async def check(ended, lost, stopped):
         lease, shutdown = threading.Event(), threading.Event()

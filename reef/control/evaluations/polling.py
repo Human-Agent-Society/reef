@@ -1,0 +1,96 @@
+"""Change cursor and settlement deadlines for one evaluation reader thread."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+
+from reef.control.evaluation_progress import (
+    settled_state,
+)
+from reef.control.evaluations.activations import ActivationRetry, EvaluationActivations
+from reef.core.work.evaluation import (
+    EVALUATION_ROLLOUT_KIND,
+    TASK_TEMPLATE_KIND,
+    item_position,
+)
+from reef.core.work.queue import WorkItem
+from reef.storage.coordination.work_queue import WorkQueue
+
+
+class SettlementSchedule:
+    """One timer lock guards due settlements and activation retries. Never run a callback under it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.due: dict[tuple[str, str], float] = {}
+
+    def settle_after(self, scenario: str, evaluation_id: str, due_at: float) -> None:
+        """Keep the earliest queue-time deadline per evaluation."""
+        with self.lock:
+            key = (scenario, evaluation_id)
+            self.due[key] = min(due_at, self.due.get(key, due_at))
+
+    def apply_due(
+        self,
+        now: float,
+        activations: EvaluationActivations,
+        settle: Callable[[str, str], bool],
+        retry_seconds: float,
+    ) -> dict[tuple[str, str, str], ActivationRetry]:
+        """Take both sets of timers together, then settle outside their shared lock."""
+        with self.lock:
+            due = [key for key, due_at in self.due.items() if due_at <= now]
+            for key in due:
+                self.due.pop(key)
+            retries = activations.pop_due(time.time())
+        for scenario, evaluation_id in due:
+            if not settle(scenario, evaluation_id):
+                self.settle_after(scenario, evaluation_id, now + retry_seconds)
+        return retries
+
+
+class SettlementCursor:
+    """One reader's queue position and last successfully settled states.
+
+    Restarting the reader replays every item. Lease extensions and progress lines
+    that leave the state unchanged require no further settlement.
+    """
+
+    def __init__(self) -> None:
+        self.sequence = 0
+        self.settled: OrderedDict[str, tuple[str, int, bool]] = OrderedDict()
+
+    def apply(
+        self,
+        changes: Sequence[WorkItem],
+        settle: Callable[[str, str], bool],
+        schedule: SettlementSchedule,
+        queue: WorkQueue,
+        retry_seconds: float,
+    ) -> None:
+        """Advance over every change, scheduling failures that may never change again."""
+        touched: dict[str, str] = {}
+        states: dict[str, dict[str, tuple[str, int, bool]]] = {}
+        for item in changes:
+            self.sequence = item.changed_sequence
+            if item.kind not in (EVALUATION_ROLLOUT_KIND, TASK_TEMPLATE_KIND):
+                continue
+            state = settled_state(item)
+            if self.settled.get(item.id) != state:
+                # The ID names the evaluation, as the payload does.
+                evaluation_id = item_position(item.id)[0]
+                touched[evaluation_id] = item.scenario
+                states.setdefault(evaluation_id, {})[item.id] = state
+        for evaluation_id, scenario in touched.items():
+            # A final rollout may never change again after the queue cursor advances.
+            if settle(scenario, evaluation_id):
+                for item_id, item_state in states[evaluation_id].items():
+                    self.settled[item_id] = item_state
+                    self.settled.move_to_end(item_id)
+                while len(self.settled) > 100_000:
+                    self.settled.popitem(last=False)
+            else:
+                schedule.settle_after(scenario, evaluation_id, queue.current_time() + retry_seconds)

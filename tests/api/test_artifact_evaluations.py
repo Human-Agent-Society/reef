@@ -7,6 +7,8 @@ import hashlib
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +19,10 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.evaluation_progress import CANCELLED_ERROR, STOPPED_ERROR, rollout_work
 from reef.control.evaluation_reads import EvaluationReads
+from reef.core.errors import ServiceUnavailableError
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.policy import PolicyModel
-from reef.core.evaluation.requests import ArtifactEvaluationRequest
+from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.evaluation import (
     EVALUATION_ROLLOUT_KIND,
@@ -41,6 +44,7 @@ from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import files_digest
 from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.scenario.automatic import NewArtifact
 from reef.storage.scenario.evaluations import EvaluationStateConflictError, EvaluationStore, KeyedEvaluationStore
 from reef.storage.scenario.record_items import evaluation_call_item
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioDatabase
@@ -2023,3 +2027,74 @@ def test_rollout_views_reconstruct_legacy_attempts_without_recorded_metadata(dis
             ]
 
     asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mode", ["keyed", "pinned", "automatic", "owner-change", "task-change"])
+def test_durable_weights_do_not_hold_the_scenario_lock_during_admission(dispatcher_stack, tmp_path, monkeypatch, mode):
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    evaluations = assemble_evaluations(dispatcher, pin_task_files=mode in ("pinned", "owner-change"))
+
+    async def setup():
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            return await created(client, tmp_path, "add")
+
+    body = {"artifact_id": asyncio.run(setup()), "harness": {"name": "terminus-2"}}
+    if mode in ("keyed", "task-change"):
+        body["start_id"] = "race"
+    dispatcher.workers.stop()
+    access = dispatcher.lifecycle.access
+    with access.locked("s") as current:
+        repository = current.repository
+        revision = next(
+            row["snapshot"].revision
+            for row in current.artifact_catalog.artifact_rows()
+            if row["artifact_id"] == body["artifact_id"]
+        )
+    materialize = repository.materialize
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(ref):
+        assert ref.durable
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(30)
+        return materialize(ref)
+
+    monkeypatch.setattr(repository, "materialize", slow)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if mode == "automatic":
+            new = NewArtifact("s", body["artifact_id"], "weights", revision)
+            settings = ArtifactEvaluationSettings.from_json({"harness": body["harness"]})
+            starting = pool.submit(evaluations.automatic.evaluate_with_settings, new, settings, ("auto", "a" * 64))
+        else:
+            starting = pool.submit(evaluations.start, "s", body)
+        try:
+            assert entered.wait(30)
+            with access.registry.lock_for("s", blocking=False) as acquired:
+                assert acquired
+                if mode == "owner-change":
+                    original = dispatcher.storage.read_settings("s")
+                    dispatcher.storage.write_settings("s", replace(original, owner="other"))
+                if mode == "task-change":
+                    replacement = write_harbor_task(task_for("add", "record-2", 9000), tmp_path / "changed")
+                    dispatcher.data.require_store().replace_task("s", "add", replacement)
+            if mode == "keyed":
+                winner = evaluations.start("s", body)
+        finally:
+            release.set()
+        if mode in ("owner-change", "task-change"):
+            with pytest.raises(ServiceUnavailableError, match="changed during weight retrieval"):
+                starting.result()
+            with access.locked("s") as current:
+                assert not current.store.evaluations.active()
+            assert not dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")
+            return
+        stored = starting.result()
+    if mode == "keyed":
+        assert stored.evaluation_id == winner.evaluation_id
+    elif mode == "automatic":
+        assert stored.state == "queued"
+    else:
+        assert stored.request.task_digest(0) is not None
+    assert len(dispatcher.coordination.work_queue.items(EVALUATIONS_QUEUE, scenario="s")) == 1

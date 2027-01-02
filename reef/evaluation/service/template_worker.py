@@ -23,8 +23,8 @@ from reef.core.work.evaluation import (
 from reef.core.work.images import PreparedImage
 from reef.core.work.queue import WorkItem
 from reef.evaluation.service.endpoints import CandidateEndpoints
+from reef.evaluation.service.lease import run_while_held
 from reef.evaluation.service.task_templates import TaskTemplateBuilder
-from reef.evaluation.service.worker import run_while_held
 from reef.execution.workers import ItemFailedError, QueueWorker
 from reef.protocol.base import JsonValue, ReefError
 from reef.storage.coordination.work_queue import WorkQueue

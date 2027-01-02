@@ -340,7 +340,7 @@ def test_a_stop_ends_the_wait_for_logging_callbacks_and_keeps_the_finished_rollo
 ) -> None:
     # A process manager can kill the worker soon after its stop, and the score is not stored yet. The wait ends when the
     # stop begins, not at the end of the finish timeout.
-    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
     waiting, ended = threading.Event(), []
 
     async def endless_flush() -> None:
@@ -365,7 +365,7 @@ def test_a_stop_ends_the_wait_for_logging_callbacks_and_keeps_the_finished_rollo
 def test_a_stopped_evaluation_worker_hands_its_rollout_back_without_a_wait_for_logging_callbacks(
     tmp_path: Path, monkeypatch
 ) -> None:
-    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
     flushes: list[None] = []
 
     async def flush() -> None:

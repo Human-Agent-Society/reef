@@ -20,7 +20,6 @@ from typing import Any, cast
 
 from reef.control.evaluation_progress import (
     current_rollout_attempt,
-    evaluation_progress,
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
@@ -32,18 +31,13 @@ from reef.control.evaluation_reads_calls import EvaluationCallReads
 from reef.core.errors import InternalError, ServiceUnavailableError
 from reef.core.evaluation.calls import Caller, EvaluationCallTotals
 from reef.core.work.evaluation import (
-    EVALUATION_ROLLOUT_KIND,
     EVALUATION_ROLLOUT_KIND_CONTRACT,
     EVALUATIONS_QUEUE,
-    TASK_TEMPLATE_KIND,
     agent_calls_kept,
     item_position,
-    preparation_id,
     rollout_attempts,
     rollout_item_id,
-    template_item_id,
 )
-from reef.core.work.inference import SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, WorkItem
 from reef.protocol.base import JsonValue
 from reef.protocol.evaluation.scores import RolloutScore, mean_benchmark_score, mean_score
@@ -56,8 +50,6 @@ from reef.storage.scenario.record_items import evaluation_call_items
 
 #: The most ended evaluations whose progress one ``EndedProgress`` keeps.
 ENDED_PROGRESS_ENTRIES = 10_000
-#: The most evaluations whose rollouts ``EvaluationReads.running_rollouts`` keeps, in the order of their last read.
-RUNNING_ROLLOUTS_KEPT = 16
 
 
 @dataclass(frozen=True)
@@ -259,70 +251,6 @@ class EvaluationReads(EvaluationCallReads):
         self.ended_progress = EndedProgress()
         self.ended_summaries: OrderedDict[tuple[str, str, float], dict[str, object]] = OrderedDict()
         self.ended_summaries_lock = threading.Lock()
-        self.running_rollouts_kept: OrderedDict[tuple[str, str], tuple[int, dict[str, WorkItem]]] = OrderedDict()
-        self.running_rollouts_lock = threading.Lock()
-
-    def running_rollouts(self, evaluation_id: str, scenario: str) -> tuple[WorkItem, ...]:
-        """``rollouts(evaluation_id, scenario, payload=False)`` for an evaluation that has not ended, whose status a
-        client reads again and again while few of its rollouts change.
-
-        The reader keeps the items of the last read of each of ``RUNNING_ROLLOUTS_KEPT`` evaluations
-        (``running_rollouts_kept``: the ``after_sequence`` of its next read, and the items by ID in task and
-        repeat order). A read asks the queue only for the items that changed since (``WorkQueue.prefix_changes``).
-        When the queue then counts another number of items than the reader holds, an item was removed, and the
-        reader reads them all again (``PrefixChanges``). ``forget_rollouts`` drops what it keeps of an evaluation."""
-        key = (scenario, evaluation_id)
-        with self.running_rollouts_lock:
-            sequence, kept = self.running_rollouts_kept.get(key, (0, {}))
-        prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
-        changes = self.queue.prefix_changes(
-            EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
-        )
-        if changes.items:
-            # A new dict: another thread may read ``kept`` now.
-            items = {**kept, **{item.id: item for item in changes.items}}
-            if len(items) != len(kept):
-                items = dict(sorted(items.items(), key=lambda entry: item_position(entry[0])[1:]))
-        else:
-            items = kept
-        sequence = changes.sequence
-        if len(items) != changes.count:
-            # The whole read comes after the read of the changes, so it holds each change up to ``sequence``. A
-            # sequence that it shows is no such bound: a queue can read the set in pages, one after the other.
-            items = {item.id: item for item in self.rollouts(evaluation_id, scenario, payload=False)}
-        with self.running_rollouts_lock:
-            # A read that began later can have stored newer items already.
-            if self.running_rollouts_kept.get(key, (0, {}))[0] <= sequence:
-                self.running_rollouts_kept[key] = (sequence, items)
-                self.running_rollouts_kept.move_to_end(key)
-                while len(self.running_rollouts_kept) > RUNNING_ROLLOUTS_KEPT:
-                    self.running_rollouts_kept.popitem(last=False)
-        return tuple(items.values())
-
-    def forget_rollouts(self, evaluation_id: str, scenario: str) -> None:
-        """Drop the rollouts that ``running_rollouts`` keeps of an evaluation, such as one that ended."""
-        with self.running_rollouts_lock:
-            self.running_rollouts_kept.pop((scenario, evaluation_id), None)
-
-    def templates(self, evaluation_id: str, scenario: str, *, payload: bool = True) -> dict[int, WorkItem]:
-        """The template items of one evaluation (``template_work``), by task index. Only an evaluation on e2b has
-        them. Each item ID contains its task index, including when the caller omits payloads."""
-        prefix = template_item_id(evaluation_id, 0).rsplit(":", 1)[0] + ":"
-        found = self.queue.items(
-            EVALUATIONS_QUEUE, scenario=scenario, kind=TASK_TEMPLATE_KIND, id_prefix=prefix, payload=payload
-        )
-        return {item_position(item.id)[1]: item for item in found}
-
-    def preparation(self, evaluation_id: str) -> WorkItem | None:
-        """Read the status and result of a dedicated start without loading the harness tree."""
-        items = self.queue.read_items(SERVING_QUEUE, [preparation_id(evaluation_id)], payload=False)
-        return items[0] if items else None
-
-    def progress(self, stored: StoredEvaluation, items: Sequence[WorkItem], now: float) -> dict[str, JsonValue] | None:
-        """A dedicated evaluation has a known plan and zero running rollouts while its server starts."""
-        if not items and self.preparation(stored.evaluation_id) is None:
-            return None
-        return evaluation_progress(stored, items, now)
 
     def rollout_page_json(
         self,
@@ -463,13 +391,6 @@ class EvaluationReads(EvaluationCallReads):
         else:
             items = self.rollouts(evaluation_id, scenario, payload=False)
         return self.rollout_views(scenario, stored, items, calls=calls)
-
-    def rollout_items_by_id(self, item_ids: Sequence[str]) -> tuple[WorkItem, ...]:
-        """The rollout items ``item_ids`` that the queue holds, in that order, without their payload
-        (``EvaluationReads.rollouts``)."""
-        if not item_ids:
-            return ()
-        return self.queue.read_items(EVALUATIONS_QUEUE, item_ids, payload=False)
 
     def rollout_views(
         self,

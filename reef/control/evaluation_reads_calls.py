@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -14,9 +14,9 @@ from reef.control.evaluation_trajectories import (
     iter_attempt_trajectories,
     verifier_trajectory,
 )
+from reef.control.evaluation_work import EvaluationWork
 from reef.core.evaluation.calls import Caller, EvaluationCall, EvaluationCallSummary
 from reef.core.work.evaluation import (
-    EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
     agent_calls_kept,
     item_position,
@@ -93,7 +93,7 @@ def rollout_call_metadata(
     return calls
 
 
-class EvaluationCallReads:
+class EvaluationCallReads(EvaluationWork):
     """Read one evaluation and export the calls and trajectories of its rollouts.
 
     The source supplies evaluation records and their owners. The queue holds rollout work.
@@ -109,34 +109,8 @@ class EvaluationCallReads:
 
     def __init__(self, source: EvaluationSource, queue: WorkQueue, store: DataStore | None) -> None:
         self.source = source
-        self.queue = queue
+        super().__init__(queue)
         self.store = store
-
-    def rollouts(
-        self,
-        evaluation_id: str,
-        scenario: str,
-        *,
-        payload: bool = True,
-        states: Collection[str] | None = None,
-    ) -> tuple[WorkItem, ...]:
-        """The rollout items of one evaluation, in task and repeat order. The queue reads only the items of this
-        evaluation: their IDs start with one prefix.
-
-        Without ``payload``, each item has an empty payload. Each rollout's payload repeats the evaluation's harness,
-        and a harness tree holds its files: a read for the states or the scores of the rollouts leaves the payloads
-        out, so it does not grow with the size of the harness. The ID of such an item gives its task and repeat
-        (``item_position``); the item gives no ``EvaluationRollout``."""
-        prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
-        found = self.queue.items(
-            EVALUATIONS_QUEUE,
-            scenario=scenario,
-            kind=EVALUATION_ROLLOUT_KIND,
-            id_prefix=prefix,
-            states=states,
-            payload=payload,
-        )
-        return tuple(sorted(found, key=lambda item: item_position(item.id)[1:]))
 
     def get(self, scenario: str, evaluation_id: str) -> StoredEvaluation | None:
         """The evaluation ``evaluation_id`` of ``scenario``, or None."""
