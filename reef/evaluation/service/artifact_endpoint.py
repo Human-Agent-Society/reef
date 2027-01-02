@@ -14,7 +14,6 @@ refused (``ArtifactEndpoint.answer``). The endpoints of one process share the wa
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import random
@@ -41,7 +40,7 @@ from reef.evaluation.service.artifact_endpoint_server import (
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.dialects import ModelCall, model_call
 from reef.inference.http import upstream_limit
-from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceAdmissionHandle, InferenceArtifact, RequestRefusedError
 from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
@@ -252,8 +251,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
     the scenario serves now: every call samples the model of ``served``, under its artifact ID, as the inference
     service sends a client's call. Any runtime with a handler for the route's URL can answer then. A call to a path outside ``MODEL_CALL_ROUTES`` gets 404, a
     body that is not a JSON object 400, a runtime that admits no call or has no handler for the route 503, a handler
-    refusal its own status, a body that the handler refuses (``ValueError``) 400 with the reason, as the inference
-    service answers it, and any other handler failure 502 with the reason. A call that a rate limit refused is sent again (``answer``). A call
+    refusal its own status, a body that the handler refuses (``RequestRefusedError``, or a ``ValueError`` before the
+    handler gets the call) 400 with the reason, as the inference service answers it, and any other handler failure 502
+    with the reason. A call that a rate limit refused is sent again (``answer``). A call
     whose body asks for a stream (``"stream": true``) gets the engine's own stream as it comes, its bytes unchanged
     (``InferenceHandler.inference_stream``); a handler with no stream of its own gives its JSON answer as one piece.
     With ``log_probs``, each call asks the engine for log probabilities and token IDs (``log_prob_request``); the engine
@@ -431,9 +431,9 @@ class ArtifactEndpoint(ArtifactCallResponder):
         ``streams``), and sort its result.
 
         The result is one of three. A status and a body that answer the call: 200 with the handler's answer, 503
-        when the runtime admits no call (``InferenceUnavailableError``), 502 with the reason for an ``OSError``, an
-        ``aiohttp.ClientError`` or engine bytes that are no JSON text, or 400 with the reason for any other
-        ``ValueError``: the handler refuses the call's body, and the same body would fail again. A failure that a later try can correct: the handler's refusal
+        when the runtime admits no call (``InferenceUnavailableError``), 400 with the reason for a body that the
+        handler refuses (``RequestRefusedError``), or 502 with the reason for another ``ValueError``, an ``OSError``
+        or an ``aiohttp.ClientError``. A failure that a later try can correct: the handler's refusal
         (``UpstreamStatusError``) or a transport error of ``TRANSIENT_TRANSPORT_ERRORS``. None when the call must stop
         and give its last failure: the try sent nothing, or a try after a transient error (and not after a rate limit,
         ``tries``) timed out. Any other timeout is a 502. Raise what ``call_handler`` raises outside these types."""
@@ -449,10 +449,10 @@ class ArtifactEndpoint(ArtifactCallResponder):
             if tries.transient_tries > 0 and not tries.waiting_on_rate_limit:
                 return None
             return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError, aiohttp.ClientError) as exc:
-            return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
-        except ValueError as exc:
+        except RequestRefusedError as exc:
             return 400, {"error": {"message": str(exc)}}
+        except (ValueError, OSError, aiohttp.ClientError) as exc:
+            return 502, {"error": {"message": f"the runtime could not answer from the artifact: {exc}"}}
         if reply is None:
             # The try sent nothing: the rollout ended, or its time ran out while it waited for its admission.
             return None

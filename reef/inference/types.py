@@ -192,6 +192,15 @@ class EngineAnswerError(ReefError, ValueError):
     """
 
 
+class RequestRefusedError(ReefError, ValueError):
+    """The handler refuses the body of a call before it asks the engine; the same body would be refused again.
+
+    Values: the message says which part of the body, as the client can read it.
+    Purpose: a token-native handler raises it while it prepares a call. An evaluation then lays the failure on the
+    agent that made the body, and every other ``ValueError`` of a handler on the service.
+    """
+
+
 #: The prefix of every name that ``full_weight_name`` makes; a name without it is an ordinary model name.
 FULL_WEIGHT_NAME_PREFIX = "reef-weights-"
 

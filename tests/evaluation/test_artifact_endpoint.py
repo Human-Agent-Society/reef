@@ -26,7 +26,7 @@ from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, Provider
 from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
-from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream
+from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream, RequestRefusedError
 from tests.support.polling import wait_until
 
 
@@ -42,7 +42,7 @@ class RefusingHandler(InferenceHandler):
             raise UpstreamStatusError("the model refused the request", status=422)
         if content == "not JSON":
             raise json.JSONDecodeError("the engine sent no JSON", "<html>", 0)
-        raise ValueError("the chat template refuses these messages")
+        raise RequestRefusedError("the chat template refuses these messages")
 
 
 class Runtime(InferenceRuntime):
@@ -264,17 +264,21 @@ def test_rejected_http_calls_release_admission_and_the_same_endpoint_recovers_un
 @given(
     st.lists(
         st.tuples(
-            st.sampled_from(["body", "not JSON", "not UTF-8", "connection", "answer"]), st.booleans(), st.text()
+            st.sampled_from(["body", "engine answer", "not JSON", "not UTF-8", "connection", "answer"]),
+            st.booleans(),
+            st.text(),
         ),
         min_size=1,
         max_size=6,
     )
 )
 @example([("body", False, "assistant tool-call arguments must be valid JSON")])
+@example([("engine answer", False, "Tinker returned an unexpected number of sequences")])
 def test_only_a_failure_of_the_engine_is_a_server_error(calls) -> None:
     """A body that the handler refuses is the caller's 400, as from the inference service, and is never sent again."""
     errors = {
-        "body": lambda text: ValueError(text),
+        "body": lambda text: RequestRefusedError(text),
+        "engine answer": lambda text: ValueError(text),
         "not JSON": lambda text: json.JSONDecodeError(text, "<html>", 0),
         "not UTF-8": lambda text: UnicodeDecodeError("utf-8", b"\xc3", 0, 1, text),
         "connection": lambda text: OSError(text),

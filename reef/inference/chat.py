@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +41,7 @@ from reef.inference.types import (
     EngineAnswerError,
     InferenceArtifact,
     InferenceStream,
+    RequestRefusedError,
     parse_full_weight_name,
 )
 from reef.protocol.base import JsonValue, finite_float
@@ -206,6 +208,15 @@ def template_kwargs_of(value: Any, label: str) -> dict[str, Any]:
 SERVING_SAMPLING_FIELDS = ("temperature", "top_p", "top_k")
 
 
+@contextmanager
+def preparing_request() -> Iterator[None]:
+    """Code that reads only the body of a call: a ``ValueError`` in it is a ``RequestRefusedError``."""
+    try:
+        yield
+    except ValueError as exc:
+        raise RequestRefusedError(str(exc)) from exc
+
+
 class TokenNativeChatHandler(HttpInferenceHandler):
     """Serve OpenAI or Anthropic chat over an engine's token-native generate API.
 
@@ -358,7 +369,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if path == ANTHROPIC_COUNT_TOKENS_PATH:
             return await asyncio.to_thread(self._anthropic_count_tokens, artifact, payload)
         if path not in {CHAT_COMPLETIONS_PATH, ANTHROPIC_MESSAGES_PATH}:
-            raise ValueError(
+            raise RequestRefusedError(
                 "chat training inference supports only "
                 f"{CHAT_COMPLETIONS_PATH}, {ANTHROPIC_MESSAGES_PATH}, and {ANTHROPIC_COUNT_TOKENS_PATH}"
             )
@@ -392,6 +403,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """Parse the completed stream sample with a fresh tool parser; run off the event loop."""
         return self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
 
+    @preparing_request()
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
         anthropic = path == ANTHROPIC_MESSAGES_PATH
@@ -484,6 +496,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     # -- Streaming --------------------------------------------------------------
 
+    @preparing_request()
     def _validate_stream_path(self, path: str) -> None:
         if path == ANTHROPIC_COUNT_TOKENS_PATH:
             raise ValueError("Anthropic count_tokens does not support streaming")
@@ -591,6 +604,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     # -- Anthropic Messages -----------------------------------------------------
 
+    @preparing_request()
     def _anthropic_count_tokens(self, artifact: InferenceArtifact, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Count the exact templated input."""
         request = anthropic_request({**payload, "max_tokens": 1})
