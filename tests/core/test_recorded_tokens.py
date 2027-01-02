@@ -209,9 +209,9 @@ def test_the_tokenizer_gives_the_vocabulary_size() -> None:
 
 
 def test_sampled_tokens_and_source_calls_check_their_values() -> None:
-    assert SampledTokens([1], [2]).fits(None) and SampledTokens([1], [2]).fits(3)
-    assert not SampledTokens([1], [3]).fits(3)
-    with pytest.raises(ValueError, match="non-negative ints"):
-        SampledTokens([1], [])
+    assert SampledTokens([1, 2], 1, 2, 2).fits(None) and SampledTokens([1, 2], 1, 2, 2).fits(3)
+    assert not SampledTokens([1, 3], 1, 2, 3).fits(3)
+    with pytest.raises(ValueError, match="samples one or more tokens"):
+        SampledTokens([1], 1, 1, 1)
     with pytest.raises(ValueError, match="must not be empty"):
         SourceCall("", CallSettings({}, None))

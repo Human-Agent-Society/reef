@@ -8,9 +8,9 @@ no source call: nothing guesses one from its position.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
 from reef.core.trajectory.payloads import reef_extension
 
@@ -51,37 +51,134 @@ class SourceCall:
             raise ValueError("SourceCall.agent_record_id must not be empty, nor artifact_id unless it is None")
 
 
+#: The key in ``extra.reef`` of a step whose call's prompt starts with the tokens of an earlier call
+#: (``share_token_ids``).
+SHARED_PROMPT = "shared_prompt"
+
+
 @dataclass(frozen=True)
 class SampledTokens:
-    """The token IDs of one call, as its engine read and sampled them.
+    """The token IDs of one call, as its engine read and sampled them: its prompt, then its completion.
 
-    Values: ``prompt`` and ``completion`` are non-empty lists of non-negative ints. The constructor checks them.
-    Purpose: ``of_step`` reads them from the step that carries a call's metrics, and training uses them in place of
-    rendered text.
+    Values: they are the first ``length`` entries of ``ids``, a list of non-negative ints, and the prompt is the first
+    ``prompt_length`` of them, with ``0 < prompt_length < length <= len(ids)``. ``largest`` is at least each of them.
+    Calls that extend each other share one ``ids``, which only grows, so a conversation holds each ID once.
+    Purpose: ``sampled_tokens`` reads them from the steps that carry a call's metrics, and training uses them in place
+    of rendered text.
     """
 
-    prompt: list[int]
-    completion: list[int]
+    ids: list[int]
+    prompt_length: int
+    length: int
+    largest: int
 
     def __post_init__(self) -> None:
-        for tokens in (self.prompt, self.completion):
-            if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
-                raise ValueError("sampled tokens are non-empty lists of non-negative ints")
+        if not 0 < self.prompt_length < self.length <= len(self.ids):
+            raise ValueError("a call samples one or more tokens after a prompt of one or more")
 
-    @classmethod
-    def of_step(cls, step: Mapping[str, Any]) -> SampledTokens | None:
-        """The token IDs in the ATIF ``metrics`` of ``step``, or None when it has no valid ones."""
-        metrics = step.get("metrics")
-        if not isinstance(metrics, Mapping):
-            return None
-        try:
-            return cls(metrics["prompt_token_ids"], metrics["completion_token_ids"])
-        except (KeyError, ValueError):
-            return None
+    def tokens(self) -> list[int]:
+        """The prompt and the completion."""
+        return self.ids[: self.length]
+
+    def extends(self, earlier: SampledTokens) -> bool:
+        """Whether the prompt starts with all tokens of ``earlier``."""
+        if earlier.length > self.prompt_length:
+            return False
+        return self.ids is earlier.ids or self.ids[: earlier.length] == earlier.tokens()
 
     def fits(self, vocabulary_size: int | None) -> bool:
         """Whether each ID is below ``vocabulary_size``; None is an unknown size, which every ID fits."""
-        return vocabulary_size is None or max(max(self.prompt), max(self.completion)) < vocabulary_size
+        return vocabulary_size is None or self.largest < vocabulary_size
+
+
+def valid_token_ids(value: object) -> TypeGuard[list[int]]:
+    return isinstance(value, list) and set(map(type, value)) <= {int} and min(value, default=0) >= 0
+
+
+def sampled_tokens(steps: Iterable[Mapping[str, Any]]) -> list[SampledTokens | None]:
+    """The token IDs of the call that each of ``steps`` carries, or None for a step without valid ones."""
+    found: list[SampledTokens | None] = []
+    calls: dict[str, SampledTokens] = {}
+    for step in steps:
+        sampled = step_tokens(step, calls)
+        found.append(sampled)
+        name = reef_extension(step).get("agent_record_id")
+        if sampled is not None and isinstance(name, str):
+            calls[name] = sampled
+    return found
+
+
+def step_tokens(step: Mapping[str, Any], calls: Mapping[str, SampledTokens]) -> SampledTokens | None:
+    """The token IDs in the ATIF ``metrics`` of ``step``, or None when it has no valid ones. ``calls`` are those of
+    the steps before it, by record ID; a prompt that starts with tokens of a call that is not there is not valid."""
+    metrics = step.get("metrics")
+    if not isinstance(metrics, Mapping):
+        return None
+    prompt, completion = metrics.get("prompt_token_ids"), metrics.get("completion_token_ids")
+    ids: list[int] = []
+    largest = 0
+    shared = reef_extension(step).get(SHARED_PROMPT)
+    if isinstance(shared, Mapping):
+        name, count, prompt = (shared.get(key) for key in ("agent_record_id", "token_count", "new_token_ids"))
+        earlier = calls.get(name) if isinstance(name, str) else None
+        if earlier is None or not isinstance(count, int) or not 0 < count <= earlier.length:
+            return None
+        if count == len(earlier.ids):
+            ids, largest = earlier.ids, earlier.largest
+        else:
+            ids = earlier.ids[:count]
+            largest = max(ids)
+    if not valid_token_ids(prompt) or not valid_token_ids(completion) or not completion or not (ids or prompt):
+        return None
+    ids += prompt
+    prompt_length = len(ids)
+    ids += completion
+    return SampledTokens(ids, prompt_length, len(ids), max(largest, max(prompt, default=0), max(completion)))
+
+
+def share_token_ids(steps: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``steps`` with each token ID once. When the prompt of a step's call starts with tokens of the call before it,
+    ``extra.reef.shared_prompt`` names that call, the number of these tokens and the prompt IDs after them, and
+    replaces ``metrics.prompt_token_ids``. ``sampled_tokens`` reads both forms.
+
+    Each call of an agent sends its whole conversation again, so the prompts of a conversation together grow with the
+    square of the number of its calls."""
+    found: list[dict[str, Any]] = []
+    name = ""
+    sequence: list[int] = []
+    for step in steps:
+        metrics, reef = step.get("metrics") or {}, reef_extension(step)
+        prompt, completion = metrics.get("prompt_token_ids"), metrics.get("completion_token_ids")
+        called = reef.get("agent_record_id")
+        if prompt and completion and isinstance(called, str):
+            count = common_length(sequence, prompt)
+            new = prompt[count:]
+            if valid_token_ids(new) and valid_token_ids(completion):
+                if count:
+                    shared = {"agent_record_id": name, "token_count": count, "new_token_ids": new}
+                    kept = {key: value for key, value in metrics.items() if key != "prompt_token_ids"}
+                    step = {
+                        **step,
+                        "metrics": kept,
+                        "extra": {**step["extra"], "reef": {**reef, SHARED_PROMPT: shared}},
+                    }
+                name, sequence = called, [*prompt, *completion]
+        found.append(step)
+    return found
+
+
+def common_length(left: Sequence[int], right: Sequence[int]) -> int:
+    """The number of first entries that ``left`` and ``right`` have in common."""
+    low, high = 0, min(len(left), len(right))
+    if left[:high] == right[:high]:
+        return high
+    while high - low > 1:
+        middle = (low + high) // 2
+        if left[low:middle] == right[low:middle]:
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 def with_source_call(reply: Sequence[list[dict[str, Any]]], agent_record_id: str) -> list[list[dict[str, Any]]]:
@@ -162,6 +259,8 @@ __all__ = [
     "function_tools",
     "recorded_arguments",
     "recorded_calls",
+    "sampled_tokens",
+    "share_token_ids",
     "source_calls",
     "with_source_call",
 ]
