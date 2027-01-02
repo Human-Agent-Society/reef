@@ -6,10 +6,12 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from itertools import cycle, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import example, given, settings
@@ -734,6 +736,16 @@ def test_template_retry_reuses_stored_files_until_the_queue_commits_one_success(
     assert builds.paths == [endpoints.task_directory(value)] * (len(outcomes) + 1)
 
 
+def hold_time_until(patch: pytest.MonkeyPatch, queue: SQLWorkQueue, started: Callable[[], object]) -> None:
+    """Keep the clocks of ``queue`` and of the template worker at this moment until ``started`` gives a true value.
+
+    However long a busy machine takes to come to the build, a short deadline has not passed before it."""
+    held, held_time = time.monotonic(), time.time()
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() if started() else held)
+    patch.setattr("reef.evaluation.service.template_worker.time", clock)
+    patch.setattr(queue.database, "current_time", lambda: time.time() if started() else held_time)
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("behavior", [*DEADLINE_BEHAVIORS, "expired lookup"])
 def test_template_deadline_covers_lookup_and_build_and_fences_late_results(monkeypatch, tmp_path, behavior):
@@ -752,6 +764,8 @@ def test_template_deadline_covers_lookup_and_build_and_fences_late_results(monke
         monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", 0.3)
         builder = DeadlineBuilder(behavior)
     queue = memory_coordination().work_queue
+    if behavior != "expired lookup":
+        hold_time_until(monkeypatch, queue, lambda: builder.calls)
     value = e2b_rollout()
     item_id = template_item_id(value.evaluation_id, value.task_index)
     queue.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
