@@ -245,8 +245,9 @@ retires the old counter. A service of an earlier version that still runs then fa
 ``a change counter is a non-negative integer``, and stores nothing. So do not start a new standby control next to an
 active one of the earlier version for this upgrade. Services that reach the queues over HTTP need no stop of their own.
 
-To return to an earlier version, stop every service and give the old counter its value again. In SQLite, leave out the
-schema and use ``MAX`` in place of ``greatest``:
+To return to an earlier version, stop every service and give the old counter its value again. In PostgreSQL, the
+tables are in the schema ``<storage.record-database-schema>_coordination``. Both names below are for the default
+setting, so change them when yours differs. In SQLite, leave out the schema and use ``MAX`` in place of ``greatest``:
 
 .. code:: sql
 
