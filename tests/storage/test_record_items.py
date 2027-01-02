@@ -195,8 +195,13 @@ def test_a_read_of_many_records_gives_what_a_read_of_each_gives(item_records):
     assert item_records.read_many("code", wanted) == {}
     served = replace(conversation("call-4", 4), artifact_id="artifact-1")
     item_records.append(served)
-    wanted.append("call-4")
-    artifacts = {"call-3": None, "call-1": None, "report": None, "call-4": "artifact-1"}
+    # A client can store a record whose payload alone names the artifact.
+    named = record_item(record("named", RequestType.INFERENCE, artifact_id="artifact-2"))
+    assert named.content is not None
+    unnamed = {**named.metadata, "origin": {"scenario": "math", "artifact_id": None}}
+    data.create("acme", [replace(named, content={**named.content, "artifact_id": None}, metadata=unnamed)])
+    wanted += ["call-4", "named"]
+    artifacts = {"call-3": None, "call-1": None, "report": None, "call-4": "artifact-1", "named": "artifact-2"}
     assert item_records.artifact_ids("math", wanted) == artifacts
     # The metadata gives what the records give, which a store without metadata reads.
     assert RecordStore.artifact_ids(item_records, "math", wanted) == artifacts
