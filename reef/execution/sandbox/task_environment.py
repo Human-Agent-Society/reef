@@ -27,6 +27,12 @@ from reef.core.values import strict_json_object
 from reef.core.work.images import PreparedImage, PreparedImageJson
 from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.remote import REMOTE_TASK_ENVIRONMENTS, deployment_owner
+from reef.execution.sandbox.trial_settings import (
+    E2B_TRIAL_ENVIRONMENT_VARIABLE,
+    SANDBOX_LIFETIME_MAX_S,
+    TRIAL_OWNER_ENV,
+    e2b_trial_environment,
+)
 
 #: Every Harbor task environment type Reef passes to Harbor: local Docker, and each cloud type in
 #: ``REMOTE_TASK_ENVIRONMENTS``.
@@ -37,19 +43,10 @@ HARBOR_VERIFIER_TIMEOUT_S = 600
 #: What a cloud sandbox of a trial lives beyond the time limits that ``environment_config`` adds up: the agent's setup
 #: within Harbor's default limit, and the file transfers.
 SANDBOX_LIFETIME_MARGIN_S = 3600
-#: Reef's maximum lifetime of an E2B or Modal sandbox, in seconds; a lifetime Reef computes is never longer.
-SANDBOX_LIFETIME_MAX_S = 24 * 60 * 60
 #: The lifetime of the Modal sandbox of a trial whose agent has no time limit, in seconds.
 MODAL_SANDBOX_DEFAULT_S = 2 * 60 * 60
 #: Docker trial environment. It gives Harbor's default Linux command an init process.
 HARBOR_DOCKER_ENVIRONMENT = "reef.execution.sandbox.docker_trial:DockerTrialEnvironment"
-#: E2B trial environment stored in Harbor configurations. It deletes the sandbox at its timeout.
-HARBOR_E2B_ENVIRONMENT = "reef.execution.sandbox.e2b.trial:E2BTrialEnvironment"
-#: The variable that names the E2B trial environment of a process, as ``module:Class``, in place of
-#: ``HARBOR_E2B_ENVIRONMENT`` (``e2b_trial_environment``).
-E2B_TRIAL_ENVIRONMENT_VARIABLE = "REEF_E2B_TRIAL_ENVIRONMENT"
-#: The deployment owner inherited by Harbor trial processes.
-TRIAL_OWNER_ENV = "REEF_TRIAL_SANDBOX_OWNER"
 #: Modal trial environment stored in Harbor configurations. It reports capacity refusals as Reef sandbox errors.
 HARBOR_MODAL_ENVIRONMENT = "reef.execution.sandbox.modal.trial:ModalTrialEnvironment"
 #: The variable of a training process that names the manifest of its tasks' prepared images
@@ -348,24 +345,6 @@ def environment_config(
     return config
 
 
-def e2b_trial_environment(environ: Mapping[str, str]) -> str:
-    """The ``import_path`` of the environment class of an ``e2b`` trial of a process with the environment ``environ``.
-
-    ``E2B_TRIAL_ENVIRONMENT_VARIABLE`` names the class as ``module:Class`` when it is set and not empty. Else the
-    class is ``HARBOR_E2B_ENVIRONMENT``. A deployment on an E2B-compatible service sets the variable to its subclass
-    of ``E2BTrialEnvironment`` in each process that makes trial configs or builds templates: a service of Reef, a
-    training process, and a process that generates tasks. The class must import in each process that runs a trial.
-    Raise ``ValueError``, which names the variable, for a value that is not ``module:Class``.
-    """
-    value = environ.get(E2B_TRIAL_ENVIRONMENT_VARIABLE, "").strip()
-    if not value:
-        return HARBOR_E2B_ENVIRONMENT
-    module, separator, name = value.partition(":")
-    if not separator or not name.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
-        raise ValueError(f"{E2B_TRIAL_ENVIRONMENT_VARIABLE} must be 'package.module:ClassName', not {value!r}")
-    return value
-
-
 def task_images_from_environ(environment: str, environ: Mapping[str, str]) -> TaskImages | None:
     """The prepared images of the tasks of a training process whose trials run in the Harbor environment type
     ``environment``: the manifest that ``TASK_IMAGES_VARIABLE`` names in ``environ`` (``TaskImages.from_manifest``).
@@ -386,21 +365,16 @@ def task_images_from_environ(environment: str, environ: Mapping[str, str]) -> Ta
 
 
 __all__ = [
-    "E2B_TRIAL_ENVIRONMENT_VARIABLE",
     "HARBOR_BUILD_TIMEOUT_S",
     "HARBOR_DOCKER_ENVIRONMENT",
-    "HARBOR_E2B_ENVIRONMENT",
     "HARBOR_MODAL_ENVIRONMENT",
     "HARBOR_TASK_ENVIRONMENTS",
     "HARBOR_VERIFIER_TIMEOUT_S",
     "MODAL_SANDBOX_DEFAULT_S",
     "SANDBOX_LIFETIME_MARGIN_S",
-    "SANDBOX_LIFETIME_MAX_S",
     "TASK_IMAGES_VARIABLE",
-    "TRIAL_OWNER_ENV",
     "HarborEnvironmentConfig",
     "checked_task_environment",
-    "e2b_trial_environment",
     "environment_config",
     "package_needs_overlay",
     "package_source",

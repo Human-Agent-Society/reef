@@ -41,7 +41,7 @@ from reef.core.work.recipe_rounds import ISOLATED_RECIPE_ROUND_KIND, RECIPE_ROUN
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope, ProcessScopeClosedError
 from reef.execution.sandbox.harbor_cli import failure_output, harbor_command
 from reef.execution.sandbox.process import ProgramLaunchError, ProgramTimeoutError
-from reef.execution.sandbox.remote import TUNNEL_PORT_BASE, RelayDestination, RemoteExecutor, RemoteSession
+from reef.execution.sandbox.remote import TUNNEL_PORT_BASE, RemoteExecutor, RemoteSession
 from reef.execution.sandbox.round_trial import (
     RoundTokens,
     RoundTrial,
@@ -49,6 +49,7 @@ from reef.execution.sandbox.round_trial import (
     read_round_trial,
     run_round_trial,
 )
+from reef.execution.sandbox.tunnel import RelayDestination
 
 logger = logging.getLogger(__name__)
 

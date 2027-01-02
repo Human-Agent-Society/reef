@@ -44,7 +44,7 @@ from reef.core.work.images import PreparedImage, PreparedImageJson, prepared_ima
 from reef.execution.sandbox.prepared_images import select_prepared_image
 from reef.execution.sandbox.process import SandboxCapacityError, SandboxCreateError, SandboxRequestError
 from reef.execution.sandbox.remote import PROVIDER_CALL_THREADS
-from reef.execution.sandbox.task_environment import SANDBOX_LIFETIME_MAX_S, TRIAL_OWNER_ENV, e2b_trial_environment
+from reef.execution.sandbox.trial_settings import SANDBOX_LIFETIME_MAX_S, TRIAL_OWNER_ENV, e2b_trial_environment
 
 logger = logging.getLogger(__package__)
 

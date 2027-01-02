@@ -16,7 +16,7 @@ from reef.execution.sandbox.e2b.trial import (
     reap_trial_sandboxes,
     trial_sandbox_metadata,
 )
-from reef.execution.sandbox.task_environment import TRIAL_OWNER_ENV
+from reef.execution.sandbox.trial_settings import TRIAL_OWNER_ENV
 
 
 class _FakeSandboxClient(TrialSandboxClient):

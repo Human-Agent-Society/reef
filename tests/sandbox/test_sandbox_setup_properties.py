@@ -13,7 +13,8 @@ from hypothesis import strategies as st
 
 from reef.execution.sandbox.bwrap import TOOL_ISOLATION
 from reef.execution.sandbox.e2b.trial import dockerfile_with_copy_modes
-from reef.execution.sandbox.remote import loopback_url, probe_command, protected_command
+from reef.execution.sandbox.remote import probe_command, protected_command
+from reef.execution.sandbox.tunnel import loopback_url
 from tests.support.e2b_trials import harbor_e2b_environments
 
 
