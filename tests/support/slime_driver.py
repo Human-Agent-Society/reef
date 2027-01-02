@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 import types
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from reef.train.slime_backend import component as slime_component
 from reef.train.slime_backend.component import SlimeTrainingComponent
 from reef.train.slime_backend.settings import SlimeSettings
 from tests.support.job_data import job_data_ref
+from tests.support.polling import wait_until
 from tests.support.slime_stack import batch_for, parameters, worker_args
 
 SETTINGS = SlimeSettings(
@@ -288,3 +290,16 @@ def ran(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
     component.submit(job)
     component.run_job(component.queue.popleft())
     return component.status(job.job_id)
+
+
+def ended(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
+    """Submit ``job`` and return its status once it ended."""
+    component.submit(job)
+    wait_until(lambda: component.status(job.job_id).state != "running")
+    return component.status(job.job_id)
+
+
+def continuing_job(component: SlimeTrainingComponent, previous: str, job_id: str) -> TrainingJob:
+    """The job that continues the last checkpoint of the job ``previous``, as Reef submits it."""
+    start = component.status(previous).checkpoints[-1].path
+    return replace(sft_job(component, job_id, start), previous_job_id=previous)

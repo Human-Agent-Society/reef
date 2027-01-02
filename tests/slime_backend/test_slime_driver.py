@@ -36,7 +36,7 @@ from reef.artifact.artifact import Artifact, ArtifactSourceError
 from reef.artifact.components import ComponentChecks, ScenarioComponents
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.scenario.live_objects import DeploymentChecks
-from reef.core.training_jobs import JobStatus, SavedCheckpoint
+from reef.core.training_jobs import SavedCheckpoint
 from reef.core.work.jobs import JobPayload
 from reef.core.work.queue import NewWork
 from reef.core.work.training import JOB_KIND_CONTRACT, JOBS_QUEUE, job_kind
@@ -112,6 +112,8 @@ from tests.support.slime_driver import (
     REUSABLE_DRIVER,
     SETTINGS,
     ScriptedComponent,
+    continuing_job,
+    ended,
     new_service,
     ran,
     sft_job,
@@ -534,19 +536,6 @@ def reusing(stepped):
     """The ``stepped`` component with its job thread, which runs each submitted job."""
     stepped.start_jobs()
     return stepped
-
-
-def ended(component: SlimeTrainingComponent, job: TrainingJob) -> JobStatus:
-    """Submit ``job`` and return its status once it ended."""
-    component.submit(job)
-    wait_until(lambda: component.status(job.job_id).state != "running")
-    return component.status(job.job_id)
-
-
-def continuing_job(component: SlimeTrainingComponent, previous: str, job_id: str) -> TrainingJob:
-    """The job that continues the last checkpoint of the job ``previous``, as Reef submits it."""
-    start = component.status(previous).checkpoints[-1].path
-    return replace(sft_job(component, job_id, start), previous_job_id=previous)
 
 
 def driver_events(component: SlimeTrainingComponent) -> list[tuple[str, str]]:
