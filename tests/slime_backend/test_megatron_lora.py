@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from itertools import product
 from types import SimpleNamespace
 
 import pytest
@@ -32,7 +33,7 @@ from reef.train.slime_backend.reef_adapters.megatron.lora_checkpoint import (
 
 
 def whole_model_metrics(model) -> dict[str, float]:
-    return lora_train_metrics(count_lora_parameters(model, lambda _parameter: True))
+    return lora_train_metrics(count_lora_parameters(model, lambda _parameter: True, expert_parallel_rank=0))
 
 
 def _args(**overrides):
@@ -473,48 +474,63 @@ def test_lora_a_starts_with_the_same_scale_for_each_tensor_parallel_size(
 @given(
     tensor_parts=st.sampled_from([1, 2, 4]),
     pipeline_stages=st.integers(1, 3),
-    expert=st.booleans(),
+    expert_parts=st.integers(2, 3),
+    place=st.sampled_from(["mlp", "mlp.shared_experts", "mlp.experts", "mlp.experts.local_experts"]),
     seed=st.integers(0, 2**16),
 )
 def test_lora_metrics_describe_the_whole_model_for_each_layout(
-    tensor_parts: int, pipeline_stages: int, expert: bool, seed: int
+    tensor_parts: int, pipeline_stages: int, expert_parts: int, place: str, seed: int
 ) -> None:
+    """Each adapter counts once: split ones, ones in full on each rank, shared experts and experts of one rank."""
+    is_expert, is_local_expert = ".experts" in place, place.endswith("local_experts")
     generator = torch.Generator().manual_seed(seed)
-    layers = [
-        (torch.randn(4, 8, generator=generator), torch.randint(-2, 3, (8, 4), generator=generator).float())
-        for _ in range(pipeline_stages)
+    weights = [
+        torch.randint(-2, 3, (8, 4), generator=generator).float() for _ in range(pipeline_stages * expert_parts)
     ]
     router = torch.randint(-2, 3, (3, 4), generator=generator).float()
 
-    def rank_model(stage: int, part: int, parts: int) -> torch.nn.Module:
-        """One layer whose adapter is split, and one adapter that each tensor-parallel rank holds in full."""
-        linear_in, linear_out = layers[stage]
-        model = torch.nn.Module()
-        model.split = split_adapter(
-            SplitLinear(linear_in.chunk(parts, dim=1)[part], 8, 4),
+    def rank_model(stage: int, part: int, parts: int, expert_rank: int) -> torch.nn.Module:
+        linear_out = weights[stage * expert_parts + (expert_rank if is_local_expert else 0)]
+        layer = split_adapter(
+            SplitLinear(torch.ones(4, 8 // parts), 8, 4),
             SplitLinear(linear_out.chunk(parts, dim=0)[part], 4, 8),
         )
-        if expert:
-            for parameter in model.split.parameters():
-                parameter.allreduce = False
+        for parameter in layer.parameters():
+            parameter.allreduce = not is_expert
+        model = torch.nn.Module()
         model.router = split_adapter(
             SplitLinear(torch.ones(4, 8), 8, 4, split=False), SplitLinear(router, 4, 3, split=False)
         )
+        owner = model
+        for name in place.split("."):
+            owner.add_module(name, torch.nn.Module())
+            owner = owner.get_submodule(name)
+        if is_local_expert:
+            owner.add_module("0", torch.nn.Module())
+            owner = owner.get_submodule("0")
+        owner.linear_fc1 = layer
         return model
 
-    totals = sum(
-        count_lora_parameters(
-            [rank_model(stage, part, tensor_parts)],
+    totals = torch.zeros(2, 4, dtype=torch.float64)
+    for stage, part, expert_rank in product(range(pipeline_stages), range(tensor_parts), range(expert_parts)):
+        counted = count_lora_parameters(
+            [rank_model(stage, part, tensor_parts, expert_rank)],
             lambda parameter, part=part: parameter.tensor_model_parallel or part == 0,
+            expert_parallel_rank=expert_rank,
         )
-        for stage in range(pipeline_stages)
-        for part in range(tensor_parts)
-    )
-    whole = whole_model_metrics([rank_model(stage, 0, 1) for stage in range(pipeline_stages)])
-    assert lora_train_metrics(totals) == whole
-    assert whole["train/lora_trainable_parameters"] == pipeline_stages * (64 + 32 + 12)
-    # The two process groups differ, so the two rows must not mix.
-    assert (totals[1] != 0).any() == expert
+        # The model-parallel group holds one expert-parallel rank, and the expert group holds all of them.
+        totals[0] += counted[0] if expert_rank == 0 else 0
+        totals[1] += counted[1]
+
+    copies = expert_parts if is_local_expert else 1
+    adapters = [weights[stage * expert_parts + copy] for stage, copy in product(range(pipeline_stages), range(copies))]
+    assert lora_train_metrics(totals) == {
+        "train/lora_trainable_parameters": 64 * len(adapters) + (32 + 12) * pipeline_stages,
+        "train/lora_base_trainable_parameters": 0,
+        "train/lora_b_nonzero": sum(int((w != 0).sum()) for w in adapters)
+        + int((router != 0).sum()) * pipeline_stages,
+        "train/lora_b_l1": sum(float(w.abs().sum()) for w in adapters) + float(router.abs().sum()) * pipeline_stages,
+    }
 
 
 def test_lora_metrics_sync_once(monkeypatch: pytest.MonkeyPatch) -> None:

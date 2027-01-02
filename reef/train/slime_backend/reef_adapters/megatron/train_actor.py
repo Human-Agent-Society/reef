@@ -264,7 +264,11 @@ class ReefMegatronTrainRayActor(MegatronTrainRayActor):
             # Slime backed up the actor's weights at the end of the rollout, which the teacher can compare.
             self.self_teacher.record_skipped_rollout(self.weights_backuper.get)
         if megatron_lora_enabled(self.args):
-            totals = count_lora_parameters(self.model, param_is_not_tensor_parallel_duplicate)
+            totals = count_lora_parameters(
+                self.model,
+                param_is_not_tensor_parallel_duplicate,
+                expert_parallel_rank=mpu.get_expert_model_parallel_rank(),
+            )
             torch.distributed.all_reduce(totals[0], group=mpu.get_model_parallel_group())
             torch.distributed.all_reduce(totals[1], group=mpu.get_expert_tensor_model_pipeline_parallel_group())
             record_worker_metrics(lora_train_metrics(totals))

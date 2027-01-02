@@ -112,7 +112,7 @@ def _load_train_actor(monkeypatch: pytest.MonkeyPatch):
     _stub_module(
         monkeypatch,
         "reef.train.slime_backend.reef_adapters.megatron.lora",
-        count_lora_parameters=lambda _model, _counts_here: torch.zeros(2, 4),
+        count_lora_parameters=lambda _model, _counts_here, *, expert_parallel_rank: torch.zeros(2, 4),
         lora_train_metrics=lambda _totals: {},
         megatron_lora_enabled=lambda _args: False,
         zero_megatron_lora_adapters=lambda _model: None,

@@ -228,15 +228,23 @@ def apply_megatron_lora(
     return model
 
 
+def is_shared_expert_adapter(name: str) -> bool:
+    """Return whether Bridge gives the experts of all expert-parallel ranks this one adapter parameter."""
+
+    return is_megatron_lora_parameter(name) and ".experts.linear_fc" in name
+
+
 @torch.no_grad()
 def count_lora_parameters(
-    model: Sequence[torch.nn.Module], counts_here: Callable[[torch.nn.Parameter], bool]
+    model: Sequence[torch.nn.Module], counts_here: Callable[[torch.nn.Parameter], bool], *, expert_parallel_rank: int
 ) -> torch.Tensor:
     """Count this rank's part of the adapter, without a host sync.
 
-    Values: ``counts_here`` is false for a parameter that another tensor-parallel rank holds too and counts. The
-    result has a row for the parameters of the model-parallel group and one for those of the expert group. Each row
-    holds the trainable adapter values, the trainable base values, and the nonzero count and L1 norm of LoRA-B.
+    Values: ``counts_here`` is false for a parameter that another tensor-parallel rank holds too and counts.
+    ``expert_parallel_rank`` is this rank's place in its expert-parallel group, whose first rank counts the shared
+    expert adapters. The result has a row for the parameters of the model-parallel group and one for those of the
+    expert group. Each row holds the trainable adapter values, the trainable base values, and the nonzero count and
+    L1 norm of LoRA-B.
     Purpose: the sum of each row over its group describes the whole model (``lora_train_metrics``).
     """
     totals: torch.Tensor | None = None
@@ -244,7 +252,7 @@ def count_lora_parameters(
         for name, parameter in model_chunk.named_parameters():
             if totals is None:
                 totals = torch.zeros(2, 4, dtype=torch.float64, device=parameter.device)
-            if not counts_here(parameter):
+            if not counts_here(parameter) or (expert_parallel_rank and is_shared_expert_adapter(name)):
                 continue
             # Megatron marks the parameters of the expert topology with ``allreduce=False``.
             row = totals[0 if getattr(parameter, "allreduce", True) else 1]
