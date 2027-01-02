@@ -1,4 +1,4 @@
-"""Served-model caching, traffic bucketing, and provider response helpers for the inference service."""
+"""Served-model caching, and traffic bucketing for the inference service."""
 
 from __future__ import annotations
 
@@ -256,13 +256,6 @@ async def read_object(request: web.Request) -> dict[str, Any]:
     return payload
 
 
-def provider_response(response: Mapping[str, Any]) -> dict[str, Any]:
-    """``response`` as the client gets it and the record keeps it: without a ``training`` block, which an engine
-    handler may return. Serving returns no training tensors; a training component computes the ones it needs. The
-    record names the artifact that answered by its ``artifact_id``."""
-    return {key: value for key, value in response.items() if key != "training"}
-
-
 __all__ = [
     "NotServedError",
     "ScenarioServing",
@@ -271,7 +264,6 @@ __all__ = [
     "TrafficChoice",
     "conversation_bucket",
     "message_text",
-    "provider_response",
     "read_object",
     "row_for_model",
 ]

@@ -28,6 +28,7 @@ from reef.inference.chat_streaming import chat_stream, read_event, sse_failure, 
 from reef.inference.contracts import InferenceHandler
 from reef.inference.messages_replies import MessagesEvents, messages_reply
 from reef.inference.responses_replies import ResponsesEvents, responses_reply
+from reef.inference.training_capture import carried_capture
 from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 
@@ -267,7 +268,7 @@ class ConvertedCall(ModelCall):
             reply = self.reply(for_conversion(exchange.completion))
         except (ValueError, RecursionError) as exc:  # Python also refuses a number with too many digits.
             raise unusable(exc) from exc
-        return with_abort(reply, exchange.completion)
+        return {**with_abort(reply, exchange.completion), **carried_capture(exchange.completion)}
 
     async def open_stream(self, artifact: InferenceArtifact) -> InferenceStream:
         exchange = ChatExchange(self, artifact)
@@ -292,6 +293,9 @@ class ConvertedCall(ModelCall):
             failure: str | None = None
             try:
                 async for frame in frames:
+                    # A reader can stop at the terminal event, which the handler's record comes before.
+                    if exchange.stream is not None and exchange.stream.record_response is not None:
+                        stream.capture = carried_capture(exchange.stream.record_response)
                     yield frame
             except Exception as exc:
                 failure = f"the backend's stream could not be converted: {exc}"
@@ -300,12 +304,13 @@ class ConvertedCall(ModelCall):
             if failure is not None:
                 yield self.error_frame(failure)
 
-        return InferenceStream(
+        stream = InferenceStream(
             status=200,
             headers={"Content-Type": "text/event-stream"},
             chunks=chunks(),
             close=exchange.close,
         )
+        return stream
 
 
 # -- The backend --------------------------------------------------------------

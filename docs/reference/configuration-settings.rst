@@ -276,6 +276,9 @@ Request providers and engines that serve trained weights.
    ``inference.models`` : object : {}
        Models outside Reef by name: url, model, optional api (openai, responses or anthropic), timeout-s, api-key or api-key-env, and metadata. The src script of each recipe round, of every scenario, can call them, and Reef adds the key. They are not the models of harness.models. A name has letters, digits, '_' and '-', and starts with a letter or a digit. The names active and served are refused.
 
+   ``inference.record-token-ids`` : boolean : true
+       Keep the token IDs of each recorded call that Reef's own handler of SGLang, vLLM or Tinker ran, so that training uses the tokens that the model read and sampled. The client gets them only when its call asks for them. With false, a record has them only then, and training renders the text of the other calls. A call whose prompt does not start with the tokens of the call before it trains as a sequence of its own. An agent that leaves the model's reasoning out of its next request makes each call one, so a long run of it trains many more tokens than its text.
+
    ``inference.connection-limit`` : integer : unset
        Most provider connections in use at once in one connection pool; a positive integer. An inference service has one pool for its model routes and, with a routing manifest, one for routed calls. The calls to inference.models have a pool of their own without a limit. Idle connections do not count. A call waits for a free connection within its own timeout. Default: no limit.
 

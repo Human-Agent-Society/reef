@@ -110,7 +110,8 @@ class InferenceSection(SettingsSection):
     Values: matches the ``inference.*`` fields of ``ServiceSettings`` plus
     ``inference_runtime``. ``inference_connection_limit`` is None or a positive
     integer (not bool). ``inference_max_loaded_adapters`` is None or a positive
-    integer (not bool). ``inference_prefix_sharing`` is None or bool. ``inference_serving``
+    integer (not bool). ``inference_prefix_sharing`` is None or bool, and
+    ``inference_record_token_ids`` a bool. ``inference_serving``
     is None or a non-empty string. ``inference_serving_config`` is a mapping.
     """
 
@@ -131,6 +132,7 @@ class InferenceSection(SettingsSection):
     upstream_apis: tuple[str, ...]
     inference_timeout_s: float
     inference_models: Mapping[str, Any]
+    inference_record_token_ids: bool
     inference_connection_limit: int | None
     inference_handler_factory: str | None
     inference_handler_config: Mapping[str, Any]
@@ -150,6 +152,8 @@ class InferenceSection(SettingsSection):
             raise ValueError("inference.max-loaded-adapters must be a positive int")
         if self.inference_prefix_sharing is not None and not isinstance(self.inference_prefix_sharing, bool):
             raise ValueError("inference.prefix-sharing must be true or false")
+        if not isinstance(self.inference_record_token_ids, bool):
+            raise ValueError("inference.record-token-ids must be true or false")
         if self.inference_serving is not None and (
             not isinstance(self.inference_serving, str) or not self.inference_serving.strip()
         ):

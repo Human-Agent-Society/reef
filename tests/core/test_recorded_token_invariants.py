@@ -167,6 +167,47 @@ def test_ids_stored_once_train_the_rows_of_whole_prompts(plan: list[Turn], vocab
         assert call is None or (other is not None and call.tokens() == other.tokens())
 
 
+@given(st.lists(turns, min_size=1, max_size=6), st.integers(0, 20), st.sampled_from(["message", "drop", "swap"]))
+@example([Turn(), Turn()], 1, "message")
+@example([Turn(), Turn()], 0, "drop")
+def test_a_reply_trains_on_its_text_after_an_edit_of_its_conversation(plan: list[Turn], place: int, edit: str) -> None:
+    """The IDs of a call hold the conversation that its model read. A script can correct a step, drop it, or move it:
+    the IDs of the calls before it stay valid, and no call after it trains on what the script replaced."""
+    records, _ = recorded(plan)
+    trajectory = json.loads(json.dumps(make_trajectory(records).trajectory))
+    steps = trajectory["steps"]
+    before = [None if call is None else call.tokens() for call in sampled_tokens(steps)]
+    place %= len(steps)
+    edited = list(steps)
+    if edit == "message":
+        edited[place] = {**steps[place], "message": "Z"}
+    elif edit == "drop":
+        del edited[place]
+    else:
+        edited[place : place + 2] = reversed(edited[place : place + 2])
+    after = [None if call is None else call.tokens() for call in sampled_tokens(edited)]
+    if edited == steps:
+        assert after == before
+        return
+    assert after == [*before[:place], *[None] * (len(edited) - place)]
+
+
+@pytest.mark.parametrize(
+    ("place", "change"),
+    [
+        (0, {"source": "system"}),
+        (1, {"reasoning_content": "Z"}),
+        (1, {"tool_calls": [{"tool_call_id": "c", "function_name": "f", "arguments": {}}]}),
+        (1, {"observation": {"results": [{"content": "Z"}]}}),
+    ],
+)
+def test_an_edit_of_any_text_that_a_template_renders_is_an_edit(place: int, change: dict[str, Any]) -> None:
+    steps = list(make_trajectory(recorded([Turn(), Turn()])[0]).trajectory["steps"])
+    assert sampled_tokens(steps)[3] is not None
+    steps[place] = {**steps[place], **change}
+    assert sampled_tokens(steps)[3] is None
+
+
 small_ids = st.lists(st.integers(0, 30), max_size=3) | st.sampled_from([[-1], [True], [1.0]])
 
 

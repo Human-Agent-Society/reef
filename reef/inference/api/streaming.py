@@ -150,6 +150,7 @@ def stream_record(
         "status": stream.status,
         "headers": decoded_headers,
         "complete": complete,
+        **(stream.capture if complete else {}),
     }
     try:
         text = body.decode("utf-8")

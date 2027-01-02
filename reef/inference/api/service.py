@@ -107,7 +107,7 @@ from reef.core.serving import ServedArtifact
 from reef.core.work.inference import ACTIVE
 from reef.inference.api.call_records import CallRecords, write_record
 from reef.inference.api.row_selection import RowSelection
-from reef.inference.api.served_models import provider_response, read_object
+from reef.inference.api.served_models import read_object
 from reef.inference.api.stream_relay import StreamRelay
 from reef.inference.api.streaming import SSERelay
 from reef.inference.connections import ProviderConnections
@@ -115,6 +115,7 @@ from reef.inference.contracts import InferenceHandler
 from reef.inference.dialects import ModelCall, model_call
 from reef.inference.engine_contracts import EngineClients
 from reef.inference.named_models import NamedModel, NamedModels
+from reef.inference.training_capture import provider_response
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream, RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue
 from reef.protocol.records import RequestType
@@ -204,6 +205,7 @@ class InferenceReplica:
     replica's own outbound session (``ProviderConnections``), which it gives to each handler that answers a request
     and to the handlers that this handler gives the call to.
     ``named_models`` are the models outside Reef that scripts call by name (``answer_named``).
+    ``record_token_ids`` says whether a record keeps the token IDs that its client did not ask for (``CallRecords``).
 
     Purpose: ``add_inference_routes`` routes model requests to ``answer``, and opens ``connections`` when the app
     starts and closes them when it stops.
@@ -216,13 +218,14 @@ class InferenceReplica:
     stream_rewrites: tuple[str, ...] = ()
     connections: ProviderConnections = field(default_factory=ProviderConnections)
     named_models: NamedModels = field(default_factory=lambda: NamedModels({}))
+    record_token_ids: bool = True
     records: CallRecords = field(init=False)
     streams: StreamRelay = field(init=False)
 
     def __post_init__(self) -> None:
         if not self.timeout_seconds > 0:
             raise ValueError("timeout_seconds is positive")
-        self.records = CallRecords(self.storage)
+        self.records = CallRecords(self.storage, self.record_token_ids)
         self.streams = StreamRelay(self.records, self.timeout_seconds, self.stream_rewrites)
 
     def handler(self, served: ServedArtifact) -> InferenceHandler:

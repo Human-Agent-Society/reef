@@ -28,10 +28,11 @@ def build_inference_app(
     stream_rewrites: tuple[str, ...] = (),
     scenarios: KnownScenarios | None = None,
     named_models: NamedModels | None = None,
+    record_token_ids: bool = True,
 ) -> web.Application:
     """The inference HTTP app: model routes, startup status, and ``/healthz`` behind the service tokens.
     ``scenarios`` tells the status read which scenarios exist (``StartupStatus.scenarios``).
-    ``named_models`` are the models of ``inference.models``."""
+    ``named_models`` are the models of ``inference.models``. ``record_token_ids`` is that setting of the deployment."""
     cache = ServedModelsCache(coordination.served_models, max_cache_age_seconds=max_cache_age_seconds)
     replica = InferenceReplica(
         RowSelection(cache, StartupStatus(cache, coordination.serving_requests, engines, scenarios)),
@@ -40,6 +41,7 @@ def build_inference_app(
         timeout_seconds,
         stream_rewrites,
         named_models=NamedModels({}) if named_models is None else named_models,
+        record_token_ids=record_token_ids,
     )
     app = service_application(tokens, evaluation_tokens=evaluation_tokens)
     add_inference_routes(app, replica)

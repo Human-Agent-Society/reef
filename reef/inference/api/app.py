@@ -156,6 +156,7 @@ def deployment_replica(
     scenarios: KnownScenarios | None = None,
     named_models: NamedModels | None = None,
     on_starting: StartingScenarioListener | None = None,
+    record_token_ids: bool = True,
 ) -> InferenceReplica:
     """The replica that answers a deployment's model routes. The inference service and the one-process app both
     build it here, so the routes behave the same in both layouts.
@@ -167,7 +168,8 @@ def deployment_replica(
     most ``connection_limit`` connections at once (``inference.connection_limit``), or any number when it is None.
     ``scenarios`` tells the status read which scenarios exist (``StartupStatus.scenarios``). ``named_models`` are
     the models of ``inference.models``; None is a deployment without one. ``on_starting``, when given, is called
-    with the scenario name when a model call sees ``pending`` or ``starting``.
+    with the scenario name when a model call sees ``pending`` or ``starting``. ``record_token_ids`` keeps the token
+    IDs of each call in its record (``inference.record_token_ids``).
     """
     timeout_seconds = inference_timeout_s if runtime is None else runtime.inference_timeout_s
     engines: EngineClients = (
@@ -188,6 +190,7 @@ def deployment_replica(
         stream_rewrites,
         ProviderConnections(connection_limit),
         NamedModels({}) if named_models is None else named_models,
+        record_token_ids,
     )
 
 

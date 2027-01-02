@@ -207,6 +207,7 @@ class InferenceApp(ServiceApp):
                     inference_timeout_s=settings.inference_timeout_s,
                     stream_rewrites=adapter_stream_rewrites(deployment_adapter(settings)),
                     connection_limit=settings.inference_connection_limit,
+                    record_token_ids=settings.inference_record_token_ids,
                     scenarios=scenarios,
                     named_models=NamedModels.from_config(
                         settings.inference_models, environ, is_routed=settings.routing_manifest is not None

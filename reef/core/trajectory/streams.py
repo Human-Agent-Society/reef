@@ -28,6 +28,9 @@ def recorded_response(response: Mapping[str, Any]) -> Mapping[str, Any]:
     folded = folded_response(response, unfinished=unfinished)
     if folded is None:
         return response
+    # The record holds the token IDs of a stream that it keeps as bytes beside them.
+    tokens = {name: response[name] for name in ("prompt_token_ids", "token_ids") if name in response}
+    folded = {**folded, **tokens}
     return without_partial_tool_calls(folded) if unfinished else folded
 
 

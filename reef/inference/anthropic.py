@@ -12,6 +12,7 @@ from typing import Any
 from reef_client.provider_protocol import usage_of
 
 from reef.core.chat_requests import anthropic_prompt
+from reef.inference.training_capture import carried_capture
 from reef.inference.types import EngineAnswerError
 
 #: Provider fields forwarded unchanged to native engines.
@@ -183,6 +184,7 @@ def anthropic_response(original_request: Mapping[str, Any], response: Mapping[st
         "usage": usage_of(response) or {"input_tokens": 0, "output_tokens": 0},
         **aborted,
         **tokens,
+        **carried_capture(response),
     }
 
 

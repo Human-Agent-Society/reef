@@ -8,11 +8,13 @@ no source call: nothing guesses one from its position.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+import hashlib
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeGuard
 
 from reef.core.trajectory.payloads import reef_extension
+from reef.protocol.base import canonical_json
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,10 @@ class SourceCall:
 #: The key in ``extra.reef`` of a step whose call's prompt starts with the tokens of an earlier call
 #: (``share_token_ids``).
 SHARED_PROMPT = "shared_prompt"
+#: The field of a step's ``extra.reef`` with the digest of the conversation that its token IDs hold.
+CONVERSATION_DIGEST = "conversation_sha256"
+#: The fields of a step that a chat template renders.
+STEP_TEXT = ("source", "message", "reasoning_content", "tool_calls", "observation")
 
 
 @dataclass(frozen=True)
@@ -96,16 +102,28 @@ def valid_token_ids(value: object) -> TypeGuard[list[int]]:
 
 
 def sampled_tokens(steps: Iterable[Mapping[str, Any]]) -> list[SampledTokens | None]:
-    """The token IDs of the call that each of ``steps`` carries, or None for a step without valid ones."""
+    """The token IDs of the call that each of ``steps``, all steps of a trajectory, carries; None for a step without
+    valid ones. They are not valid when a step up to it says something else than when the trajectory was made
+    (``extra.reef.conversation_sha256``): a script can correct a recorded conversation, and its text then trains."""
     found: list[SampledTokens | None] = []
     calls: dict[str, SampledTokens] = {}
-    for step in steps:
+    for step, digest in with_digests(steps):
         sampled = step_tokens(step, calls)
-        found.append(sampled)
-        name = reef_extension(step).get("agent_record_id")
+        reef = reef_extension(step)
+        name = reef.get("agent_record_id")
         if sampled is not None and isinstance(name, str):
             calls[name] = sampled
+        found.append(sampled if reef.get(CONVERSATION_DIGEST, digest) == digest else None)
     return found
+
+
+def with_digests(steps: Iterable[Mapping[str, Any]]) -> Iterator[tuple[Mapping[str, Any], str]]:
+    """Each of ``steps`` with the SHA-256 of what the steps up to it say (``STEP_TEXT``)."""
+    said = hashlib.sha256()
+    for step in steps:
+        text = canonical_json({name: step[name] for name in STEP_TEXT if step.get(name) is not None})
+        said.update(text.encode("utf-8", "surrogatepass"))
+        yield step, said.hexdigest()
 
 
 def step_tokens(step: Mapping[str, Any], calls: Mapping[str, SampledTokens]) -> SampledTokens | None:
@@ -136,17 +154,18 @@ def step_tokens(step: Mapping[str, Any], calls: Mapping[str, SampledTokens]) -> 
     return SampledTokens(ids, prompt_length, len(ids), max(largest, max(prompt, default=0), max(completion)))
 
 
-def share_token_ids(steps: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+def share_token_ids(steps: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """``steps`` with each token ID once. When the prompt of a step's call starts with tokens of the call before it,
     ``extra.reef.shared_prompt`` names that call, the number of these tokens and the prompt IDs after them, and
-    replaces ``metrics.prompt_token_ids``. ``sampled_tokens`` reads both forms.
+    replaces ``metrics.prompt_token_ids``. ``sampled_tokens`` reads both forms. ``extra.reef.conversation_sha256`` of
+    the step is the digest of the conversation up to it (``with_digests``).
 
     Each call of an agent sends its whole conversation again, so the prompts of a conversation together grow with the
     square of the number of its calls."""
     found: list[dict[str, Any]] = []
     name = ""
     sequence: list[int] = []
-    for step in steps:
+    for step, digest in with_digests(steps):
         metrics, reef = step.get("metrics") or {}, reef_extension(step)
         prompt, completion = metrics.get("prompt_token_ids"), metrics.get("completion_token_ids")
         called = reef.get("agent_record_id")
@@ -154,16 +173,13 @@ def share_token_ids(steps: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
             count = common_length(sequence, prompt)
             new = prompt[count:]
             if valid_token_ids(new) and valid_token_ids(completion):
+                reef = {**reef, CONVERSATION_DIGEST: digest}
                 if count:
-                    shared = {"agent_record_id": name, "token_count": count, "new_token_ids": new}
-                    kept = {key: value for key, value in metrics.items() if key != "prompt_token_ids"}
-                    step = {
-                        **step,
-                        "metrics": kept,
-                        "extra": {**step["extra"], "reef": {**reef, SHARED_PROMPT: shared}},
-                    }
+                    reef[SHARED_PROMPT] = {"agent_record_id": name, "token_count": count, "new_token_ids": new}
+                    metrics = {key: value for key, value in metrics.items() if key != "prompt_token_ids"}
+                step = {**step, "metrics": metrics, "extra": {**step["extra"], "reef": reef}}
                 name, sequence = called, [*prompt, *completion]
-        found.append(step)
+        found.append(dict(step))
     return found
 
 

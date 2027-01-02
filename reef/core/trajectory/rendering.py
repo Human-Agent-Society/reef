@@ -377,21 +377,22 @@ def agent_turns(
         for step, invalid in zip(agent_steps, invalid_arguments, strict=True)
     ]
     positions = [index for index, message in enumerate(conversation) if message["role"] == "assistant"]
+    sampled = [tokens for step, tokens in zip(steps, sampled_tokens(steps), strict=True) if step["source"] == "agent"]
     unnamed = CallSettings(last_call_arguments(trajectory), trajectory_tools(trajectory))
     turns = [
         AgentTurn(
             position,
             call,
             unnamed if call is None else call.settings,
-            None if call is None else sampled,
+            None if call is None else tokens,
             isinstance(reef_extension(step).get("agent_record_id"), str),
             not is_copied and not is_abnormal,
         )
-        for position, step, call, sampled, is_copied, is_abnormal in zip(
+        for position, step, call, tokens, is_copied, is_abnormal in zip(
             positions,
             agent_steps,
             source_calls(trajectory),
-            sampled_tokens(agent_steps),
+            sampled,
             copied,
             abnormal,
             strict=True,
