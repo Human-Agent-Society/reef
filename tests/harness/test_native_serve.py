@@ -1610,21 +1610,34 @@ def test_resumed_sessions_count_json_records_including_unicode_line_separators(p
 
 
 @pytest.mark.property
-@settings(deadline=None, max_examples=4)
-@given(st.sampled_from(["head", "pinned"]), st.sampled_from([PermissionError, FileNotFoundError]))
+@settings(deadline=None, max_examples=6)
+@given(st.sampled_from(["head", "pinned"]), st.sampled_from([PermissionError, FileNotFoundError, RuntimeError]))
 @example("head", PermissionError)
-def test_a_failed_socket_bind_releases_the_watch_proxy_and_mount(follow: str, error: type[OSError]) -> None:
+@example("head", RuntimeError)
+def test_failed_startup_releases_the_watch_proxy_and_mount(follow: str, error: type[Exception]) -> None:
     with TemporaryDirectory() as directory, contextlib.closing(FakeReef()) as reef:
         reef.publish("r1", RULES)
         server = Server(pulled_tree(Path(directory), reef, "r1"), scenario=SCENARIO, follow=follow)
+        if error is RuntimeError:
+            failure = error("watch thread cannot start")
+            start = threading.Thread.start
+
+            def start_unless_watch(thread: threading.Thread) -> None:
+                if thread.name == "reef-native-poll":
+                    raise failure
+                start(thread)
+
+            fault = patch.object(threading.Thread, "start", start_unless_watch)
+        else:
+            failure = error("cannot bind")
+            fault = patch.object(socketserver.ThreadingUnixStreamServer, "__init__", side_effect=failure)
         try:
-            with (
-                patch.object(socketserver.ThreadingUnixStreamServer, "__init__", side_effect=error("cannot bind")),
-                pytest.raises(error, match="cannot bind"),
-            ):
+            with fault, pytest.raises(error) as caught:
                 server.start()
+            assert caught.value is failure
             assert server._watch._thread is None
             assert server._proxy.server is None
             assert not server.mounts_dir.exists()
+            assert not server._started
         finally:
             server.stop()
