@@ -219,13 +219,18 @@ class TreeLayout:
         return locations[0] if locations else None
 
 
+def is_normal_relative(path: str) -> bool:
+    """Whether ``path`` is relative, has no ``..`` segment, and is in its normal form."""
+    pure = PurePosixPath(path)
+    return not pure.is_absolute() and ".." not in pure.parts and str(pure) == path
+
+
 def check_template(template: str, where: str) -> bool:
     """Whether ``template`` holds ``{name}``; TreeLayoutError when it is not a relative path with at most one
     ``{name}`` inside one segment and no other brace."""
     if not isinstance(template, str) or not template:
         raise TreeLayoutError(f"{where} must be a relative path")
-    pure = PurePosixPath(template)
-    if pure.is_absolute() or ".." in pure.parts or str(pure) != template:
+    if not is_normal_relative(template):
         raise TreeLayoutError(f"{where} {template!r} must be a normal relative path")
     count = template.count(PLACEHOLDER)
     if count > 1 or template.replace(PLACEHOLDER, "").count("{") or template.replace(PLACEHOLDER, "").count("}"):
