@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
-from reef.core.limited_gzip import LimitedGzipFile, UnpackedSizeError
+from reef.core.limited_archive import ArchiveLimitError, open_limited_tar
 from reef.core.tasks.harbor import TASK_NAME_PATTERN
 from reef.storage.data.local_tasks import task_limit_errors
 
@@ -26,8 +26,8 @@ DEFAULT_MAX_TASK_ARCHIVE_BYTES = 512 * 1024 * 1024
 #: The most bytes that the files of one archive unpack to. A small gzip body can unpack to far more than its size,
 #: and the route unpacks the whole archive to local disk. A larger task uses the reference form.
 MAX_ARCHIVE_UNPACKED_BYTES = 8 * 1024**3
-#: The most bytes of its headers, which are in memory while the archive unpacks.
-MAX_ARCHIVE_HEADER_BYTES = 256 * 1024 * 1024
+#: The most files and directories of one archive, whose names are in memory while it unpacks.
+MAX_ARCHIVE_ENTRIES = 250_000
 
 
 def unpack_task_archive(archive: Path, target: Path, *, max_unpacked_bytes: int | None = None) -> tuple[Path, ...]:
@@ -37,7 +37,7 @@ def unpack_task_archive(archive: Path, target: Path, *, max_unpacked_bytes: int 
     (``TASK_NAME_PATTERN``); a top-level file, a link, a device, an absolute path, a ``..`` component or another
     top-level name is refused with ``ValueError``, as is an archive of no task or of more than
     ``MAX_TASKS_PER_UPLOAD`` tasks, one that unpacks to more than ``max_unpacked_bytes``
-    (``MAX_ARCHIVE_UNPACKED_BYTES`` without it), one with more than ``MAX_ARCHIVE_HEADER_BYTES`` of headers, and a
+    (``MAX_ARCHIVE_UNPACKED_BYTES`` without it), one of more than ``MAX_ARCHIVE_ENTRIES``, and a
     task that breaks a limit of ``reef.storage.data.local_tasks.task_limit_errors``.
     Nothing is unpacked then.
     """
@@ -45,11 +45,8 @@ def unpack_task_archive(archive: Path, target: Path, *, max_unpacked_bytes: int 
     try:
         with (
             archive.open("rb") as packed,
-            LimitedGzipFile(packed, limit, MAX_ARCHIVE_HEADER_BYTES) as unpacked,
-            tarfile.open(fileobj=unpacked, mode="r:") as tar,
+            open_limited_tar(packed, max_bytes=limit, max_members=MAX_ARCHIVE_ENTRIES) as (tar, members),
         ):
-            members = tar.getmembers()
-            unpacked.end_headers()
             tasks: dict[str, list[tuple[str, int | None]]] = {}
             for member in members:
                 path = PurePosixPath(member.name)
@@ -71,14 +68,12 @@ def unpack_task_archive(archive: Path, target: Path, *, max_unpacked_bytes: int 
                     raise ValueError(f"{name!r} is not a task name: it must match {TASK_NAME_PATTERN.pattern}")
             if len(tasks) > MAX_TASKS_PER_UPLOAD:
                 raise ValueError(f"an upload holds at most {MAX_TASKS_PER_UPLOAD} tasks")
-            # A sparse file takes less of the stream than of the disk.
-            unpacked.check_end(sum(member.size for member in members if member.isfile()))
             for name, entries in sorted(tasks.items()):
                 errors = task_limit_errors(entries)
                 if errors:
                     raise ValueError(f"task {name!r} breaks a limit: " + " ".join(error.message for error in errors))
             tar.extractall(target, filter="data")
-    except UnpackedSizeError as exc:
+    except ArchiveLimitError as exc:
         raise ValueError(f"{exc}; create larger tasks by reference to the task file store") from exc
     except (tarfile.TarError, EOFError, OSError, zlib.error) as exc:
         raise ValueError(f"the body is not a gzip-compressed tar archive: {exc}") from exc

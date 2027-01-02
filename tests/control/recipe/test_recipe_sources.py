@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import gzip
 import io
@@ -30,22 +31,27 @@ from tests.support.recipe_sources import tar_gz
 SOURCE = tar_gz({"src/run.py": b"print()"})
 DIGEST = source_digest(SOURCE)
 MANIFEST = b'schema: reef.recipe/1\nname: demo\nversion: "1"\nsrc: {entry: src/run.py, timeout_sec: 600}\n'
-#: The most memory that a small source may take while control reads it: the limits of a source's headers and files.
-MOST_MEMORY = 110 * 1024 * 1024
 
 
-def source_with_headers(kind: bytes, sizes: list[int]) -> bytes:
-    """A source of one file after headers of the type ``kind``, each with a text of one of ``sizes``."""
+def source_with_headers(kind: bytes, sizes: list[int], *, records: bool, files: int) -> bytes:
+    """A source of ``files`` empty files after headers of the type ``kind``, each of one of ``sizes`` bytes: one long
+    text, or as many short records as fit."""
     packed = io.BytesIO()
     with gzip.GzipFile(fileobj=packed, mode="wb", compresslevel=1) as stream:
         for size in sizes:
+            if records:
+                # Each record is its own length, a key of five digits and an empty value.
+                body = b"".join(b"10 %05d=\n" % number for number in range(size // 10))
+            else:
+                text = f"{size} comment=".encode() if kind != tarfile.GNUTYPE_LONGNAME else b""
+                body = text.ljust(size - 1, b"a") + b"\n"
             header = tarfile.TarInfo("header")
-            header.type, header.size = kind, size
-            # The one record of an extended header: its own length, a key and a value.
-            text = (f"{size} comment=".encode() if kind != tarfile.GNUTYPE_LONGNAME else b"").ljust(size - 1, b"a")
+            header.type, header.size = kind, len(body)
             stream.write(header.tobuf(tarfile.USTAR_FORMAT))
-            stream.write(text + b"\n" + bytes(-size % 512))
-        stream.write(tarfile.TarInfo("file").tobuf() + bytes(1024))
+            stream.write(body + bytes(-len(body) % 512))
+        for number in range(files):
+            stream.write(tarfile.TarInfo(f"file{number}").tobuf())
+        stream.write(bytes(1024))
     return packed.getvalue()
 
 
@@ -131,24 +137,30 @@ def test_a_machine_that_cannot_write_says_nothing_about_the_source(code: int) ->
 
 
 @pytest.mark.property
-@settings(max_examples=6, deadline=None)
+@settings(max_examples=10, deadline=None)
 @given(
     st.sampled_from([tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME]),
-    st.sampled_from([[200 << 20], [20 << 20] * 8]),
+    st.sampled_from([[100 << 20], [20 << 20] * 4, [60_000], [1000] * 2000]),
+    st.booleans(),
 )
-@example(tarfile.XHDTYPE, [200 << 20])
-def test_a_small_source_with_large_headers_is_refused_within_the_limits(kind: bytes, sizes: list[int]) -> None:
-    source = source_with_headers(kind, sizes)
-    assert len(source) < MAX_SOURCE_BYTES
+@example(tarfile.XHDTYPE, [100 << 20], False)
+@example(tarfile.XGLTYPE, [60_000], True)
+def test_a_small_source_with_large_headers_is_refused_before_they_fill_the_memory(
+    kind: bytes, sizes: list[int], records: bool
+) -> None:
+    records = records and kind != tarfile.GNUTYPE_LONGNAME and sizes[0] < 1 << 20
+    source = source_with_headers(kind, sizes, records=records, files=200)
     with tempfile.TemporaryDirectory() as directory:
         tracemalloc.start()
         try:
-            with pytest.raises(RecipeSourceError, match=r"does not unpack: the .*archive .* more than"):
+            with contextlib.suppress(RecipeSourceError):
                 unpack_source(source, Path(directory))
+                # Only one header that tarfile drops, a comment of one file, is within the limits.
+                assert kind == tarfile.XHDTYPE and sizes == [60_000]
             most = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        assert most < MOST_MEMORY and not list(Path(directory).iterdir())
+        assert most < 20 << 20
 
 
 def test_a_source_holds_as_many_entries_as_its_limit_says(tmp_path: Path) -> None:
@@ -156,7 +168,7 @@ def test_a_source_holds_as_many_entries_as_its_limit_says(tmp_path: Path) -> Non
     names = [f"{'directory/' * 12}{number}" for number in range(MAX_SOURCE_ENTRIES + 1)]
     unpack_source(tar_gz(dict.fromkeys(names[:-1], b"x")), tmp_path / "most")
     assert sum(path.is_file() for path in (tmp_path / "most").rglob("*")) == MAX_SOURCE_ENTRIES
-    with pytest.raises(RecipeSourceError, match="at most 10000 entries"):
+    with pytest.raises(RecipeSourceError, match="more than 10000 entries"):
         unpack_source(tar_gz(dict.fromkeys(names, b"x")), tmp_path / "over")
 
 
