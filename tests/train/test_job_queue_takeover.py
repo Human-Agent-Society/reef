@@ -450,6 +450,12 @@ def test_delayed_external_submission_and_offline_cancel_are_fenced_across_worker
             worker.start()
             wait_until_no_stop_is_pending(worker)
             assert final.calls == [attempt] and not final.marker.exists()
+            # The stop worker that ends by itself is a fault, and one that was told to stop is not.
+            worker.stop_worker.begin_stop()
+            wait_until(lambda: not worker.stop_worker.thread.is_alive())
+            assert worker.health_snapshot()["healthy"] is False
+            worker.begin_stop()
+            assert worker.health_snapshot()["healthy"] is True
         with restart() as (queue, replay, worker, _):
             now += 60
             worker.stop_worker.run_round()

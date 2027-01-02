@@ -290,7 +290,7 @@ class TrainingJobWorker(QueueWorker):
                 training_stops_repeated=repeated,
                 training_stops_age_seconds=None if counted_at is None else round(time.monotonic() - counted_at, 3),
             )
-            if worker.thread is None or not worker.thread.is_alive():
+            if not self.stopped.is_set() and (worker.thread is None or not worker.thread.is_alive()):
                 snapshot["healthy"] = False
         return snapshot
 
