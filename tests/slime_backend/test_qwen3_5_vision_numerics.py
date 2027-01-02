@@ -22,6 +22,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 torch = pytest.importorskip("torch")
 
@@ -146,8 +148,12 @@ def test_local_rope_apply_matches_sglang():
 
 
 @pytest.mark.property
-def test_transformers_version_check():
-    for major, minor, patch in product(range(4, 7), range(11, 21), (0, 1, 17)):
+@given(patch=st.integers(0, 999))
+@example(patch=0)  # Transformers 5.19.0 was rejected by the legacy version gate.
+@example(patch=1)
+@example(patch=17)
+def test_supported_vision_apis_ignore_patch_version(patch):
+    for major, minor in product(range(4, 7), range(11, 21)):
         version = f"{major}.{minor}.{patch}"
         assert numerics.transformers_api_supported(version) is (major == 5 and minor in {12, 13, 19}), version
 
@@ -219,7 +225,10 @@ def test_rotary_uses_fp32_inv_freq_in_bf16_model():
         for sample in (rows, rows[torch.tensor([15, 0, 15, 5, 2])]):
             expected = (sample.unsqueeze(-1) * inv_freq).flatten(1)
             if axial:
-                cos, sin = rotary(torch.zeros(1, dtype=torch.bfloat16), sample)
+                # A different default device must not control where inverse frequencies are evaluated.
+                x = torch.zeros(1, dtype=torch.bfloat16)
+                with torch.device("meta"):
+                    cos, sin = rotary(x, sample)
                 assert cos.dtype == sin.dtype == torch.float32
                 assert torch.equal(cos, expected.cos().repeat(1, 2))
                 assert torch.equal(sin, expected.sin().repeat(1, 2))

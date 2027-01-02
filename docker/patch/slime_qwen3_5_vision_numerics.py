@@ -20,8 +20,10 @@ images). So the image features (and the log-probs of image samples) differ betwe
 The tower is also called once per image, because the GEMM and attention kernels that run depend on the total
 sequence length of the call.
 
-The match is exact only under three conditions:
+The match is exact only under these conditions:
 
+- The engine leaves ``rl_on_policy_target`` unset. SGLang 1.0.1 otherwise forces CPU computation of inverse
+  frequencies even for CUDA models, which can round differently.
 - The engine uses the SDPA vision attention backend. For an engine that Slime starts, pass
   ``--sglang-mm-attention-backend sdpa``. For an engine that Reef starts, set ``mm-attention-backend: sdpa``
   under ``inference.options``. On CUDA, SGLang uses another backend by default.
@@ -202,7 +204,9 @@ def match_sglang_vision_numerics(
         return (position_ids.unsqueeze(-1) * inv_freq).flatten(1)
 
     def axial_rotary_forward(self, x, position_ids):
-        inv_freq, scaling = self.compute_axial_rope_parameters(self.config, device=position_ids.device)
+        # Transformers 5.19 moves the result only after pow. Match SGLang's model construction device.
+        with torch.device(position_ids.device):
+            inv_freq, scaling = self.compute_axial_rope_parameters(self.config, device=position_ids.device)
         angles = position_ids.unsqueeze(-1).float() * inv_freq
         return self.recomposition_frequencies(angles.cos() * scaling), self.recomposition_frequencies(
             angles.sin() * scaling
