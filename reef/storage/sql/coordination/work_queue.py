@@ -202,14 +202,16 @@ class SQLWorkQueue(SQLWorkClaims):
         self,
         queue: str,
         item_id: str,
-        moment: float,
+        moment: float | None,
         change: Callable[[WorkItem | None], Mapping[str, object] | None],
         *,
         announce: bool = False,
         select_records: bool = False,
         claim: WorkItem | None = None,
+        locked: bool = False,
     ) -> WorkItem | None:
-        """Store the change that ``change`` decides for one item at ``moment``, and return the stored item.
+        """Store the change that ``change`` decides for one item at ``moment``, and return the stored item. ``moment``
+        is None for the time at which the change is decided.
 
         ``change`` gets the item, or None when there is none. It returns the changes (``changed_values``), or None to
         leave the item as it is. It can run several times, so it must only decide, from its argument alone.
@@ -219,9 +221,10 @@ class SQLWorkQueue(SQLWorkClaims):
         On a database that ``commits_statements``, the item is read and decided without a lock, and the write checks
         that no other change came between. So the counter is held for one statement. A refusal or a write that loses
         several times is decided again under the lock, and so is each change of ``JOBS_QUEUE``, which can change
-        other tables with the item.
+        other tables with the item. ``locked`` asks for the lock from the start, for a ``change`` that compares a
+        lease with the time after the wait for the lock.
         """
-        if self.database.commits_statements and queue != JOBS_QUEUE:
+        if self.database.commits_statements and queue != JOBS_QUEUE and not locked:
             for _ in range(UNLOCKED_TRIES):
                 with self.database.connection() as connection:
                     item = self.row(connection, queue, item_id)
@@ -231,7 +234,7 @@ class SQLWorkQueue(SQLWorkClaims):
                         break
                     if item is None or changes is None:
                         return item
-                    saved = self.write_unchanged_item(connection, item, moment, changes)
+                    saved = self.write_unchanged_item(connection, item, self.database.moment(moment), changes)
                 if saved is not None:
                     if announce:
                         self.announce(queue)
@@ -243,7 +246,7 @@ class SQLWorkQueue(SQLWorkClaims):
                 return item
             if select_records and changes.get("state") in FINAL_STATES:
                 self.select_job_records(connection, item, claim)
-            return self.write_item(connection, counters, item, moment, **changes)
+            return self.write_item(connection, counters, item, self.database.moment(moment), **changes)
 
     def change_held_item(
         self,
@@ -828,9 +831,9 @@ class SQLWorkQueue(SQLWorkClaims):
         require_text(name, "name")
         if name in TAKE_RESERVED_METADATA:
             raise ValueError(f"{name} is reserved for queue assignments")
-        moment = self.database.current_time()
 
         def set_value(item: WorkItem | None) -> Mapping[str, object] | None:
+            moment = self.database.current_time()
             if isinstance(lease, WorkItem):
                 if lease.worker_id is None:
                     raise WorkLeaseLostError(f"no worker holds the claim for {queue}/{item_id}")
@@ -878,7 +881,7 @@ class SQLWorkQueue(SQLWorkClaims):
                 return None
             return {"metadata_json": canonical_json({**item.metadata, name: value})}
 
-        return self.change_item(queue, item_id, moment, set_value)
+        return self.change_item(queue, item_id, None, set_value, locked=lease is not None)
 
 
 __all__ = ["SQLWorkQueue"]

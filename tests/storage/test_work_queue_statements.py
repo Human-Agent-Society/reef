@@ -2,7 +2,8 @@
 the two does to them."""
 
 import random
-import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
@@ -12,7 +13,12 @@ from reef.core.work.queue import NewWork
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.database import PostgresCoordinationDatabase
 from reef.storage.sql.coordination.work_queue import UNLOCKED_TRIES, SQLWorkQueue
-from reef.storage.sql.coordination.work_queue_claims import CANDIDATES, UNLOCKED_CLAIMS, ClaimRequest
+from reef.storage.sql.coordination.work_queue_claims import (
+    CANDIDATES,
+    MAX_CLAIM_WAIT,
+    UNLOCKED_CLAIMS,
+    ClaimRequest,
+)
 
 
 def work(item_id: str, **values) -> NewWork:
@@ -50,7 +56,7 @@ def test_the_usual_changes_open_no_transaction(queue, monkeypatch):
         taken = queue.take("q", "w", ["task"], fair_group=fair_group)
         queue.start("q", taken.id, "w", claim=taken)
         queue.append_progress("q", taken.id, "w", {"step": 1}, number=0, claim=taken)
-        queue.write_metadata("q", taken.id, "note", 1, lease=taken)
+        queue.write_metadata("q", taken.id, "note", 1)
         queue.finish("q", taken.id, "w", {}, claim=taken)
         queue.retry("q", taken.id)
         queue.cancel("q", taken.id, "stop")
@@ -140,18 +146,32 @@ def test_the_candidates_are_in_the_order_of_successive_claims(queue, fair_group,
     assert expected == taken_ids
 
 
-def test_a_lease_starts_after_the_wait_for_the_counter(queue):
+def while_the_counter_is_held(queue, seconds, operation):
+    """Start ``operation``, hold the counter for ``seconds``, and return the time of the release and the result."""
+    with ThreadPoolExecutor(1) as pool:
+        with queue.transaction("q"):
+            waiting = pool.submit(operation)
+            time.sleep(seconds)
+            assert not waiting.done()
+            released = queue.current_time()
+        return released, waiting.exception(10) or waiting.result()
+
+
+def test_an_attempt_and_its_lease_start_after_a_long_wait_for_the_counter(queue):
     queue.append(work("a"))
-    taken = []
-    worker = threading.Thread(target=lambda: taken.append(queue.take("q", "w", ["task"])))
-    with queue.transaction("q"):
-        worker.start()
-        worker.join(0.5)
-        assert worker.is_alive()
-        released = queue.current_time()
-    worker.join(10)
-    # The clocks of the process and of the server differ by a little.
-    assert taken[0].lease_expires_at >= released + queue.lease_seconds - 0.1
+    released, taken = while_the_counter_is_held(queue, MAX_CLAIM_WAIT + 0.3, lambda: queue.take("q", "w", ["task"]))
+    # The estimate of the server's time can change by a little.
+    assert min(taken.started_at, taken.attempt_started_at) >= released - 0.1
+    assert taken.lease_expires_at >= released + queue.lease_seconds - 0.1
+
+
+def test_a_lease_that_ends_during_the_wait_for_the_counter_writes_no_metadata(queue):
+    then = queue.current_time() - queue.lease_seconds + 0.4
+    queue.append(work("a"), now=then)
+    taken = queue.take("q", "w", ["task"], now=then)
+    _, error = while_the_counter_is_held(queue, 0.6, lambda: queue.write_metadata("q", "a", "note", 1, lease=taken))
+    assert isinstance(error, WorkLeaseLostError)
+    assert "note" not in queue.read("q", "a").metadata
 
 
 def test_an_item_of_a_queue_without_a_counter_can_change(queue):

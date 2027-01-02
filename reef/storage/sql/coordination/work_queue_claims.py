@@ -23,7 +23,6 @@ from sqlalchemy import (
     column,
     extract,
     func,
-    literal,
     select,
     true,
     union_all,
@@ -44,6 +43,10 @@ CANDIDATES = 32
 
 #: How often a claim looks without a lock before it looks under the lock.
 UNLOCKED_CLAIMS = 3
+
+#: The longest wait for the counter, in seconds, after which a claim without a lock still assigns its item. The times of
+#: the attempt and of its lease are from before the wait, so they are early by at most this.
+MAX_CLAIM_WAIT = 1.0
 
 
 @dataclass(frozen=True)
@@ -200,6 +203,8 @@ class SQLWorkClaims(SQLWorkQueueBase):
                     taken = self.claim_candidate(connection, claim, free, moment)
                 if taken is not None:
                     return taken
+                if now is None and self.database.current_time() - moment > MAX_CLAIM_WAIT:
+                    break
         return self.take_locked(claim)
 
     def look(self, claim: ClaimRequest, moment: float) -> dict[str, object]:
@@ -292,7 +297,8 @@ class SQLWorkClaims(SQLWorkQueueBase):
         """Assign the first of ``rows`` that did not change since it was read, in one statement, or return None.
 
         ``rows`` have no serial key: whether such an item can be taken depends on its own row alone. The statement
-        takes the next number, and with it the lock of the counter, before it locks an item.
+        takes the next number, and with it the lock of the counter, before it locks an item. It assigns nothing when it
+        waited for the counter longer than ``MAX_CLAIM_WAIT``: a deadline of the attempt counts from ``moment``.
         """
         item = self.table
         step = self.next_number(claim.queue)
@@ -314,7 +320,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
             )
             .render_derived()
         )
-        first = (
+        unlocked = (
             select(offered.c.item_id, offered.c.metadata_json, offered.c.started_at)
             .join_from(offered, item, item.c.item_id == offered.c.item_id)
             # The condition on ``step`` makes the database take the counter before this lock.
@@ -327,17 +333,17 @@ class SQLWorkClaims(SQLWorkQueueBase):
             .limit(1)
             .with_for_update(skip_locked=True, of=item)
             .correlate(step)
-            .lateral("first")
         )
+        if claim.now is None:
+            # The server's clock, which ``moment`` estimates, read after the wait for ``step``.
+            waited = cast(extract("epoch", func.clock_timestamp()), Float) - moment
+            unlocked = unlocked.where(waited <= MAX_CLAIM_WAIT)
+        first = unlocked.lateral("first")
         pick = (
             select(first.c.item_id, first.c.metadata_json, first.c.started_at, step.c.value)
             .select_from(step.join(first, true()))
             .cte("pick")
         )
-        leased_at: ColumnElement[float] = literal(moment, Float)
-        if claim.now is None:
-            # The wait for the counter can be longer than a lease, which starts when the wait ends.
-            leased_at = func.greatest(leased_at, cast(extract("epoch", func.clock_timestamp()), Float))
         taken = (
             update(item)
             .where(item.c.queue == claim.queue, item.c.item_id == pick.c.item_id)
@@ -346,7 +352,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
                 changed_at=moment,
                 state="assigned",
                 worker_id=claim.worker_id,
-                lease_expires_at=leased_at + self.lease_seconds,
+                lease_expires_at=moment + self.lease_seconds,
                 attempt_count=item.c.attempt_count + 1,
                 metadata_json=pick.c.metadata_json,
                 started_at=pick.c.started_at,
