@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -59,7 +59,7 @@ from reef.observability.base import (
     TrainingExperimentEvent,
 )
 from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import WorkQueue, WorkRefusedError
+from reef.storage.coordination.work_queue import ScenarioPages, WorkQueue, WorkRefusedError
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobCheckPendingError,
@@ -256,9 +256,24 @@ def scenario_job(queue: WorkQueue, scenario: str, job_id: str) -> dict[str, Json
     return job_json(item)
 
 
-def scenario_jobs(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
-    """The training jobs of ``scenario`` in ``queue``, oldest first, each as ``job_json`` gives it."""
-    return [job_json(item) for item in queue.items(JOBS_QUEUE, scenario=scenario)]
+def scenario_jobs(queue: WorkQueue, scenario: str, *, state: str | None = None) -> list[dict[str, JsonValue]]:
+    """The training jobs of ``scenario`` in ``queue``, in ``state`` when it is given, oldest first, each as ``job_json``
+    gives it."""
+    states = None if state is None else (state,)
+    return [job_json(item) for item in queue.items(JOBS_QUEUE, scenario=scenario, states=states)]
+
+
+def jobs_page(
+    queue: WorkQueue, scenarios: Collection[str], *, state: str | None, before_sequence: int | None, limit: int
+) -> tuple[list[tuple[str, dict[str, JsonValue]]], int | None]:
+    """At most ``limit`` training jobs of ``scenarios`` in ``state``, newest first, each as its scenario and its
+    ``job_json``, and the ``before_sequence`` of the next page: None after the last job. ``NotImplementedError`` for a
+    queue without ``ScenarioPages``."""
+    if not isinstance(queue, ScenarioPages):
+        raise NotImplementedError("this work queue cannot list the jobs of several scenarios")
+    found = queue.scenarios_page(JOBS_QUEUE, scenarios, state=state, before_sequence=before_sequence, limit=limit)
+    following = found[-1].created_sequence if len(found) == limit else None
+    return [(item.scenario, job_json(item)) for item in found], following
 
 
 def scenario_requests(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
@@ -626,6 +641,7 @@ __all__ = [
     "cancel_scenario_jobs",
     "checkpoint_content",
     "job_json",
+    "jobs_page",
     "listed_checkpoints",
     "resolved_job",
     "scenario_checks_key",

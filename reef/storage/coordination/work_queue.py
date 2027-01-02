@@ -233,6 +233,27 @@ class QueueOutcomes(ABC):
         """Read the outcome of each matching item once. The caller supplies the ordering."""
 
 
+class ScenarioPages(ABC):
+    """Optional read capability for one page over the items of several scenarios, which ``WorkQueue.page`` gives for one.
+
+    A queue that has it also extends this class; a caller checks with ``isinstance``.
+    """
+
+    @abstractmethod
+    def scenarios_page(
+        self,
+        queue: str,
+        scenarios: Collection[str],
+        *,
+        state: str | None = None,
+        before_sequence: int | None = None,
+        limit: int = 50,
+    ) -> tuple[WorkItem, ...]:
+        """Up to ``limit`` items of ``scenarios``, newest ``created_sequence`` first, from one snapshot. The arguments
+        are those of ``WorkQueue.page``. An item keeps its ``created_sequence``, and a new item gets a higher one than
+        every stored item, so pages that follow each other repeat and skip no item."""
+
+
 class WorkQueue(ABC):
     """A set of work queues in one store.
 
@@ -789,6 +810,7 @@ __all__ = [
     "LEASE_EXPIRED_ERROR",
     "FairGroup",
     "PrefixChanges",
+    "ScenarioPages",
     "WorkBacklog",
     "WorkConflictError",
     "WorkLeaseLostError",
