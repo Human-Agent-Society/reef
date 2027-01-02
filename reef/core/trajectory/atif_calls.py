@@ -273,20 +273,20 @@ def call_shape(payload: Mapping[str, Any]) -> CallShape | None:
 def atif_entries(payload: Mapping[str, Any], shape: CallShape, start: int = 0) -> list[list[dict[str, Any]]]:
     """The entries of ``payload``'s request values from position ``start`` on: the system field's value first, when
     ``shape`` names one, then each request message (``system_entry``, ``message_entry``)."""
-    values: list[Any] = list(payload[shape.message_field])
-    if shape.system_field is not None:
-        values.insert(0, payload[shape.system_field])
+    # Storing a child should not copy the shared prefix just to index its suffix.
+    messages = payload[shape.message_field]
     entries: list[list[dict[str, Any]]] = []
-    for index in range(start, len(values)):
-        if index == 0 and shape.system_field is not None:
+    if shape.system_field is not None:
+        if start == 0:
             # Only the stable prompt belongs to the prefix shared by descendants. A changing billing
             # header belongs to its own call, even when the next call has no header.
-            system = values[0]
+            system = payload[shape.system_field]
             if shape.provider == ANTHROPIC and isinstance(system, list):
                 system = strip_billing_header_blocks(system)
             entries.append(system_entry(system))
         else:
-            entries.append(message_entry(values[index], shape.provider, copied=True))
+            start -= 1
+    entries.extend(message_entry(messages[i], shape.provider, copied=True) for i in range(start, len(messages)))
     return entries
 
 
@@ -378,26 +378,23 @@ def folded_steps(entries: Sequence[Sequence[Mapping[str, Any]]]) -> list[dict[st
     Nothing joins the parts of the call's own reply.
     """
     steps: list[dict[str, Any]] = []
+    owners: dict[str, dict[str, Any]] = {}
     for entry in entries:
         for element in entry:
             if "source" in element:
                 is_reply = element["source"] == "agent" and not element.get("is_copied_context")
                 separator = "" if is_reply else "\n"
                 message = plain_message(element["message"], separator)
-                steps.append({"step_id": len(steps) + 1, **element, "message": message})
+                step = {"step_id": len(steps) + 1, **element, "message": message}
+                steps.append(step)
+                # Reusing an ID changes ownership only for subsequent results.
+                for call in element.get("tool_calls") or ():
+                    owners[call["tool_call_id"]] = step
                 continue
             result = dict(element)
             if "content" in result:
                 result["content"] = plain_message(result["content"], "\n")
-            call_id = result.get("source_call_id")
-            owner = next(
-                (
-                    candidate
-                    for candidate in reversed(steps)
-                    if any(call["tool_call_id"] == call_id for call in candidate.get("tool_calls") or [])
-                ),
-                None,
-            )
+            owner = owners.get(result["source_call_id"]) if "source_call_id" in result else None
             if owner is None:
                 steps.append(
                     {
