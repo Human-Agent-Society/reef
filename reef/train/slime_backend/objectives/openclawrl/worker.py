@@ -136,8 +136,10 @@ def openclawrl_actor_pre_train(actor: Any, rollout_data: dict) -> None:
         topk_indices, topk_log_probs, sampled_log_probs = student_topk_with_sampled(
             actor, rollout_data, budget, top_k=int(args.openclawrl_topk)
         )
-    rollout_data["topk_indices"] = topk_indices
-    rollout_data["topk_log_probs"] = topk_log_probs
+    if topk_indices:
+        # A pipeline stage that is not the last one has no rows: the loss does not run there.
+        rollout_data["topk_indices"] = topk_indices
+        rollout_data["topk_log_probs"] = topk_log_probs
     if not getattr(args, "use_routing_replay", False) and int(getattr(args, "context_parallel_size", 1) or 1) == 1:
         if sampled_log_probs and rollout_data.get("tokens"):
             device = rollout_data["tokens"][0].device
