@@ -26,7 +26,7 @@ finding.
 from __future__ import annotations
 
 import os
-import re
+import secrets
 import shutil
 import stat
 import sys
@@ -219,11 +219,13 @@ def launch_agent(
     Raises ``ProgramTimeoutError`` as the executor does, and ``ProgramLaunchError``
     when a file cannot be written or the process cannot start.
     """
+    shell_name = f"reef-launch-{secrets.token_hex(8)}"
     if stdin is not None:
         # A shell opens the input where the process runs, so this works in every executor: bwrap's own standard input
         # holds the environment, and a cloud sandbox has the run root's files but no pipe from here.
         files = {**files, STDIN_FILE: stdin}
-        argv = ["/bin/sh", "-c", 'exec "$@" <"$0"', str(home.absolute() / STDIN_FILE), *argv]
+        script = 'input=$1; shift; exec "$@" <"$input"'
+        argv = ["/bin/sh", "-c", script, shell_name, str(home.absolute() / STDIN_FILE), *argv]
     write_rendered(descriptor, files, home, str(home))
     state = tuple(home / PurePosixPath(relative) for relative in descriptor.writable_paths)
     try:
@@ -242,13 +244,9 @@ def launch_agent(
         writable_paths=(*state, *writable),
         readonly_paths=(*(home / PurePosixPath(relative) for relative in files), *readonly),
     )
-    # The shell starts its own error with its $0, whose directory a cloud sandbox changes. Without such an error the
-    # agent ran, and the exit code is its own.
-    if (
-        stdin is not None
-        and outcome.exit_code in SHELL_LAUNCH_FAILURES
-        and re.search(rf"^/.*/{re.escape(STDIN_FILE)}: ", outcome.stderr, re.MULTILINE)
-    ):
+    # The shell starts its own error with its $0, a name that the agent never sees. Without such an error the agent ran,
+    # and the exit code is its own.
+    if outcome.exit_code in SHELL_LAUNCH_FAILURES and f"{shell_name}: " in outcome.stderr:
         raise ProgramLaunchError(f"could not run harness binary: {outcome.stderr.strip()}")
     return outcome
 

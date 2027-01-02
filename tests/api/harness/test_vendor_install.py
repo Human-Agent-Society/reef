@@ -389,7 +389,7 @@ def test_only_the_implicit_binary_resolves_once_and_mounts_its_vendor_tree_reado
         assert not any(kind == "--bind" and path == str(prefix) for kind, path, _ in mounts)
         assert not any(path == str(prefix.parent) or path == str(Path.home()) for _, path, _ in mounts)
         # The shell before the binary opens the task as its standard input.
-        assert argv[argv.index("--") + 5] == str(binary)
+        assert argv[argv.index("--") + 6] == str(binary)
         assert "--unshare-net" not in argv
 
     seen.clear()
@@ -405,7 +405,7 @@ def test_only_the_implicit_binary_resolves_once_and_mounts_its_vendor_tree_reado
     assert len(seen) == 2
     for argv in seen:
         assert str(prefix) not in argv
-        assert argv[argv.index("--") + 5] == explicit
+        assert argv[argv.index("--") + 6] == explicit
     # The harness component binds the program as the executor does here: an explicit binary keeps the executor's own mounts.
     assert sandbox.for_program(AdapterProgram(get_adapter("pi")), binary=explicit) == (sandbox, explicit)
     assert explicit_calls == []

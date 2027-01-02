@@ -848,7 +848,7 @@ def test_deepseek_reads_the_highest_log_generation_per_session(tmp_path: Path) -
 
 
 @settings(max_examples=12, deadline=None)
-@given(st.sampled_from([0, 1, 2, 125, 126, 127]), st.sampled_from(["", "tool: not found"]))
+@given(st.sampled_from([0, 1, 2, 125, 126, 127]), st.sampled_from(["", "tool: not found", "/tmp/reef-stdin.txt: x"]))
 @example(127, "")
 def test_an_agent_that_ran_keeps_its_exit_code_and_only_a_missing_one_cannot_start(code: int, stderr: str) -> None:
     body = f"#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.stderr.write({stderr!r})\nsys.exit({code})\n"
