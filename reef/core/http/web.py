@@ -65,7 +65,7 @@ def attachment_header(name: str) -> dict[str, str]:
     defined. So for such a name ``filename`` has ``_`` in their place, and ``filename*`` has the name itself. A
     name of more bytes than a file system takes loses the end of its stem.
     """
-    suffix = PurePosixPath(name).suffix
+    suffix = ".tar.gz" if name.endswith(".tar.gz") else PurePosixPath(name).suffix
     stem = name.removesuffix(suffix).encode()[: MAX_FILE_NAME_BYTES - len(suffix.encode())]
     name = stem.decode(errors="ignore") + suffix
     plain = "".join(char if " " <= char <= "~" and char not in '"\\' else "_" for char in name)

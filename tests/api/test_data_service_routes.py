@@ -38,6 +38,7 @@ from reef.control.scenario.live_objects import LiveObjects
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import Caller, RequestAuthorizer
 from reef.core.http.routes import PublicRoute, RouteTarget
+from reef.core.http.web import attachment_header
 from reef.core.snapshot import SnapshotRef
 from reef.core.tasks.harbor import write_harbor_task
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, ItemCount
@@ -894,3 +895,8 @@ def test_each_stored_item_reads_downloads_and_deletes_by_its_id(item_ids: list[s
         stem = name.removesuffix(".json")
         assert item_id == stem or (item_id.startswith(stem) and len(f"{item_id}.json".encode()) > 255), item_id
     assert len(answers) == len(item_ids)
+
+
+def test_the_name_of_a_long_task_archive_keeps_its_whole_extension() -> None:
+    for name, kept in (("t" * 249, "t" * 248), ("t" * 248, "t" * 248)):
+        assert attachment_header(f"{name}.tar.gz")["Content-Disposition"] == f'attachment; filename="{kept}.tar.gz"'
