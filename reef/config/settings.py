@@ -298,7 +298,10 @@ class ServiceSettings:
         help=(
             "Keep the token IDs of each recorded call that Reef's own handler of SGLang, vLLM or Tinker ran, so that "
             "training uses the tokens that the model read and sampled. The client gets them only when its call asks "
-            "for them. With false, a record has them only then, and training renders the text of the other calls."
+            "for them. With false, a record has them only then, and training renders the text of the other calls. "
+            "A call whose prompt does not start with the tokens of the call before it trains as a sequence of its "
+            "own. An agent that leaves the model's reasoning out of its next request makes each call one, so a long "
+            "run of it trains many more tokens than its text."
         ),
     )
     inference_connection_limit: int | None = config_option(
