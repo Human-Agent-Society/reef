@@ -16,8 +16,9 @@ import struct
 import threading
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from urllib.parse import quote
 
@@ -30,16 +31,25 @@ from aiohttp import (
     ClientSession,
     ClientTimeout,
     DummyCookieJar,
+    TCPConnector,
 )
 from yarl import URL
 
 from reef.execution.sandbox.process import ProgramLaunchError
-from reef.execution.sandbox.relay import ANSWER_SECONDS, REOFFER_SECONDS, validate_answer_seconds
+from reef.execution.sandbox.relay import (
+    ANSWER_SECONDS,
+    REOFFER_SECONDS,
+    validate_answer_seconds,
+)
 
 logger = logging.getLogger(__name__)
 
-#: Concurrent polls per forwarded port: a long request (a trial) must not hold up the calls it makes itself.
+#: Concurrent polls per forwarded port. Each takes one request in a round trip, so they bound the rate of new calls and
+#: not the number of open ones.
 POLLERS = 8
+#: The most open polls and calls of a port together. Each holds two connections of the Reef host, and the sandbox
+#: chooses how many calls it makes.
+MAX_OPEN_CALLS = 256
 #: How long a new relay has to answer before the session gives up on it.
 RELAY_READY_S = 60.0
 #: Headers that describe one connection and never cross the tunnel.
@@ -229,13 +239,14 @@ class TunnelPump:
     ``tunnel_headers`` and the relay's ``secret`` in :data:`RELAY_SECRET_HEADER`. In ``tunnel_headers``, each name
     is an HTTP token and each value visible ASCII text (:data:`HEADER_VALUE`). No two names are equal ignoring case,
     and no name is :data:`RELAY_SECRET_HEADER`. The constructor raises ``ValueError`` for other headers; its message
-    names a header and never its value. ``active`` holds the IDs currently being answered, and ``completed`` maps
+    names a header and never its value. ``active`` maps the ID of each request
+    that is being answered to its task, ``room`` counts the places that are left of :data:`MAX_OPEN_CALLS`, and ``completed`` maps
     each finished ID to when it may be forgotten, so a reoffered request is answered once without leaking memory: an
     ID whose reply the relay took is kept ``COMPLETED_RETENTION_S``, one whose reply was lost as long as the relay
     can offer it again (``UNANSWERED_RETENTION_S``), and never more than ``MAX_COMPLETED_REQUESTS`` IDs. A reply
-    upload that the relay stops reading for ``UPLOAD_STALL_S`` fails, so it cannot hold a poller.
+    upload that the relay stops reading for ``UPLOAD_STALL_S`` fails, so it cannot hold a place.
     Purpose: :meth:`RemoteSession.forward_to` makes one for each destination. Each request to the relay (``/ready``,
-    ``/next``, ``/reply``) carries ``headers`` and never follows a redirect: a redirect fails the request, so no
+    ``/next``, ``/departed``, ``/reply``) carries ``headers`` and never follows a redirect: a redirect fails the request, so no
     header reaches another address. A request to the destination carries only the headers that the sandbox's process
     sent. The process gets a redirect or a cookie of the destination as it is: the pump neither follows nor keeps one.
     """
@@ -273,7 +284,8 @@ class TunnelPump:
         self.url = url
         self.destination = destination
         self.pollers = pollers
-        self.active: set[str] = set()
+        self.active: dict[str, asyncio.Task[bool]] = {}
+        self.room = asyncio.Semaphore(MAX_OPEN_CALLS)
         self.completed: OrderedDict[str, float] = OrderedDict()
         self.headers = {**(tunnel_headers or {}), RELAY_SECRET_HEADER: secret}
         self.ready = threading.Event()
@@ -325,13 +337,24 @@ class TunnelPump:
     async def main(self) -> None:
         try:
             async with (
-                ClientSession(trust_env=True) as tunnel,
-                ClientSession(auto_decompress=False, cookie_jar=DummyCookieJar()) as local,
+                # ``room`` bounds the connections; the limit of aiohttp, 100, would let calls keep out the polls.
+                ClientSession(trust_env=True, connector=TCPConnector(limit=0)) as tunnel,
+                ClientSession(
+                    auto_decompress=False, cookie_jar=DummyCookieJar(), connector=TCPConnector(limit=0)
+                ) as local,
             ):
                 if not await self.wait_ready(tunnel):
                     return
                 self.ready.set()
-                await asyncio.gather(*(self.poll(tunnel, local) for _ in range(self.pollers)))
+                try:
+                    await asyncio.gather(
+                        self.follow_departures(tunnel), *(self.poll(tunnel, local) for _ in range(self.pollers))
+                    )
+                finally:
+                    calls = list(self.active.values())
+                    for call in calls:
+                        call.cancel()
+                    await asyncio.gather(*calls, return_exceptions=True)
         except asyncio.CancelledError:
             return
 
@@ -351,46 +374,94 @@ class TunnelPump:
         return False
 
     async def poll(self, tunnel: ClientSession, local: ClientSession) -> None:
+        """Take one request of the relay after another. Each runs in a task of its own, so that a long call holds up no
+        other, and has a place in ``room`` from its poll to its end."""
         while True:
+            await self.room.acquire()
+            call: asyncio.Task[bool] | None = None
             try:
-                async with tunnel.get(
-                    f"{self.url}/next", headers=self.headers, allow_redirects=False, timeout=ClientTimeout(total=60)
-                ) as response:
-                    if response.status == 204:
-                        continue
-                    if response.status != 200:
-                        await asyncio.sleep(1)
-                        continue
-                    request = await response.json()
+                request = await self.ask_relay(tunnel, "/next")
+                if request is not None:
                     if not isinstance(request, dict) or not isinstance(request.get("id"), str):
                         raise ValueError("the relay gave out no request")
-            except asyncio.CancelledError:
-                raise
+                    call = self.start_call(tunnel, local, request)
             except (ClientError, OSError, ValueError, RuntimeError):
                 await asyncio.sleep(1)
-                continue
-            request_id = request["id"]
-            self.evict_completed()
-            if request_id in self.active or request_id in self.completed:
-                continue
-            self.active.add(request_id)
-            answered = False
-            try:
-                answered = await self.serve(tunnel, local, request)
             finally:
-                self.active.discard(request_id)
-                retention = (
-                    self.COMPLETED_RETENTION_S
-                    if answered
-                    else (
-                        self.UNANSWERED_RETENTION_S
-                        if self.answer_seconds is None
-                        else self.answer_seconds + REOFFER_SECONDS
-                    )
-                )
-                self.completed[request_id] = self.loop.time() + retention
-                self.completed.move_to_end(request_id)
-                self.evict_completed()
+                if call is None:
+                    self.room.release()
+
+    async def follow_departures(self, tunnel: ClientSession) -> None:
+        """End the call of each process that left. This needs no place in ``room``, which such calls can fill."""
+        known = 0
+        while True:
+            try:
+                answer = await self.ask_relay(tunnel, f"/departed/{known}")
+                if answer is not None:
+                    if not isinstance(answer, dict):
+                        raise ValueError("the relay gave out no departures")
+                    departed = answer.get("departed")
+                    if not isinstance(departed, list) or not all(isinstance(item, str) for item in departed):
+                        raise ValueError("the relay gave out no departures")
+                    self.end_departed(departed)
+                    known = int(answer["count"])
+            except (ClientError, OSError, ValueError, RuntimeError):
+                await asyncio.sleep(1)
+
+    async def ask_relay(self, tunnel: ClientSession, path: str) -> object:
+        """The JSON that the relay gives out at ``path``, or None when it had nothing for the length of a poll."""
+        async with tunnel.get(
+            f"{self.url}{path}", headers=self.headers, allow_redirects=False, timeout=ClientTimeout(total=60)
+        ) as response:
+            if response.status == 204:
+                return None
+            if response.status != 200:
+                raise RuntimeError(f"the relay answered HTTP {response.status}")
+            return await response.json()
+
+    def start_call(
+        self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]
+    ) -> asyncio.Task[bool] | None:
+        """Start the call of ``request``, or return None for a request that has one or needs none any more."""
+        request_id = request["id"]
+        self.evict_completed()
+        if request_id in self.active or request_id in self.completed:
+            return None
+        call = self.loop.create_task(self.serve(tunnel, local, request))
+        self.active[request_id] = call
+        call.add_done_callback(partial(self.end_call, request_id))
+        return call
+
+    def end_departed(self, departed: Iterable[str]) -> None:
+        """End the calls of the requests ``departed``. A departure can arrive before its request, which then never
+        starts."""
+        for request_id in departed:
+            call = self.active.get(request_id)
+            if call is not None:
+                call.cancel()
+            else:
+                self.complete(request_id, answered=True)
+
+    def end_call(self, request_id: str, call: asyncio.Task[bool]) -> None:
+        self.room.release()
+        self.active.pop(request_id)
+        error = None if call.cancelled() else call.exception()
+        if error is not None:
+            logger.error("a call through the sandbox tunnel failed", exc_info=error)
+        self.complete(request_id, answered=not call.cancelled() and error is None and call.result())
+
+    def complete(self, request_id: str, *, answered: bool) -> None:
+        """Keep the ID of a request that needs no call any more, for as long as the relay can give it out again."""
+        retention = (
+            self.COMPLETED_RETENTION_S
+            if answered
+            else (
+                self.UNANSWERED_RETENTION_S if self.answer_seconds is None else self.answer_seconds + REOFFER_SECONDS
+            )
+        )
+        self.completed[request_id] = self.loop.time() + retention
+        self.completed.move_to_end(request_id)
+        self.evict_completed()
 
     async def serve(self, tunnel: ClientSession, local: ClientSession, request: Mapping[str, Any]) -> bool:
         """Answer ``request`` on the relay: whether the relay took an answer for it, a reply or an abort."""

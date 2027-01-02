@@ -26,6 +26,8 @@ from reef.protocol.base import JsonValue, ReefError, object_copy
 #: The value of ``schema`` that this module reads.
 RECIPE_SCHEMA = "reef.recipe/1"
 MANIFEST_FILE = "recipe.yml"
+#: The most bytes of ``recipe.yml`` and of the report's schema. Their parsed values take many times as much memory.
+MAX_MANIFEST_FILE_BYTES = 256 * 1024
 DOCKERFILE = PurePosixPath("environment/Dockerfile")
 #: The actions that ``permissions.actions`` can allow. The recipe API refuses an action outside the list.
 RECIPE_ACTIONS = frozenset(
@@ -298,7 +300,11 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     if not manifest_path.is_file():
         raise RecipeManifestError(f"the recipe directory {directory} has no {MANIFEST_FILE}")
     try:
-        document, repeated = load_yaml_document(manifest_path.read_text(encoding="utf-8"))
+        text = small_file_text(manifest_path, MANIFEST_FILE)
+        if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(text, yaml.SafeLoader)):
+            # Aliases of aliases make a value of any size from a few lines.
+            raise RecipeManifestError(f"{MANIFEST_FILE} has a YAML alias (*name): write the value out")
+        document, repeated = load_yaml_document(text)
         if repeated:
             raise RecipeManifestError(f"{MANIFEST_FILE} repeats keys: {'; '.join(repeated)}")
     except yaml.MarkedYAMLError as exc:
@@ -324,12 +330,21 @@ def read_recipe_manifest(directory: Path) -> RecipeManifest:
     if manifest.report_schema is not None:
         schema_path = directory / manifest.report_schema
         try:
-            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            schema = json.loads(small_file_text(schema_path, str(manifest.report_schema)))
+        except RecipeManifestError:
+            raise
         except (OSError, ValueError, RecursionError) as exc:
             raise RecipeManifestError(f"report names {manifest.report_schema}, which is not a JSON file") from exc
         if not isinstance(schema, dict):
             raise RecipeManifestError(f"report names {manifest.report_schema}, which is not a JSON object")
     return manifest
+
+
+def small_file_text(path: Path, label: str) -> str:
+    """The UTF-8 text of ``path``; ``RecipeManifestError`` when it has more than ``MAX_MANIFEST_FILE_BYTES``."""
+    if path.stat().st_size > MAX_MANIFEST_FILE_BYTES:
+        raise RecipeManifestError(f"{label} has more than {MAX_MANIFEST_FILE_BYTES} bytes")
+    return path.read_text(encoding="utf-8")
 
 
 def number(value: object, label: str) -> float:

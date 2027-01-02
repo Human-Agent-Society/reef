@@ -180,13 +180,10 @@ def openclawrl_loss(
     ``args.openclawrl_subset_mode`` names the ids that the distillation term compares, and
     ``args.openclawrl_hint_selection`` names the rule that selects a teacher candidate for each token:
 
-      * ``subset_mode in {student, overlap}``: the batch holds one tensor for each candidate (the ``*_cand``
-        keys), and the term selects k*(t) itself. Under ``student`` the teacher's log-probabilities are
-        GATHERED at S^q (constant indices across k); the per-(k, t) selection signal travels in
-        ``prm_teacher_native_topk_indices_cand``.
-      * ``subset_mode == "teacher"``: the term reads single-candidate keys (``prm_teacher_topk_log_probs``,
-        ``prm_teacher_topk_indices``), which upstream's actor makes after it selects k* and gathers the
-        student's old log-probabilities at the chosen S^p.
+      * ``student``: the student's top-K S^q. The teacher's log-probabilities are GATHERED at S^q (constant
+        indices across k); the per-(k, t) selection signal travels in ``prm_teacher_native_topk_indices_cand``.
+      * ``teacher``: the top-K S^p of the selected candidate. ``opd_capture_vs_actor_logp_abs_mean`` is then 0.
+      * ``overlap``: the ids in both S^q and the selected candidate's S^p.
     """
     hint_selection = args.openclawrl_hint_selection
     subset_mode = args.openclawrl_subset_mode

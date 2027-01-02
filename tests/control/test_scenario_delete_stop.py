@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -43,6 +44,9 @@ def test_a_stop_at_any_moment_ends_the_wait_of_the_cleanup(tmp_path: Path, momen
 
             def run(*args, **kwargs):
                 nonlocal stopped
+                # The other workers of control take items from the same queue.
+                if threading.current_thread() is not sweeper.thread:
+                    return original(*args, **kwargs)
                 if moment == step and not stopped:
                     stopped = True
                     sweeper.begin_stop()

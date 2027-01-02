@@ -148,7 +148,7 @@ The keys of `algorithm_options`
 | `w-opd` | number | `1.0` | The weight of the distillation term. |
 | `adv-diff-clip` | number | `1.0` | The bound on the teacher's advantage of one token ID; 0 or less sets no bound. |
 | `hint-selection` | string | `sequence_optimal` | The rule that selects one of a turn's hints for each token: `shortest`, `token_optimal` or `sequence_optimal`. |
-| `subset-mode` | string | `student` | Whose token IDs the distillation term compares: `student`, `teacher`, or `overlap` for the IDs of both. |
+| `subset-mode` | string | `student` | Whose top-K token IDs the distillation term compares: the `student`'s, those of the selected `teacher` candidate, or the `overlap` of the two. |
 | `topk` | integer | `4` | How many of the student's most likely token IDs each position compares. |
 
 ### Deployment file

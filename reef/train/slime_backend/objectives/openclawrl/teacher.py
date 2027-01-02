@@ -1,4 +1,4 @@
-"""GPU workers: OpenClaw-RL's Megatron teacher, exact per-candidate log-probs at S^q.
+"""GPU workers: OpenClaw-RL's Megatron teacher, exact per-candidate log-probs at the ids that the loss compares.
 
 Upstream's topk-select loss REQUIRES a Megatron PRM teacher — its launcher
 forces ``OPENCLAW_COMBINE_OPD_TEACHER_SOURCE=megatron`` with the comment that
@@ -13,8 +13,10 @@ K-loop — one forward-only pass per candidate slot, cyclically reusing a
 sample's candidates up to ``K_max`` (``hint_opd_select`` semantics) — and
 fills the three batch keys the loss kernel consumes:
 
-* ``prm_teacher_topk_log_probs_cand``  [K_i, R, K]  teacher log-probs at S^q
-* ``prm_teacher_topk_indices_cand``    [K_i, R, K]  S^q broadcast per cand
+* ``prm_teacher_topk_indices_cand``    [K_i, R, K]  the ids that the teacher is scored at: under
+  ``--openclawrl-subset-mode`` ``student`` the student's top-K S^q, the same for each candidate; under ``overlap``
+  and ``teacher`` the candidate's own top-K S^p
+* ``prm_teacher_topk_log_probs_cand``  [K_i, R, K]  teacher log-probs at these ids
 * ``prm_teacher_native_topk_indices_cand`` [K_i, R, K] the teacher's own
   top-K ids (the overlap-selection signal for ``sequence_optimal``)
 
@@ -60,7 +62,9 @@ def gather_teacher_rows(
     with_entropy: bool = False,
     sq_indices: list[torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
-    """``forward_only`` callback: per sample, teacher rows at S^q.
+    """``forward_only`` callback: per sample, the teacher's own top-K ids, and its log-probs at the ids to compare.
+
+    With ``args.openclawrl_subset_mode`` ``student`` these are ``sq_indices``, else the teacher's own top-K.
 
     Indexing mirrors ``get_log_probs_and_entropy``'s cp1 branch exactly: the
     packed stream concatenates samples by ``total_length``, and the logits
@@ -84,6 +88,7 @@ def gather_teacher_rows(
     tp_world = dist.get_world_size(group=tp_group) if dist.is_initialized() else 1
     tp_rank = dist.get_rank(group=tp_group) if dist.is_initialized() else 0
 
+    is_scored_at_student_ids = args.openclawrl_subset_mode == "student"
     teacher_log_probs: list[torch.Tensor] = []
     teacher_topk_token_ids: list[torch.Tensor] = []
     with torch.no_grad():
@@ -107,16 +112,19 @@ def gather_teacher_rows(
         if row_chunks and len(widths) == 1 and sum(lengths) > 0:
             all_rows = torch.cat(row_chunks, dim=0)
             all_sq = torch.cat(sq_chunks, dim=0)
-            all_lp = gather_log_probs_at_ids(all_rows, all_sq, tp_group, tp_world, tp_rank).cpu()
-            all_native = native_topk_ids(all_rows, all_sq.size(-1), tp_group, tp_world, tp_rank).cpu()
+            all_native = native_topk_ids(all_rows, all_sq.size(-1), tp_group, tp_world, tp_rank)
+            scored_ids = all_sq if is_scored_at_student_ids else all_native
+            all_lp = gather_log_probs_at_ids(all_rows, scored_ids, tp_group, tp_world, tp_rank).cpu()
             teacher_log_probs = list(all_lp.split(lengths, dim=0))
-            teacher_topk_token_ids = list(all_native.split(lengths, dim=0))
+            teacher_topk_token_ids = list(all_native.cpu().split(lengths, dim=0))
         else:
             for rows, sq in zip(row_chunks, sq_chunks, strict=True):
-                teacher_log_probs.append(gather_log_probs_at_ids(rows, sq, tp_group, tp_world, tp_rank).cpu())
-                teacher_topk_token_ids.append(native_topk_ids(rows, sq.size(-1), tp_group, tp_world, tp_rank).cpu())
+                native = native_topk_ids(rows, sq.size(-1), tp_group, tp_world, tp_rank)
+                scored_ids = sq if is_scored_at_student_ids else native
+                teacher_log_probs.append(gather_log_probs_at_ids(rows, scored_ids, tp_group, tp_world, tp_rank).cpu())
+                teacher_topk_token_ids.append(native.cpu())
     return torch.empty((0,), device=logits.device), {
-        "lp_at_sq": teacher_log_probs,
+        "teacher_log_probs": teacher_log_probs,
         "native_topk": teacher_topk_token_ids,
     }
 
@@ -247,7 +255,7 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
             [len(schedule)],
         )
         if result:
-            for owner, lp, native in zip(flat_owners, result["lp_at_sq"], result["native_topk"], strict=True):
+            for owner, lp, native in zip(flat_owners, result["teacher_log_probs"], result["native_topk"], strict=True):
                 collected_lp[owner].append(lp)
                 collected_native[owner].append(native)
     finally:
@@ -256,13 +264,16 @@ def compute_openclaw_teacher_cands(actor: Any, rollout_data: dict[str, Any]) -> 
     if not any(collected_lp):
         return  # not the last pipeline stage; the loss does not run here
     rollout_data["prm_teacher_topk_log_probs_cand"] = [torch.stack(rows).to(torch.float32) for rows in collected_lp]
-    rollout_data["prm_teacher_native_topk_indices_cand"] = [
-        torch.stack(rows).to(torch.long) for rows in collected_native
-    ]
-    rollout_data["prm_teacher_topk_indices_cand"] = [
-        sq.to(torch.long).cpu().unsqueeze(0).expand(len(rows), -1, -1).contiguous()
-        for sq, rows in zip(sq_rows, collected_lp, strict=True)
-    ]
+    native_ids = [torch.stack(rows).to(torch.long) for rows in collected_native]
+    rollout_data["prm_teacher_native_topk_indices_cand"] = native_ids
+    rollout_data["prm_teacher_topk_indices_cand"] = (
+        [
+            sq.to(torch.long).cpu().unsqueeze(0).expand(len(rows), -1, -1).contiguous()
+            for sq, rows in zip(sq_rows, collected_lp, strict=True)
+        ]
+        if args.openclawrl_subset_mode == "student"
+        else native_ids
+    )
 
 
 __all__ = ["TeacherRowsAtSelectedIds", "compute_openclaw_teacher_cands", "gather_teacher_rows"]

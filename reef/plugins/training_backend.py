@@ -36,6 +36,7 @@ from reef.core.components import ComponentEntry, SnapshotComponents
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import DeployConfigError
 from reef.core.messages import DeclarativeMessage, Message
+from reef.core.prompt_encoding import PromptCut, PromptTokens
 from reef.core.snapshot import RootSource, SnapshotRef
 from reef.core.tasks.harbor import primary_reward
 from reef.core.training_jobs import JobStatus, SavedCheckpoint, TrainingAttempt
@@ -156,6 +157,8 @@ __all__ = [
     "JobStatus",
     "JobTask",
     "Message",
+    "PromptCut",
+    "PromptTokens",
     "RecoverableTrainingComponent",
     "RenderedTrajectory",
     "RootSource",

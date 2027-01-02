@@ -26,10 +26,12 @@ import re
 import sys
 import threading
 from array import array
+from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from itertools import count, groupby
-from typing import Any
+from typing import Any, NamedTuple
 
 import tokenizers
 from tokenizers import Tokenizer, decoders, normalizers, pre_tokenizers
@@ -136,6 +138,57 @@ def longest_match_pattern(contents: Sequence[str]) -> str:
     return f"{re.escape(prefix)}(?:{branches}){'?' if len(endings) < len(contents) else ''}"
 
 
+def shared_length(left: str, right: str) -> int:
+    """The number of characters at the start of ``left`` and ``right`` that are the same."""
+    if right.startswith(left):
+        return len(left)
+    limit = min(len(left), len(right))
+    shared = 0
+    # Each step adds one binary digit of the length, the largest first, so all steps together read each text once.
+    size = 1 << limit.bit_length()
+    while size := size // 2:
+        end = shared + size
+        if end <= limit and left[shared:end] == right[shared:end]:
+            shared = end
+    return shared
+
+
+class PromptCut(NamedTuple):
+    """An added token in a prompt: its offsets ``start`` < ``end`` in the text, and the number of token IDs up to and
+    with it, at least 1."""
+
+    start: int
+    end: int
+    id_count: int
+
+
+@dataclass
+class PromptTokens:
+    """The token IDs of the latest of several prompts, each most often a longer form of the one before it.
+
+    Values: ``ids`` are the IDs of the latest prompt, empty before the first. ``text`` is its text and ``cuts`` are its
+    added tokens in order; both are empty when only its IDs are known (``replace`` from 0).
+    Purpose: one trajectory has one. ``PromptEncoder.encode_next`` changes only the end that differs, so that all
+    prompts of a conversation together cost one encode of the last one.
+    """
+
+    ids: list[int] = field(default_factory=list)
+    text: str = ""
+    cuts: list[PromptCut] = field(default_factory=list)
+
+    def replace(
+        self, start: int, end_ids: list[int], text: str = "", cuts: Iterable[PromptCut] = ()
+    ) -> list[int] | None:
+        """Make the IDs from position ``start`` on ``end_ids``, for the prompt ``text``, whose added tokens from there
+        on are ``cuts``. Returns the IDs of the prompt before when the new ones do not start with them, else None."""
+        ended = self.ids[start:]
+        earlier = None if end_ids[: len(ended)] == ended else [*self.ids[:start], *ended]
+        self.ids[start:] = end_ids
+        self.text = text
+        self.cuts[bisect_right(self.cuts, start, key=lambda cut: cut.id_count) :] = cuts
+        return earlier
+
+
 class PromptEncoder:
     """Encode texts with the IDs of one full encode, and encode a part that is in the cache only once.
 
@@ -160,6 +213,7 @@ class PromptEncoder:
         }
         if not self.added_token_ids:
             raise ValueError("A prompt encoder needs an added token with normalized=False to cut the prompt at")
+        self.longest_added_token = max(map(len, self.added_token_ids))
         self.added_token_pattern = re.compile(f"({longest_match_pattern(sorted(self.added_token_ids))})")
         self.cached_ids: OrderedDict[str, array[int]] = OrderedDict()
         self.cached_bytes = 0
@@ -167,12 +221,39 @@ class PromptEncoder:
 
     def encode(self, text: str) -> list[int]:
         """The token IDs of ``text``, without the special tokens that a post-processor adds."""
+        tokens = PromptTokens()
+        self.encode_next(tokens, text)
+        return tokens.ids
+
+    def encode_next(self, tokens: PromptTokens, text: str) -> list[int] | None:
+        """Make ``tokens`` those of ``text``. Returns the IDs that it had when the new ones do not start with them.
+
+        It encodes ``text`` from the last added token before the first difference to ``tokens.text``. The match of an
+        added token depends only on the text from its start, for the length of the longest added token. So when two
+        texts agree up to there, they have the same matches up to that token, and the same IDs."""
+        known = shared_length(tokens.text, text) - self.longest_added_token
+        kept = bisect_right(tokens.cuts, known, key=lambda cut: cut.start)
+        _, offset, id_count = tokens.cuts[kept - 1] if kept else PromptCut(0, 0, 0)
         # The added tokens are at the odd indices, and the texts between them, which can be empty, at the even ones.
-        parts = self.added_token_pattern.split(text)
+        parts = self.added_token_pattern.split(text[offset:])
+        part_ids = self.part_ids(parts[::2])
+        end_ids: list[int] = []
+        cuts = []
+        for index, part in enumerate(parts):
+            if index % 2:
+                end_ids.append(self.added_token_ids[part])
+                cuts.append(PromptCut(offset, offset + len(part), id_count + len(end_ids)))
+            else:
+                end_ids.extend(part_ids[part])
+            offset += len(part)
+        return tokens.replace(id_count, end_ids, text, cuts)
+
+    def part_ids(self, parts: Iterable[str]) -> dict[str, array[int]]:
+        """The IDs of each of ``parts``, texts without an added token to cut at."""
         part_ids: dict[str, array[int]] = {}
         missing = []
         with self.lock:
-            for part in dict.fromkeys(parts[::2]):
+            for part in dict.fromkeys(parts):
                 if part in self.cached_ids:
                     self.cached_ids.move_to_end(part)
                     part_ids[part] = self.cached_ids[part]
@@ -186,13 +267,7 @@ class PromptEncoder:
             encoded[part] = array("I", encoding.ids)
         part_ids.update(encoded)
         self.keep(encoded)
-        prompt_ids: list[int] = []
-        for index, part in enumerate(parts):
-            if index % 2:
-                prompt_ids.append(self.added_token_ids[part])
-            else:
-                prompt_ids.extend(part_ids[part])
-        return prompt_ids
+        return part_ids
 
     def keep(self, encoded: Mapping[str, array[int]]) -> None:
         """Add the IDs of each text in ``encoded`` to the cache, then remove the least recently used entries above
