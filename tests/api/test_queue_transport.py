@@ -29,6 +29,7 @@ from reef.core.work.training import (
     JobMetadata,
     job_records_content,
 )
+from reef.data.queue_requests import OVERSIZED_ITEM_ERROR
 from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
@@ -981,16 +982,17 @@ def test_oversized_sql_item_does_not_block_independent_claims_or_recovery(tmp_pa
                 await asyncio.to_thread(training.maintenance.requeue_expired)
             assert local.read("jobs", "large").state == "queued"
             request = {"worker_id": "training", "backends": ["tinker"], "limit": 2}
-            for _ in range(2):
+            # The first claim ends the large item, which also held the item behind it with its ordering key.
+            for key, assigned in (("first", []), ("first", []), ("second", ["blocked", "independent"])):
                 response = await client.post(
-                    "/internal/v1/training/jobs/claim", headers=headers("training"), json=request
+                    "/internal/v1/training/jobs/claim", headers=headers("training", key), json=request
                 )
                 assert response.status == 200, await response.text()
-                assert [row["job_id"] for row in (await response.json())["assignments"]] == ["independent"]
-            assert local.read("jobs", "large").attempt_count == 1
-            assert local.read("jobs", "blocked").attempt_count == 0
+                assert [row["job_id"] for row in (await response.json())["assignments"]] == assigned
+            ended = local.read("jobs", "large")
+            assert (ended.state, ended.error) == ("failed", OVERSIZED_ITEM_ERROR)
+            assert local.read("jobs", "blocked").attempt_count == 1
             assert local.read("jobs", "independent").attempt_count == 1
-            assert local.take("jobs", "sql", [KIND]).id == "large"
 
     asyncio.run(run())
 
@@ -1247,7 +1249,7 @@ def test_fail_accepts_retry_delay_and_requeue_at_back_over_http(tmp_path):
     asyncio.run(run())
 
 
-def test_oversized_claim_recovery_skips_only_oversized_item_after_requeue_at_back(tmp_path, monkeypatch):
+def test_oversized_claim_recovery_ends_only_the_oversized_item_after_requeue_at_back(tmp_path, monkeypatch):
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
             small = replace(job("small"), serial_key=None)
@@ -1261,14 +1263,15 @@ def test_oversized_claim_recovery_skips_only_oversized_item_after_requeue_at_bac
             )
             assert requeued.created_sequence == created_small.created_sequence
             monkeypatch.setattr("reef.data.queue_requests.MAX_REQUEST_BYTES", 5000)
-            response = await client.post(
-                "/internal/v1/training/jobs/claim",
-                headers=headers("training", "claim-skip-large"),
-                json={"worker_id": "w2", "backends": ["tinker"], "limit": 2},
-            )
-            assert response.status == 200, await response.text()
-            assert [row["job_id"] for row in (await response.json())["assignments"]] == ["small"]
-            assert local.read("jobs", "large").state == "queued"
+            for key, assigned in (("ends-large", []), ("takes-small", ["small"])):
+                response = await client.post(
+                    "/internal/v1/training/jobs/claim",
+                    headers=headers("training", key),
+                    json={"worker_id": "w2", "backends": ["tinker"], "limit": 2},
+                )
+                assert response.status == 200, await response.text()
+                assert [row["job_id"] for row in (await response.json())["assignments"]] == assigned
+            assert local.read("jobs", "large").state == "failed"
 
     asyncio.run(run())
 
