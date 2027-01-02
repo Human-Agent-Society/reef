@@ -29,11 +29,15 @@ class SQLWorkClaims(SQLWorkQueueBase):
 
     @staticmethod
     def _group_key(col: ColumnElement[str], dialect: str) -> ColumnElement[str]:
-        if dialect == "sqlite":
-            pos = func.instr(col, ":")
-            return case((pos > 0, func.substr(col, 1, pos - 1)), else_=col)
-        pos = func.strpos(col, ":")
-        return case((pos > 0, func.split_part(col, ":", 1)), else_=col)
+        """The ``"id_prefix"`` group of the item ID ``col`` (``WorkQueue.take``)."""
+        position = func.instr if dialect == "sqlite" else func.strpos
+        first = position(col, ":")
+        second = position(func.substr(col, first + 1), ":")
+        return case(
+            (first == 0, col),
+            (second == 0, func.substr(col, 1, first - 1)),
+            else_=func.substr(col, 1, first + second - 1),
+        )
 
     @cached_property
     def ready(self) -> ColumnElement[bool]:

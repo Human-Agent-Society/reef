@@ -26,8 +26,8 @@ import math
 import sys
 from typing import Any
 
-from reef.protocol.training.job_data import JobData, trajectory_groups
-from reef.train.objectives import attempt_reward, group_attempts
+from reef.protocol.training.job_data import JobData, group_attempts, trajectory_groups
+from reef.train.objectives import attempt_reward
 
 #: The fewest rollouts that a comparison set compares. With two different rewards, the KL reaches log(2) at no finite
 #: beta. One rollout has nothing to compare with.

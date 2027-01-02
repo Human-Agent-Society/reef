@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, insert, literal, select
+from sqlalchemy import and_, delete, exists, func, insert, literal, select, update
 from sqlalchemy.engine import Connection
 
 from reef.core.work.data import check_owner
@@ -36,6 +36,14 @@ HOLDS_LOCK = "\x00benchmark-holds"
 #: A set whose items a scenario uses through its holds: the set's kind (a key of ``HOLD_ITEM_KINDS``), its name and
 #: the split of the uses.
 HeldSet = tuple[str, str, str]
+
+
+def hold_generation(stored: str) -> str | None:
+    """The ``ScenarioHold.generation`` of a hold row with ``stored`` in its ``generation`` column.
+
+    An older Reef that still runs after the upgrade writes rows without the column, so they have its default, "".
+    Such a hold has no generation until ``ItemSets.hold`` gives it one."""
+    return stored or None
 
 
 class ItemSets(ScenarioHolds):
@@ -388,15 +396,15 @@ class ItemSets(ScenarioHolds):
             collections = self.collections_of(connection, owner)
             if kind == "collection" and name not in collections:
                 raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
-            held = connection.execute(
-                select(holds.c.generation).where(
-                    holds.c.owner == owner,
-                    holds.c.scenario == scenario,
-                    holds.c.kind == kind,
-                    holds.c.name == name,
-                    holds.c.split == split,
-                )
-            ).first()
+            this_hold = and_(
+                holds.c.owner == owner,
+                holds.c.scenario == scenario,
+                holds.c.kind == kind,
+                holds.c.name == name,
+                holds.c.split == split,
+            )
+            held = connection.execute(select(holds.c.generation).where(this_hold)).first()
+            generation = None if held is None else hold_generation(held.generation)
             if held is None:
                 generation = uuid.uuid4().hex
                 before = self.effective_holds(connection, owner, [scenario], collections)
@@ -411,8 +419,9 @@ class ItemSets(ScenarioHolds):
                     )
                 )
                 self.follow_holds(connection, owner, before, collections)
-            else:
-                generation = str(held.generation)
+            elif generation is None:
+                generation = uuid.uuid4().hex
+                connection.execute(update(holds).where(this_hold).values(generation=generation))
             if kind == "collection":
                 count = self.collection_count(connection, owner, collection_benchmarks(collections, name))
             else:
@@ -487,7 +496,12 @@ class ItemSets(ScenarioHolds):
             }
         return tuple(
             ScenarioHold(
-                scenario, row.kind, row.name, row.split, counts[row.kind].get(row.name, 0), generation=row.generation
+                scenario,
+                row.kind,
+                row.name,
+                row.split,
+                counts[row.kind].get(row.name, 0),
+                generation=hold_generation(row.generation),
             )
             for row in rows
         )
@@ -521,7 +535,7 @@ class ItemSets(ScenarioHolds):
         """The direct and collection-derived holds of ``name`` of ``kind`` in the caller's transaction.
 
         Returns ``(scenario, split, via, generation)`` entries sorted by scenario, split, direct hold first, and
-        ``via``. Direct holds carry their stored ``generation``; collection-derived holds carry ``None``.
+        ``via``. Direct holds carry their ``hold_generation``; collection-derived holds carry ``None``.
         When ``kind`` is ``benchmark``, pass ``collections`` if the caller already read the owner's collections."""
         holds = self.database.holds_table
         # Each read finds its rows through the index data_scenario_hold_by_set (owner, kind, name).
@@ -529,7 +543,7 @@ class ItemSets(ScenarioHolds):
             holds.c.owner == owner, holds.c.kind == kind, holds.c.name == name
         )
         found: list[tuple[str, str, str | None, str | None]] = [
-            (row.scenario, row.split, None, row.generation) for row in connection.execute(direct)
+            (row.scenario, row.split, None, hold_generation(row.generation)) for row in connection.execute(direct)
         ]
         if kind == "benchmark":
             # A scenario that holds a collection holds each benchmark of the collection.

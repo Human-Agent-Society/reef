@@ -218,14 +218,40 @@ class CommitRecord:
 
     def __post_init__(self, checked_record: CommitRecord | None) -> None:
         if checked_record is not None:
-            if not isinstance(self.snapshot, SnapshotRef):
-                raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
-            if self.snapshot.selection_view and self.selection is None:
-                raise CommitHistoryError("a materialized selection requires its component artifact IDs")
-            checked = vars(checked_record)
-            if any(value is not checked[name] for name, value in vars(self).items() if name != "snapshot"):
-                raise CommitHistoryError("a copy of a checked commit record changes only its snapshot")
+            self.check_copy(checked_record)
             return
+        self.check_selection()
+        self.check_fields()
+        self.check_training_fields()
+        if self.operation != "training":
+            self.check_untrained()
+        if self.operation == "import":
+            self.check_import()
+        self.check_components()
+        # Hold state and metrics as a stored record reads them back, so a record
+        # equals itself after storage, and a caller mutating its values
+        # afterwards does not change what was recorded.
+        object.__setattr__(
+            self,
+            "algorithm_state",
+            None if self.algorithm_state is None else to_json_value(dict(self.algorithm_state)),
+        )
+        object.__setattr__(self, "metrics", None if self.metrics is None else to_json_value(dict(self.metrics)))
+        object.__setattr__(self, "consumed_ids", frozenset(self.consumed_ids))
+        object.__setattr__(self, "components", None if self.components is None else dict(self.components))
+
+    def check_copy(self, checked_record: CommitRecord) -> None:
+        """Check a copy of ``checked_record``, which may differ only in its ``snapshot``."""
+        if not isinstance(self.snapshot, SnapshotRef):
+            raise CommitHistoryError("commit record snapshot must be a SnapshotRef")
+        if self.snapshot.selection_view and self.selection is None:
+            raise CommitHistoryError("a materialized selection requires its component artifact IDs")
+        checked = vars(checked_record)
+        if any(value is not checked[name] for name, value in vars(self).items() if name != "snapshot"):
+            raise CommitHistoryError("a copy of a checked commit record changes only its snapshot")
+
+    def check_selection(self) -> None:
+        """Check ``selection`` against the components and the snapshot that it belongs to."""
         if self.selection is not None:
             if not isinstance(self.selection, ArtifactSelection):
                 raise CommitHistoryError("commit record selection must be an ArtifactSelection")
@@ -233,6 +259,9 @@ class CommitRecord:
                 raise CommitHistoryError("commit record components must match its selection")
         if self.snapshot.selection_view and self.selection is None:
             raise CommitHistoryError("a materialized selection requires its component artifact IDs")
+
+    def check_fields(self) -> None:
+        """Check the type and the domain of each field on its own."""
         if not isinstance(self.scenario, str) or not self.scenario:
             raise CommitHistoryError("commit record scenario must be a non-empty string")
         if not isinstance(self.commit_number, int) or isinstance(self.commit_number, bool) or self.commit_number < 1:
@@ -259,6 +288,9 @@ class CommitRecord:
             raise CommitHistoryError("commit record operation_verified must be a boolean")
         if not isinstance(self.checkpoint, bool) or not isinstance(self.activated, bool):
             raise CommitHistoryError("commit record checkpoint and activated must be booleans")
+
+    def check_training_fields(self) -> None:
+        """Check the fields that only a training commit sets, and ``metrics``."""
         if self.activated and not (self.operation == "training" and self.checkpoint):
             raise CommitHistoryError("only a training commit that made an artifact is activated with it")
         if self.metrics is not None and not isinstance(self.metrics, Mapping):
@@ -273,45 +305,52 @@ class CommitRecord:
             raise CommitHistoryError("only a training commit that made an artifact names train_from, an artifact ID")
         if not isinstance(self.isolated, bool) or (self.isolated and (self.train_from is None or self.activated)):
             raise CommitHistoryError("isolated must be a boolean and requires an inactive checkpoint with train_from")
-        if self.operation != "training":
-            publishes = self.operation in ("import", "sync")
-            if self.checkpoint != publishes:
-                made = "makes an artifact" if publishes else "makes no artifact"
-                raise CommitHistoryError(f"a {self.operation} commit {made}: its checkpoint is {publishes}")
-            carried = [
-                name
-                for name, value in (
-                    ("algorithm_state", self.algorithm_state is not None),
-                    ("metrics", self.metrics is not None and not publishes),
-                    ("training_job_id", self.training_job_id is not None),
-                    ("high_water_sequence", self.high_water_sequence != 0),
-                    ("high_water_offset", self.high_water_offset != 0),
-                    ("consumed_ids", bool(self.consumed_ids)),
-                )
-                if value
-            ]
-            if carried:
-                raise CommitHistoryError(
-                    f"a {self.operation} commit carries no trainer state and must not carry {carried}"
-                )
-        if self.operation == "import":
-            source = None if self.metrics is None else self.metrics.get("source")
-            if (
-                self.metrics is None
-                or set(self.metrics) not in ({"source"}, {"source", "parent_artifact_id"})
-                or not isinstance(source, Mapping)
-                or set(source) not in ({"uri", "version"}, {"uri", "version", "item"})
-                or not all(isinstance(value, str) for value in source.values())
-                or not source["uri"]
-                or source.get("item") == ""
-            ):
-                raise CommitHistoryError(
-                    'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item, '
-                    'and "parent_artifact_id" for an edited artifact'
-                )
-            parent = self.metrics.get("parent_artifact_id")
-            if "parent_artifact_id" in self.metrics and (not isinstance(parent, str) or not parent):
-                raise CommitHistoryError("an import commit's parent_artifact_id is an artifact ID")
+
+    def check_untrained(self) -> None:
+        """Check that a commit other than a training step carries no trainer state."""
+        publishes = self.operation in ("import", "sync")
+        if self.checkpoint != publishes:
+            made = "makes an artifact" if publishes else "makes no artifact"
+            raise CommitHistoryError(f"a {self.operation} commit {made}: its checkpoint is {publishes}")
+        carried = [
+            name
+            for name, value in (
+                ("algorithm_state", self.algorithm_state is not None),
+                ("metrics", self.metrics is not None and not publishes),
+                ("training_job_id", self.training_job_id is not None),
+                ("high_water_sequence", self.high_water_sequence != 0),
+                ("high_water_offset", self.high_water_offset != 0),
+                ("consumed_ids", bool(self.consumed_ids)),
+            )
+            if value
+        ]
+        if carried:
+            raise CommitHistoryError(
+                f"a {self.operation} commit carries no trainer state and must not carry {carried}"
+            )
+
+    def check_import(self) -> None:
+        """Check the source that the metrics of an import name."""
+        source = None if self.metrics is None else self.metrics.get("source")
+        if (
+            self.metrics is None
+            or set(self.metrics) not in ({"source"}, {"source", "parent_artifact_id"})
+            or not isinstance(source, Mapping)
+            or set(source) not in ({"uri", "version"}, {"uri", "version", "item"})
+            or not all(isinstance(value, str) for value in source.values())
+            or not source["uri"]
+            or source.get("item") == ""
+        ):
+            raise CommitHistoryError(
+                'an import commit\'s metrics are {"source": {"uri", "version"}}, with "item" for an artifact item, '
+                'and "parent_artifact_id" for an edited artifact'
+            )
+        parent = self.metrics.get("parent_artifact_id")
+        if "parent_artifact_id" in self.metrics and (not isinstance(parent, str) or not parent):
+            raise CommitHistoryError("an import commit's parent_artifact_id is an artifact ID")
+
+    def check_components(self) -> None:
+        """Check that the commit names the component and the components that its operation needs."""
         if self.operation == "train_from" and self.components is not None:
             raise CommitHistoryError("a train_from commit publishes no snapshot and carries no components")
         if self.operation == "restore" and (
@@ -328,17 +367,6 @@ class CommitRecord:
                 f"a commit of operation {self.operation!r} names a component exactly when it carries the manifest "
                 "that binds it"
             )
-        # Hold state and metrics as a stored record reads them back, so a record
-        # equals itself after storage, and a caller mutating its values
-        # afterwards does not change what was recorded.
-        object.__setattr__(
-            self,
-            "algorithm_state",
-            None if self.algorithm_state is None else to_json_value(dict(self.algorithm_state)),
-        )
-        object.__setattr__(self, "metrics", None if self.metrics is None else to_json_value(dict(self.metrics)))
-        object.__setattr__(self, "consumed_ids", frozenset(self.consumed_ids))
-        object.__setattr__(self, "components", None if self.components is None else dict(self.components))
 
     @property
     def artifact_ids(self) -> Mapping[str, str] | None:

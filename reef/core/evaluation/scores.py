@@ -44,13 +44,13 @@ TRIAL_EXCEPTION_CAUSES = {
 #: - ``count``: the failure counts against the rollout, and another attempt would fail the same way. The rollout ends
 #:   with no score.
 #: - ``stop_run``: the failure is the deployment's, such as a provider key with no credit, and every rollout would
-#:   meet it. The rollout ends with no score, and does not run again.
+#:   meet it. The rollout ends with no score, and does not run again, and its evaluation stops.
 CauseAction = Literal["retry", "count", "stop_run"]
 
 
 #: The action for each name of ``ROLLOUT_FAILURE_CAUSES`` (RFC #2675), as a Kubernetes Job's pod failure policy maps
 #: a pod failure to an action. It has exactly one entry for each cause. The evaluation worker reads it to choose
-#: whether a failed attempt runs again.
+#: whether a failed attempt runs again, and control to stop an evaluation.
 CAUSE_ACTIONS: dict[str, CauseAction] = {
     "provider_credit": "stop_run",
     "provider_access": "stop_run",
@@ -85,7 +85,7 @@ class RolloutOutcome:
 
     Operations: ``action`` is ``CAUSE_ACTIONS[cause]`` for an unscored rollout, and None otherwise.
 
-    Purpose: the reader of a final rollout item makes it (``reef.control.evaluation_progress.rollout_outcome``). The
+    Purpose: the reader of a final rollout item makes it (``reef.control.evaluations.progress.rollout_outcome``). The
     progress of an evaluation and its rollout views read it.
     """
 

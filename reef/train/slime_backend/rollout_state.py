@@ -5,22 +5,27 @@ The Harbor rollout session runner that uses them is ``reef.train.slime_backend.r
 
 from __future__ import annotations
 
+import copy
 import fcntl
 import io
 import json
 import math
 import random
+from abc import ABC
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
+from enum import Enum
+from itertools import islice
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from reef.core.evaluation.requests import rename_legacy_sandbox_key
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
+from reef.protocol.base import JsonValue
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
-from reef.storage.durable_files import append_line
+from reef.storage.durable_files import append_line, read_json, write_json
 from reef.train.slime_backend.parameters import without_step_deadline
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError
 
@@ -138,6 +143,11 @@ class TaskPrompts(Generic[Prompt]):
         return len(self.samples)
 
 
+def task_batch_count(task_count: int, batch_size: int) -> int:
+    """The Slime rollouts of a task job. The last one repeats the first tasks when the tasks do not fill it."""
+    return math.ceil(task_count / batch_size)
+
+
 PARTIAL_ROLLOUT_STATUSES = ("in_progress", "completed", "aborted")
 
 
@@ -194,7 +204,9 @@ class RolloutCursorState:
     """Tracks the dataset cursor and incomplete rollouts together for deterministic resume.
 
     Incomplete entries in ``pending`` are re-emitted before ``dataset_cursor`` advances, so overlapping rollout
-    and training steps never shift the resume position or silently drop prompt groups.
+    and training steps never shift the resume position or silently drop prompt groups. ``running`` holds the pending
+    prompts that this object gave out, which it does not give out again. It is not part of the record: after a
+    restart, nothing runs.
     """
 
     def __init__(
@@ -206,6 +218,7 @@ class RolloutCursorState:
         self.dataset_cursor = _require_non_negative_int(dataset_cursor, "dataset_cursor")
         self.epoch = _require_non_negative_int(epoch, "epoch")
         self.pending: dict[str, PartialRolloutRecord] = {}
+        self.running: set[str] = set()
         if pending is not None:
             for key, record in pending.items():
                 if key != record.prompt_id:
@@ -263,6 +276,7 @@ class RolloutCursorState:
         if status not in ("completed", "aborted"):
             raise ValueError(f"terminal status must be 'completed' or 'aborted', got {status!r}")
         record = self.pending.pop(prompt_id, None)
+        self.running.discard(prompt_id)
         if record is None:
             return None
         return PartialRolloutRecord(
@@ -273,6 +287,10 @@ class RolloutCursorState:
             completed_turns=record.completed_turns,
             status=status,
         )
+
+    def finished(self, prompt_count: int) -> int:
+        """The prompts given out and finished so far, in epochs of ``prompt_count`` prompts."""
+        return self.epoch * prompt_count + self.dataset_cursor - len(self.pending)
 
     def next_batch(
         self, prompts: TaskPrompts[Prompt], batch_size: int, *, shuffle: bool = True
@@ -289,7 +307,10 @@ class RolloutCursorState:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
         count = len(prompts)
         batch: list[tuple[str, Prompt]] = []
-        resumed = sorted(self.pending.values(), key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id))
+        resumed = sorted(
+            (record for record in self.pending.values() if record.prompt_id not in self.running),
+            key=lambda r: (r.epoch, r.dataset_cursor, r.prompt_id),
+        )
         resumed_partial = False
         for record in resumed[:batch_size]:
             if record.dataset_cursor >= count:
@@ -313,6 +334,7 @@ class RolloutCursorState:
                 continue
             self.begin(prompt_id, dataset_cursor=self.dataset_cursor, epoch=self.epoch)
             batch.append((prompt_id, prompt))
+        self.running.update(prompt_id for prompt_id, _ in batch)
         return batch, resumed_partial
 
     def to_record(self) -> dict[str, Any]:
@@ -345,20 +367,80 @@ class RolloutCursorState:
         )
 
 
+#: The batch that the rollout manager gave to training last, in the job's directory (``TaskBatch``).
+TASK_BATCH_FILE = "task-batch.json"
+#: The weights that generated each trained group of an overlapping task job, one JSON object per line, in the job's
+#: directory (``GeneratedResults.record_groups``).
+TRAINED_GROUPS_FILE = "trained-groups.jsonl"
+
+
+@dataclass(frozen=True)
+class TaskGroup:
+    """One prompt group of an overlapping task job.
+
+    Values: ``prompt_id`` is the group's position in the job (``RolloutCursorState``), ``task`` the task's name, and
+    ``group_index`` Slime's non-negative index of the group. ``weight_versions`` holds the distinct engine weight
+    versions that sampled the group, in ascending order. It is empty for a group without a trained rollout.
+    """
+
+    prompt_id: str
+    task: str
+    group_index: int
+    weight_versions: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskBatch:
+    """The groups of one Slime rollout of an overlapping task job, and the position of the job after it.
+
+    Values: ``token`` names the job run and ``rollout_id`` the Slime rollout. ``groups`` is not empty. ``cursor`` is a
+    ``RolloutCursorState`` record in which the groups of this and earlier batches are finished, and every other group
+    that started is pending. Purpose: the rollout manager writes it to ``TASK_BATCH_FILE`` in one replacement, and the
+    driver saves ``cursor`` with the checkpoint of the step that trains the batch. So a restart from any checkpoint
+    runs exactly the groups that the checkpoint did not train.
+    """
+
+    token: str
+    rollout_id: int
+    groups: tuple[TaskGroup, ...]
+    cursor: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not self.groups:
+            raise ValueError("a task batch has at least one group")
+        pending = {record["prompt_id"] for record in self.cursor["pending"]}
+        if pending & {group.prompt_id for group in self.groups}:
+            raise ValueError("a group of a task batch cannot still be pending")
+
+    def write(self, directory: Path) -> None:
+        write_json(directory / TASK_BATCH_FILE, asdict(self))
+
+    @classmethod
+    def read(cls, directory: Path, *, token: str, rollout_id: int) -> TaskBatch:
+        """The batch of ``rollout_id``; ``RuntimeError`` when the file holds none or another one."""
+        record = read_json(directory / TASK_BATCH_FILE)
+        if record is None or (record["token"], record["rollout_id"]) != (token, rollout_id):
+            raise RuntimeError(f"the rollout manager recorded no task batch of rollout {rollout_id} in {directory}")
+        groups = tuple(
+            TaskGroup(**{**group, "weight_versions": tuple(group["weight_versions"])}) for group in record["groups"]
+        )
+        return cls(token, rollout_id, groups, record["cursor"])
+
+
 @dataclass(frozen=True)
 class SampleFields:
-    """What one rollout writes into Slime's ``Sample``.
+    """What one training row of a rollout writes into Slime's ``Sample``.
 
-    Values: ``tokens`` is the prompt of the first model call and the ``response_length`` response tokens after it.
+    Values: ``tokens`` is the prompt of the row's first model call and the ``response_length`` response tokens after it.
     ``response_length`` is positive. ``loss_mask`` and ``rollout_log_probs`` have one entry per response token; a
     mask of 1 marks a token that the model sampled, whose entry is its sampled log-prob, and a mask of 0 marks a
     prompt token of a later call, whose entry is 0.0. ``status`` is the value of Slime's ``Sample.Status``:
-    ``completed``, ``truncated`` (the last call reached its token limit, or the chat refused the next prompt because
-    it fills the context) or ``aborted``. ``remove_sample`` holds if and only if the status is ``aborted``, and then
+    ``completed``, ``truncated`` (the row's last call reached its token limit, or the chat refused the rollout's next
+    prompt because it fills the context) or ``aborted``. ``remove_sample`` holds if and only if the status is ``aborted``, and then
     every mask entry is 0 and ``reward`` is 0.0. ``weight_versions`` holds the engines' weight version of each model
-    call that gave one. ``topk_token_ids`` and ``topk_log_probs`` are None, or both hold one row per response token of
+    call of the row that gave one. ``topk_token_ids`` and ``topk_log_probs`` are None, or both hold one row per response token of
     Slime's score centering width. ``error`` says why a removed sample ran no training rollout, and is "" otherwise.
-    Purpose: ``HarborRolloutSession`` makes it, and ``apply_fields`` writes it.
+    Purpose: ``RolloutFields`` holds the rows of one rollout, and ``apply_fields`` writes them.
     """
 
     tokens: tuple[int, ...]
@@ -417,20 +499,83 @@ def removed_fields(error: str, top_k: int) -> SampleFields:
     )
 
 
-def assembled_fields(
-    rollout: TaskRollout, sample: TrajectorySample, top_k: int, *, context_refused: bool
-) -> SampleFields | None:
-    """The Slime fields of a rollout's assembled ``sample``, or None when it has no trained token or lacks a head.
+@dataclass(frozen=True)
+class RolloutFields:
+    """The Slime samples of one rollout.
 
-    The assembly already follows Slime's multi-turn shape: the prompt of the first call is the prompt, and each later
-    call's new prompt tokens are response tokens with mask 0 and log-prob 0.0. An unscored rollout produces no fields.
-    ``context_refused`` says that the chat refused the rollout's last call for a prompt that fills the context
-    (``TrialEngineChat.context_refused``); the sample is then ``truncated``.
+    Values: ``rows`` is a non-empty tuple: one removed row for a rollout that does not train, or the training rows of
+    a rollout that does, which share its reward. Purpose: ``HarborRolloutSession`` makes it, and ``apply_rollout``
+    gives the rows one ``rollout_id``, so that Slime counts them as one rollout.
     """
-    training = sample.training
+
+    rows: tuple[SampleFields, ...]
+
+    def __post_init__(self) -> None:
+        if not self.rows:
+            raise ValueError("a rollout gives Slime at least one sample")
+        if len(self.rows) > 1 and any(row.remove_sample for row in self.rows):
+            raise ValueError("a removed rollout has one row")
+        if any(row.reward != self.rows[0].reward for row in self.rows):
+            raise ValueError("the rows of one rollout share its reward")
+
+    @classmethod
+    def removed(cls, error: str, top_k: int) -> RolloutFields:
+        """The fields of a rollout that does not train, for the reason ``error`` (``removed_fields``)."""
+        return cls((removed_fields(error, top_k),))
+
+    @property
+    def is_removed(self) -> bool:
+        return self.rows[0].remove_sample
+
+    @property
+    def error(self) -> str:
+        """Why the rollout does not train, or "" for one that trains."""
+        return self.rows[0].error
+
+
+def assembled_fields(
+    rollout: TaskRollout, samples: Sequence[TrajectorySample], top_k: int, *, context_refused: bool
+) -> RolloutFields | None:
+    """The Slime fields of a rollout's training rows ``samples``, or None when one has no trained token or lacks a head.
+
+    The rows hold the rollout's calls in order, ``turn_count`` each. They already follow Slime's multi-turn shape: the
+    prompt of a row's first call is the prompt, and each later call's new prompt tokens are response tokens with mask 0
+    and log-prob 0.0. An unscored rollout produces no fields. ``context_refused`` says that the chat refused the
+    rollout's last call for a prompt that fills the context (``TrialEngineChat.context_refused``); the last row is then
+    ``truncated``.
+    """
+    if rollout.reward is None or not samples:
+        return None
+    captures = iter([turn.response["training"] for turn in rollout.turns])
+    rows: list[SampleFields] = []
+    for index, sample in enumerate(samples):
+        calls = list(islice(captures, sample.training.get("turn_count", 1)))
+        row = row_fields(
+            sample.training,
+            calls,
+            rollout.reward,
+            top_k,
+            context_refused=context_refused and index == len(samples) - 1,
+        )
+        if row is None:
+            return None
+        rows.append(row)
+    return RolloutFields(tuple(rows))
+
+
+def row_fields(
+    training: Mapping[str, Any],
+    captures: Sequence[Mapping[str, Any]],
+    reward: float,
+    top_k: int,
+    *,
+    context_refused: bool,
+) -> SampleFields | None:
+    """The Slime fields of one training row with the tensors ``training`` and the ``captures`` of its calls, or None
+    when it has no trained token or lacks a head (``assembled_fields``)."""
     loss_mask = tuple(training["loss_mask"])
     log_probs = tuple(training["rollout_log_probs"])
-    if rollout.reward is None or not any(loss_mask) or len(log_probs) != len(loss_mask):
+    if not any(loss_mask) or len(log_probs) != len(loss_mask):
         return None
     topk_ids: tuple[tuple[int, ...], ...] | None = None
     topk_values: tuple[tuple[float, ...], ...] | None = None
@@ -441,23 +586,80 @@ def assembled_fields(
         filler_ids, filler_values = dummy_head(top_k)
         topk_ids = tuple(tuple(row) if row else filler_ids for row in ids)
         topk_values = tuple(tuple(row) if row else filler_values for row in values)
-    captures = [turn.response["training"] for turn in rollout.turns]
     return SampleFields(
         tokens=tuple(training["tokens"]),
         response_length=len(loss_mask),
         loss_mask=loss_mask,
         rollout_log_probs=log_probs,
-        reward=rollout.reward,
+        reward=reward,
         status="truncated" if context_refused or captures[-1].get("finish_reason") == "length" else "completed",
         remove_sample=False,
         response=captures[-1]["response_message"]["content"],
-        weight_versions=tuple(capture["weight_version"] for capture in captures if "weight_version" in capture),
+        weight_versions=tuple(version for capture in captures for version in capture_versions(capture)),
         topk_token_ids=topk_ids,
         topk_log_probs=topk_values,
     )
 
 
-def apply_fields(sample: Any, fields: SampleFields) -> None:
+def capture_versions(capture: Mapping[str, Any]) -> Sequence[str]:
+    """The engine weight versions that sampled one call: several when a weight update interrupted it, or none."""
+    if "weight_versions" in capture:
+        return capture["weight_versions"]
+    return [capture["weight_version"]] if "weight_version" in capture else []
+
+
+class SlimeSample(ABC):
+    """The fields of Slime's ``Sample`` that a generate function reads and writes.
+
+    Values: ``index`` is the sample's position in the job, and ``group_index`` names its prompt group. Samples with one
+    ``rollout_id`` come from one rollout. ``SampleFields`` describes the others.
+    Purpose: this module imports no Slime, so ``apply_rollout`` and ``apply_fields`` name the type of Slime's own
+    object here.
+    """
+
+    index: int
+    group_index: int
+    rollout_id: int | None
+    metadata: dict[str, JsonValue]
+    tokens: list[int]
+    response: str
+    response_length: int
+    loss_mask: list[int]
+    rollout_log_probs: list[float]
+    weight_versions: list[str]
+    reward: float
+    remove_sample: bool
+    status: Enum
+    rollout_topk_token_ids: list[list[int]] | None
+    rollout_topk_log_probs: list[list[float]] | None
+
+
+def apply_rollout(sample: SlimeSample, fields: RolloutFields, *, action_discount: float = 1.0) -> list[SlimeSample]:
+    """The Slime ``Sample`` of each row of one rollout, made from ``sample``, the prompt's sample.
+
+    The samples share ``sample.index`` as their ``rollout_id``. Slime then counts them as one rollout in the reward
+    statistics of the prompt group and in the loss, and trains them in one optimizer step. The result is a list for one
+    row too: Slime flattens its nested output by the shape of the first element, so a prompt group must not mix
+    samples and lists.
+
+    ``action_discount`` is what an estimator that discounts the reward per sampled token (``reinforce_plus_plus``)
+    multiplies for each later token, in one row at a time. So each row's reward is discounted here for the tokens that
+    the later rows sampled, and a token's return does not depend on where the rollout splits. ``raw_reward`` in the
+    metadata then keeps the verifier's reward, which Slime reports.
+    """
+    sample.rollout_id = sample.index
+    samples = [sample, *(copy.deepcopy(sample) for _ in fields.rows[1:])]
+    later_tokens = 0
+    for row_sample, row in reversed(tuple(zip(samples, fields.rows, strict=True))):
+        apply_fields(row_sample, row)
+        if later_tokens and action_discount != 1.0:
+            row_sample.metadata = {**row_sample.metadata, "raw_reward": row.reward}
+            row_sample.reward = row.reward * action_discount**later_tokens
+        later_tokens += sum(row.loss_mask)
+    return samples
+
+
+def apply_fields(sample: SlimeSample, fields: SampleFields) -> None:
     """Write ``fields`` into Slime's ``Sample``.
 
     A removed sample leaves its prompt group: Slime keys the group's mean and deviation by ``group_index``, so a
@@ -488,10 +690,12 @@ class TaskRolloutResult:
     Values: ``token`` names the job run whose rollout it was, ``task`` the task's name, and ``group_index`` Slime's
     prompt group. ``reward`` holds the verifier score, including zero. It is None when the trial could not run or
     completed without a score. An unscored trial contributes no sample and no value to the reward mean.
-    ``assembled`` holds exactly when the rollout's sample trains, which requires a score.
-    ``error`` explains why the sample did not train and is empty for a sample that trains.
+    ``assembled`` holds exactly when the rollout trains, which requires a score.
+    ``error`` explains why the rollout did not train and is empty for one that trains.
     ``cause`` is a name of ``ROLLOUT_FAILURE_CAUSES`` giving why an unscored rollout failed, or None (including
     records written before ``cause`` existed); an assembled rollout always has ``cause`` None.
+    ``rows`` is a positive int, the Slime samples of the rollout (``RolloutFields.rows``): 1 for a rollout that does
+    not train, and for a record written before ``rows`` existed.
     Purpose: ``HarborRolloutSession`` appends the result to ``TASK_ROLLOUTS_FILE``. The driver reads it to check each
     Slime rollout, enforce ``max_failed_fraction``, and report ``rollout_rewards`` and ``failed_by_cause``.
     """
@@ -503,8 +707,13 @@ class TaskRolloutResult:
     assembled: bool
     error: str
     cause: str | None = None
+    rows: int = 1
 
     def __post_init__(self) -> None:
+        if isinstance(self.rows, bool) or not isinstance(self.rows, int) or self.rows < 1:
+            raise ValueError("a rollout has a positive number of rows")
+        if not self.assembled and self.rows != 1:
+            raise ValueError("a rollout that does not train has one removed row")
         if self.assembled and (self.reward is None or self.error):
             raise ValueError("a sample that trains has a reward and no error")
         if self.assembled and self.cause is not None:
@@ -513,6 +722,12 @@ class TaskRolloutResult:
             raise ValueError("a sample that does not train needs its error")
         if self.cause is not None and self.cause not in ROLLOUT_FAILURE_CAUSES:
             raise ValueError(f"cause must be one of {ROLLOUT_FAILURE_CAUSES} or None, got {self.cause!r}")
+
+    def to_record(self) -> dict[str, Any]:
+        """This value as the JSON object of one line of ``TASK_ROLLOUTS_FILE``. ``cause`` and ``rows`` are left out at
+        their defaults, so an earlier Reef reads the line."""
+        defaults = {"cause": None, "rows": 1}
+        return {name: value for name, value in asdict(self).items() if name not in defaults or value != defaults[name]}
 
 
 def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple[TaskRolloutResult, ...], int]:
@@ -529,7 +744,7 @@ def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple
         appended = handle.read()
     chunk = appended[: appended.rfind(b"\n") + 1]
     results: list[TaskRolloutResult] = []
-    for line in chunk.decode("utf-8").splitlines():
+    for line in chunk.split(b"\n"):
         if not line:
             continue
         record = json.loads(line)
@@ -635,8 +850,10 @@ def check_rollout_can_train(results: Sequence[TaskRolloutResult], *, group_size:
 
 
 def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutResult]) -> dict[str, Any]:
-    """The job's metrics: each task's rewards of the rollouts that ran, the samples that trained, and the others.
+    """The job's metrics: each task's rewards of the rollouts that ran, the rollouts that trained, and the others.
 
+    ``rollout_samples`` counts the rollouts that trained, ``rollout_rows`` their training rows, and
+    ``multi_row_rollouts`` those with more than one row.
     ``failed_rollouts`` counts the rollouts with no reward, ``failed_by_cause`` counts those unscored rollouts by
     ``result.cause`` (or ``OTHER_FAILURE_CAUSE`` when None) sorted by cause name, and ``scored_share`` is the share
     of the rollouts that have a reward, or None when no rollout ended.
@@ -653,6 +870,8 @@ def task_job_metrics(task_names: Sequence[str], results: Sequence[TaskRolloutRes
     return {
         "rollout_rewards": rewards,
         "rollout_samples": samples,
+        "rollout_rows": sum(result.rows for result in results if result.assembled),
+        "multi_row_rollouts": sum(result.rows > 1 for result in results),
         "removed_rollouts": len(results) - samples,
         "failed_rollouts": failed,
         "failed_by_cause": dict(sorted(cause_counts.items())),

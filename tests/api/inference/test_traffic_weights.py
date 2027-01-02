@@ -492,7 +492,12 @@ def test_a_retry_preserves_its_selection_across_promotion_and_the_next_request_o
                 payload = {**chat(prompt), "model": model, "stream": stream}
                 response = await client.post(route, json=payload, headers=HEADERS)
                 body = await response.read()
-                assert calls == (expected_calls(first) if pinned_gone else expected_calls(first, retried))
+                # The replica tries a refused call again for the whole hold, always with the row that it may reach.
+                held = calls[2:] if after in ("refused", "failed_again") and not pinned_gone else []
+                assert calls[: len(calls) - len(held)] == (
+                    expected_calls(first) if pinned_gone else expected_calls(first, retried)
+                )
+                assert all(call in expected_calls(retried) for call in held)
                 stored = list(records.replay("math"))
                 if pinned_gone or after in ("refused", "failed_again"):
                     if after == "failed_again" and cause == "abort":
@@ -532,7 +537,8 @@ def test_a_retry_preserves_its_selection_across_promotion_and_the_next_request_o
             acquired = coordination.control_lease.acquire("control")
             assert acquired is not None
             lease = acquired.number
-            with closing(storage.open("math")) as store:
+            with closing(storage.open("math")) as store, pytest.MonkeyPatch.context() as patch:
+                patch.setattr("reef.inference.api.service.REFUSAL_HOLD_SECONDS", 0.1)
                 asyncio.run(run())
         finally:
             storage.close()

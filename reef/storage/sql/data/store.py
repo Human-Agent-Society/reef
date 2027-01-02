@@ -22,15 +22,16 @@ rollouts of an evaluation reads no call. The writes of the calls change it in th
 database kept before the table are added by ``maintain`` (``CallTotals.fill_call_totals``).
 
 ``SQLDataStore`` is the database of these operations (``SQLDataDatabase``), and gives each operation of ``DataStore``
-to the object of its module: ``reads``, ``writes``, ``deletes``, ``uses``, ``sets``, ``call_totals``, ``retention``,
-``compaction`` and ``job_directories``. The SQLite and PostgreSQL subclasses supply the
+to the object of its module: ``reads``, ``writes``, ``trajectory_writes``, ``deletes``, ``uses``, ``sets``,
+``call_totals``, ``retention``, ``compaction`` and ``job_directories``. The SQLite and PostgreSQL subclasses supply the
 connections, the locks and the SQL of their dialect.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from operator import itemgetter
 from pathlib import Path
 from queue import LifoQueue
 from threading import Lock, RLock
@@ -67,9 +68,10 @@ from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.job_directories import SQLJobDirectoryUses
 from reef.storage.sql.data.reads import ItemReads
 from reef.storage.sql.data.retention import RecordRetention
-from reef.storage.sql.data.schema import (
-    DATA_SCHEMA_STEPS,
-    VERSION_TABLE,
+from reef.storage.sql.data.schema import DATA_SCHEMA_STEPS, VERSION_TABLE
+from reef.storage.sql.data.sets import ItemSets
+from reef.storage.sql.data.stored_sets import SQLStoredSets
+from reef.storage.sql.data.tables import (
     DataTables,
     data_tables,
     item_evaluation_id,
@@ -77,8 +79,7 @@ from reef.storage.sql.data.schema import (
     item_is_inference,
     use_id_prefix,
 )
-from reef.storage.sql.data.sets import ItemSets
-from reef.storage.sql.data.stored_sets import SQLStoredSets
+from reef.storage.sql.data.trajectory_writes import SQLTrajectoryWrites
 from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.pool_holders import PoolHolders
@@ -115,7 +116,7 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     ``metadata_string`` and, where transactions run at once, ``lock_scenarios``. The store builds the dialect's
     insert of new items (``write_new_items``) and its JSON expressions from ``sqlite``. Each operation of ``DataStore`` is a method of one object of
     the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``deleted_items``,
-    ``uses``, ``holds``, ``call_totals``, ``record_retention`` and ``segment_compaction``. Its
+    ``uses``, ``holds``, ``call_totals``, ``trajectory_writes``, ``record_retention`` and ``segment_compaction``. Its
     ``job_directories`` record their uses in its table ``data_job_directory`` (``SQLJobDirectoryUses``).
 
     Item changes and their scenario uses commit together. A job directory's first use commits before publication.
@@ -157,6 +158,7 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         self.item_reads = ItemReads(self)
         self.deleted_items: ItemDeletes = ItemDeletes(self, self.uses, self.holds, self.call_totals)
         self.item_writes = ItemWrites(self, self.uses, self.holds, self.call_totals, self.deleted_items)
+        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(self, self.item_writes)
         self.record_retention: RecordRetention = RecordRetention(self, self.deleted_items)
         self.segment_compaction = SegmentCompaction(self)
         self.task_collections = SQLTaskCollections(self, self.holds)
@@ -237,8 +239,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         limit: int = MAX_QUERY_LIMIT,
         content: bool = True,
         before: int | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[StoredItem, ...]:
-        return self.item_reads.query(owner, item_filter, after=after, limit=limit, content=content, before=before)
+        return self.item_reads.query(
+            owner, item_filter, after=after, limit=limit, content=content, before=before, max_bytes=max_bytes
+        )
 
     def rollout_trajectory_metadata(
         self, owner: str, scenario: str, evaluation_id: str, task_index: int, repeat: int, *, after: int
@@ -297,9 +302,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def delete_scenario(self, owner: str, scenario: str) -> int:
         return self.deleted_items.delete_scenario(owner, scenario)
 
-    def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
+    def replace_task(
+        self, owner: str, item_id: str, files: Path | TaskFilesReference, *, expected_digest: str | None = None
+    ) -> StoredItem:
         with self.task_files.publication():
-            return self.item_writes.replace_task(owner, item_id, files)
+            return self.item_writes.replace_task(owner, item_id, files, expected_digest=expected_digest)
 
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         return self.item_writes.replace_trajectory(owner, item_id, content)
@@ -354,6 +361,9 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
         return self.item_reads.record_trajectories(owner, item_ids)
 
+    def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
+        return connection.begin_nested()
+
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
         insert = sqlite_insert if self.sqlite else postgresql_insert
@@ -363,11 +373,17 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
             .returning(self.items_table.c.item_id, self.items_table.c.sequence)
         )
         # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
-        # lists, whose order gives the sequences. A skipped row returns nothing, so the item ID names each result.
+        # lists, whose order gives the sequences that the rows do not name. A skipped row returns nothing, so the item
+        # ID names each result.
+        sequences = self.reserve_sequences(connection, [row["item_id"] for row in values])
+        by_id = {row["item_id"]: row for row in values}
+        rows: Sequence[Mapping[str, Any]] = values
+        if sequences:
+            rows = [{**by_id[item_id], "sequence": number} for item_id, number in sequences.items()]
         written = connection.execute(
-            statement, list(values), execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
+            statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
         )
-        return {item_id: int(sequence) for item_id, sequence in written}
+        return {item_id: int(sequence) for item_id, sequence in sorted(written, key=itemgetter(1))}
 
     def is_inference(self) -> ColumnElement[bool]:
         return item_is_inference(self.items_table, sqlite=self.sqlite)
@@ -670,6 +686,18 @@ class PostgresDataStore(SQLDataStore):
                 committed = True
             finally:
                 self.finish_delete_mark(connection, committed=committed)
+
+    def reserve_sequences(self, connection: Connection, item_ids: Sequence[str]) -> dict[str, int]:
+        # An insert waits for another transaction that inserted the same ID, until that one ends. So two transactions
+        # that insert the same IDs must take them in one order, which is the ID order.
+        ordered = sorted(item_ids)
+        if ordered == list(item_ids):
+            return {}
+        table = connection.dialect.identifier_preparer.format_table(self.items_table)
+        next_sequence = func.nextval(func.pg_get_serial_sequence(table, self.items_table.c.sequence.name))
+        reserved = sorted(connection.scalars(select(next_sequence).select_from(func.generate_series(1, len(ordered)))))
+        sequences = dict(zip(item_ids, reserved, strict=True))
+        return {item_id: sequences[item_id] for item_id in ordered}
 
     def metadata_string(self, key: str) -> ColumnElement[str]:
         metadata = cast(self.items_table.c.metadata_json, JSONB)

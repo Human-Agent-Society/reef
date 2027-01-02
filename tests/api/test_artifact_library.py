@@ -223,7 +223,17 @@ def test_a_new_scenario_starts_from_an_artifact_item_of_its_owner(tmp_path: Path
                     "owner": "acme",
                     "components": {imported["component"]: started},
                     "artifact_id": started,
+                    "start": answer["start"],
                 }
+                start = answer["start"]
+                assert (start["kind"], start["item"]) == ("item", item) and set(start) == {
+                    "kind",
+                    "item",
+                    "uri",
+                    "version",
+                }
+                settings = await (await client.get(f"/reef/scenarios/{name}/settings")).json()
+                assert settings["start"] == start
                 scenario = cells[name].lifecycle.registry.get_or_create(name)
                 assert scenario is not None
                 assert (
@@ -238,16 +248,21 @@ def test_a_new_scenario_starts_from_an_artifact_item_of_its_owner(tmp_path: Path
                 listed = (await (await client.get(f"/reef/scenarios/{name}/artifacts")).json())["artifacts"]
                 (root,) = [row for row in listed if row["artifact_id"] == started]
                 assert root["operation"] == "creation" and root["parent_artifact_id"] is None
-                assert (root["source"]["kind"], root["source"]["item"]) == ("item", item)
+                assert root["source"] == start
                 # The root is the only snapshot: no default start was written first.
                 assert len(scenario.snapshot_queries.snapshot_rows(scenario.commit_number)) == 1
 
-                # An existing scenario keeps its start: creation is idempotent, and artifact_id is not read.
-                again = await client.post(
+                # The same request again, as after a lost answer, gives the same start. Another item is a conflict.
+                for same in ({"artifact_id": f" {item} "}, {}):
+                    again = await client.post("/reef/scenarios", json={"name": name, "owner": "acme", **same})
+                    assert again.status == 200, await again.text()
+                    assert await again.json() == answer
+                other = await client.post(
                     "/reef/scenarios", json={"name": name, "owner": "acme", "artifact_id": "missing"}
                 )
-                assert again.status == 200, await again.text()
-                assert await again.json() == answer
+                assert other.status == 409 and f"created from the item {item!r}" in await other.text()
+                named = await client.post("/reef/scenarios", json={"name": name, "owner": "acme", "model": "m"})
+                assert named.status == 409
 
     try:
         asyncio.run(run())

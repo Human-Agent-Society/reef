@@ -43,7 +43,7 @@ from reef.core.work.inference import (
     SERVING_QUEUE,
     ServeArtifactRequest,
 )
-from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind, is_finite_time
+from reef.core.work.queue import ATTEMPT_DEADLINE, NewWork, QueueContract, WorkItem, WorkKind, is_finite_time
 from reef.core.work.recipe_rounds import (
     ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
@@ -759,6 +759,13 @@ CAPACITY_WAIT_ERROR = "waiting for capacity"
 RETRY_STOP_METADATA = "retry_stopped"
 #: True on rollout items of an evaluation after an explicit resume overrode a decided early stop.
 DECIDED_STOP_BYPASS_METADATA = "decided_stop_bypassed"
+#: The attempt of a rollout that failed for a ``stop_run`` cause (``CAUSE_ACTIONS``) and that an explicit retry or resume
+#: left in place. That attempt stops the evaluation no more; a later attempt of the rollout can.
+STOP_RUN_ACCEPTED_METADATA = "stop_run_accepted_attempt"
+#: Why control ended a rollout item that had not ended on its own: ``{reason, error}``. ``reason`` is a name of
+#: ``EVALUATION_STOP_REASONS``, and ``error`` the item error of the same change. A later failure gives the item another
+#: error, so the record counts only while the two errors are equal.
+STOP_REASON_METADATA = "stop_reason"
 #: The stop reason that left unstarted rollouts waiting for a resume after a retry (``RETRY_STOP_METADATA``).
 RETRY_STOP_REASON_METADATA = "retry_stop_reason"
 #: The metadata key of the number of attempts that the worker handed back at the sandbox service's request
@@ -801,6 +808,12 @@ EVALUATIONS_CONTRACT = QueueContract(
         "otherwise. Control writes it, reads it, and sets it to false on a resume.",
         DECIDED_STOP_BYPASS_METADATA: "true on the first rollout item and each resumed rollout item after an "
         "explicit resume overrode a decided early stop, else false or missing. Control writes and reads it.",
+        STOP_REASON_METADATA: "{reason, error}: why control cancelled the item or ended its wait, a stop reason of "
+        "its evaluation, and the item error of that change. The record counts only while the item has that error. "
+        "Control writes and reads it.",
+        STOP_RUN_ACCEPTED_METADATA: "the attempt, from 1, of a rollout whose failure stops the evaluation, when a "
+        "retry or a resume left that failure in place, else missing. That attempt does not stop the evaluation again. "
+        "Control writes and reads it.",
         RETRY_STOP_REASON_METADATA: "on the first rollout item and each rollout item that a retry of a decided "
         "stop ran again, the stop reason that left unstarted rollouts waiting for a resume; false or missing "
         "otherwise (defaults to failure_stop when RETRY_STOP_METADATA is set). Control writes it, reads it, and "
@@ -820,6 +833,10 @@ EVALUATIONS_CONTRACT = QueueContract(
         "provider's request without consuming a retry. Defaults to 0.",
         SANDBOX_STOP_RECORD_METADATA: "provider record used to stop the attempt's sandboxes and confirm "
         "they are gone before the rollout runs again. Null or absent when no stop is pending.",
+        ATTEMPT_DEADLINE: "on a template item, {attempt, at, waits_for}: the Unix time at which its attempt fails when the "
+        "templates are not ready, the number of that attempt among those that count, from 1, and, once its builder "
+        "said that the templates are pending, the builder's reason. The evaluation "
+        "worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.",
     },
 )
 

@@ -202,8 +202,9 @@ def is_signed_download(request: web.Request) -> bool:
     return resource is not None and resource.canonical in request.app.get(SIGNED_DOWNLOADS, set())
 
 
-#: The query parameters of a download that its signature covers: what the download reads.
-DOWNLOAD_PARAMETERS = ("path", "component")
+#: The query parameters of a download that its signature covers: what the download reads, and the ``digest`` that it
+#: must have.
+DOWNLOAD_PARAMETERS = ("path", "component", "digest")
 
 
 def download_signature(digest: bytes, raw_path: str, parameters: Mapping[str, str], expires_at: int) -> str:

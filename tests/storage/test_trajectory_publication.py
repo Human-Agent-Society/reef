@@ -1,10 +1,13 @@
 """A PostgreSQL work item and its trajectory groups commit on one connection (RFC #1525)."""
 
-from contextlib import ExitStack, closing
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, suppress
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from reef.artifact.sources import ArtifactSources
@@ -16,6 +19,7 @@ from reef.data.worker import DataImport
 from reef.plugins.data_store import (
     ItemConflictError,
     ItemFilter,
+    ItemNotFoundError,
     LocalTaskFileStore,
     NewItem,
     PostgresDataStore,
@@ -284,8 +288,89 @@ def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers
         store.replace_trajectories("acme", [trajectory("a")], [])
     else:
         first.publish("acme", take(first.queue), 0, [trajectory("a")])
-    assert checked == ["acme"]
+    # A replacement takes the locks for all its batches first, and each batch then asks for them again.
+    assert set(checked) == {"acme"}
     assert other.store.read("acme", "a").content == atif("replaced" if operation == "replace" else "a")
+
+
+@pytest.mark.parametrize("operation", ["replace_many", "publish"])
+def test_a_publication_locks_its_stored_items_before_it_inserts(publishers, monkeypatch, operation):
+    """Another write locks the stored item and then inserts the new one. Both writes meet after their first step."""
+    first, other = publishers
+    # Without sets and scenarios no other lock keeps the two writes apart.
+    new, old = (NewItem(name, atif(name), {"kind": "trajectory"}) for name in ("new", "old"))
+    first.store.create("acme", [old])
+    claim = take(first.queue)
+    first_steps = threading.Barrier(2)
+
+    def meet():
+        with suppress(threading.BrokenBarrierError):
+            first_steps.wait(1)
+
+    insert, rows = first.store.write_new_items, other.store.rows
+
+    def meet_after_insert(connection, values):
+        written = insert(connection, values)
+        meet()
+        return written
+
+    def meet_after_lock(connection, owner, item_ids, *, lock=False, content=True):
+        found = rows(connection, owner, item_ids, lock=lock, content=content)
+        if lock:
+            meet()
+        return found
+
+    monkeypatch.setattr(first.store, "write_new_items", meet_after_insert)
+    monkeypatch.setattr(other.store, "rows", meet_after_lock)
+    with ThreadPoolExecutor(2) as pool:
+        published = pool.submit(first.publish, "acme", claim, 0, [new, old])
+        if operation == "publish":
+            write = pool.submit(other.store.trajectory_writes.publish, "acme", ["s"], [new], ["old"], [])
+        else:
+            write = pool.submit(other.store.replace_trajectories, "acme", [new], ["old"])
+        assert [item[0] for item in published.result(timeout=60).items] == ["new", "old"]
+        with suppress(ItemNotFoundError):
+            write.result(timeout=60)
+
+
+@pytest.mark.parametrize("change", ["appears", "vanishes"])
+def test_a_write_locks_again_when_an_item_changes_before_its_insert(publishers, monkeypatch, change):
+    """Another write commits or deletes the item "a" before the insert, and a third one then locks "a" and waits for
+    "b", which the first write holds. The first write must not wait for "a"."""
+    first, other = publishers
+    a, b = (NewItem(name, atif(name), {"kind": "trajectory"}) for name in ("a", "b"))
+    first.store.create("acme", [b if change == "appears" else a])
+    claim = take(first.queue)
+    insert, third = first.store.write_new_items, []
+
+    def change_first(connection, values):
+        if third:
+            return insert(connection, values)
+        if change == "appears":
+            other.store.create("acme", [a])
+        written = insert(connection, values)
+        if change == "appears":
+            third.append(pool.submit(other.store.replace_trajectories, "acme", [], ["a", "b"]))
+        else:
+            other.store.delete("acme", "a")
+            third.append(pool.submit(other.store.create, "acme", [a, b]))
+        waiting = text(
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+        )
+        deadline = time.monotonic() + 30
+        while not connection.scalar(waiting):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        return written
+
+    monkeypatch.setattr(first.store, "write_new_items", change_first)
+    with ThreadPoolExecutor(1) as pool:
+        if change == "appears":
+            written = first.publish("acme", claim, 0, [a, b]).items
+        else:
+            written = [(item.item_id,) for item in first.store.create("acme", [a, b])]
+        third[0].result(timeout=60)
+    assert [item[0] for item in written] == ["a", "b"]
 
 
 @pytest.mark.parametrize("takeover", [False, True])

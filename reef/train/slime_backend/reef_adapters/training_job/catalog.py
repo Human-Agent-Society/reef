@@ -45,7 +45,12 @@ def publication_step(record: Mapping[str, object]) -> int | None:
             raise CheckpointStorageError("publication result has no checkpoint step")
         return None
     publication = record["publication"]
-    if not isinstance(publication, Mapping) or set(publication) != {"step", "metrics", "objective", "algorithm_state"}:
+    # Only an overlapping task job has a cursor, and older records have none.
+    if (
+        not isinstance(publication, Mapping)
+        or set(publication) - {"rollout_cursor"} != {"step", "metrics", "objective", "algorithm_state"}
+        or not isinstance(publication.get("rollout_cursor", {}), Mapping)
+    ):
         raise CheckpointStorageError("invalid checkpoint publication metadata")
     step = publication["step"]
     if type(step) is not int or step < 1:

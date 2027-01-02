@@ -131,8 +131,8 @@ class TinkerAlgorithm(WeightAlgorithm, ABC):
     Once for each job, ``prepare_job`` gets the job's complete data and returns what the job trains; the default
     trains every job. ``name`` is the algorithm's name: the value of a job's ``objective`` that selects it.
     ``supports_multiple_epochs`` is whether the loss stays valid when a job trains its data more
-    than once, and ``rollout_unit`` is the rows that one optimizer step keeps together: ``"sample"`` or
-    ``"comparison_set"``.
+    than once, and ``rollout_unit`` is the rows that one optimizer step keeps together: ``"sample"``,
+    ``"attempt"`` or ``"comparison_set"``.
 
     ``base_logprobs`` holds one frozen-base log probability per response token
     of each row when ``needs_base_logprobs`` is set and the KL coefficient is

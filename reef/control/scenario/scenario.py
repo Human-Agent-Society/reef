@@ -131,7 +131,12 @@ class Scenario:
     def model(self) -> str | None:
         """The model that the scenario's root names (``root_model`` of its default start's inputs), or None for a
         root whose source names none, such as an item start."""
-        return root_model(self.snapshot_queries.root_source.inputs)
+        return root_model(self.start.inputs)
+
+    @property
+    def start(self) -> RootSource:
+        """What the scenario was created from: the source of its root snapshot, which never changes."""
+        return self.snapshot_queries.root_source
 
     @property
     def named_model(self) -> str | None:

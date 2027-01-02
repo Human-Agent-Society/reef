@@ -24,6 +24,7 @@ from reef.control.scenario.registration import ModelStart
 from reef.control.workers.scenario_deletes import request_cleanup
 from reef.control.workers.work_retention import EndedWorkSweeper
 from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
+from reef.core.snapshot import RootSource
 from reef.core.work.queue import NewWork
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.core.work.training import CHECKS_QUEUE, JOBS_QUEUE, job_records_content
@@ -392,6 +393,32 @@ def test_delete_scenario_refuses_names_that_are_paths(dispatcher_stack) -> None:
 
 
 @pytest.mark.integration
+def test_creations_of_one_name_at_the_same_time_agree_on_one_start(dispatcher_stack, tmp_path) -> None:
+    value = dispatcher_stack.enter_context(
+        assemble_dispatcher(
+            InMemoryRepositoryBackend.factory(directory=tmp_path / "repository"),
+            scenario_storage=SQLiteScenarioStorage(),
+            coordination=memory_coordination(),
+        ).start()
+    )
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(value))) as client:
+            bodies = [{"name": "new", "model": f"provider/{size}"} for size in ("small", "large")] * 4
+            for created in (1, 0):  # The second round repeats the creations, as after lost answers.
+                answers = await asyncio.gather(*(client.post("/reef/scenarios", json=body) for body in bodies))
+                start = (await (await client.get("/reef/scenarios/new/settings")).json())["start"]
+                for body, answer in zip(bodies, answers, strict=True):
+                    if start["inputs"] == {MODEL_INPUT: body["model"]}:
+                        assert answer.status in (200, 201) and (await answer.json())["start"] == start
+                    else:
+                        assert answer.status == 409
+                assert [answer.status for answer in answers].count(201) == created
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("provider", [False, True])
 def test_a_scenarios_http_model_is_stable_through_conflicts_and_reload(dispatcher_stack, tmp_path, provider) -> None:
     proxy = InferenceProxyRuntime(base_url="http://provider.example") if provider else None
@@ -411,10 +438,13 @@ def test_a_scenarios_http_model_is_stable_through_conflicts_and_reload(dispatche
             assert created.status == 201
             settings = await (await client.get("/reef/scenarios/support/settings")).json()
             assert settings["model"] == "provider/small"
+            start = (await created.json())["start"]
+            assert start == settings["start"] == {"kind": "default", "inputs": {MODEL_INPUT: "provider/small"}}
             # Creation is idempotent with the same model; a scenario's model is set when it is created.
-            assert (
-                await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
-            ).status == 200
+            again = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/small"})
+            assert again.status == 200 and (await again.json())["start"] == start
+            from_item = await client.post("/reef/scenarios", json={"name": "support", "artifact_id": "item"})
+            assert from_item.status == 409 and "not created from an artifact item" in await from_item.text()
             other = await client.post("/reef/scenarios", json={"name": "support", "model": "provider/large"})
             assert other.status == 409 and "serves the model 'provider/small'" in await other.text()
             both = await client.post("/reef/scenarios", json={"name": "x", "model": "m", "artifact_id": "item"})
@@ -751,11 +781,13 @@ def test_public_request_decoders_preserve_receipts_and_item_names():
     from reef.core.http import scenarios
     from reef.core.http.records import request_identifier
 
+    start = RootSource("default")
+
     assert scenarios.creation_fields({"name": " demo "}) == ("demo", None, None, None, True, None)
     assert scenarios.artifact_import({"source": " uri "}) == ("source", "uri")
     assert scenarios.artifact_import({"item": " opaque "}) == ("item", " opaque ")
-    assert scenarios.scenario_response("s", "o", {"main": "a"})["artifact_id"] == "a"
-    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"})
+    assert scenarios.scenario_response("s", "o", {"main": "a"}, start)["artifact_id"] == "a"
+    assert "artifact_id" not in scenarios.scenario_response("s", "o", {"a": "1", "b": "2"}, start)
     with pytest.raises(ValueError, match="reserved"):
         request_identifier({"agent_record_id": "recipe:round:1:r"}, training=True)
 

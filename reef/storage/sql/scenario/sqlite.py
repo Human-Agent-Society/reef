@@ -7,13 +7,14 @@ records are record items in the storage's data store (RFC #1219).
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import shutil
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import RLock
 from weakref import WeakValueDictionary
@@ -24,18 +25,25 @@ from sqlalchemy.exc import DatabaseError, OperationalError
 from sqlalchemy.pool import NullPool
 
 from reef.core.closing import CloseErrors
-from reef.core.errors import ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.trainer_stores import TrainerStores
 from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.store import DataStore, EvaluationTaskPins
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
+from reef.storage.scenario.evaluations import (
+    EvaluationKey,
+    EvaluationPosition,
+    EvaluationState,
+    EvaluationStore,
+    list_order,
+)
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.state_documents import StateStorageReads
-from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.store import OwnerReads, ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
@@ -370,7 +378,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
 MAX_CACHED_SETTINGS_DATABASES = 64
 
 
-class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
+class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins, OwnerReads):
     """Open hashed SQLite database paths and manage their lifecycle.
 
     Each scenario has one database file for its commits, settings, state documents, training state and evaluations.
@@ -483,6 +491,46 @@ class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
                     self.evict_settings_database(key)
                     return None
                 raise
+
+    def stored_owners(self, scenarios: Collection[str]) -> dict[str, str]:
+        found = ((scenario, self.stored_settings(scenario)) for scenario in scenarios)
+        return {scenario: settings.owner or scenario for scenario, settings in found if settings is not None}
+
+    def newest_evaluations(
+        self,
+        scenarios: Collection[str],
+        *,
+        limit: int,
+        state: EvaluationState | None = None,
+        before: EvaluationPosition | None = None,
+    ) -> tuple[tuple[str, EvaluationKey], ...]:
+        found: list[tuple[str, EvaluationKey]] = []
+        for scenario in scenarios:
+            # The lock is free between two files, so a long list does not hold the writers back.
+            with suppress(ScenarioNotFoundError), self.evaluation_reads(scenario) as store:
+                found += [(scenario, key) for key in store.newest_keys(limit=limit, state=state, before=before)]
+        return tuple(heapq.nlargest(limit, found, key=lambda entry: list_order(entry[1].position)))
+
+    @contextmanager
+    def evaluation_reads(self, scenario: str) -> Iterator[EvaluationStore]:
+        """Read the evaluations in the cached settings database, under the lock of the storage."""
+        with self._lock:
+            self._ensure_open()
+            key = self._scenario_key(scenario)
+            if self._directory is None:
+                opened = self._memory_anchors[key][1] if key in self._memory_anchors else None
+            else:
+                path = self._directory / f"{key}.sqlite3"
+                try:
+                    opened = self.cached_settings_database(key, path)
+                except OperationalError:
+                    # Another process can archive the file while it opens.
+                    if path.exists():
+                        raise
+                    opened = None
+            if opened is None:
+                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            yield opened.evaluation_store()
 
     def holds_scenario(self, scenario: str) -> bool:
         # The lock makes an archive of this storage end first.

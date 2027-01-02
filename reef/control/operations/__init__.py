@@ -10,7 +10,7 @@ reads the request, calls one operation, and writes the response.
   listing.
 - ``data_transfer`` imports and exports items for the data service worker (``reef.data.worker``).
 - The evaluations of an artifact that a client asks for are in ``reef.control.evaluations``
-  (``artifact_evaluations``), with their admission, scheduling, retries and settlement.
+  (``service``), with their admission, scheduling, retries and settlement.
 - ``recipe_rounds`` starts and stops a scenario's recipe runs and checks a round token's round; ``recipe_actions``
   carries out the actions of a round's scripts: read records, train, and set when the next round opens or finish
   the run. ``recipe_sets`` registers a trajectory set from chosen records. ``recipe_tasks`` registers the tasks that a script made as a benchmark, and

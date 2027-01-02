@@ -8,8 +8,8 @@ implementations may use a database transaction or a recoverable journal.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -20,7 +20,7 @@ from reef.protocol.base import ReefError
 from reef.protocol.records import AgentRecord
 from reef.storage.data.store import DataStore
 from reef.storage.scenario.commits import CommitRecord, CommitSnapshots
-from reef.storage.scenario.evaluations import EvaluationStore
+from reef.storage.scenario.evaluations import EvaluationKey, EvaluationPosition, EvaluationState, EvaluationStore
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.records import AppendResult, RecordStore
 from reef.storage.scenario.samples import SampleStore, TrainingState
@@ -290,10 +290,49 @@ class ScenarioStorage(ABC):
         """Release shared storage resources; repeated closes are harmless."""
 
 
+class OwnerReads(ABC):
+    """Optional capability of a ``ScenarioStorage``: reads across its scenarios, for the listings of an owner.
+
+    A storage that has it also extends this class; a caller checks with ``isinstance``. No read opens a session, creates
+    the storage of a scenario, or loads one.
+    """
+
+    @abstractmethod
+    def stored_owners(self, scenarios: Collection[str]) -> dict[str, str]:
+        """The owner of each of ``scenarios`` that has stored state: the owner in its settings, or its own name when
+        they give none. A scenario that is archived, or that has no stored state yet, is left out."""
+
+    @abstractmethod
+    def newest_evaluations(
+        self,
+        scenarios: Collection[str],
+        *,
+        limit: int,
+        state: EvaluationState | None = None,
+        before: EvaluationPosition | None = None,
+    ) -> tuple[tuple[str, EvaluationKey], ...]:
+        """The first ``limit`` keys of the merged ``EvaluationStore.newest_keys`` of ``scenarios``, each with its
+        scenario. A scenario without stored state has none."""
+
+    @abstractmethod
+    def evaluation_reads(self, scenario: str) -> AbstractContextManager[EvaluationStore]:
+        """The evaluation store of ``scenario`` for reads, valid until the block ends. ``ScenarioNotFoundError`` for a
+        scenario without stored state, such as an archived one."""
+
+
+def owner_reads(storage: ScenarioStorage) -> OwnerReads:
+    """``storage`` as ``OwnerReads``; ``NotImplementedError`` without the capability."""
+    if not isinstance(storage, OwnerReads):
+        raise NotImplementedError("this scenario storage cannot list the scenarios of an owner")
+    return storage
+
+
 __all__ = [
+    "OwnerReads",
     "ScenarioSettings",
     "ScenarioStorage",
     "ScenarioStore",
     "ScenarioStoreConflictError",
     "StoredRecipeError",
+    "owner_reads",
 ]

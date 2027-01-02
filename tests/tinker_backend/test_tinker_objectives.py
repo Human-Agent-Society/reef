@@ -130,6 +130,11 @@ def test_the_group_mean_baseline_is_the_reward_minus_the_group_mean(groups, adva
     assert signal.advantages == pytest.approx(advantages)
 
 
+@pytest.mark.parametrize("name", sorted(set(BUILTIN_ALGORITHMS) - {"sft"}))
+def test_an_algorithm_with_advantages_keeps_the_rows_of_an_attempt_in_one_step(name):
+    assert resolve_objective(name).rollout_unit == "attempt"
+
+
 def test_a_job_of_constant_groups_trains_nothing_with_the_group_mean_baseline():
     data = grouped_data({"a": (1.0, 1.0), "b": (0.0, 0.0)})
     signal = resolve_objective("group_mean_baseline").prepare_job(data, {"steps": 2})

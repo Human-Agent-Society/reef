@@ -60,6 +60,7 @@ from reef.control.operations.data import (
 )
 from reef.control.operations.data_tasks import create_task_directories
 from reef.control.operations.file_export import EXPORT_HEADER, existing_file_export, publish_file_export
+from reef.core.errors import RequestStatusError
 from reef.core.http.public import TRANSFER_KINDS
 from reef.core.work.data import (
     DATA_EXPORT_KIND_CONTRACT,
@@ -76,9 +77,9 @@ from reef.core.work.data import (
     check_owner,
 )
 from reef.core.work.queue import WorkItem
-from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import WorkLeaseLostError
-from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
+from reef.protocol.base import JsonValue, canonical_json
+from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError
+from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem, check_expected_digest
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.store import DataStore
 from reef.storage.sql.trajectory_publication import TrajectoryPublisher
@@ -95,16 +96,27 @@ MAX_IMPORT_BATCH_CHARACTERS = 32 * 1024 * 1024
 EXPORT_READ_ITEMS = 16
 
 
-def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+def keyed_transfer_id(owner: str, kind: str, key: str) -> str:
+    """The ID of the transfer of ``kind`` that ``owner`` starts with the idempotency key ``key``."""
+    return f"{kind}:{hashlib.sha256(canonical_json([owner, kind, key]).encode()).hexdigest()}"
+
+
+def start_transfer(
+    data: DataAccess, owner: str, segment: str, body: Mapping[str, JsonValue], *, key: str | None = None
+) -> dict[str, JsonValue]:
     """Check the request ``body`` of an import or an export of ``owner`` and queue it; return its status.
 
     An import body is ``{uri, metadata, set_instances?}`` (``DataImportRequest``); an export body is ``{uri}`` with
     ``ids``, ``set``, or the query fields ``kind`` and ``scenario`` (``DataExportRequest``). Raise ``ValueError`` for
     another owner name or body.
+
+    ``key`` is the request's idempotency key, or None to start a new transfer. The ID of the work item derives from
+    it, so the queue keeps the key as long as the item: the same key and body return the first transfer in its
+    current state, also when it failed, and another body raises a 409 ``RequestStatusError``.
     """
     check_owner(owner)
     kind = TRANSFER_KINDS[segment]
-    item_id = f"{kind}:{uuid.uuid4().hex}"
+    item_id = f"{kind}:{uuid.uuid4().hex}" if key is None else keyed_transfer_id(owner, kind, key)
     if kind == DATA_IMPORT_KIND:
         work = DATA_IMPORT_KIND_CONTRACT.new_work(
             DATA_QUEUE, item_id, owner, kind, DataImportRequest.of_body(owner, body)
@@ -113,7 +125,14 @@ def start_transfer(data: DataAccess, owner: str, segment: str, body: Mapping[str
         work = DATA_EXPORT_KIND_CONTRACT.new_work(
             DATA_QUEUE, item_id, owner, kind, DataExportRequest.of_body(owner, body)
         )
-    return transfer_json(data.queue.append(work))
+    try:
+        return transfer_json(data.queue.append(work))
+    except WorkConflictError:
+        raise RequestStatusError(
+            f"the Idempotency-Key already started another {segment[:-1]} of {owner!r}",
+            code="idempotency_conflict",
+            status=409,
+        ) from None
 
 
 def transfer_status(data: DataAccess, owner: str, segment: str, transfer_id: str) -> dict[str, JsonValue]:
@@ -413,29 +432,62 @@ def write_export_archive(
     return count
 
 
-def item_archive(
-    data: DataAccess, owner: str, item_id: str, directory: Path, *, name: str | None = None, reference: bool = False
-) -> tuple[Path, str]:
-    """Write the archive of the item ``item_id`` of ``owner`` into ``directory``; return its file and media type.
+@dataclass(frozen=True)
+class ItemArchive:
+    """The download of one item (``item_archive``).
 
-    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. ``name`` is
-    None for the last part of the ID, or another name of the file and of the task's directory. Raise
-    ``ItemNotFoundError`` for an unknown ID.
+    Values: ``file`` is the path of a file, and ``media_type`` its content type. ``digest`` is the digest of the item
+    that the file was made from, so it names the files or the content in it, not the bytes of a tar.gz.
+
+    Purpose: a route sends the file, with ``digest`` as its ``ETag``.
     """
+
+    file: Path
+    media_type: str
+    digest: str
+
+
+def referenced_item(
+    data: DataAccess, owner: str, item_id: str, *, reference: bool = False, expected_digest: str | None = None
+) -> StoredItem:
+    """The item ``item_id`` of ``owner``, from ``read_reference`` with ``reference``. Raise ``ItemNotFoundError`` for
+    an unknown ID, and ``ItemDigestConflictError`` when ``expected_digest`` is given and is not its digest."""
     store = data.require_store()
     item = store.read_reference(owner, item_id) if reference else store.read(owner, item_id)
     if item is None:
         raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+    check_expected_digest(item, expected_digest)
+    return item
+
+
+def item_archive(
+    data: DataAccess,
+    owner: str,
+    item_id: str,
+    directory: Path,
+    *,
+    name: str | None = None,
+    reference: bool = False,
+    expected_digest: str | None = None,
+) -> ItemArchive:
+    """Write the archive of the item ``item_id`` of ``owner`` into ``directory``, and return it.
+
+    A task's archive is the tar.gz of its files under its name; another item's is its content as JSON. ``name`` is
+    None for the last part of the ID, or another name of the file and of the task's directory. ``reference`` and
+    ``expected_digest`` are as in ``referenced_item``. One read of the item gives its digest and its files, so a
+    replacement meanwhile does not mix two versions.
+    """
+    item = referenced_item(data, owner, item_id, reference=reference, expected_digest=expected_digest)
     if name is None:
         name = item_id.rsplit("/", 1)[-1]
     if item.kind == "task":
         archive = directory / f"{name}.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
-            tar.add(store.task_path(item), arcname=name)
-        return archive, "application/gzip"
+            tar.add(data.require_store().task_path(item), arcname=name)
+        return ItemArchive(archive, "application/gzip", item.digest)
     document = directory / f"{name}.json"
     document.write_text(json.dumps(dict(item.content or {}), ensure_ascii=False), encoding="utf-8")
-    return document, "application/json"
+    return ItemArchive(document, "application/json", item.digest)
 
 
 def add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
@@ -562,8 +614,10 @@ __all__ = [
     "ArchiveWriter",
     "ArchiveWriters",
     "FileWriter",
+    "ItemArchive",
     "S3Writer",
     "item_archive",
+    "referenced_item",
     "run_export",
     "run_import",
     "start_transfer",

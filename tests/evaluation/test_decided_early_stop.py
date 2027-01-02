@@ -2,49 +2,67 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import time
 from contextlib import nullcontext
-from dataclasses import asdict
-from itertools import product
+from dataclasses import asdict, replace
+from itertools import count, product
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, rule
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.data_access import DataAccess
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.progress import (
     CANCELLED_ERROR,
     DECIDED_ERROR,
     DECIDED_STOP_PREFIX,
+    ITEM_ERROR_STOP_REASONS,
+    STOP_RUN_PREFIX,
     evaluation_stop_reason,
+    item_stop_reason,
     rollout_cancelled,
     rollout_work,
+    stop_metadata,
+    template_work,
 )
-from reef.control.evaluation_reads import EvaluationReads
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.reads.reads import EvaluationReads, with_ended_scored_share
+from reef.control.evaluations.reruns.reruns import PENDING_RERUNS, RerunPlan
+from reef.control.evaluations.service import ArtifactEvaluations
+from reef.control.evaluations.settlement.settlement import unscored_benchmark
 from reef.core.evaluation.collection import EvaluationCollection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
+from reef.core.evaluation.scores import CAUSE_ACTIONS, ROLLOUT_FAILURE_CAUSES
 from reef.core.work.evaluation import (
+    CAPACITY_WAIT_ERROR,
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_CONTRACT,
     EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
     RETRY_STOP_METADATA,
     RETRY_STOP_REASON_METADATA,
+    RETRY_WAIT_METADATA,
+    STOP_REASON_METADATA,
+    STOP_RUN_ACCEPTED_METADATA,
     EvaluationRollout,
     RolloutResult,
+    item_position,
     rollout_item_id,
     rollout_of,
 )
-from reef.core.work.queue import NewWork
+from reef.core.work.queue import NewWork, WorkItem
 from reef.data.assignments import checked_metadata
 from reef.evaluation.activation import EvaluatedActivation
-from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores, mean_benchmark_score, mean_score_values
 from reef.protocol.evaluation.selection import VersionScores
 from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.scenario.evaluations import EvaluationSource, EvaluationStart, EvaluationStateConflictError
@@ -165,10 +183,11 @@ TASK_NAMES = ("t1", "t2", "t3", "t4")
 
 def evaluation_control(queue: WorkQueue, scenario: SimpleNamespace) -> ArtifactEvaluations:
     """Use one stored evaluation and a real work queue for settlement and retries."""
-    registry = {scenario.name: scenario}
-    access = SimpleNamespace(registry=registry, locked=lambda name: nullcontext(registry[name]))
+    scenarios = {scenario.name: scenario}
+    registry = SimpleNamespace(storage=SimpleNamespace(journals_automatic_evaluations=False))
+    access = SimpleNamespace(registry=registry, locked=lambda name: nullcontext(scenarios[name]))
     source = SimpleNamespace(
-        evaluation_store=lambda name: nullcontext(registry[name].store.evaluations),
+        evaluation_store=lambda name: nullcontext(scenarios[name].store.evaluations),
         scenario_owner=lambda name: "owner-1",
     )
     dispatcher = SimpleNamespace(
@@ -237,6 +256,8 @@ def make_harness_eval(
         name="s1",
         activation_rule=EvaluatedActivation(min_mean_score=min_mean_score, min_scored_share=min_scored_share),
         store=SimpleNamespace(evaluations=store, states=database.state_storage()),
+        # A candidate artifact: its scores never activate it.
+        artifact_catalog=Mock(isolated_artifact=Mock(return_value=True)),
     )
     for index in range(queued_count):
         queue.append(first_rollout_work(evaluation_id, index))
@@ -385,3 +406,365 @@ def test_resume_recovers_cancelled_work_only_after_bypass_is_durable(monkeypatch
             cancelled = present(queue.read(EVALUATIONS_QUEUE, item_id))
             assert (cancelled.state, cancelled.error) == ("failed", CANCELLED_ERROR)
             assert DECIDED_STOP_BYPASS_METADATA not in cancelled.metadata
+
+
+def fail_rollout(queue: WorkQueue, cause: str) -> str:
+    """Take the next rollout and fail it for good with ``cause``, as the evaluation worker does. Return its ID."""
+    claimed = present(queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]))
+    record = {FAILURE_CAUSE_METADATA: {"attempt": claimed.attempt_count, "cause": cause}}
+    queue.fail(EVALUATIONS_QUEUE, claimed.id, "worker-1", "refused", retryable=False, metadata=record)
+    return claimed.id
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("cause", ROLLOUT_FAILURE_CAUSES)
+def test_one_failure_stops_the_evaluation_exactly_for_a_stop_run_cause(cause: str) -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval(queued_count=2, stop_when_decided=False)
+    fail_rollout(queue, cause)
+    evaluations.results.settle("s1", evaluation_id)
+    row = present(store.read(evaluation_id))
+    later = [queue.read(EVALUATIONS_QUEUE, rollout_item_id(evaluation_id, index, 0)) for index in (1, 2, 3)]
+    if CAUSE_ACTIONS[cause] != "stop_run":
+        assert row.state == "running" and all(present(item).state == "queued" for item in later)
+        return
+    assert (row.state, row.stop_reason) == ("failed", "failure_stop")
+    assert f"1 with {cause}, of 1 ended" in present(row.error)
+    # The queued rollout is cancelled, and the ones that had not started never reach the queue.
+    assert rollout_cancelled(present(later[0])) and later[1:] == [None, None]
+    assert queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]) is None
+
+
+@pytest.mark.integration
+def test_a_retry_and_a_resume_after_a_provider_refusal_finish_the_evaluation() -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval(stop_when_decided=False)
+    fail_rollout(queue, "provider_credit")
+    evaluations.results.settle("s1", evaluation_id)
+    evaluations.run_again("s1", evaluation_id, "retry")
+    finish_rollouts(queue, evaluation_id, 1, RolloutScore.scored(1.0))
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).stop_reason == "failure_stop", "the stopped rollouts wait for a resume"
+    evaluations.run_again("s1", evaluation_id, "resume")
+    for _ in TASK_NAMES[1:]:
+        claimed = present(queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]))
+        queue.finish(EVALUATIONS_QUEUE, claimed.id, "worker-1", RolloutResult(RolloutScore.scored(1.0)).to_json())
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).state == "finished"
+
+
+@pytest.mark.integration
+def test_a_resume_accepts_the_earlier_provider_refusals_and_a_new_one_stops_again() -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval(stop_when_decided=False)
+    refused = fail_rollout(queue, "provider_access")
+    evaluations.results.settle("s1", evaluation_id)
+    evaluations.run_again("s1", evaluation_id, "resume")
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).state == "running"
+    mark = present(queue.read(EVALUATIONS_QUEUE, refused)).metadata[STOP_RUN_ACCEPTED_METADATA]
+    with pytest.raises(ValueError, match="not a worker annotation"):
+        checked_metadata(
+            EVALUATIONS_CONTRACT, present(queue.read(EVALUATIONS_QUEUE, refused)), {STOP_RUN_ACCEPTED_METADATA: mark}
+        )
+    fail_rollout(queue, "provider_access")
+    evaluations.results.settle("s1", evaluation_id)
+    row = present(store.read(evaluation_id))
+    assert (row.state, row.stop_reason) == ("failed", "failure_stop")
+    assert "1 with provider_access, of 2 ended" in present(row.error)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("average", ["task", "benchmark"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_benchmark_without_a_score_decides_only_a_mean_of_benchmarks(average: str, enabled: bool) -> None:
+    mix = EvaluationCollection(
+        name="mix",
+        average=cast(Any, average),
+        benchmarks=(("bench_a", TASK_NAMES[:1]), ("bench_b", TASK_NAMES[1:])),
+    )
+    evaluations, queue, store, evaluation_id = make_harness_eval(collection=mix, stop_when_decided=enabled)
+    finish_rollouts(queue, evaluation_id, 1, RolloutScore.failed())
+    evaluations.results.settle("s1", evaluation_id)
+    row = present(store.read(evaluation_id))
+    if not enabled or average == "task":
+        assert row.state == "running"
+        return
+    assert (row.state, row.stop_reason) == ("failed", "decided_stop")
+    assert "benchmark 'bench_a'" in present(row.error)
+
+
+def stop_clock(queue: WorkQueue) -> None:
+    """Keep the clock of ``queue`` at the present time, so that nothing orders two of its changes by their time."""
+    now = time.time()
+    cast(Any, queue).database.current_time = lambda: now
+
+
+class RefusedRun(RuleBasedStateMachine):
+    """An evaluation whose rollouts meet provider refusals, with its real settlement, reruns and work queue.
+
+    A write of a stop, a retry or a resume can fail before or after it happens, and a worker can refuse a rollout just
+    before it. The queue's clock stands still, so nothing can order two refusals by their time. ``accepted`` holds the
+    refusals, each a rollout and its attempt, that a retry or a resume saw and left in place."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.evaluations, self.queue, self.store, self.evaluation_id = make_harness_eval(stop_when_decided=False)
+        stop_clock(self.queue)
+        self.accepted: set[tuple[str, int]] = set()
+        self.events: list[str] = []
+        for name in ("write_metadata", "retry", "cancel_items"):
+            self.disturb(name)
+
+    def disturb(self, name: str) -> None:
+        """Let the next of ``events`` happen around each call of the queue's method ``name``."""
+        write = getattr(self.queue, name)
+
+        def disturbed(*args: Any, **kwargs: Any) -> Any:
+            event = self.events.pop() if self.events else "none"
+            if event == "refuse":
+                self.end_rollout("provider_credit")
+            if event == "fail before":
+                raise OSError("the write failed")
+            result = write(*args, **kwargs)
+            if event == "fail after":
+                raise OSError("the reply was lost")
+            return result
+
+        setattr(self.queue, name, disturbed)
+
+    def rollouts(self) -> tuple[WorkItem, ...]:
+        return self.queue.items(EVALUATIONS_QUEUE, payload=False)
+
+    def refusals(self) -> set[tuple[str, int]]:
+        """The rollouts whose last attempt a provider refused, each with that attempt."""
+        return {
+            (item.id, item.attempt_count)
+            for item in self.rollouts()
+            if item.state == "failed" and not rollout_cancelled(item)
+        }
+
+    def end_rollout(self, cause: str | None) -> None:
+        held = [item for item in self.rollouts() if item.state == "assigned"]
+        if not held:
+            return
+        item = held[0]
+        if cause is None:
+            result = RolloutResult(RolloutScore.scored(1.0)).to_json()
+            self.queue.finish(EVALUATIONS_QUEUE, item.id, "worker-1", result)
+            return
+        record = {FAILURE_CAUSE_METADATA: {"attempt": item.attempt_count, "cause": cause}}
+        self.queue.fail(EVALUATIONS_QUEUE, item.id, "worker-1", "refused", retryable=False, metadata=record)
+
+    @rule()
+    def take(self) -> None:
+        self.queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"])
+
+    @rule(cause=st.sampled_from([None, "provider_credit", "provider_access"]))
+    def end(self, cause: str | None) -> None:
+        self.end_rollout(cause)
+
+    @rule(
+        operation=st.sampled_from(["retry", "resume", "cancel"]),
+        selected=st.sets(st.integers(0, 3)),
+        events=st.lists(st.sampled_from(["none", "refuse", "fail before", "fail after"]), max_size=4),
+    )
+    def request(self, operation: Any, selected: set[int], events: list[str]) -> None:
+        with self.evaluations.access.locked("s1") as current:
+            pending = RerunPlan.read(current.store.states.open(PENDING_RERUNS), self.evaluation_id)
+        refused = self.refusals()
+        chosen = {item_id: count for item_id, count in refused if item_position(item_id)[1] in selected}
+        self.events = events
+        try:
+            if operation == "cancel":
+                self.evaluations.cancel("s1", self.evaluation_id)
+                return
+            self.evaluations.run_again(
+                "s1",
+                self.evaluation_id,
+                operation,
+                expected_attempts=(chosen or None) if operation == "retry" else None,
+            )
+        except EvaluationStateConflictError:
+            return
+        except OSError:
+            # The request is in the journal, and the next settle completes it.
+            pass
+        finally:
+            self.events = []
+        if pending is not None:
+            # A repeat of an interrupted request finishes its plan, which accepts only what that request saw.
+            return
+        if operation == "resume":
+            self.accepted |= refused
+        elif operation == "retry" and chosen:
+            self.accepted |= refused - set(chosen.items())
+
+    @rule(events=st.lists(st.sampled_from(["none", "refuse", "fail before", "fail after"]), max_size=3))
+    def settle(self, events: list[str]) -> None:
+        ended_before = present(self.store.read(self.evaluation_id)).finished_at
+        self.events = events
+        with contextlib.suppress(OSError):
+            self.evaluations.results.settle("s1", self.evaluation_id)
+        self.events = []
+        # Only refusals that came before this settle read the rollouts must stop the evaluation now.
+        self.evaluations.results.settle("s1", self.evaluation_id)
+        row = present(self.store.read(self.evaluation_id))
+        new = self.refusals() - self.accepted
+        if row.finished_at is None:
+            assert not new, "a refusal that nobody accepted did not stop the evaluation"
+            return
+        assert all(item.final for item in self.rollouts()), "an ended evaluation still has work"
+        # A cancel can supersede a resume that a failed write interrupted: the end from before it then stays.
+        if row.finished_at != ended_before and (row.error or "").startswith(STOP_RUN_PREFIX):
+            assert new, "an accepted refusal stopped the evaluation again"
+
+
+TestRefusedRun = pytest.mark.property(RefusedRun.TestCase)
+RefusedRun.TestCase.settings = settings(max_examples=60, stateful_step_count=20, deadline=None)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["retry", "resume"])
+def test_a_refusal_at_the_time_of_an_accepted_one_still_stops_the_evaluation(operation: Any) -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval(stop_when_decided=False)
+    stop_clock(queue)
+    first, second = fail_rollout(queue, "provider_credit"), fail_rollout(queue, "provider_credit")
+    evaluations.results.settle("s1", evaluation_id)
+    evaluations.run_again(
+        "s1", evaluation_id, operation, expected_attempts={first: 1} if operation == "retry" else None
+    )
+    evaluations.results.settle("s1", evaluation_id)
+    if operation == "resume":
+        assert present(store.read(evaluation_id)).state == "running"
+    third = fail_rollout(queue, "provider_credit")
+    assert (
+        present(queue.read(EVALUATIONS_QUEUE, third)).ended_at
+        == present(queue.read(EVALUATIONS_QUEUE, second)).ended_at
+    )
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).stop_reason == "failure_stop"
+
+
+@pytest.mark.integration
+def test_the_next_settle_finishes_a_cancel_whose_queue_write_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    evaluations, queue, store, evaluation_id = make_harness_eval()
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "cancel_items", Mock(side_effect=OSError("the write failed")))
+        with pytest.raises(OSError, match="the write failed"):
+            evaluations.cancel("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).stop_reason == "cancelled"
+    assert evaluations.results.schedule.due
+    evaluations.results.settle("s1", evaluation_id)
+    assert all(rollout_cancelled(item) for item in queue.items(EVALUATIONS_QUEUE, payload=False))
+
+
+@pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    states=st.lists(st.sampled_from(["queued", "assigned", "finished", "parked"]), min_size=3, max_size=3),
+    template=st.booleans(),
+    failing=st.integers(0, 4),
+    written=st.booleans(),
+)
+@example(states=["parked", "finished", "finished"], template=False, failing=1, written=False)
+@example(states=["finished", "finished", "finished"], template=True, failing=0, written=False)
+def test_the_next_settle_finishes_a_cancel_that_failed_at_any_write(
+    states: list[str], template: bool, failing: int, written: bool
+) -> None:
+    """The ``failing``-th queue write of the cancel fails, before or after it happened (``written``)."""
+    evaluations, queue, store, evaluation_id = make_harness_eval(queued_count=len(states))
+    for state in states:
+        if state == "queued":
+            continue
+        item = present(queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]))
+        if state == "finished":
+            result = RolloutResult(RolloutScore.scored(1.0)).to_json()
+            queue.finish(EVALUATIONS_QUEUE, item.id, "worker-1", result)
+        elif state == "parked":
+            parked = {"deferred": True, "final": True, "metadata": {RETRY_WAIT_METADATA: True}}
+            queue.give_back(EVALUATIONS_QUEUE, item.id, "worker-1", error=CAPACITY_WAIT_ERROR, **parked)
+    if template:
+        queue.append(template_work(rollout_of(queue.items(EVALUATIONS_QUEUE)[0])))
+    writes = count()
+
+    def interrupted(write: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            fails = next(writes) == failing
+            if fails and not written:
+                raise OSError("the write failed")
+            result = write(*args, **kwargs)
+            if fails:
+                raise OSError("the reply was lost")
+            return result
+
+        return call
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("cancel_items", "relabel_failed", "write_metadata"):
+            patch.setattr(queue, name, interrupted(getattr(queue, name)))
+        with contextlib.suppress(OSError):
+            evaluations.cancel("s1", evaluation_id)
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).stop_reason == "cancelled"
+    items = queue.items(EVALUATIONS_QUEUE, payload=False)
+    assert all(item.state == "finished" or rollout_cancelled(item) for item in items)
+    assert not any(item.metadata.get(RETRY_WAIT_METADATA) for item in items)
+    assert evaluation_id in store.ended_progress([evaluation_id])
+
+
+@pytest.mark.property
+def test_a_benchmark_is_unscored_exactly_when_every_completion_gives_no_mean() -> None:
+    benchmarks = (("bench_a", TASK_NAMES[:2]), ("bench_b", TASK_NAMES[1:3]), ("bench_c", TASK_NAMES[3:]))
+    mix = EvaluationCollection(name="mix", average="benchmark", benchmarks=benchmarks)
+    _, queue, store, evaluation_id = make_harness_eval(collection=mix)
+    request = present(store.read(evaluation_id)).request
+    rows = queue.items(EVALUATIONS_QUEUE, payload=False)
+    for runs in product((None, True, False), repeat=len(TASK_NAMES)):
+        ended = [
+            replace(
+                row, state="finished", ended_at=1.0, result=RolloutResult(RolloutScore(float(run) or None)).to_json()
+            )
+            for row, run in zip(rows, runs, strict=True)
+            if run is not None
+        ]
+        completions = product(*((None, 1.0) if run is None else (float(run) or None,) for run in runs))
+        means = [
+            mean_benchmark_score(
+                mean_score_values(
+                    [score for name, score in zip(TASK_NAMES, scores, strict=True) if name in names and score]
+                )
+                if any(score for name, score in zip(TASK_NAMES, scores, strict=True) if name in names)
+                else None
+                for _, names in benchmarks
+            )
+            for scores in completions
+        ]
+        assert (unscored_benchmark(request, ended) is not None) == all(mean is None for mean in means), runs
+
+
+def test_the_recorded_reason_of_an_item_decides_and_an_older_item_falls_back_to_its_error() -> None:
+    item = WorkItem(
+        queue=EVALUATIONS_QUEUE,
+        id="r1",
+        scenario="s1",
+        kind="evaluation_rollout",
+        payload={},
+        error="reworded",
+        ended_at=1.0,
+        state="failed",
+    )
+    recorded = replace(item, metadata=stop_metadata("decided_stop", "reworded"))
+    assert item_stop_reason(recorded) == "decided_stop" and rollout_cancelled(recorded)
+    # Another error came after the record, and an item that runs again has not failed.
+    assert item_stop_reason(replace(recorded, error="the agent crashed")) is None
+    assert item_stop_reason(replace(recorded, state="queued", ended_at=None)) is None
+    # A reason that this version does not know does not fall back to the text.
+    newer = {STOP_REASON_METADATA: {"reason": "a newer reason", "error": CANCELLED_ERROR}}
+    assert item_stop_reason(replace(item, error=CANCELLED_ERROR, metadata=newer)) is None
+    assert item_stop_reason(item) is None
+    for error, reason in ITEM_ERROR_STOP_REASONS.items():
+        assert item_stop_reason(replace(item, error=error)) == reason
+
+
+def test_progress_that_an_older_reef_kept_gets_the_ended_scored_share() -> None:
+    assert with_ended_scored_share({"scored": 1, "ended": 2, "total": 4})["ended_scored_share"] == 0.5
+    assert with_ended_scored_share({"scored": 0, "ended": 0, "total": 4})["ended_scored_share"] is None
+    assert with_ended_scored_share({"scored": 1, "total": 4})["ended_scored_share"] is None

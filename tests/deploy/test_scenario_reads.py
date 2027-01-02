@@ -188,7 +188,7 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
                 whole_reads.reset_mock()
                 (status,) = reader.status_json("math", [stored], score_levels=score_levels)
                 whole_reads.assert_not_called()
-                assert reader.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
+                assert reader.work.running_rollouts("e1", "math") == reader.rollouts("e1", "math", payload=False)
                 current = status["progress"]
                 assert isinstance(current, dict)
                 return current
@@ -199,10 +199,12 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             assert progress()["running"] == 1
             finished = queue.finish(EVALUATIONS_QUEUE, taken.id, "worker", {"score": RolloutScore(score).to_json()})
             assert (progress()["ended"], progress()["running"], progress()["mean_score"]) == (1, 0, score)
+            scored = reader.rollouts("e1", "math", payload=False, states=(finished.state,))
+            assert [item.id for item in scored] == [finished.id]
             # The last completion counts exactly at the window edge, then ages out without a queue write.
             with monkeypatch.context() as poll:
                 clock = Mock()
-                poll.setattr("reef.control.evaluation_reads.time", clock)
+                poll.setattr("reef.control.evaluations.reads.reads.time", clock)
                 clock.time.return_value = finished.ended_at + 1200
                 first = progress(score_levels=True)
                 assert first["eta_seconds"] == 3600
@@ -218,7 +220,7 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             # A rollout that comes later takes its place in the order.
             add(1, 1)
             assert progress()["ended"] == 1
-            assert [item_position(item.id)[1:] for item in reader.running_rollouts("e1", "math")] == [
+            assert [item_position(item.id)[1:] for item in reader.work.running_rollouts("e1", "math")] == [
                 (0, 0),
                 (0, 1),
                 (1, 0),
@@ -227,24 +229,24 @@ def test_incremental_status_matches_full_reads_before_and_after_out_of_order_rol
             # A removed rollout changes no other one: the reader counts them and reads them all again.
             changes = Mock(wraps=queue.prefix_changes)
             monkeypatch.setattr(queue, "prefix_changes", changes)
-            rollouts = reader.rollouts
+            rollouts = reader.work.rollouts
 
             def changed_before_the_whole_read(*args, **kwargs):
                 # A rollout changes after the reader read the changes and before the whole read.
                 queue.write_metadata(EVALUATIONS_QUEUE, rollout_ids[0], "note", 1)
                 return rollouts(*args, **kwargs)
 
-            rollout_ids = [item.id for item in reader.running_rollouts("e1", "math") if item.id != taken.id]
+            rollout_ids = [item.id for item in reader.work.running_rollouts("e1", "math") if item.id != taken.id]
             assert queue.maintenance.delete_final(finished_before=float("inf")) == 1
-            monkeypatch.setattr(reader, "rollouts", changed_before_the_whole_read)
-            assert len(reader.running_rollouts("e1", "math")) == 3
-            monkeypatch.setattr(reader, "rollouts", rollouts)
+            monkeypatch.setattr(reader.work, "rollouts", changed_before_the_whole_read)
+            assert len(reader.work.running_rollouts("e1", "math")) == 3
+            monkeypatch.setattr(reader.work, "rollouts", rollouts)
             assert progress()["ended"] == 0
             # The whole read gives no cursor: a queue can read it in pages, one after the other. The next read goes on
             # after the changes that the reader read before it.
             cursors = [call.args[1] for call in changes.call_args_list]
             assert cursors[-2] == cursors[-3]
-            assert [item.id for item in reader.running_rollouts("e1", "math")] == rollout_ids
+            assert [item.id for item in reader.work.running_rollouts("e1", "math")] == rollout_ids
             another = queue.take(EVALUATIONS_QUEUE, "second", [kind.kind])
             assert another is not None and progress()["running"] == 1
             queue.finish(EVALUATIONS_QUEUE, another.id, "second", {"score": RolloutScore(1.0 - score).to_json()})

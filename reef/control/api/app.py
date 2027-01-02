@@ -23,11 +23,11 @@ from reef.control.api.routes.records import register_record_routes
 from reef.control.data_access import maintain_training_data
 from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
-from reef.control.evaluations.accepted import AcceptedEvaluations
-from reef.control.evaluations.admission import EvaluationAdmission
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
-from reef.control.evaluations.automatic import NewArtifacts
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.activation.automatic import NewArtifacts
+from reef.control.evaluations.admission.accepted import AcceptedEvaluations
+from reef.control.evaluations.admission.admission import EvaluationAdmission
+from reef.control.evaluations.service import ArtifactEvaluations
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.harness_imports import QueuedImports
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
@@ -439,7 +439,10 @@ def assemble_evaluations(
     if not isinstance(require_pinned_inputs, bool):
         raise TypeError("require_pinned_inputs is a bool")
     results = EvaluationResults(
-        dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, dispatcher.work_retention_seconds
+        dispatcher.lifecycle.access,
+        dispatcher.evaluation_reads.work,
+        dispatcher.serving,
+        dispatcher.work_retention_seconds,
     )
     admission = EvaluationAdmission(
         dispatcher.lifecycle.candidates,

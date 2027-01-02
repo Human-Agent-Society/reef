@@ -130,6 +130,115 @@ def drain_pipes(
     return stdout_pipe, stderr_pipe, read_total
 
 
+class ChildPipes:
+    """The standard streams of one child, which ``ProcessScope.run`` serves without blocking.
+
+    Values: ``stdin``, ``stdout`` and ``stderr`` are the parent's ends of the child's pipes, and None once closed or
+    when the child has none. ``stdin_left`` is the input that is not written yet. ``stdout_chunks`` and
+    ``stderr_chunks`` are the output read so far, in order. ``selector`` watches the open pipes from
+    ``open_selector`` on.
+
+    Purpose: ``ProcessScope.run`` makes one for each child, serves it until the child exits, drains it and closes it.
+    """
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        self.stdin: IO[bytes] | None = process.stdin
+        self.stdout: IO[bytes] | None = process.stdout
+        self.stderr: IO[bytes] | None = process.stderr
+        self.stdin_left = memoryview(b"")
+        self.stdout_chunks: list[bytes] = []
+        self.stderr_chunks: list[bytes] = []
+        self.selector: selectors.BaseSelector | None = None
+
+    def open_selector(self) -> None:
+        self.selector = selectors.DefaultSelector()
+
+    def opened_selector(self) -> selectors.BaseSelector:
+        if self.selector is None:
+            raise RuntimeError("the pipes of a child are served only after open_selector")
+        return self.selector
+
+    def register(self, stdin_bytes: bytes | None) -> None:
+        """Watch the pipes, and write ``stdin_bytes`` to the child's input as it takes them."""
+        selector = self.opened_selector()
+        if self.stdin is not None:
+            if stdin_bytes:
+                os.set_blocking(self.stdin.fileno(), False)
+                selector.register(self.stdin, selectors.EVENT_WRITE, "stdin")
+                self.stdin_left = memoryview(stdin_bytes)
+            else:
+                self.close_stdin()
+        for pipe, name in ((self.stdout, "stdout"), (self.stderr, "stderr")):
+            if pipe is not None:
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ, name)
+
+    def serve(self, seconds: float) -> None:
+        """Write input and read output for one wait of at most ``seconds``."""
+        selector = self.opened_selector()
+        if not selector.get_map():
+            time.sleep(seconds)
+            return
+        for key, _ in selector.select(timeout=seconds):
+            if key.data == "stdin":
+                self.write_stdin()
+            elif key.data == "stdout" and self.stdout is not None:
+                closed, _ = read_pipe(selector, self.stdout, self.stdout_chunks)
+                if closed:
+                    self.stdout = None
+            elif key.data == "stderr" and self.stderr is not None:
+                closed, _ = read_pipe(selector, self.stderr, self.stderr_chunks)
+                if closed:
+                    self.stderr = None
+
+    def write_stdin(self) -> None:
+        """Write one chunk of the input, and close the pipe after the last one or when the child closed its end."""
+        if self.stdin is None:
+            return
+        try:
+            written = os.write(self.stdin.fileno(), self.stdin_left[:STDIN_CHUNK_BYTES])
+        except BlockingIOError:
+            return
+        except OSError:
+            written = 0
+        self.stdin_left = self.stdin_left[written:]
+        if written == 0 or not self.stdin_left:
+            self.close_stdin()
+
+    def close_stdin(self) -> None:
+        close_pipe(self.opened_selector(), self.stdin)
+        self.stdin = None
+
+    def output_open(self) -> bool:
+        return self.stdout is not None or self.stderr is not None
+
+    def drain(self, *, timeout: float, byte_budget: int) -> int:
+        """Read the output that is left within both limits (``drain_pipes``). Return the number of bytes read."""
+        self.stdout, self.stderr, count = drain_pipes(
+            self.opened_selector(),
+            self.stdout,
+            self.stderr,
+            self.stdout_chunks,
+            self.stderr_chunks,
+            timeout=timeout,
+            byte_budget=byte_budget,
+        )
+        return count
+
+    def close(self) -> None:
+        """Close the pipes that are still open, and the selector."""
+        pipes = (self.stdin, self.stdout, self.stderr)
+        if self.selector is not None:
+            for pipe in pipes:
+                close_pipe(self.selector, pipe)
+            self.selector.close()
+            return
+        for pipe in pipes:
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+
+
 def decode_output(chunks: list[bytes]) -> str:
     if not chunks:
         return ""
@@ -516,6 +625,54 @@ class ProcessScope(Execution):
                 return False
         return True
 
+    def wait_for_exit(
+        self, child: RunningProcess, exit_watcher: ExitWatcher, pipes: ChildPipes, deadline: float | None
+    ) -> bool:
+        """Serve the pipes of ``child`` until it exits, and signal it when its time or its grace ends. Return whether
+        it is still a zombie, whose PID no other process can have."""
+        while True:
+            with self.condition:
+                exited, still_zombie = exit_watcher.check()
+                if exited:
+                    return still_zombie
+                if child.signal_error is not None:
+                    raise child.signal_error
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    child.request_stop("timed_out", child.request.grace_seconds)
+                if child.kill_at is not None and now >= child.kill_at:
+                    child.signal(signal.SIGKILL)
+                next_deadline = child.kill_at if child.kill_at is not None else deadline
+                interval = (
+                    POLL_INTERVAL_SECONDS
+                    if next_deadline is None
+                    else max(0.001, min(POLL_INTERVAL_SECONDS, next_deadline - now))
+                )
+            pipes.serve(interval)
+
+    def reap(self, child: RunningProcess, pipes: ChildPipes, *, still_zombie: bool) -> int:
+        """Reap the exited ``child``, stop the rest of its session and read the output that is left. Return its exit
+        code."""
+        pipes.close_stdin()
+        queued_bytes = queued_pipe_bytes(pipes.stdout, pipes.stderr)
+        # Preserve output already queued at direct-child exit (e.g. enlarged Linux pipes)
+        # under a finite snapshot cap, while bounding additional descendant output.
+        drain_budget = max(EXIT_DRAIN_MAX_BYTES, min(queued_bytes, EXIT_DRAIN_SNAPSHOT_MAX_BYTES))
+        drain_bytes = 0
+        if still_zombie and child.request.new_session:
+            with self.condition:
+                child.signal(signal.SIGKILL)
+        exit_code = child.process.wait()
+        if not still_zombie and child.request.new_session and pipes.output_open():
+            # If exit observation fell back to process.poll(), the direct child is already reaped.
+            # Drain immediately readable output first and signal only if a pipe stays open.
+            drain_bytes = pipes.drain(timeout=0.0, byte_budget=drain_budget)
+            if pipes.output_open():
+                with self.condition:
+                    child.signal(signal.SIGKILL)
+        pipes.drain(timeout=EXIT_DRAIN_SECONDS, byte_budget=drain_budget - drain_bytes)
+        return exit_code
+
     def run(self, request: ProcessRequest) -> ProcessResult:
         """Launch and reap one request. OS launch errors propagate; stopped scopes reject before spawning.
 
@@ -547,125 +704,20 @@ class ProcessScope(Execution):
             child = RunningProcess(process, request)
             self.live[process.pid] = child
         deadline = None if request.timeout_seconds is None else time.monotonic() + request.timeout_seconds
-        selector: selectors.BaseSelector | None = None
+        pipes = ChildPipes(process)
         exit_watcher: ExitWatcher | None = None
-        stdin_pipe: IO[bytes] | None = process.stdin
-        stdout_pipe: IO[bytes] | None = process.stdout
-        stderr_pipe: IO[bytes] | None = process.stderr
-        stdout_chunks: list[bytes] = []
-        stderr_chunks: list[bytes] = []
-        stdin_view = memoryview(b"")
-        stdin_offset = 0
         wait_on_exit = True
         try:
-            selector = selectors.DefaultSelector()
+            pipes.open_selector()
             exit_watcher = open_exit_watcher(process)
             with self.condition:
                 child.exit_watcher = exit_watcher
-            if stdin_bytes is not None and stdin_pipe is not None:
-                if not stdin_bytes:
-                    close_pipe(selector, stdin_pipe)
-                    stdin_pipe = None
-                else:
-                    os.set_blocking(stdin_pipe.fileno(), False)
-                    selector.register(stdin_pipe, selectors.EVENT_WRITE, "stdin")
-                    stdin_view = memoryview(stdin_bytes)
-            if stdout_pipe is not None:
-                os.set_blocking(stdout_pipe.fileno(), False)
-                selector.register(stdout_pipe, selectors.EVENT_READ, "stdout")
-            if stderr_pipe is not None:
-                os.set_blocking(stderr_pipe.fileno(), False)
-                selector.register(stderr_pipe, selectors.EVENT_READ, "stderr")
-            while True:
-                with self.condition:
-                    exited, still_zombie = exit_watcher.check()
-                    if exited:
-                        break
-                    if child.signal_error is not None:
-                        raise child.signal_error
-                    now = time.monotonic()
-                    if deadline is not None and now >= deadline:
-                        child.request_stop("timed_out", request.grace_seconds)
-                    if child.kill_at is not None and now >= child.kill_at:
-                        child.signal(signal.SIGKILL)
-                    next_deadline = child.kill_at if child.kill_at is not None else deadline
-                    interval = (
-                        POLL_INTERVAL_SECONDS
-                        if next_deadline is None
-                        else max(0.001, min(POLL_INTERVAL_SECONDS, next_deadline - now))
-                    )
-                if not selector.get_map():
-                    time.sleep(interval)
-                    continue
-                for key, _ in selector.select(timeout=interval):
-                    if key.data == "stdin" and stdin_pipe is not None and stdin_bytes is not None:
-                        chunk = stdin_view[stdin_offset : stdin_offset + STDIN_CHUNK_BYTES]
-                        try:
-                            written = os.write(stdin_pipe.fileno(), chunk)
-                        except BlockingIOError:
-                            continue
-                        except OSError:
-                            close_pipe(selector, stdin_pipe)
-                            stdin_pipe = None
-                            continue
-                        if written == 0:
-                            close_pipe(selector, stdin_pipe)
-                            stdin_pipe = None
-                            continue
-                        stdin_offset += written
-                        if stdin_offset >= len(stdin_bytes):
-                            close_pipe(selector, stdin_pipe)
-                            stdin_pipe = None
-                    elif key.data == "stdout" and stdout_pipe is not None:
-                        closed, _ = read_pipe(selector, stdout_pipe, stdout_chunks)
-                        if closed:
-                            stdout_pipe = None
-                    elif key.data == "stderr" and stderr_pipe is not None:
-                        closed, _ = read_pipe(selector, stderr_pipe, stderr_chunks)
-                        if closed:
-                            stderr_pipe = None
-            close_pipe(selector, stdin_pipe)
-            stdin_pipe = None
-            queued_bytes = queued_pipe_bytes(stdout_pipe, stderr_pipe)
-            # Preserve output already queued at direct-child exit (e.g. enlarged Linux pipes)
-            # under a finite snapshot cap, while bounding additional descendant output.
-            drain_budget = max(EXIT_DRAIN_MAX_BYTES, min(queued_bytes, EXIT_DRAIN_SNAPSHOT_MAX_BYTES))
-            if still_zombie:
-                if request.new_session:
-                    with self.condition:
-                        child.signal(signal.SIGKILL)
-                exit_code = process.wait()
-                drain_bytes = 0
-            else:
-                exit_code = process.wait()
-                drain_bytes = 0
-                if request.new_session and (stdout_pipe is not None or stderr_pipe is not None):
-                    # If exit observation fell back to process.poll(), the direct child is already reaped.
-                    # Drain immediately readable output first and signal only if a pipe stays open.
-                    stdout_pipe, stderr_pipe, drain_bytes = drain_pipes(
-                        selector,
-                        stdout_pipe,
-                        stderr_pipe,
-                        stdout_chunks,
-                        stderr_chunks,
-                        timeout=0.0,
-                        byte_budget=drain_budget,
-                    )
-                    if stdout_pipe is not None or stderr_pipe is not None:
-                        with self.condition:
-                            child.signal(signal.SIGKILL)
-            stdout_pipe, stderr_pipe, _ = drain_pipes(
-                selector,
-                stdout_pipe,
-                stderr_pipe,
-                stdout_chunks,
-                stderr_chunks,
-                timeout=EXIT_DRAIN_SECONDS,
-                byte_budget=drain_budget - drain_bytes,
-            )
+            pipes.register(stdin_bytes)
+            still_zombie = self.wait_for_exit(child, exit_watcher, pipes, deadline)
+            exit_code = self.reap(child, pipes, still_zombie=still_zombie)
             with self.condition:
                 return ProcessResult(
-                    child.reason, exit_code, decode_output(stdout_chunks), decode_output(stderr_chunks)
+                    child.reason, exit_code, decode_output(pipes.stdout_chunks), decode_output(pipes.stderr_chunks)
                 )
         except BaseException:
             with self.condition:
@@ -689,16 +741,7 @@ class ProcessScope(Execution):
                 with self.condition:
                     child.exit_watcher = None
                     exit_watcher.close()
-            if selector is not None:
-                close_pipe(selector, stdin_pipe)
-                close_pipe(selector, stdout_pipe)
-                close_pipe(selector, stderr_pipe)
-                selector.close()
-            else:
-                for pipe in (stdin_pipe, stdout_pipe, stderr_pipe):
-                    if pipe is not None:
-                        with contextlib.suppress(OSError):
-                            pipe.close()
+            pipes.close()
             # Popen's context manager closes any remaining pipes and waits after exit or a killable exception.
             if wait_on_exit:
                 with process:

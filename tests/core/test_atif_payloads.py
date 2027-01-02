@@ -17,6 +17,7 @@ from reef.core.trajectory import atif
 from reef.core.trajectory.atif import TrajectoryBuilder, make_trajectory
 from reef.core.trajectory.atif_calls import (
     atif_call,
+    atif_entries,
     folded_steps,
     provider_payload,
     response_finish_reason,
@@ -151,6 +152,8 @@ def test_a_payload_renders_back_exactly_from_valid_atif(payload: dict) -> None:
     call = atif_call(payload)
     assert call is not None
     assert canonical_json(provider_payload(call)) == canonical_json(payload)
+    for start in range(len(call.entries) + 1):
+        assert atif_entries(payload, call.shape, start) == list(call.entries[start:])
     steps = folded_steps([*call.entries, *call.reply])
     document = {
         "schema_version": "ATIF-v1.7",
@@ -222,7 +225,7 @@ def test_fallback_record_is_distinguishable_from_an_empty_reply() -> None:
             "step_id": 1,
             "source": "agent",
             "message": "",
-            "extra": {"reef": {"patch": {"~": {"text_available": {"=": False}}}}},
+            "extra": {"reef": {"patch": {"~": {"text_available": {"=": False}}}, "agent_record_id": "fb"}},
         }
     ]
     assert trajectory["extra"]["reef"]["records"][0]["payload"]["raw_record"] == raw
@@ -512,6 +515,37 @@ def test_a_recorded_tool_result_joins_its_text_parts_as_the_engine_prompt_does()
     assert steps[1]["observation"]["results"][0]["content"] == "a\nb"
     assert steps[2]["message"] == "a\nb"
     assert canonical_json(provider_payload(call)) == canonical_json(payload), "the record keeps the parts"
+
+
+def test_delayed_tool_results_attach_to_the_latest_preceding_call_with_their_id() -> None:
+    def agent(key):
+        return {"role": "assistant", "content": "", "tool_calls": [{**READ_CALL, "id": key}]}
+
+    def result(key, value):
+        return {"role": "tool", "tool_call_id": key, "content": value}
+
+    payload = {
+        "messages": [
+            result("a", "orphan"),
+            agent("a"),
+            agent("b"),
+            result("a", "first"),
+            agent("a"),
+            result("b", "delayed"),
+            result("a", "second"),
+            result("a", "third"),
+        ]
+    }
+    call = atif_call(payload)
+    assert call is not None
+    orphan, first, other, last = folded_steps(call.entries)
+    assert orphan["source"] == "user" and orphan["message"] == "orphan"
+    assert orphan["extra"]["reef"]["observation"]["source_call_id"] == "a"
+    assert [[r["content"] for r in step["observation"]["results"]] for step in (first, other, last)] == [
+        ["first"],
+        ["delayed"],
+        ["second", "third"],
+    ]
 
 
 def test_a_chat_reply_gives_its_reasoning_field_as_the_reasoning_of_its_step() -> None:

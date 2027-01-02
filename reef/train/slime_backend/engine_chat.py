@@ -13,10 +13,12 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from bisect import bisect_left
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import Any
 
-from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE
+from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE, ReefError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.trajectory.rendering import merge_leading_system
 from reef.protocol.base import JsonValue
@@ -47,6 +49,38 @@ REQUEST_OPTIONS = frozenset(
 DEFAULT_MAX_TOKENS = 1024
 #: How SGLang words its 400 for a prompt that, alone or with its response limit, does not fit the engine's context.
 ENGINE_CONTEXT_REFUSALS = ("is longer than the model's context length", "exceeds the model's maximum context length")
+
+
+#: The seconds before a call that lost its first tokens to a weight update is sent again.
+ABORT_RETRY_SECONDS = 0.1
+
+
+@dataclass(frozen=True)
+class EngineReply:
+    """What the engines sampled for one model call.
+
+    Values: ``tokens`` and ``log_probs`` have one entry per response token. ``heads`` is None, or the top log-probs of
+    each token (``recorded_heads``). ``finish`` is ``stop``, ``length`` or ``abort``. ``weight_versions`` holds the
+    distinct engine weight versions that sampled the tokens, oldest first; it is empty when the engines gave none.
+    Purpose: ``EngineChat.sample`` makes it from one engine answer, or from several when a weight update interrupted
+    the call, and ``EngineChat.answer`` turns it into a chat completion.
+    """
+
+    text: str
+    tokens: list[int]
+    log_probs: list[float]
+    finish: str
+    heads: tuple[list[list[int]], list[list[float]]] | None
+    weight_versions: tuple[str, ...]
+
+
+class EngineCallError(ReefError):
+    """A model call without a reply: the ``status`` and ``body`` that the agent gets instead."""
+
+    def __init__(self, status: int, body: Mapping[str, Any]) -> None:
+        super().__init__(f"{status}: {body}")
+        self.status = status
+        self.body = body
 
 
 class TrialEngineChat(RolloutChat):
@@ -105,6 +139,12 @@ class EngineChat(RolloutChat):
 
     ``template_kwargs`` supplies the job's renderer defaults. A request may override individual template keys.
     The request token limit remains bounded by the job and trial limits and by the rest of the context.
+
+    With ``continue_aborted``, a call that a weight update aborts goes on: the engines get the prompt and the tokens
+    sampled so far again, and sample the rest with the new weights. Each token keeps the log-prob of the weights that
+    sampled it, and ``weight_versions`` of the ``training`` block names all of them. The engines get no further
+    request after ``timeout_s``. Without it, an aborted call is answered as it is, because the rollout that made it has
+    ended.
     """
 
     def __init__(
@@ -119,6 +159,7 @@ class EngineChat(RolloutChat):
         max_context_tokens: int | None = None,
         topk_logprobs: int = 0,
         template_kwargs: Mapping[str, Any] | None = None,
+        continue_aborted: bool = False,
     ) -> None:
         if not router_url or not model_path or not runtime_load_id:
             raise ValueError("EngineChat needs a router URL, a model path and a runtime load ID")
@@ -141,6 +182,7 @@ class EngineChat(RolloutChat):
         self.max_response_tokens = max_response_tokens
         self.max_context_tokens = max_context_tokens
         self.template_kwargs = dict(template_kwargs or {})
+        self.continue_aborted = continue_aborted
         # The model's Hugging Face tokenizer, loaded at the first call. It renders each prompt under ``render_lock``,
         # because a fast tokenizer changes its state when it encodes.
         self.tokenizer: Any = None
@@ -238,24 +280,12 @@ class EngineChat(RolloutChat):
                     f"{len(prompt)} prompt tokens fill the rollout context of {self.max_context_tokens} tokens"
                 )
             sampling["max_new_tokens"] = min(sampling["max_new_tokens"], room)
-        request: dict[str, Any] = {"sampling_params": sampling, "return_logprob": True}
-        if self.topk_logprobs:
-            request["top_logprobs_num"] = self.topk_logprobs
         try:
-            status, answer = self.generate({**request, "input_ids": prompt}, routing_key=routing_key)
-        except (OSError, ValueError) as exc:
-            return 502, {"error": {"message": f"the rollout engines failed: {exc}"}}
-        if status == 400 and any(refusal in str(answer) for refusal in ENGINE_CONTEXT_REFUSALS):
-            return context_refusal(f"the rollout engines answered 400: {answer}")
-        if status != 200:
-            return status, {"error": {"message": f"the rollout engines answered {status}: {answer}"}}
-        try:
-            tokens, log_probs, finish = generated(answer)
-            heads = recorded_heads(answer, len(tokens), self.topk_logprobs) if self.topk_logprobs else None
-        except ValueError as exc:
-            return 502, {"error": {"message": f"the rollout engines failed: {exc}"}}
-        message = {"role": "assistant", "content": answer["text"]}
-        weight_version = answer["meta_info"].get("weight_version")
+            reply = self.sample(prompt, sampling, routing_key=routing_key)
+        except EngineCallError as exc:
+            return exc.status, exc.body
+        tokens, heads = reply.tokens, reply.heads
+        message = {"role": "assistant", "content": reply.text}
         # As in chat_request, a null option has the same default as an absent one.
         model = payload.get("model")
         return 200, {
@@ -263,7 +293,7 @@ class EngineChat(RolloutChat):
             "object": "chat.completion",
             "created": int(time.time()),
             "model": self.model_path if model is None else model,
-            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "choices": [{"index": 0, "message": message, "finish_reason": reply.finish}],
             "usage": {
                 "prompt_tokens": len(prompt),
                 "completion_tokens": len(tokens),
@@ -272,17 +302,119 @@ class EngineChat(RolloutChat):
             "training": {
                 "tokens": [*prompt, *tokens],
                 "loss_mask": [1] * len(tokens),
-                "rollout_log_probs": log_probs,
+                "rollout_log_probs": reply.log_probs,
                 "prompt_length": len(prompt),
                 "response_length": len(tokens),
                 "runtime_load_id": self.runtime_load_id,
                 "request_messages": messages,
                 "response_message": message,
-                "finish_reason": finish,
-                **({} if weight_version is None else {"weight_version": str(weight_version)}),
+                "finish_reason": reply.finish,
+                **({"weight_version": reply.weight_versions[-1]} if reply.weight_versions else {}),
+                **({"weight_versions": list(reply.weight_versions)} if len(reply.weight_versions) > 1 else {}),
                 **({} if heads is None else {"topk_indices": heads[0], "topk_log_probs": heads[1]}),
             },
         }
+
+    def sample(self, prompt: list[int], sampling: Mapping[str, Any], *, routing_key: str | None) -> EngineReply:
+        """Sample a reply of up to ``sampling["max_new_tokens"]`` tokens to ``prompt``; ``EngineCallError`` if none."""
+        limit = sampling["max_new_tokens"]
+        deadline = time.monotonic() + self.timeout_s
+        parts: list[EngineReply] = []
+        tokens: list[int] = []
+        while True:
+            request: dict[str, Any] = {
+                "sampling_params": {**sampling, "max_new_tokens": limit - len(tokens)},
+                "return_logprob": True,
+                "input_ids": [*prompt, *tokens],
+            }
+            if self.topk_logprobs:
+                request["top_logprobs_num"] = self.topk_logprobs
+            part = self.engine_reply(request, routing_key=routing_key)
+            parts.append(part)
+            tokens += part.tokens
+            reply = part if len(parts) == 1 else self.joined(parts, sampling)
+            if reply.finish != "abort" or not self.continue_aborted:
+                return reply
+            if len(tokens) >= limit:
+                return replace(reply, finish="length")
+            # A paused engine holds the next request until it has the new weights.
+            if not part.tokens:
+                time.sleep(ABORT_RETRY_SECONDS)
+            if time.monotonic() >= deadline:
+                raise EngineCallError(
+                    502, {"error": {"message": f"weight updates interrupted the call for {self.timeout_s} seconds"}}
+                )
+
+    def engine_reply(self, request: Mapping[str, Any], *, routing_key: str | None) -> EngineReply:
+        """One answer of the engines to ``request``; ``EngineCallError`` for an error or an unusable answer."""
+        try:
+            status, answer = self.generate(request, routing_key=routing_key)
+        except (OSError, ValueError) as exc:
+            raise EngineCallError(502, {"error": {"message": f"the rollout engines failed: {exc}"}}) from exc
+        if status == 400 and any(refusal in str(answer) for refusal in ENGINE_CONTEXT_REFUSALS):
+            raise EngineCallError(*context_refusal(f"the rollout engines answered 400: {answer}"))
+        if status != 200:
+            raise EngineCallError(status, {"error": {"message": f"the rollout engines answered {status}: {answer}"}})
+        if self.continue_aborted and is_empty_abort(answer):
+            # The update came before the first token, and nothing of this answer is kept.
+            return EngineReply("", [], [], "abort", ([], []) if self.topk_logprobs else None, ())
+        try:
+            tokens, log_probs, finish = generated(answer)
+            heads = recorded_heads(answer, len(tokens), self.topk_logprobs) if self.topk_logprobs else None
+        except ValueError as exc:
+            raise EngineCallError(502, {"error": {"message": f"the rollout engines failed: {exc}"}}) from exc
+        version = answer["meta_info"].get("weight_version")
+        return EngineReply(
+            answer["text"], tokens, log_probs, finish, heads, () if version is None else (str(version),)
+        )
+
+    def joined(self, parts: list[EngineReply], sampling: Mapping[str, Any]) -> EngineReply:
+        """One reply of the ``parts`` of an interrupted call, in order, which ends at the first stop string.
+
+        The engines look for a stop string only in the tokens of one request, and it can have tokens in two parts.
+        """
+        tokens = [token for part in parts for token in part.tokens]
+        finish = parts[-1].finish
+        option = sampling.get("stop") or ()
+        stops = (option,) if isinstance(option, str) else tuple(option)
+        with self.render_lock:
+
+            def has_stop(length: int) -> bool:
+                # As in the engines, a special token can complete a stop string.
+                text = self.tokenizer.decode(tokens[:length], skip_special_tokens=False)
+                return any(stop in text for stop in stops)
+
+            if stops and has_stop(len(tokens)):
+                finish = "stop"
+                tokens = tokens[: bisect_left(range(len(tokens)), True, key=has_stop)]
+            # A character can have tokens in two parts, so the parts' texts do not add up to the reply's text.
+            text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+        if not sampling.get("no_stop_trim"):
+            text = text[: min((text.index(stop) for stop in stops if stop in text), default=len(text))]
+        heads = None
+        if self.topk_logprobs:
+            kept = [part.heads for part in parts if part.heads is not None]
+            heads = (
+                [row for ids, _ in kept for row in ids][: len(tokens)],
+                [row for _, values in kept for row in values][: len(tokens)],
+            )
+        return EngineReply(
+            text,
+            tokens,
+            [value for part in parts for value in part.log_probs][: len(tokens)],
+            finish,
+            heads,
+            tuple(dict.fromkeys(version for part in parts for version in part.weight_versions)),
+        )
+
+
+def is_empty_abort(answer: object) -> bool:
+    """Whether the engines aborted the call of ``answer`` before its first token."""
+    meta = answer.get("meta_info") if isinstance(answer, dict) else None
+    if not isinstance(meta, dict) or meta.get("output_token_logprobs"):
+        return False
+    reason = meta.get("finish_reason")
+    return isinstance(reason, dict) and reason.get("type") == "abort"
 
 
 def context_refusal(detail: str) -> tuple[int, Mapping[str, Any]]:

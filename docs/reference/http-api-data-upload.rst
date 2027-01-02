@@ -259,7 +259,10 @@ Replaces the files of a task. The task keeps its ID, metadata and splits.
 - an archive with exactly one directory, named ``{item_id}``;
 - JSON ``{"digest": "<files digest>"}`` of that directory in the task file store.
 
-**Response:** 200:
+Optional header ``If-Match`` with the ``ETag`` of `Read an item <http-api-data-items.rst#read-an-item>`__, which is
+``"<digest>"``. Reef then replaces the files only while the task has that digest.
+
+**Response:** 200. The response sets ``ETag`` to the new ``"<digest>"``:
 
 .. container:: config
 
@@ -277,10 +280,13 @@ Replaces the files of a task. The task keeps its ID, metadata and splits.
 .. container:: errors
 
    400
-       An invalid archive or reference, another directory name, a task that Harbor refuses, or an item that is not a
-       task.
+       An invalid archive or reference, another directory name, a task that Harbor refuses, an item that is not a
+       task, or a malformed or duplicate ``If-Match`` header (weak tags, wildcards and lists included).
    404
-       An unknown item, or a directory that is not in the task file store.
+       An unknown item without ``If-Match``, or a directory that is not in the task file store.
+   412
+       ``If-Match`` is supplied and the item is absent or has another digest (``precondition_failed``). Reef changes
+       nothing. Read the item again before you send another replace.
    413
        A body over its limit.
    415
@@ -302,6 +308,14 @@ Replaces the files of a task. The task keeps its ID, metadata and splits.
        "item": {"id": "sum-391", "sequence": 1,
                 "digest": "7d865e959b2466918c9863afca942d0fb89d7c9ac0c99bafc3749504ded97730",
                 "metadata": {"kind": "task", "owner": "my-agent"}}}
+
+After a lost reply to a conditional replace, read the item. If it has the digest of your files, the replace landed. A
+digest names files, not a write: when the files went from A to B and back to A, a late replace with the digest of A
+still matches.
+
+An older service ignores ``If-Match``. `Read an item <http-api-data-items.rst#read-an-item>`__ returns an ``ETag`` only
+from a service that checks it. During an upgrade, one answer does not speak for every process, so rely on ``If-Match``
+only after each process that serves the data routes is upgraded.
 
 New evaluation attempts and retries read the new files. Running attempts finish with the old ones. With
 ``evaluation.pin-task-files``, an evaluation keeps the files that it started with. A trainer reads the task again.
@@ -440,6 +454,12 @@ Starts a background import of task or trajectory items from a URI. `Read an impo
        that is absent or has another ``instance_id`` fails the import at once, with ``SetRevisionConflictError`` in
        ``error``, and keeps the batches that it wrote before.
 
+``Idempotency-Key`` header, optional: 1 to 256 printable ASCII characters that name this import of the owner. Send the
+same key and body again after a lost reply, and the response is the first import in its current state, also after a
+restart. A failed import stays failed, so start another attempt with a new key. The key lasts as long as the transfer,
+which ``storage.work-retention-s`` deletes after its end. Reef 0.1.3 and earlier ignore the header and start a second
+import.
+
 **Response:** 202 with the status of the transfer:
 
 .. container:: config
@@ -474,8 +494,11 @@ Starts a background import of task or trajectory items from a URI. `Read an impo
 .. container:: errors
 
    400
-       A ``uri`` without ``://``, another key, another ``kind``, or an invalid ``set_instances``, such as a set that
-       ``metadata`` does not name. Other problems fail the transfer later.
+       An invalid ``Idempotency-Key``, a ``uri`` without ``://``, another key, another ``kind``, or an invalid
+       ``set_instances``, such as a set that ``metadata`` does not name. Other problems fail the transfer later.
+
+   409
+       ``idempotency_conflict``: the ``Idempotency-Key`` already started an import with another body.
 
 **Example:**
 
@@ -589,6 +612,10 @@ Starts a background export of items to one tar.gz. `Read an export`_ gives its s
        Reef refuses an export with ``set``: it fails the export and cannot show its status. Upgrade every data
        service before clients send ``set``.
 
+``Idempotency-Key`` header, optional: 1 to 256 printable ASCII characters that name this export of the owner. Send the
+same key and body again after a lost reply, and the response is the first export in its current state, also after a
+restart. The rules of the key are those of `Start an import`_.
+
 **Response:** 202 with the status of the transfer:
 
 .. container:: config
@@ -619,9 +646,12 @@ Starts a background export of items to one tar.gz. `Read an export`_ gives its s
 .. container:: errors
 
    400
-       A ``uri`` without ``://``, ``ids`` with ``kind``, ``scenario``, or ``set``, ``set`` with ``ids``, ``kind``,
-       or ``scenario``, an invalid ``set``, or another key. Another scheme or an existing file fails the export
-       later.
+       An invalid ``Idempotency-Key``, a ``uri`` without ``://``, ``ids`` with ``kind``, ``scenario``, or ``set``,
+       ``set`` with ``ids``, ``kind``, or ``scenario``, an invalid ``set``, or another key. Another scheme or an
+       existing file fails the export later.
+
+   409
+       ``idempotency_conflict``: the ``Idempotency-Key`` already started an export with another body.
 
 **Example:**
 

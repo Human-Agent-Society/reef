@@ -9,17 +9,17 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.collection_reads import collection_revision
-from reef.control.evaluation_trajectories import iter_attempt_trajectories
-from reef.control.evaluations.activations import EvaluationActivations
-from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
-from reef.control.evaluations.retries import (
+from reef.control.evaluations.activation.activations import EvaluationActivations
+from reef.control.evaluations.admission.admission import EvaluationAdmission, ModelNotReadyError
+from reef.control.evaluations.admission.tasks import EvaluationTasks, inputs_digest
+from reef.control.evaluations.reads.trajectories import iter_attempt_trajectories
+from reef.control.evaluations.reruns.retries import (
     RerunSelection,
     RetrySelectionConflictError,
     RolloutAdmission,
     queue_keeps_rollouts,
     selected_retry_rollouts,
 )
-from reef.control.evaluations.tasks import EvaluationTasks, inputs_digest
 from reef.core.errors import RequestStatusError
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.collection import EvaluationCollection
@@ -364,8 +364,8 @@ def test_digest_checks_precede_sampling_and_distinguish_unpinned_task_loss(tasks
 def test_retry_then_resume_releases_exactly_the_unstarted_task_suffix(size, width, completed):
     from dataclasses import replace
 
-    from reef.control.evaluations.retries import plan_rerun
-    from reef.control.evaluations.settlement import EvaluationFailure, plan_settlement
+    from reef.control.evaluations.reruns.retries import plan_rerun
+    from reef.control.evaluations.settlement.settlement import EvaluationFailure, plan_settlement
 
     req = request(size, width, "e2b")
     completed = min(size - 1, completed)
@@ -402,7 +402,7 @@ def test_retry_then_resume_releases_exactly_the_unstarted_task_suffix(size, widt
     assert {(owner, key) for owner, key, _ in resume.marks} == {(owner, key) for owner, key, _ in plan.marks}
     assert resume.marks
     assert all(value is False for _, _, value in resume.marks)
-    from reef.control.evaluations.settlement import PendingRollouts
+    from reef.control.evaluations.settlement.settlement import PendingRollouts
 
     resumed = marked(rows, resume)
     pending = plan_settlement(req, None, None, resumed, templates)

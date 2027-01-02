@@ -223,7 +223,7 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     """The JSON objects of ``path``, one per line; a missing file has none, and a torn last line is skipped."""
     if not path.is_file():
         return []
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = path.read_bytes().splitlines()
     rows = []
     for number, line in enumerate(lines):
         try:

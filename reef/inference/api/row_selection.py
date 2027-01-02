@@ -147,13 +147,17 @@ class RowSelection:
         ``kept_artifact``. When that row is gone, or serves another artifact, the retry answers 503 with
         ``Retry-After``; a new request selects again. Any other request reads the row for its model again, as
         ``resolve`` reads it without a split, so its retry can reach a new active artifact.
+
+        The read goes through the cache, which compares the table's ``changed_sequence`` and so sees each change at
+        once. A full read for each retry would hold the scenario's lock in turn: many held calls would then fill the
+        threads that the other scenarios' requests need.
         """
         if kept_row is None and kept_artifact is None:
-            served, _, config = await self.resolve(scenario, payload, name=None, refresh=True)
+            served, _, config = await self.resolve(scenario, payload, name=None, refresh=False)
             return served, config
         gone = f"artifact {kept_row or kept_artifact!r} of scenario {scenario!r} has no route any more"
         try:
-            serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=True)
+            serving = await asyncio.to_thread(self.cache.serving, scenario, refresh=False)
             if kept_row is not None:
                 found = serving.rows.get(kept_row)
                 if found is None:

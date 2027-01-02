@@ -76,6 +76,7 @@ def publish_saved_checkpoint(
             metadata["objective"],
             metadata["algorithm_state"],
             None if schedule is None else LearningRateScheduleState.from_dict(schedule),
+            rollout_cursor=metadata.get("rollout_cursor"),
         )
         checkpoint = SavedCheckpoint(step, str(start), str(export), metadata["metrics"])
         directory = storage.root / JOBS_DIRECTORY / job_id

@@ -145,8 +145,8 @@ the objective in its own argument, ``objective``.
    * - ``resume_step``
      - integer
      - 0
-     - Completed batches of trajectories or completed rollouts of a fixed-consumption dataset.
-       See `Continue an input plan`_. Task jobs do not accept a positive offset.
+     - Completed batches of trajectories, or completed rollouts of a fixed-consumption dataset or a task job.
+       See `Continue an input plan`_.
    * - ``scheduling``
      - object
      - ``{}``
@@ -182,7 +182,8 @@ plan runs no more batches. An offset beyond the end fails the job.
 
 Count a partial final batch as one input step. Count a batch even when the optimizer skips its update.
 A dataset rollout must consume a fixed number of prompts. An external offset cannot restore a partial rollout,
-dynamic filtering, oversampling or a custom rollout function.
+dynamic filtering, oversampling or a custom rollout function. A task job whose rollouts overlap training continues only
+from a checkpoint of such a job, which records the tasks that it trained (`Overlap rollouts with training`_).
 
 For file datasets, ``best_reward`` ranks checkpoints by ``rollout/trained_reward``. Each distinct
 rollout with at least one planned token with loss contributes once, even when its segments span
@@ -357,6 +358,8 @@ engines in the deployment file (``serve.yaml``):
      options:
        colocate: true
        rollout-num-gpus-per-engine: 1
+       use-dynamic-batch-size: true
+       max-tokens-per-gpu: 4096
 
 Give the training its tasks and the objective ``slime_dataset``, in ``src`` of the recipe:
 
@@ -420,7 +423,17 @@ Set the optimizer and learning-rate flags in ``options`` too.
    * - ``scaffold_tolerance``
      - integer
      - ``8``
-     - The most tokens at the end of a prompt that the next prompt may drop, while the response after them still trains.
+     - The most tokens at the end of a prompt that the next prompt may drop while the rollout stays in one training row.
+
+**Training rows.** A rollout trains as one row while each prompt of its model calls extends the calls before it. A
+prompt that does not, such as one whose chat template drops earlier thinking or whose history the agent compacted,
+starts another row with its full prompt. So every sampled token trains once, after the prompt that its sampler read.
+The exception is a prompt that drops tokens within ``scaffold_tolerance`` and then repeats the previous output exactly:
+the row continues and keeps those tokens, which the later sampler did not read. The rows of one rollout share its score
+and advantage, count as one rollout in the loss, and train in one optimizer step. On Tinker, the single step needs an
+objective whose ``rollout_unit`` is ``"attempt"`` or ``"comparison_set"``. With ``"sample"``, which ``sft`` uses, the
+rows can train in separate steps. Each further row repeats prompt tokens, which costs training time. The job metrics
+``rollout_rows`` and ``multi_row_rollouts`` count the rows, and the rollouts with more than one.
 
 **On Tinker.** A task job on Tinker takes the parameter ``rollout`` in place of ``harbor``, with the same keys and
 these:
@@ -438,8 +451,12 @@ A task job refuses these settings, because Reef supplies the tasks, the rollouts
 
 - the job parameters ``scheduling`` and ``learning_rate_schedule``;
 - ``rollout-top-p`` other than 1, and ``over-sampling-batch-size`` other than ``rollout-batch-size``;
-- ``group-rm``, ``reward-key``, ``data-source-path``, ``custom-generate-function-path``, another
-  ``rollout-function-path``, ``partial-rollout``, ``dynamic-sampling-filter-path`` and ``use-rollout-routing-replay``.
+- a fixed ``micro-batch-size``, because the training rows of a step vary: set ``use-dynamic-batch-size`` with
+  ``max-tokens-per-gpu``;
+- ``log-passrate``, because Slime counts one reward per rollout and a rollout can train as several rows;
+- ``group-rm``, ``reward-key``, ``data-source-path``, ``custom-generate-function-path``, ``partial-rollout``,
+  ``dynamic-sampling-filter-path`` and ``use-rollout-routing-replay``;
+- ``rollout-function-path``, except for the function of `Overlap rollouts with training`_.
 
 Engines and estimator
 ~~~~~~~~~~~~~~~~~~~~~
@@ -449,7 +466,8 @@ Engines and estimator
 - Task jobs need an estimator without a critic, such as ``grpo``. They refuse
   ``advantage-estimator: ppo`` and ``use-critic``.
 - With Harbor and ``advantage-estimator: reinforce_plus_plus``, ``gamma`` discounts once per sampled token
-  with an active loss mask. The last active token receives the verifier reward. Masked observations and
+  with an active loss mask, also across the training rows of one rollout. The last active token receives the
+  verifier reward. A ``kl-coef`` penalty is summed within its own row only. Masked observations and
   prompts consume no discount steps. A fully masked trial contributes zero. The default ``gamma: 1`` keeps
   its existing behavior. Upgrading the training image changes non-unit discounts on jobs with masked
   context between actions. Prompt datasets and custom advantage functions keep their own rules.
@@ -469,6 +487,29 @@ Batches and iterations
   ``save_interval`` counts iterations.
 - If an iteration has no trainable group, the job fails with its first rollout error.
 
+Overlap rollouts with training
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+By default, an iteration trains after all of its tasks end, so one slow task holds up the step. To train on the tasks
+that end first, while the others go on, set this under ``training.options``:
+
+.. code-block:: yaml
+
+   rollout-num-gpus: 1
+   rollout-function-path: reef.train.slime_backend.fully_async_tasks.generate_task_batch
+   fully-async-group-prefetch-factor: 1
+
+- ``fully-async-group-prefetch-factor`` is the number of further batches of tasks that run during a step.
+- A model call that a weight update interrupts continues with the new weights, so one rollout can hold tokens of several
+  versions. ``trained-groups.jsonl`` in the job's directory lists, for each trained task, the steps whose weights
+  generated it. The metrics ``rollout/weights_age_mean`` and ``rollout/weights_age_max`` count the steps trained since
+  the oldest of them.
+- A checkpoint does not wait for running tasks. After a restart, the job runs each task that its last checkpoint did
+  not train again from its start. Each task still trains once.
+- Dataset jobs do not support this function, so the job's check refuses them.
+- Rollouts need their own GPUs: the job's check refuses ``colocate``, ``offload-rollout`` and a
+  ``flush-cache-interval`` other than 1.
+
 Sampling and chat
 ~~~~~~~~~~~~~~~~~
 
@@ -483,7 +524,8 @@ Sampling and chat
   reply. The text then matches the tokens that train.
 - The text of a reply has no special tokens, also with ``rollout-skip-special-tokens: false``. The chat template puts
   the end-of-turn token back in the next prompt, so that token still trains. An earlier reply with another special
-  token, such as ``<|endoftext|>`` at its end, differs from its form in the next prompt. That reply does not train.
+  token, such as ``<|endoftext|>`` at its end, differs from its form in the next prompt, which then starts another
+  training row.
 - Set the chat template defaults with ``apply-chat-template-kwargs``. An agent can override single keys.
 
 Scores and excluded rollouts

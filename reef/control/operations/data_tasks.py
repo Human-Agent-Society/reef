@@ -78,13 +78,16 @@ def create_task_references(data: DataAccess, owner: str, body: Mapping[str, Any]
     return store_task_items(data, owner, sorted(references), body.get("metadata", {}), set_instances=set_instances)
 
 
-def replace_task_item(data: DataAccess, owner: str, item_id: str, archive: Path) -> dict[str, Any]:
+def replace_task_item(
+    data: DataAccess, owner: str, item_id: str, archive: Path, *, expected_digest: str | None = None
+) -> dict[str, Any]:
     """Replace the files of the task item ``item_id`` of ``owner`` with the one task directory of the tar.gz
     ``archive``, then sync the scenarios that use it; return ``{owner, item, synced}``, without content.
 
     Each evaluation attempt reads the item's current files, so a retry and a new evaluation run the new ones.
     ``ItemNotFoundError`` for an unknown item; ``ValueError`` for an archive of no task or of several, for a directory
     that is not named ``item_id`` or that Harbor cannot load, and for an item of another kind. Nothing changes then.
+    ``expected_digest`` is as in ``replace_task_files``.
     """
     with tempfile.TemporaryDirectory(prefix="reef-task-replace-") as work:
         directories = unpack_task_archive(archive, Path(work))
@@ -92,10 +95,12 @@ def replace_task_item(data: DataAccess, owner: str, item_id: str, archive: Path)
             raise ValueError(f"a task replace holds one task directory, not {len(directories)}")
         (directory,) = directories
         check_task_directories(directories)
-        return replace_task_files(data, owner, item_id, directory)
+        return replace_task_files(data, owner, item_id, directory, expected_digest=expected_digest)
 
 
-def replace_task_reference(data: DataAccess, owner: str, item_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
+def replace_task_reference(
+    data: DataAccess, owner: str, item_id: str, body: Mapping[str, Any], *, expected_digest: str | None = None
+) -> dict[str, Any]:
     """Replace the files of the task item ``item_id`` of ``owner`` by reference, from ``{"digest": ...}``; return
     ``{owner, item, synced}`` as ``replace_task_item`` does.
 
@@ -103,17 +108,33 @@ def replace_task_reference(data: DataAccess, owner: str, item_id: str, body: Map
     itself, and ``digest`` is its files digest. Harbor's task loader does not read it. ``ItemNotFoundError`` for an
     unknown item; ``TaskFilesNotFoundError`` for a directory that the partition does not hold; ``ValueError`` for a
     body of another form, a digest that is not a files digest, or an item of another kind. Nothing changes then.
+    ``expected_digest`` is as in ``replace_task_files``.
     """
     if body.keys() != {"digest"}:
         raise ValueError("the body holds only 'digest', the files digest of the task directory")
-    return replace_task_files(data, owner, item_id, TaskFilesReference(body["digest"]))
+    files = TaskFilesReference(body["digest"])
+    return replace_task_files(data, owner, item_id, files, expected_digest=expected_digest)
 
 
-def replace_task_files(data: DataAccess, owner: str, item_id: str, files: Path | TaskFilesReference) -> dict[str, Any]:
+def replace_task_files(
+    data: DataAccess,
+    owner: str,
+    item_id: str,
+    files: Path | TaskFilesReference,
+    *,
+    expected_digest: str | None = None,
+) -> dict[str, Any]:
     """Give the task item ``item_id`` of ``owner`` the files ``files`` (``DataStore.replace_task``), then sync the
-    scenarios that use it; return ``{owner, item, synced}``, without content."""
+    scenarios that use it; return ``{owner, item, synced}``, without content.
+
+    With ``expected_digest``, the digest that the caller read, an item that is absent or has other files raises
+    ``ItemDigestConflictError``: nothing changes, and no scenario syncs."""
     store = data.require_store()
-    item = store.replace_task(owner, item_id, files)
+    # A store plugin whose replace_task lacks the keyword still serves a replace without a condition.
+    if expected_digest is None:
+        item = store.replace_task(owner, item_id, files)
+    else:
+        item = store.replace_task(owner, item_id, files, expected_digest=expected_digest)
     synced = sync_touched(data, owner, using_scenarios(store, owner, [item.metadata]))
     return {"owner": owner, "item": item_json(item, content=False), "synced": synced}
 

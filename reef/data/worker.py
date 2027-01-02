@@ -175,7 +175,9 @@ class DataExport(DataJob):
         self.writers = writers
 
     def run(self, item: WorkItem) -> ExportResult:
-        return run_export(self.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item), export_id=item.id)
+        # A keyed transfer can have the ID of a deleted one, whose archive can still be at the destination.
+        export_id = f"{item.id}:{item.created_sequence}"
+        return run_export(self.data, self.writers, DATA_EXPORT_KIND_CONTRACT.payload_of(item), export_id=export_id)
 
 
 class DataWorker(QueueWorker):

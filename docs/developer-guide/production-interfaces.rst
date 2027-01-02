@@ -363,8 +363,11 @@ of the serving itself.
      - The ``InferenceHandler`` that sends the request to the engine
    * - ``InferenceRuntime.activate_checkpoint(artifact, *, scenario=None)``
      - Yes
-     - Before traffic goes to a version: at a commit that activates it, at an activation, and at a start
-     - The runtime load ID that serves the version. A raise reports a failed activation.
+     - Before traffic goes to a version: at a commit that activates it, at an activation, and at a start. The
+       versions that the scenario serves beside it start first. Only for a scenario without a route, a runtime with
+       more than one of ``serving_slots`` can get both at once.
+     - The runtime load ID that serves the version. A raise reports a failed activation. Leave every version that
+       serves beside this one as it is, also one that was active until now.
    * - ``InferenceRuntime.served_artifact(artifact_id, scenario)``
      - Yes
      - The inference service publishes the route of a version
@@ -381,6 +384,13 @@ of the serving itself.
        each activation
      - The fields that a scenario may set, with their values. The default has the handler's fields only, and
        applies no engine field.
+   * - ``ArtifactServingConfigurer.apply_artifact_serving_config(scenario, artifact, override)``
+     - When a valid value depends on the version
+     - In place of ``apply_serving_config`` for a version with weights: after ``set_scenario_model``, and before
+       the start of any version beside it and the activation
+     - Nothing. ``artifact`` is the version that serves next. Check the fields against it, and leave the engine
+       that serves now as it is until the activation. When only the fields changed, ``artifact`` serves already,
+       so apply them now. The runtime class names this base class beside ``InferenceRuntime``.
    * - ``serving_slots``
      - No
      - The inference service starts its serving worker
@@ -471,6 +481,9 @@ route, such as ``/v1/chat/completions``. ``payload`` is the request body, and th
    * - ``serving_config``
      - ``ValueError`` for a field that the runtime does not have, or a value that the field does not take
      - Reef refuses the setting of the scenario
+   * - ``apply_artifact_serving_config``
+     - ``ValueError`` for a value that the version does not take
+     - The startup of the version fails before anything that a route names changes. The earlier routes stay.
    * - ``inference``
      - ``UpstreamStatusError(message, status=...)``
      - The client gets that HTTP status
@@ -810,6 +823,16 @@ process: the subclass names only its factory.
      - The backend's own default parameters of a job of that kind. Reef puts them under the job's parameters, so
        a job's parameters name every value that trains it, and leaves them out of the job's ID. The default
        declares none
+
+When a job's parameters can name something that changes later, such as a preset, the component also subclasses
+``JobParameterResolver``. Its ``resolved_parameters(job)`` returns all parameters with each name replaced by the exact
+value, for example the revision of the preset. Reef calls it in the check that accepts the job, before ``check_job``, and
+queues the job with the result, so a retry or another worker trains the same values. The result must pass
+``parameters_schema``, so the schema admits both forms. The job listing shows it under ``parameters``, and the
+names that the user sent under ``request.parameters``, so put no credential in it. A worker that cannot run a resolved value
+must refuse the job in ``submit``. ``check_draft`` still gets the names. Upgrade Data and then control before you
+start a training service with such a component. An older Data Service refuses the answer, and the training request fails.
+An older control ignores the answer, and the job keeps its names, as a job that is in the queue already does.
 
 For work that survives a worker restart, subclass ``RecoverableTrainingComponent``. Give every
 worker that can recover the same attempts a stable, non-secret ``run_scope``. Upgrade control,
@@ -1828,6 +1851,19 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - After the scenario commits a version that was published without moving the head
      - Nothing
+   * - ``RepositoryBackend.file_downloads``
+     - No: the default is ``None``, and Reef serves the files itself
+     - The default ``component_downloads`` calls it
+     - A ``FileDownload`` with a signed URL for each file of the version, in path order
+   * - ``RepositoryBackend.component_downloads``
+     - No: the default calls ``file_downloads`` for the whole version, and selects
+     - A client lists the files of an artifact. Override it to sign only the files whose path starts with ``prefix``.
+     - As ``file_downloads``, for those files. Each path stays relative to the version.
+   * - ``materialize_component_files``
+     - No: the default makes the whole component local
+     - A client downloads one file of an artifact, or a service reads a few small files. Override it to fetch only
+       the files of ``paths``.
+     - The component, in a local directory that holds at least those files
 
 The signatures of the abstract methods of a ``RepositoryBackend``. ``materialize(ref) -> Artifact`` is abstract too, in
 its base class ``ArtifactRepository``:
@@ -1934,7 +1970,8 @@ directories of training jobs in it, as ``segments.directories``. Its abstract me
      - Copies the files under ``source`` as the directory ``key``, and returns its URI. When the store holds the key
        already, it keeps the first copy.
    * - ``open_directory``
-     - Returns a local directory with the files at ``uri``
+     - Returns a local directory with the files at ``uri``. It stays readable until ``delete_directory`` of its key or
+       the end of the process that opened it. A store with a cache must not remove its copy earlier.
    * - ``delete_directory``
      - Removes the directory. A missing one is no error.
 
@@ -2123,6 +2160,32 @@ The deployment file names it in the mapping form, beside records on PostgreSQL
 - Reef has no guide page for a storage class of your own. The base class and its docstrings are the contract.
 - Google Cloud has no built-in integration. AWS has the S3 reader and writer only.
 
+Change trajectory sets in one transaction
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``DataStore.trajectory_writes`` is a ``TrajectoryWrites`` from ``reef.plugins.data_store``, or None when the store
+lacks it (RFC #1519). SQLite and PostgreSQL have it. Check for None before you change anything.
+
+``publish(owner, sets, items, add_ids, retire_ids)`` changes which trajectories are in the trajectory sets ``sets``:
+new items and the stored items of ``add_ids`` join them, and the items of ``retire_ids`` leave them. All of it
+commits, or none. A reader sees the sets before the call or after it.
+
+- Only memberships in ``sets`` change. A concurrent change of another trajectory or another set is kept.
+- An item that leaves its last set moves to the deleted items, also when a scenario uses it directly. A restore puts
+  it back in its sets.
+- After a lost reply, send the same call again. When no other write came between, it changes nothing.
+- One call names 1 to ``MAX_ITEMS_PER_CREATE`` trajectories. The caller chooses them and checks permissions.
+- ``expected_instance_ids`` refuses the write when a set was deleted and created again.
+
+``replace_content(owner, item_id, content, expected_digest=..., unused_by=...)`` replaces the content of a trajectory
+only while it still has the content that you read, and no scenario of ``unused_by`` uses it (RFC #3386). Use it for
+maintenance that must not make a trainer read the trajectory again. It returns:
+
+- ``replaced``: the content was written. Each scenario that uses the trajectory reads it again.
+- ``unchanged``: the trajectory has this content already, such as after a lost reply.
+- ``conflict``: the trajectory has other content than ``expected_digest``. Read it again.
+- ``protected``: a scenario of ``unused_by`` uses it, directly or through a set that it holds.
+
 Publish trajectories under a work claim
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -2176,7 +2239,10 @@ These settings also take a class of your own. Each has a base class, and the lin
      - ``evaluation.task-template-builder``
      - ``TaskTemplateBuilder``
      - The evaluation service, for each task of an ``e2b`` evaluation
-     - `task_templates.py <../../reef/evaluation/service/task_templates.py>`__
+     - `task_templates.py <../../reef/evaluation/service/task_templates.py>`__.
+       A builder whose images a service outside Reef makes raises ``TemplatePendingError``, which frees the worker's
+       slot until the next check. Upgrade the data service before the evaluation service, and every evaluation worker
+       before such a builder.
    * - Scenario admission
      - ``reef.scenario-admission``
      - ``ScenarioAdmission``

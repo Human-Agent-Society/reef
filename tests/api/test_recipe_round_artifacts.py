@@ -22,7 +22,7 @@ from reef.artifact.components import ComponentSpec
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.control.operations import recipe_artifacts
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun
@@ -384,7 +384,7 @@ def test_an_evaluation_activates_no_artifact_that_a_round_imported(percent, roun
 def compare_evaluations(tmp_path: Path, score: float, round_first: bool) -> None:
     dispatcher = pi_dispatcher(tmp_path)
     # A rule that reads scores needs the evaluation of each new artifact.
-    dispatcher.settings.set_evaluation_and_activation(
+    dispatcher.settings.change_settings(
         "s",
         {
             "artifact_evaluation": ArtifactEvaluationSettings(model="served").to_json(),
@@ -408,7 +408,9 @@ def compare_evaluations(tmp_path: Path, score: float, round_first: bool) -> None
             source={"uri": given.as_uri(), "version": ""},
             directory=stored,
         ).artifact_id
-        results = EvaluationResults(dispatcher.lifecycle.access, dispatcher.evaluation_reads, dispatcher.serving, 3600)
+        results = EvaluationResults(
+            dispatcher.lifecycle.access, dispatcher.evaluation_reads.work, dispatcher.serving, 3600
+        )
         passed = PolicyEvaluation(
             harness=PolicyHarness("pi"),
             model=PolicyModel("served"),

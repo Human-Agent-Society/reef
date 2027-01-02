@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -58,12 +58,13 @@ from reef.observability.base import (
     TrainingExperimentContext,
     TrainingExperimentEvent,
 )
-from reef.protocol.base import JsonValue
-from reef.storage.coordination.work_queue import WorkQueue, WorkRefusedError
+from reef.protocol.base import JsonValue, object_copy
+from reef.storage.coordination.work_queue import ScenarioPages, WorkQueue, WorkRefusedError
 from reef.storage.data.training_job import TrainingJob
 from reef.train.component import (
     JobCheckPendingError,
     JobDraft,
+    JobParameterResolver,
     ScenarioRoot,
     SnapshotStart,
     TrainingBackendFacts,
@@ -103,6 +104,25 @@ def checkpoint_content(
     if attempt is None:
         return f"{job_id}:{step}"
     return f"{job_id}:{step}:{attempt}:checkpoint"
+
+
+def job_to_check(component: TrainingComponent, job: TrainingJob) -> TrainingJob:
+    """``job`` with the parameters that ``component`` resolves (``JobParameterResolver``), or ``job`` itself for a
+    component that resolves none.
+
+    Raise ``ValueError`` when the component refuses the job, or when its answer is no JSON object: the parameters that
+    it checks must be the ones that it reads from the queue.
+    """
+    if not isinstance(component, JobParameterResolver):
+        return job
+    resolved = component.resolved_parameters(job)
+    try:
+        return replace(job, parameters=object_copy(resolved))
+    except ValueError as exc:
+        raise ValueError(
+            f"the {component.facts.name} training component resolved the parameters of job {job.job_id} to no JSON "
+            "object with string keys and finite numbers"
+        ) from exc
 
 
 def resolved_job(
@@ -256,9 +276,24 @@ def scenario_job(queue: WorkQueue, scenario: str, job_id: str) -> dict[str, Json
     return job_json(item)
 
 
-def scenario_jobs(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
-    """The training jobs of ``scenario`` in ``queue``, oldest first, each as ``job_json`` gives it."""
-    return [job_json(item) for item in queue.items(JOBS_QUEUE, scenario=scenario)]
+def scenario_jobs(queue: WorkQueue, scenario: str, *, state: str | None = None) -> list[dict[str, JsonValue]]:
+    """The training jobs of ``scenario`` in ``queue``, in ``state`` when it is given, oldest first, each as ``job_json``
+    gives it."""
+    states = None if state is None else (state,)
+    return [job_json(item) for item in queue.items(JOBS_QUEUE, scenario=scenario, states=states)]
+
+
+def jobs_page(
+    queue: WorkQueue, scenarios: Collection[str], *, state: str | None, before_sequence: int | None, limit: int
+) -> tuple[list[tuple[str, dict[str, JsonValue]]], int | None]:
+    """At most ``limit`` training jobs of ``scenarios`` in ``state``, newest first, each as its scenario and its
+    ``job_json``, and the ``before_sequence`` of the next page: None after the last job. ``NotImplementedError`` for a
+    queue without ``ScenarioPages``."""
+    if not isinstance(queue, ScenarioPages):
+        raise NotImplementedError("this work queue cannot list the jobs of several scenarios")
+    found = queue.scenarios_page(JOBS_QUEUE, scenarios, state=state, before_sequence=before_sequence, limit=limit)
+    following = found[-1].created_sequence if len(found) == limit else None
+    return [(item.scenario, job_json(item)) for item in found], following
 
 
 def scenario_requests(queue: WorkQueue, scenario: str) -> list[dict[str, JsonValue]]:
@@ -350,7 +385,9 @@ class JobQueueComponent(TrainingComponent):
       ``JobCheckPendingError`` until the item has an answer that no call read. The call that reads the answer adds
       the job, or raises ``ValueError`` with the component's message for a refused job, or ``RuntimeError`` when
       the training service could not run the check; that error says so and is no refusal. A call after an answer
-      was read, or after the check worker dropped the check as no longer asked for, queues the check again.
+      was read, or after the check worker dropped the check as no longer asked for, queues the check again. The job
+      enters the queue with the parameters of the answer that accepted it, when the component resolved them
+      (``JobParameterResolver``).
     - ``accepted_job(job_id)`` is the payload of the job's queue item, in any state of the item.
     - ``status(job_id)`` is the status of the job's queue item. An item that does not parse, such as one that
       another release wrote, is a failed job whose error names what does not parse; the view cancels the item, so
@@ -462,9 +499,11 @@ class JobQueueComponent(TrainingComponent):
         self.queue.write_metadata(CHECKS_QUEUE, item_id, ANSWER_READ_KEY, True)
         return self.read_answer(item, f"job {check.job_id}")
 
-    def require_checked(self, job: TrainingJob) -> None:
-        """Return when the training service accepted ``job``; raise as ``submit`` does otherwise."""
-        self.check_answer(JobCheckPayload.of(job), job.scenario)
+    def require_checked(self, job: TrainingJob) -> TrainingJob:
+        """``job`` as the training service accepted it, with the parameters that it resolved; raise as ``submit`` does
+        otherwise."""
+        parameters = self.check_answer(JobCheckPayload.of(job), job.scenario).parameters
+        return job if parameters is None else replace(job, parameters=parameters)
 
     def check_draft(self, draft: JobDraft) -> frozenset[str]:
         check = DraftCheckPayload(draft.job_id, dict(draft.parameters), draft.sample_kind)
@@ -515,7 +554,7 @@ class JobQueueComponent(TrainingComponent):
             raise ValueError(f"the job is for {job.backend!r}, not the {self.facts.name!r} training component")
         if self.queue.read(JOBS_QUEUE, job.job_id) is not None:
             return
-        self.require_checked(job)
+        job = self.require_checked(job)
         request: JobRequestSummary | None = None
         sources: SourceCounts = ()
         if job.request_id is not None:
@@ -626,6 +665,7 @@ __all__ = [
     "cancel_scenario_jobs",
     "checkpoint_content",
     "job_json",
+    "jobs_page",
     "listed_checkpoints",
     "resolved_job",
     "scenario_checks_key",

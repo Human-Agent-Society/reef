@@ -899,6 +899,8 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
             == 2
         )
         assert queue.cancel_items("jobs", ["job-1", "job-2"], "scenario removed") == 2
+        stop = {"stop_reason": {"reason": "cancelled", "error": "stop"}}
+        assert queue.cancel_items("evaluations", ["rollout-1"], "stop", metadata=stop) == 2
         assert queue.maintenance.requeue_expired() == ()
     assert requests == [
         (
@@ -909,6 +911,7 @@ def test_maintenance_uses_resource_paths_and_bulk_cancellation_uses_ids():
             },
         ),
         ("/internal/v1/training/jobs/cancel-batch", {"ids": ["job-1", "job-2"], "reason": "scenario removed"}),
+        ("/internal/v1/evaluations/cancel-batch", {"ids": ["rollout-1"], "reason": "stop", "metadata": stop}),
         ("/internal/v1/maintenance/requeue-expired", {}),
     ]
 

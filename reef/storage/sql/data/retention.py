@@ -15,7 +15,7 @@ from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
-from reef.storage.sql.data.schema import item_is_inference, node_of_scenario_call
+from reef.storage.sql.data.tables import item_is_inference, node_of_scenario_call
 from reef.storage.sql.data.trajectory_nodes import EvictionSizes
 from reef.storage.sql.data.uses import scenarios_of
 from reef.storage.sql.tables import batches
@@ -295,11 +295,53 @@ class RecordRetention(RecordRetentionStore):
                                     pending.append(parent_key)
         return credited, removed, latest
 
+    def inference_page(self, connection: Connection, after: int) -> Sequence[RowMapping]:
+        """Read the oldest inference record items with a sequence above ``after``, at most ``PRUNE_PAGE_SIZE``."""
+        items = self.database.items_table
+        return (
+            connection.execute(
+                select(
+                    items.c.sequence,
+                    items.c.owner,
+                    items.c.item_id,
+                    items.c.message_field,
+                    items.c.metadata_json,
+                    self.item_bytes().label("body_bytes"),
+                )
+                .where(self.database.is_inference(), items.c.sequence > after)
+                .order_by(items.c.sequence)
+                .limit(PRUNE_PAGE_SIZE)
+            )
+            .mappings()
+            .all()
+        )
+
+    def evict_page(self, page: Sequence[RowMapping], sizes: EvictionSizes, excess: int) -> tuple[int, int, int]:
+        """Delete the oldest record items of ``page``, which has at least one, until ``excess`` bytes are free.
+
+        Return the number of deleted items, the bytes still to free, and the sequence of the last item chosen.
+        """
+        chosen: list[tuple[RowMapping, int]] = []
+        for row in page:
+            size = sizes.count(row)
+            chosen.append((row, size))
+            excess -= size
+            if excess <= 0:
+                break
+        after = int(chosen[-1][0]["sequence"])
+        evicted = 0
+        by_owner: dict[str, list[tuple[RowMapping, int]]] = {}
+        for row, size in chosen:
+            by_owner.setdefault(row["owner"], []).append((row, size))
+        for owner, rows in by_owner.items():
+            evicted += self.evict_records(owner, rows)
+        return evicted, excess, after
+
     def prune(self, max_bytes: int) -> int:
         if self.archive:
             SegmentCompaction(self.database).archive_records(max_bytes)
             return 0
-        items, nodes = self.database.items_table, self.database.nodes_table
+        nodes = self.database.nodes_table
         # Capture mutation generations before ``data_version()`` initially: a same-process mutation completing during
         # ``data_version()`` only triggers one conservative extra recheck before the next page.
         seen_delete_generation, seen_inactive_generation = self.database.mutation_generations()
@@ -389,23 +431,7 @@ class RecordRetention(RecordRetentionStore):
                             excess = self.held_bytes(connection) - inactive_credited_bytes - max_bytes
                             if excess <= 0:
                                 break
-                page = (
-                    connection.execute(
-                        select(
-                            items.c.sequence,
-                            items.c.owner,
-                            items.c.item_id,
-                            items.c.message_field,
-                            items.c.metadata_json,
-                            self.item_bytes().label("body_bytes"),
-                        )
-                        .where(self.database.is_inference(), items.c.sequence > after)
-                        .order_by(items.c.sequence)
-                        .limit(PRUNE_PAGE_SIZE)
-                    )
-                    .mappings()
-                    .all()
-                )
+                page = self.inference_page(connection, after)
                 if not page:
                     break
                 sizes.read(connection, page)
@@ -429,20 +455,9 @@ class RecordRetention(RecordRetentionStore):
                         if key in inactive_counted and sizes.seen[key][1] > inactive_counted[key]:
                             sizes.counted[key] = inactive_counted[key]
                             touched_shared.add(key)
-            chosen: list[tuple[RowMapping, int]] = []
-            for row in page:
-                size = sizes.count(row)
-                chosen.append((row, size))
-                excess -= size
-                if excess <= 0:
-                    break
-            after = int(chosen[-1][0]["sequence"])
+            count, excess, after = self.evict_page(page, sizes, excess)
+            evicted += count
             page_index += 1
-            by_owner: dict[str, list[tuple[RowMapping, int]]] = {}
-            for row, size in chosen:
-                by_owner.setdefault(row["owner"], []).append((row, size))
-            for owner, rows in by_owner.items():
-                evicted += self.evict_records(owner, rows)
             if excess <= 0 and self.item_deletes.lifecycle is not None:
                 # Read ``data_version()`` before ``mutation_generations()`` (same WAL ordering as above): if a
                 # restore, purge, or external write committed while the final page evicted, re-enter to reconcile

@@ -112,7 +112,7 @@ def _chain(tmp_path: Path) -> Dispatcher:
             ):
                 if count == 5:
                     # The version of the last request waits for a person.
-                    dispatcher.settings.set_evaluation_and_activation(SCENARIO, {"activation": {"module": "never"}})
+                    dispatcher.settings.change_settings(SCENARIO, {"activation": {"module": "never"}})
                 response = await client.post("/reef/train", headers=headers, json=body)
                 assert response.status == 200, await response.text()
                 await wait_for_rows(scenario, count)
@@ -618,7 +618,7 @@ def test_an_activated_step_reads_selected_and_adds_no_row(tmp_path: Path) -> Non
         async def run() -> None:
             async with TestClient(TestServer(create_app(dispatcher))) as client:
                 # The new version waits for a person.
-                dispatcher.settings.set_evaluation_and_activation(SCENARIO, {"activation": {"module": "never"}})
+                dispatcher.settings.change_settings(SCENARIO, {"activation": {"module": "never"}})
                 headers = {"x-reef-scenario": SCENARIO}
                 response = await client.post("/reef/train", headers=headers, json=train_request(FOURTH, jobs))
                 assert response.status == 200, await response.text()

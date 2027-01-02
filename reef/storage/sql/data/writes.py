@@ -29,11 +29,13 @@ from reef.storage.data.item_writes import (
 )
 from reef.storage.data.items import (
     ItemConflictError,
+    ItemDigestConflictError,
     ItemNotFoundError,
     ItemRevisionConflictError,
     NewItem,
     ScenarioArchivedError,
     StoredItem,
+    check_expected_digest,
     check_expected_revisions,
 )
 from reef.storage.data.metadata import (
@@ -48,11 +50,17 @@ from reef.storage.data.segments import SegmentLine
 from reef.storage.data.sets import SET_KEYS, check_expected_instances, check_set_key, held_sets
 from reef.storage.sql.data.call_totals import CallTotals
 from reef.storage.sql.data.database import SQLDataDatabase, stored_items
-from reef.storage.sql.data.deletes import ItemDeletes
+from reef.storage.sql.data.deletes import ItemDeletes, stored_item
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json, trajectory_json
 from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
+
+
+class UnlockedRowError(ReefError):
+    """Another write stored or deleted an item before this write locked its rows. Rows are locked in ID order, so the
+    write releases its locks and takes them all again. Every caller of ``write_creates`` catches it."""
+
 
 #: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
 CREATE_SEGMENT_BYTES = 2**20
@@ -248,11 +256,17 @@ class ItemWrites:
 
     def replace_trajectories(self, owner: str, items: Iterable[NewItem], previous_ids: Sequence[str]) -> None:
         """Prepare each trajectory without locking readers or retaining the other documents. Write the prepared
-        rows and remove the previous items in one transaction. Segment files from an interrupted preparation are
-        reclaimed by the store's ordinary unused-segment cleanup."""
+        rows and remove the previous items in one transaction, which locks in the order of ``write_creates`` for all
+        batches together: the scenarios, the previous items, then the new rows in ID order. Segment files from an
+        interrupted preparation are reclaimed by the store's ordinary unused-segment cleanup."""
         check_owner(owner)
         old = {check_item_id(item_id) for item_id in previous_ids}
+        # The place of each staged row in the file: its offset and length, in the order of the input.
+        places: dict[str, tuple[int, int]] = {}
         seen: set[str] = set()
+        # The scenarios and the sets of all the new trajectories.
+        scenarios: dict[str, str] = {}
+        sets: set[str] = set()
 
         def input_sizes() -> Iterator[tuple[NewItem, int]]:
             for item in items:
@@ -263,17 +277,42 @@ class ItemWrites:
                 seen.add(item.item_id)
                 yield item, len(trajectory_json(item.content).encode("utf-8"))
 
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as staged:
+        def staged_lines(item_ids: Iterable[str]) -> Iterator[tuple[bytes, int]]:
+            for item_id in item_ids:
+                offset, length = places[item_id]
+                staged.seek(offset)
+                yield staged.read(length), length
+
+        with tempfile.TemporaryFile() as staged:
             has_segments = False
             for batch in trajectory_batches(input_sizes()):
                 pending = self.prepare_create(owner, batch, None)
-                for row in pending.values.values():
+                for _, metadata, _ in pending.prepared:
+                    scenarios.update(metadata.get("scenarios", {}))
+                    sets.update(metadata.get(SET_KEYS["trajectory_set"], ()))
+                for item_id, row in pending.values.items():
                     has_segments = has_segments or row["segment_id"] is not None
-                    staged.write(canonical_json(row) + "\n")
-            staged.seek(0)
+                    line = canonical_json(row).encode("utf-8")
+                    places[item_id] = (staged.tell(), len(line))
+                    staged.write(line)
             # Take the table lock before the first batch, even if only a later batch uses segments.
             with self.database.transaction(segment_access="read" if has_segments else None) as connection:
-                for lines in trajectory_batches((line, len(line.encode("utf-8"))) for line in staged):
+                old_rows = self.database.rows(connection, owner, sorted(old), content=False) if old else {}
+                old_metadata = [json.loads(old_row["metadata_json"]) for old_row in old_rows.values()]
+                if any(metadata.get("kind") != "trajectory" for metadata in old_metadata):
+                    raise ValueError("the previous revision contains a non-trajectory item")
+                earlier = self.item_deletes.deleted_rows(connection, owner, list(old_rows)).values()
+                every_use = {"kind": "trajectory", "scenarios": scenarios, SET_KEYS["trajectory_set"]: sorted(sets)}
+                holds = self.item_uses.lock_uses(
+                    connection,
+                    owner,
+                    [every_use, *old_metadata, *(json.loads(row["metadata_json"]) for row in earlier)],
+                )
+                if old_rows:
+                    self.database.rows(connection, owner, list(old_rows), lock=True, content=False)
+                sequences = self.database.reserve_sequences(connection, list(places))
+                inserted: set[str] = set()
+                for lines in trajectory_batches(staged_lines(sequences or places)):
                     prepared = []
                     values = {}
                     for line in lines:
@@ -282,15 +321,23 @@ class ItemWrites:
                         metadata = json.loads(row["metadata_json"])
                         # The prepared row owns the inline content or the immutable segment reference.
                         prepared.append((NewItem(item_id, {}, metadata), metadata, row["digest"]))
-                        values[item_id] = row
+                        values[item_id] = {**row, "sequence": sequences[item_id]} if sequences else row
                     pending = PendingCreate(prepared, values, {}, None)
-                    self.write_creates(owner, [pending], nullcontext(connection))
-                if old:
-                    old_rows = self.database.rows(connection, owner, sorted(old), content=False)
-                    for old_row in old_rows.values():
-                        if json.loads(old_row["metadata_json"]).get("kind") != "trajectory":
-                            raise ValueError("the previous revision contains a non-trajectory item")
-                    deleted = self.item_deletes.delete_rows(connection, owner, old_rows) if old_rows else {}
+                    stored = self.write_creates_within(connection, owner, pending, write_uses=not sequences)
+                    inserted.update(item.item_id for item in stored if item.inserted)
+                if sequences and (scenarios or sets):
+                    # A scenario reads its new items in the order of the input, not in the order of the inserts.
+                    for lines in trajectory_batches(
+                        staged_lines(item_id for item_id in places if item_id in inserted)
+                    ):
+                        rows = [json.loads(line) for line in lines]
+                        new = {
+                            row["item_id"]: (sequences[row["item_id"]], json.loads(row["metadata_json"]))
+                            for row in rows
+                        }
+                        self.item_uses.write_uses(connection, owner, new, holds)
+                if old_rows:
+                    deleted = self.item_deletes.delete_rows(connection, owner, old_rows)
                     left = [item_id for item_id in old_rows if item_id not in deleted]
                     # ``delete_rows`` keeps an item that another write put in the place of a checked one. The error
                     # ends the transaction, so that the new revision does not stand beside it. An item that another
@@ -344,8 +391,40 @@ class ItemWrites:
         # Match publication's lock order. Otherwise an exclusive reclaim waiting behind a publisher
         # could block check_segments while this create holds the advisory lock the publisher needs.
         has_segments = any(row["segment_id"] is not None for pending in batch for row in pending.values.values())
-        transaction = self.database.transaction(segment_access="read" if has_segments else None)
-        return self.write_creates(owner, batch, transaction)
+        while True:
+            try:
+                return self.write_creates(
+                    owner, batch, self.database.transaction(segment_access="read" if has_segments else None)
+                )
+            except UnlockedRowError:
+                continue
+
+    def write_creates_within(
+        self,
+        connection: Connection,
+        owner: str,
+        pending: PendingCreate,
+        *,
+        lock_existing: bool = False,
+        held_segments: frozenset[str] = frozenset(),
+        write_uses: bool = True,
+    ) -> tuple[StoredItem, ...]:
+        """``write_creates`` of one create inside the transaction of ``connection``, which keeps its earlier locks when
+        the create has to lock its rows again."""
+        while True:
+            try:
+                with self.database.savepoint(connection):
+                    (stored,) = self.write_creates(
+                        owner,
+                        [pending],
+                        nullcontext(connection),
+                        lock_existing=lock_existing,
+                        held_segments=held_segments,
+                        write_uses=write_uses,
+                    )
+                    return stored
+            except UnlockedRowError:
+                continue
 
     def write_creates(
         self,
@@ -355,10 +434,12 @@ class ItemWrites:
         *,
         lock_existing: bool = False,
         held_segments: frozenset[str] = frozenset(),
+        write_uses: bool = True,
     ) -> list[tuple[StoredItem, ...]]:
         """With ``lock_existing``, keep reused versions stable until their publication receipt commits.
 
-        ``held_segments`` names files already checked and locked on this transaction's connection.
+        ``held_segments`` names files already checked and locked on this transaction's connection. Without
+        ``write_uses``, the caller writes the uses of the inserted items in this transaction.
         """
         prepared = [entry for pending in batch for entry in pending.prepared]
         values: dict[str, dict[str, Any]] = {}
@@ -396,20 +477,21 @@ class ItemWrites:
                     if row["segment_id"] and row["segment_id"] not in held_segments
                 ),
             )
-            sequences = self.database.write_new_items(connection, list(values.values()))
-            # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.
-            # Retry only the vanished IDs, before deriving uses, sets, totals or nodes from the inserted rows.
-            skipped = [item_id for item_id in values if item_id not in sequences]
-            stored_rows = (
-                self.database.rows(connection, owner, skipped, lock=lock_existing, content=False) if skipped else {}
+            # Other writes lock their stored items before they insert, so this one does too.
+            locked = (
+                self.database.rows(connection, owner, list(values), lock=True, content=False) if lock_existing else {}
             )
-            while missing := [item_id for item_id in skipped if item_id not in stored_rows]:
-                sequences.update(self.database.write_new_items(connection, [values[item_id] for item_id in missing]))
-                skipped = [item_id for item_id in missing if item_id not in sequences]
-                if skipped:
-                    stored_rows.update(
-                        self.database.rows(connection, owner, skipped, lock=lock_existing, content=False)
-                    )
+            new = [value for item_id, value in values.items() if item_id not in locked]
+            sequences = self.database.write_new_items(connection, new) if new else {}
+            skipped = [value["item_id"] for value in new if value["item_id"] not in sequences]
+            stored_rows = dict(locked)
+            if skipped:
+                if lock_existing:
+                    raise UnlockedRowError
+                stored_rows.update(self.database.rows(connection, owner, skipped, content=False))
+                # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.
+                if any(item_id not in stored_rows for item_id in skipped):
+                    raise UnlockedRowError
             if self.item_deletes.lifecycle is not None and sequences:
                 # Check after the unique insert, which serializes with deactivation. Never read retained payloads.
                 inactive = self.database.deleted_table
@@ -423,7 +505,8 @@ class ItemWrites:
                         raise ItemConflictError(f"item {reserved!r} of {owner!r} is inactive")
             metadata_of = {entry[0].item_id: entry[1] for entry in reversed(prepared)}
             inserted = {item_id: (sequence, metadata_of[item_id]) for item_id, sequence in sequences.items()}
-            self.item_uses.write_uses(connection, owner, inserted, holds)
+            if write_uses:
+                self.item_uses.write_uses(connection, owner, inserted, holds)
             self.item_sets.insert_sets(connection, owner, inserted)
             self.call_totals.add_call_totals(connection, owner, [metadata for _, metadata in inserted.values()])
             self.database.trajectory_nodes(owner).append_many(
@@ -480,7 +563,9 @@ class ItemWrites:
         changes: Mapping[str, ListChange],
         *,
         expected_revisions: Mapping[str, int] | None = None,
+        connection: Connection | None = None,
     ) -> tuple[StoredItem, ...]:
+        """With ``connection``, write in the caller's transaction on it, which has the locks of ``patch_items``."""
         if not changes:
             raise ValueError("a change of lists names at least one key")
         # The patch names each value of a changed set key, so that the transaction locks the scenarios that hold
@@ -492,6 +577,7 @@ class ItemWrites:
             named,
             lambda metadata: changed_lists(metadata, changes),
             expected_revisions=expected_revisions,
+            transaction=None if connection is None else nullcontext(connection),
         )
 
     def join_set(self, owner: str, kind: str, name: str, item_ids: Sequence[str]) -> tuple[StoredItem, ...]:
@@ -506,6 +592,7 @@ class ItemWrites:
         patch_of: Callable[[Mapping[str, Any]], Mapping[str, Any]],
         *,
         expected_revisions: Mapping[str, int] | None = None,
+        transaction: AbstractContextManager[Connection] | None = None,
     ) -> tuple[StoredItem, ...]:
         """Apply to each item the patch that ``patch_of`` gives for its metadata, read under the item's lock, in one
         transaction. ``patch`` names the scenarios that these patches change, and has a key of ``SET_KEYS`` when they
@@ -514,7 +601,7 @@ class ItemWrites:
 
         The transaction locks only the scenarios whose uses can change: those that ``patch`` names in ``scenarios``,
         and those that hold a set that an item joins or leaves. A use that does not change keeps its row and its
-        sequence, so a write of it needs no lock of its scenario."""
+        sequence, so a write of it needs no lock of its scenario. ``transaction`` is None for a new transaction."""
         check_owner(owner)
         unique_ids = list(dict.fromkeys(item_ids))
         checked_revisions = (
@@ -522,7 +609,7 @@ class ItemWrites:
         )
         if not unique_ids:
             return ()
-        with self.database.transaction() as connection:
+        with self.database.transaction() if transaction is None else transaction as connection:
             # A new use gets its sequence here, so that a reader's cursor of use sequences misses none (RFC #1219).
             scenarios = patch.get("scenarios") if isinstance(patch, Mapping) else None
             marked = set(scenarios) if isinstance(scenarios, Mapping) else set()
@@ -644,27 +731,13 @@ class ItemWrites:
             select(generations.c.generation).where(generations.c.owner == owner, generations.c.scenario == scenario)
         ).scalar_one_or_none()
 
-    def replace_task(self, owner: str, item_id: str, files: Path | TaskFilesReference) -> StoredItem:
+    def replace_task(
+        self, owner: str, item_id: str, files: Path | TaskFilesReference, *, expected_digest: str | None = None
+    ) -> StoredItem:
         check_owner(owner)
-        with self.database.transaction() as connection:
-            row = self.database.rows(connection, owner, [item_id], content=False).get(item_id)
-            if row is None:
-                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-            metadata = json.loads(row["metadata_json"])
-            # The locks order this write with the other writes of the item's scenarios, as an update does.
-            self.item_uses.lock_uses(connection, owner, [metadata])
-            locked = self.database.rows(connection, owner, [item_id], lock=True, content=False).get(item_id)
-            if locked is None:
-                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-            metadata = json.loads(locked["metadata_json"])
-            stored = StoredItem(
-                locked["sequence"],
-                owner,
-                item_id,
-                metadata,
-                locked["digest"],
-                metadata_revision=int(locked["metadata_revision"]),
-            )
+
+        def write(connection: Connection, stored: StoredItem) -> StoredItem:
+            check_expected_digest(stored, expected_digest)
             digest = replaced_task_digest(owner, stored, files, self.database.task_files)
             if digest == stored.digest:
                 return stored
@@ -675,59 +748,92 @@ class ItemWrites:
             self.item_uses.begin_uses_again(connection, owner, stored)
             return replace(stored, digest=digest)
 
+        try:
+            return self.replace_locked(owner, item_id, write)
+        except ItemNotFoundError as exc:
+            if expected_digest is None:
+                raise
+            raise ItemDigestConflictError(str(exc)) from None
+
     def replace_trajectory(self, owner: str, item_id: str, content: Mapping[str, Any]) -> StoredItem:
         check_owner(owner)
         with self.database.transaction(read_only=True) as connection:
-            row = self.database.rows(connection, owner, [item_id], content=False).get(item_id)
-        if row is None:
-            raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-        found = StoredItem(
-            row["sequence"],
-            owner,
-            item_id,
-            json.loads(row["metadata_json"]),
-            row["digest"],
-            metadata_revision=int(row["metadata_revision"]),
-        )
+            found = self.stored(connection, owner, item_id)
         digest = replaced_trajectory_digest(found, content, self.database.task_files)
         if digest == found.digest:
             return found
-        text = trajectory_json(content)
-        # Large content goes to a new segment before the transaction, as a create's does; ``maintain`` deletes the
-        # segment when no row comes to use it, and the old segment line when no row uses its segment any more.
-        partition = self.database.partition(owner)
-        place = None
-        if partition is not None and len(text.encode("utf-8")) >= CREATE_SEGMENT_BYTES:
-            (place,) = self.database.write_segment(partition, [text])
-        with self.database.transaction(segment_access="read" if place is not None else None) as connection:
-            # The locks order this write with the other writes of the item's scenarios, as an update does.
-            self.item_uses.lock_uses(connection, owner, [found.metadata])
-            row = self.database.rows(connection, owner, [item_id], lock=True, content=False).get(item_id)
-            if row is None:
-                raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-            stored = StoredItem(
-                row["sequence"],
-                owner,
-                item_id,
-                json.loads(row["metadata_json"]),
-                row["digest"],
-                metadata_revision=int(row["metadata_revision"]),
-            )
+        text, place = self.staged_content(owner, content)
+
+        def write(connection: Connection, stored: StoredItem) -> StoredItem:
             if digest == stored.digest:
                 return stored
-            if place is not None:
-                self.database.check_segments(connection, owner, [place.segment_id])
-            items = self.database.items_table
-            connection.execute(
-                update(items)
-                .where(items.c.owner == owner, items.c.item_id == item_id)
-                .values(
-                    digest=digest,
-                    content_json=text if place is None else None,
-                    segment_id=None if place is None else place.segment_id,
-                    segment_offset=None if place is None else place.offset,
-                    segment_length=None if place is None else place.length,
-                )
-            )
-            self.item_uses.begin_uses_again(connection, owner, stored)
+            self.write_content(connection, owner, stored, digest, text, place)
             return replace(stored, digest=digest)
+
+        return self.replace_locked(owner, item_id, write, segments=place is not None)
+
+    def stored(self, connection: Connection, owner: str, item_id: str, *, lock: bool = False) -> StoredItem:
+        """The item ``item_id`` of ``owner`` without content, or ``ItemNotFoundError``. With ``lock``, the transaction
+        holds its row until it ends."""
+        row = self.database.rows(connection, owner, [item_id], lock=lock, content=False).get(item_id)
+        if row is None:
+            raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+        return stored_item(row)
+
+    def replace_locked[T](
+        self, owner: str, item_id: str, write: Callable[[Connection, StoredItem], T], *, segments: bool = False
+    ) -> T:
+        """Return ``write(connection, item)``, run in one transaction that holds the item's row and the lock of each
+        scenario that uses it. So ``write`` can begin the uses again (``SQLItemUses.begin_uses_again``): a use gets
+        its sequence under the lock of its scenario, or a trainer could skip it (RFC #1219). ``segments`` says that
+        ``write`` publishes a segment."""
+        while True:
+            with self.database.transaction(segment_access="read" if segments else None) as connection:
+                # Under this lock no hold begins or ends, and the item joins and leaves no set.
+                self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+                metadata = self.stored(connection, owner, item_id).metadata
+                self.item_uses.lock_uses(connection, owner, [metadata])
+                current = self.stored(connection, owner, item_id, lock=True)
+                if scenarios_of([current.metadata]) <= scenarios_of([metadata]):
+                    return write(connection, current)
+            # A scenario began to use the item before its row was locked. Scenarios are locked in one order, so end
+            # the transaction and lock them all again.
+
+    def staged_content(self, owner: str, content: Mapping[str, Any]) -> tuple[str, SegmentLine | None]:
+        """The JSON of a trajectory's new ``content``, and its place in a new segment when it is large. The segment is
+        written before the transaction, as a create's is; ``maintain`` deletes it when no row comes to use it."""
+        text = trajectory_json(content)
+        partition = self.database.partition(owner)
+        if partition is None or len(text.encode("utf-8")) < CREATE_SEGMENT_BYTES:
+            return text, None
+        (place,) = self.database.write_segment(partition, [text])
+        return text, place
+
+    def write_content(
+        self,
+        connection: Connection,
+        owner: str,
+        stored: StoredItem,
+        digest: str,
+        text: str,
+        place: SegmentLine | None,
+    ) -> None:
+        """Give the trajectory ``stored`` the content of ``staged_content`` and its ``digest``, and begin its uses
+        again. ``replace_locked`` calls it. ``maintain`` deletes the old segment when no row uses it any more."""
+        if stored.kind != "trajectory":
+            raise ItemConflictError(f"another write replaced item {stored.item_id!r} of {owner!r}")
+        if place is not None:
+            self.database.check_segments(connection, owner, [place.segment_id])
+        items = self.database.items_table
+        connection.execute(
+            update(items)
+            .where(items.c.owner == owner, items.c.item_id == stored.item_id)
+            .values(
+                digest=digest,
+                content_json=text if place is None else None,
+                segment_id=None if place is None else place.segment_id,
+                segment_offset=None if place is None else place.offset,
+                segment_length=None if place is None else place.length,
+            )
+        )
+        self.item_uses.begin_uses_again(connection, owner, stored)
