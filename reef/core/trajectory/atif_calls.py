@@ -28,6 +28,7 @@ from reef.core.trajectory.payloads import (
     system_value,
     without_patch,
 )
+from reef.core.trajectory.streams import recorded_events
 
 #: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
 #: A chat completion's ``length`` does not tell a stop at the context window from one at ``max_tokens``, and counts
@@ -235,13 +236,18 @@ class AtifCall:
     call: dict[str, Any] = field(default_factory=dict)
 
 
+def is_anthropic_response(response: object) -> bool:
+    """Whether ``response`` is an Anthropic message, or the record of a stream of one (``recorded_response``)."""
+    if not isinstance(response, Mapping):
+        return False
+    first = next(recorded_events(response), None) if response.get("stream") is True else response
+    return first is not None and first.get("type") in ("message", "message_start")
+
+
 def payload_provider(payload: Mapping[str, Any]) -> str | None:
     """The provider of a payload with a message list, by its fields, or ``None`` for a payload without one."""
     if isinstance(payload.get("messages"), list):
-        response = payload.get("response")
-        if isinstance(response, Mapping) and response.get("type") == "message":
-            return ANTHROPIC
-        if "system" in payload:
+        if "system" in payload or is_anthropic_response(payload.get("response")):
             return ANTHROPIC
         blocks = (
             block

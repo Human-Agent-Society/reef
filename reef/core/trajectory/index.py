@@ -34,6 +34,7 @@ from typing import Any
 from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.trajectory.atif_calls import CallShape, call_shape, plain_message
 from reef.core.trajectory.payloads import ANTHROPIC, ELEMENTS, atif_message, reply_messages, step
+from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -369,7 +370,11 @@ def call_key(
     for value in request:
         previous = sha256_text(previous + value.sha256)
         prefixes.append(previous)
-    replies = [atif_form(message, provider) for message in reply_messages(payload.get("response")) or []]
+    response = payload.get("response")
+    if isinstance(response, Mapping):
+        # Reef keeps some streams as the bytes that it sent. Their reply is what these bytes add up to.
+        response = recorded_response(response)
+    replies = [atif_form(message, provider) for message in reply_messages(response) or []]
     return CallKey(
         trajectory,
         tuple(request),

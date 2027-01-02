@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from reef_client.provider_protocol import StreamFold, stream_events
@@ -31,19 +31,27 @@ def recorded_response(response: Mapping[str, Any]) -> Mapping[str, Any]:
     return without_partial_tool_calls(folded) if unfinished else folded
 
 
+def recorded_events(response: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    """The events of a recorded stream, read one at a time. None for a record without readable bytes."""
+    body, encoded = response.get("body"), response.get("body_base64")
+    try:
+        if isinstance(body, str):
+            content = body.encode("utf-8")
+        else:
+            content = base64.b64decode(encoded) if isinstance(encoded, str) else b""
+    except ValueError:
+        # A client can import any record, and a damaged one must not stop its reader.
+        return
+    yield from stream_events([content])
+
+
 def folded_response(response: Mapping[str, Any], *, unfinished: bool) -> Mapping[str, Any] | None:
     """The response that a recorded stream adds up to, ``response`` itself when it is no recorded stream, or None for
     a stream whose events build no reply or are malformed. With ``unfinished``, an Anthropic tool block without its
     ``content_block_stop`` is left out."""
     if response.get("stream") is not True:
         return response
-    if isinstance(response.get("body"), str):
-        body = response["body"].encode("utf-8")
-    elif isinstance(response.get("body_base64"), str):
-        body = base64.b64decode(response["body_base64"])
-    else:
-        return None
-    events = list(stream_events([body]))
+    events = list(recorded_events(response))
     fold = StreamFold()
     try:
         open_tools = open_tool_blocks(events) if unfinished else frozenset()
@@ -135,4 +143,4 @@ def has_whole_arguments(call: object) -> bool:
         return False
 
 
-__all__ = ["recorded_response"]
+__all__ = ["recorded_events", "recorded_response"]
