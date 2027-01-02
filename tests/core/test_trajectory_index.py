@@ -639,3 +639,11 @@ def test_the_place_where_a_text_is_split_does_not_count(parts: list[str], other:
         form = linked_form(message(parts), provider, separator=separator)
         assert form == linked_form(message([joined]), provider, separator=separator)
         assert (form == linked_form(message([other]), provider, separator=separator)) == (joined == other)
+
+
+def test_a_tool_output_part_of_an_unknown_type_is_not_read_as_text() -> None:
+    forms = [
+        linked_form({"type": "custom_tool_call_output", "call_id": "c", "output": output}, OPENAI_RESPONSES)
+        for output in ("a", [{"type": "input_text", "text": "a"}], [{"type": "warning", "text": "a"}])
+    ]
+    assert forms[0] == forms[1] != forms[2]

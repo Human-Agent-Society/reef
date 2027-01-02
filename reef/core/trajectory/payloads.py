@@ -30,6 +30,9 @@ from typing import Any
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.training.images import image_path
 
+#: The types of a content part that is text.
+TEXT_TYPES = ("text", "input_text", "output_text")
+
 #: The providers whose payload shapes this module knows.
 OPENAI_CHAT = "openai-chat"
 ANTHROPIC = "anthropic"
@@ -138,7 +141,7 @@ def atif_message(content: Any) -> str | list[dict[str, Any]]:
         return canonical_json(content)
     parts: list[dict[str, Any]] = []
     for part in content:
-        if isinstance(part, Mapping) and part.get("type") in ("text", "input_text", "output_text"):
+        if isinstance(part, Mapping) and part.get("type") in TEXT_TYPES:
             parts.append({"type": "text", "text": str(part.get("text", ""))})
             continue
         image = image_path(part) if isinstance(part, Mapping) else None
@@ -509,7 +512,10 @@ def joined_text(output: JsonValue, separator: str) -> JsonValue:
     texts = [
         part["text"]
         for part in (output if isinstance(output, list) else ())
-        if isinstance(part, Mapping) and part.keys() == {"type", "text"} and isinstance(part["text"], str)
+        if isinstance(part, Mapping)
+        and part.keys() == {"type", "text"}
+        and part["type"] in TEXT_TYPES
+        and isinstance(part["text"], str)
     ]
     if isinstance(output, list) and len(texts) == len(output):
         return separator.join(texts)
