@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import sys
 import tarfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,6 +18,10 @@ MAX_MEMBER_HEADER_BYTES = 64 * 1024
 MAX_GLOBAL_RECORDS = 16
 #: The most characters of a member's name, as ``PATH_MAX`` on Linux.
 MAX_NAME_CHARS = 4096
+#: The most memory that names and sparse maps take, as an average of the members that an archive may have.
+MAX_KEPT_BYTES_PER_MEMBER = 512
+#: What CPython takes for one region of a sparse file: a tuple of two integers in a list.
+SPARSE_REGION_BYTES = 120
 
 
 class ArchiveLimitError(ReefError, ValueError):
@@ -72,6 +77,7 @@ def open_limited_tar(
         unpacked.header_bytes = MAX_MEMBER_HEADER_BYTES
         with tarfile.open(fileobj=unpacked, mode="r:") as archive:
             members: list[tarfile.TarInfo] = []
+            kept_bytes = 0
             for member in archive:
                 if len(archive.pax_headers) > MAX_GLOBAL_RECORDS:
                     raise ArchiveLimitError(f"the archive has more than {MAX_GLOBAL_RECORDS} global header records")
@@ -81,6 +87,10 @@ def open_limited_tar(
                     raise ArchiveLimitError(f"a name in the archive has more than {MAX_NAME_CHARS} characters")
                 # tarfile keeps each member until the end, so keep its names without the rest of its headers.
                 member.pax_headers, member.uname, member.gname = {}, "", ""
+                kept_bytes += sys.getsizeof(member.name) + sys.getsizeof(member.linkname)
+                kept_bytes += len(member.sparse or ()) * SPARSE_REGION_BYTES
+                if kept_bytes > max_members * MAX_KEPT_BYTES_PER_MEMBER:
+                    raise ArchiveLimitError("the names and sparse maps of the archive take too much memory")
                 members.append(member)
                 unpacked.header_bytes = MAX_MEMBER_HEADER_BYTES
             unpacked.header_bytes = None

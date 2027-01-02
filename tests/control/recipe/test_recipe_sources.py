@@ -151,14 +151,45 @@ def test_a_small_source_with_large_headers_is_refused_before_they_fill_the_memor
 ) -> None:
     records = records and kind != tarfile.GNUTYPE_LONGNAME and sizes[0] < 1 << 20
     source = source_with_headers(kind, sizes, records=records, files=200)
+    # Only one header of 60 kB is within the limits, unless it is a long name or has many global records.
+    valid = sizes == [60_000] and (kind == tarfile.XHDTYPE or (kind == tarfile.XGLTYPE and not records))
     with tempfile.TemporaryDirectory() as directory:
         tracemalloc.start()
         try:
-            with contextlib.suppress(RecipeSourceError):
+            with contextlib.nullcontext() if valid else pytest.raises(RecipeSourceError):
                 unpack_source(source, Path(directory))
-                # Only one header of 60 kB is within the limits, unless it is a long name or has many global records.
-                assert sizes == [60_000] and kind != tarfile.GNUTYPE_LONGNAME
-                assert kind == tarfile.XHDTYPE or not records
+            most = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert most < 20 << 20
+
+
+def source_with_maps(regions: int, files: int) -> bytes:
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w:gz", format=tarfile.PAX_FORMAT) as archive:
+        for number in range(files):
+            member = tarfile.TarInfo(f"f{number}")
+            member.pax_headers = {"GNU.sparse.size": "0", "GNU.sparse.map": ",".join(["0,0"] * regions)}
+            archive.addfile(member)
+    return packed.getvalue()
+
+
+@pytest.mark.property
+@settings(max_examples=10, deadline=None)
+@given(st.integers(1, 7500), st.integers(1, 200))
+@example(7500, 200)
+@example(7500, 1)
+def test_the_sparse_maps_of_a_source_share_one_limit(regions: int, files: int) -> None:
+    source = source_with_maps(regions, files)
+    kept = files * regions * 120
+    with tempfile.TemporaryDirectory() as directory:
+        tracemalloc.start()
+        try:
+            try:
+                unpack_source(source, Path(directory))
+                assert kept < 6 << 20
+            except RecipeSourceError:
+                assert kept > 4 << 20
             most = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
