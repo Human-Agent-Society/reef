@@ -10,7 +10,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, NamedTuple
@@ -253,6 +253,11 @@ class SQLDataDatabase(ABC):
         ends, and no ``reclaim`` transaction runs beside it. SQLite does not promise that for a ``read_only`` one,
         whose snapshot can then name a file that is gone (``read_rows``). Reclamation rechecks the catalog before it
         deletes a file."""
+
+    @abstractmethod
+    def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
+        """A part of the transaction of ``connection``. When the block raises, only its writes are rolled back and only
+        its locks released."""
 
     def reserve_sequences(self, connection: Connection, item_ids: Sequence[str]) -> dict[str, int]:
         """The sequences for new items with the different IDs ``item_ids``, in the order of ``item_ids``, by item ID in

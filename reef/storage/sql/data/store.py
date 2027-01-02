@@ -30,7 +30,7 @@ connections, the locks and the SQL of their dialect.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from operator import itemgetter
 from pathlib import Path
 from queue import LifoQueue
@@ -362,6 +362,9 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         """The ``data_item`` rows ``values`` in the order in which an insert can take them without a deadlock. A row
         whose place changes names its sequence, so the sequences keep the order of ``values``."""
         return list(values)
+
+    def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
+        return connection.begin_nested()
 
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.

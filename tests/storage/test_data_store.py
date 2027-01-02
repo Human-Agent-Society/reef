@@ -1387,9 +1387,7 @@ def test_a_postgres_data_store_takes_its_own_database():
     assert "postgresql:///data" not in repr(settings)
 
 
-def test_a_postgres_delete_between_insert_and_read_retries_only_the_missing_rows(
-    postgres_config, tmp_path, monkeypatch
-):
+def test_a_postgres_delete_between_insert_and_read_writes_the_create_again(postgres_config, tmp_path, monkeypatch):
     url, schema = postgres_config
     with (
         closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
@@ -1410,7 +1408,7 @@ def test_a_postgres_delete_between_insert_and_read_retries_only_the_missing_rows
         monkeypatch.setattr(store, "write_new_items", delete_conflict)
         rows = store.create("acme", [trajectory(name) for name in ("gone", "kept", "new")])
         assert [row.inserted for row in rows] == [True, False, True]
-        assert attempts == [["gone", "kept", "new"], ["gone"]]
+        assert attempts == [["gone", "kept", "new"]] * 2
         assert store.count("acme", ItemFilter()) == 3
 
 

@@ -10,7 +10,6 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
-from reef.protocol.base import ReefError
 from reef.storage.data.item_writes import replaced_trajectory_digest
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import ListChange, changed_lists
@@ -24,12 +23,8 @@ from reef.storage.data.trajectory_writes import (
 )
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK
-from reef.storage.sql.data.writes import ItemWrites, PendingCreate
+from reef.storage.sql.data.writes import ItemWrites, PendingCreate, UnlockedRowError
 from reef.storage.sql.tables import batches
-
-
-class UnlockedRowError(ReefError):
-    """Another write stored or deleted an item of a publication before the publication locked its rows. ``publish`` catches it."""
 
 
 class SQLTrajectoryWrites(TrajectoryWrites):

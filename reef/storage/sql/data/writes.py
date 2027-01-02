@@ -54,6 +54,12 @@ from reef.storage.sql.data.trajectory_nodes import NewNode, node_call_json, traj
 from reef.storage.sql.data.uses import SQLItemUses, scenarios_of
 from reef.storage.sql.tables import batches
 
+
+class UnlockedRowError(ReefError):
+    """Another write stored or deleted an item before this write locked its rows. Rows are locked in ID order, so the
+    write releases its locks and takes them all again. Every caller of ``write_creates`` catches it."""
+
+
 #: The content bytes of the new trajectory items of one ``create`` call from which the call writes them as a segment.
 CREATE_SEGMENT_BYTES = 2**20
 #: The most items that one transaction of a group commit writes.
@@ -315,7 +321,7 @@ class ItemWrites:
                         prepared.append((NewItem(item_id, {}, metadata), metadata, row["digest"]))
                         values[item_id] = {**row, "sequence": sequences[item_id]} if sequences else row
                     pending = PendingCreate(prepared, values, {}, None)
-                    (stored,) = self.write_creates(owner, [pending], nullcontext(connection), write_uses=not sequences)
+                    stored = self.write_creates_within(connection, owner, pending, write_uses=not sequences)
                     inserted.update(item.item_id for item in stored if item.inserted)
                 if sequences and (scenarios or sets):
                     # A scenario reads its new items in the order of the input, not in the order of the inserts.
@@ -383,8 +389,40 @@ class ItemWrites:
         # Match publication's lock order. Otherwise an exclusive reclaim waiting behind a publisher
         # could block check_segments while this create holds the advisory lock the publisher needs.
         has_segments = any(row["segment_id"] is not None for pending in batch for row in pending.values.values())
-        transaction = self.database.transaction(segment_access="read" if has_segments else None)
-        return self.write_creates(owner, batch, transaction)
+        while True:
+            try:
+                return self.write_creates(
+                    owner, batch, self.database.transaction(segment_access="read" if has_segments else None)
+                )
+            except UnlockedRowError:
+                continue
+
+    def write_creates_within(
+        self,
+        connection: Connection,
+        owner: str,
+        pending: PendingCreate,
+        *,
+        lock_existing: bool = False,
+        held_segments: frozenset[str] = frozenset(),
+        write_uses: bool = True,
+    ) -> tuple[StoredItem, ...]:
+        """``write_creates`` of one create inside the transaction of ``connection``, which keeps its earlier locks when
+        the create has to lock its rows again."""
+        while True:
+            try:
+                with self.database.savepoint(connection):
+                    (stored,) = self.write_creates(
+                        owner,
+                        [pending],
+                        nullcontext(connection),
+                        lock_existing=lock_existing,
+                        held_segments=held_segments,
+                        write_uses=write_uses,
+                    )
+                    return stored
+            except UnlockedRowError:
+                continue
 
     def write_creates(
         self,
@@ -443,19 +481,15 @@ class ItemWrites:
             )
             new = [value for item_id, value in values.items() if item_id not in locked]
             sequences = self.database.write_new_items(connection, new) if new else {}
-            # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.
-            # Retry only the vanished IDs, before deriving uses, sets, totals or nodes from the inserted rows.
             skipped = [value["item_id"] for value in new if value["item_id"] not in sequences]
             stored_rows = dict(locked)
             if skipped:
-                stored_rows.update(self.database.rows(connection, owner, skipped, lock=lock_existing, content=False))
-            while missing := [item_id for item_id in skipped if item_id not in stored_rows]:
-                sequences.update(self.database.write_new_items(connection, [values[item_id] for item_id in missing]))
-                skipped = [item_id for item_id in missing if item_id not in sequences]
-                if skipped:
-                    stored_rows.update(
-                        self.database.rows(connection, owner, skipped, lock=lock_existing, content=False)
-                    )
+                if lock_existing:
+                    raise UnlockedRowError
+                stored_rows.update(self.database.rows(connection, owner, skipped, content=False))
+                # PostgreSQL READ COMMITTED can lose a conflicting row to a delete between INSERT and SELECT.
+                if any(item_id not in stored_rows for item_id in skipped):
+                    raise UnlockedRowError
             if self.item_deletes.lifecycle is not None and sequences:
                 # Check after the unique insert, which serializes with deactivation. Never read retained payloads.
                 inactive = self.database.deleted_table
