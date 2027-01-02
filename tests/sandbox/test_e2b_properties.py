@@ -149,6 +149,7 @@ class RenewedSandbox:
 @example([(0, False)], 7200, None)
 @example([(0, True), (30, False), (30, False)], 20_000, None)
 @example([(0, False)] * 60, 20_000, None)
+@example([(30, False)] * 8, 3610, None)
 def test_a_sandbox_lives_as_long_as_its_session_unless_no_renewal_gets_through(answers, length, gone_after):
     clock = Clock()
     start = clock.now
@@ -156,14 +157,18 @@ def test_a_sandbox_lives_as_long_as_its_session_unless_no_renewal_gets_through(a
     keeper = executor.SandboxKeeper(sandbox)
     keeper.stopped = Mock()
 
+    ended = []
+
     def wait(pause):
         clock.now += pause
-        return clock.now >= start + length
+        if clock.now >= start + length:
+            ended.append(True)
+        return bool(ended)
 
     keeper.stopped.wait.side_effect = wait
     with patch.object(executor, "time", clock):
         keeper.run()
-    if clock.now >= start + length:
+    if ended:
         # The session ended first, and the sandbox was there until then.
         assert gone_after is not None or sandbox.expires >= start + length
     elif gone_after is None:
