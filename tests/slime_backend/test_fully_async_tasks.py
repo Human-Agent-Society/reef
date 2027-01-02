@@ -16,8 +16,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-pytest.importorskip("slime", reason="requires the pinned Slime")
-pytest.importorskip("torch", reason="requires torch")
+pytest.importorskip("slime.rollout.sglang_rollout", reason="requires the Slime runtime")
 
 from slime.rollout import sglang_rollout
 from slime.rollout.base_types import iter_samples

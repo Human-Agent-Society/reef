@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE
+from reef.core.errors import CONTEXT_LENGTH_EXCEEDED, CONTEXT_LENGTH_EXCEEDED_CODE, ReefError
 from reef.core.prompt_encoding import PromptEncoder, prompt_encoder, shapes_only_text
 from reef.core.trajectory.rendering import merge_leading_system
 from reef.protocol.base import JsonValue
@@ -73,7 +73,7 @@ class EngineReply:
     weight_versions: tuple[str, ...]
 
 
-class EngineCallError(Exception):
+class EngineCallError(ReefError):
     """A model call without a reply: the ``status`` and ``body`` that the agent gets instead."""
 
     def __init__(self, status: int, body: Mapping[str, Any]) -> None:
