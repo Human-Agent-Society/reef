@@ -196,7 +196,6 @@ def test_cli_only_training_downloads_no_model_and_transports_the_resolved_config
     reef = captured_stack["config"]["reef"]
     assert reef.get("model_path") is None
     assert reef["training_backend_options"] == {"use-critic": True}
-    assert not captured_stack["path"].exists()
     assert not (tmp_path / "reef.yaml").exists()
 
 

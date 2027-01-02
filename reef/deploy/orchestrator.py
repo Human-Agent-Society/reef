@@ -14,15 +14,12 @@ import resource
 import signal
 import socket
 import sys
-import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import Any
-
-import yaml
 
 from reef.config.layout import (
     translate_layout,
@@ -90,14 +87,6 @@ def raise_open_file_limit() -> None:
         return
     if raised_limit < OPEN_FILE_LIMIT:
         log_status(f"this process may open {raised_limit} files, which is its hard limit")
-
-
-def _write_resolved_config(config: dict[str, Any]) -> Path:
-    """Write the resolved config to a temp file so child processes pick it up via ``REEF_CONFIG``."""
-    fd, tmp = tempfile.mkstemp(suffix=".yaml", prefix="reef-override-")
-    with os.fdopen(fd, "w") as handle:
-        yaml.safe_dump(config, handle, default_flow_style=False, sort_keys=False)
-    return Path(tmp)
 
 
 def resolve_deployment_config(
@@ -413,15 +402,11 @@ def _run_orchestrator(
     config, processes, source_root = loaded.resolved, loaded.processes, loaded.source_root
     if local_model_required(config):
         resolve_model_paths(config)
-    temp_config_path: Path | None = None
     try:
         routing_controller = managed_routing_controller(config, processes)
         with nullcontext() if routing_controller is None else routing_ownership(routing_controller):
             if routing_controller is not None:
                 prepare_routing(routing_controller, config, processes)
-            # Processes read the resolved layout, never the public file; a routed Reef server reads the rendered
-            # manifest.
-            temp_config_path = _write_resolved_config(config)
             run_dir = Path(config_value(config, "run_dir", default="/tmp/reef-stack") or "/tmp/reef-stack")
             run_dir.mkdir(parents=True, exist_ok=True)
             ready_timeout_default = int(config_value(config, "ready_timeout", default="3600") or "3600")
@@ -437,14 +422,14 @@ def _run_orchestrator(
                 processes,
                 run_dir,
                 ready_timeout_default,
-                temp_config_path,
+                # Each worker writes the resolved layout to its own ``runtime.yaml`` before it starts a process, so a
+                # process never reads the public file (``ProcessWorker.prepare``).
+                loaded.path,
                 source_root=source_root,
                 **stack_options,
             )
             return run_stack(stack, run_dir, routing_controller)
     finally:
-        if temp_config_path is not None:
-            temp_config_path.unlink(missing_ok=True)
         if loaded.listener is not None:
             loaded.listener.close()
 
