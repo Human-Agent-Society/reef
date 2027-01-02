@@ -417,6 +417,32 @@ def test_rebinding_a_recipe_restores_the_event_axis_of_each_run(recipes: list[st
 
 
 @pytest.mark.property
+@settings(max_examples=12, deadline=None)
+@given(st.integers(0, 5), st.sampled_from([None, "harness"]))
+@example(1, "harness")
+def test_metric_paths_flatten_before_namespace_and_component_prefixes(depth: int, component: str | None) -> None:
+    client = _StubClient()
+    tracker = _tracker(client)
+    context = dataclasses.replace(_context(), component=component)
+    logger = tracker.bind_scenario(
+        scenario=context.scenario, recipe=context.recipe, source_artifacts=context.source_artifacts, run_segment=0
+    )
+    # Leading empty parents collapse. An empty key inside an existing path keeps its separator.
+    metrics: dict[str, object] = {"loss": 1, "quality": {"": {"mean": 2}}}
+    for _ in range(depth):
+        metrics = {"": metrics}
+    logger.log(metrics, namespace="stage")
+    tracker.record(dataclasses.replace(_event(), context=context, metrics=metrics))
+    tracker.close()
+    (run,) = client.runs
+    (stage, _), (training, _) = run.logged
+    assert stage == {"stage/event": 0, "stage/loss": 1, "stage/quality//mean": 2}
+    prefix = "" if component is None else f"{component}/"
+    assert training[f"{prefix}loss"] == 1
+    assert training[f"{prefix}quality//mean"] == 2
+
+
+@pytest.mark.property
 def test_config_surface_is_generic_and_rejects_credentials() -> None:
     assert WandbSettings.from_mapping(None).active is False
     assert WandbSettings.from_mapping({}).active is False

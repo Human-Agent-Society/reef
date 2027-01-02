@@ -27,22 +27,22 @@ def namespace_metrics(namespace: str, metrics: Mapping[str, Any]) -> dict[str, i
     return numeric_metrics(metrics, namespace)
 
 
-def numeric_metrics(value: Mapping[str, Any], prefix: str = "") -> dict[str, int | float]:
+def numeric_metrics(value: Mapping[str, Any], prefix: str | None = None) -> dict[str, int | float]:
     metrics: dict[str, int | float] = {}
-    collect_numeric(metrics, value, prefix)
+    collect_numeric(metrics, value, "" if prefix is None else f"{prefix}/")
     return metrics
 
 
-def collect_numeric(metrics: dict[str, int | float], items: Mapping[str, Any], path: str) -> None:
-    """Flatten nested metrics directly into the row, dropping non-numeric and non-finite values."""
+def collect_numeric(metrics: dict[str, int | float], items: Mapping[str, Any], prefix: str, path: str = "") -> None:
+    """Keep the output prefix separate so empty parents at the root still flatten to an empty path."""
     for raw_key, item in items.items():
         key = f"{path}/{raw_key}" if path else str(raw_key)
         if isinstance(item, Mapping):
-            collect_numeric(metrics, item, key)
+            collect_numeric(metrics, item, prefix, key)
         elif isinstance(item, Real) and not isinstance(item, bool):
             number = float(item)
             if math.isfinite(number):
-                metrics[key] = int(item) if isinstance(item, int) else number
+                metrics[prefix + key] = int(item) if isinstance(item, int) else number
 
 
 def training_summary(event: TrainingExperimentEvent, run_id: str) -> dict[str, Any]:
@@ -119,7 +119,7 @@ class RunMetrics:
     def training_row(self, event: TrainingExperimentEvent) -> tuple[dict[str, Any], dict[str, Any]]:
         summary = training_summary(event, self.run_id)
         # Context counters take precedence over backend steps that reset between jobs.
-        values: dict[str, Any] = numeric_metrics(event.metrics, event.context.component or "")
+        values: dict[str, Any] = numeric_metrics(event.metrics, event.context.component)
         values.update(summary)
         values["train/step"] = event.context.run_step
         return values, summary
