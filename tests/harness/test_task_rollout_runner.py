@@ -1101,19 +1101,22 @@ class CleaningLab(TemplateLab):
     def __init__(self) -> None:
         super().__init__()
         self.trials = 0
+        self.started = asyncio.Event()
         self.stopping = asyncio.Event()
+        self.release = asyncio.Event()
         self.stopped = 0
 
     async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
         self.trials += 1
         if self.trials == 1:
-            await asyncio.sleep(0.01)
+            await self.started.wait()
             raise RuntimeError("the lab is gone")
+        self.started.set()
         try:
             await asyncio.Event().wait()
         finally:
             self.stopping.set()
-            await asyncio.sleep(0.05)
+            await self.release.wait()
             self.stopped += 1
 
 
@@ -1125,14 +1128,111 @@ def batch_of(run: TaskRolloutRunner, tmp_path: Path, count: int) -> list[Rollout
     return [RolloutRequest(run.harness, run.policy_model, str(task_path))] * count
 
 
+def test_a_failed_trial_starts_no_queued_trials(tmp_path, monkeypatch):
+    started = []
+
+    async def fail(task_path):
+        started.append(task_path)
+        await asyncio.sleep(0)
+        raise RuntimeError("the lab is gone")
+
+    run = TaskRolloutRunner(
+        scenario="s", model=None, reef_url=None, work_dir=tmp_path, is_unrecorded=True, is_reporting=False
+    )
+    monkeypatch.setattr(run, "run_async", fail)
+    with pytest.raises(RuntimeError, match="the lab is gone"):
+        asyncio.run(run.run_rollouts_async(batch_of(run, tmp_path, 8), asyncio.BoundedSemaphore(1)))
+    assert started == [tmp_path / "batch-task"]
+
+
+@pytest.mark.parametrize("blocked_on", ["slot", "build", "retry"])
+def test_waking_a_waiter_as_the_batch_is_cancelled_starts_no_trial(tmp_path, blocked_on):
+    waiting = asyncio.Event()
+    built = asyncio.Event()
+
+    class Slots(asyncio.BoundedSemaphore):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    class Lab(StandInLab):
+        async def build_environment(self, task_path, *, overrides):
+            self.builds.append({"task": task_path})
+            waiting.set()
+            await built.wait()
+            return "transient" if blocked_on == "retry" else ""
+
+    lab = Lab({"reward": 1}, turns=0)
+    run = TaskRolloutRunner(
+        scenario="s",
+        model=None,
+        reef_url=None,
+        work_dir=tmp_path,
+        is_unrecorded=True,
+        is_reporting=False,
+        environment="docker" if blocked_on == "slot" else "e2b",
+        lab=lab,
+    )
+
+    async def cancel():
+        slots = Slots(1)
+        if blocked_on == "slot":
+            await slots.acquire()
+        batch = asyncio.create_task(run.run_rollouts_async(batch_of(run, tmp_path, 2), slots, admit_next=lambda: True))
+        await asyncio.wait_for(waiting.wait(), timeout=10)
+        if blocked_on == "slot":
+            slots.release()
+        else:
+            built.set()
+        batch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+        assert not slots.locked()
+
+    asyncio.run(cancel())
+    assert lab.calls == []
+    assert len(lab.builds) == (0 if blocked_on == "slot" else 1)
+
+
+def test_a_batch_that_closes_admission_has_bounded_waiters_and_releases_the_slot(tmp_path):
+    class Slots(asyncio.BoundedSemaphore):
+        acquisitions = 0
+
+        async def acquire(self):
+            self.acquisitions += 1
+            return await super().acquire()
+
+    run = TaskRolloutRunner(
+        scenario="s",
+        model=None,
+        reef_url=None,
+        work_dir=tmp_path,
+        is_unrecorded=True,
+        is_reporting=False,
+        lab=StandInLab({"reward": 1}, turns=0),
+    )
+    slots = Slots(1)
+    batch = batch_of(run, tmp_path, 1000)
+    result = asyncio.run(run.run_rollouts_async(batch, slots, group_size=2, admit_next=lambda: False))
+    assert [row.reward for row in result] == [1, 1]
+    assert not slots.locked()
+    assert slots.acquisitions == 3  # The admitted group and the first request of the refused group.
+
+
 def test_a_failed_batch_waits_until_its_other_rollouts_stopped_also_when_it_is_cancelled(reef, tmp_path) -> None:
     async def fail(is_cancelled: bool, work_dir: Path) -> int:
         lab = CleaningLab()
         run = runner(reef, work_dir, lab)
         batch = asyncio.ensure_future(run.run_rollouts_async(batch_of(run, work_dir, 2), asyncio.Semaphore(2)))
-        await lab.stopping.wait()
+        await asyncio.wait_for(lab.stopping.wait(), timeout=5)
         if is_cancelled:
+            # Deliver two distinct cancellations while the sibling is still in its cleanup.
             batch.cancel()
+            await asyncio.sleep(0)
+            batch.cancel()
+            await asyncio.sleep(0)
+        lab.release.set()
         with pytest.raises(asyncio.CancelledError if is_cancelled else RuntimeError):
             await batch
         return lab.stopped
