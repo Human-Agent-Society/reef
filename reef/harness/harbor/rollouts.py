@@ -47,7 +47,7 @@ from reef.execution.sandbox.task_environment import HarborEnvironmentConfig, env
 from reef.harness.capture import CaptureObserver, SharedCaptureProxy
 from reef.harness.harbor.capture_mode import call_aborted, capture_mode
 from reef.harness.harbor.rollout_slots import RolloutSlots
-from reef.harness.harbor.shared_agent import SHARED_AGENT_MOUNT, NpmAgent, shared_agents
+from reef.harness.harbor.shared_agent import SHARED_AGENT_MOUNT, GitAgent, NpmAgent, shared_agents
 from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.protocol.samples.generator import TaskRollout
@@ -169,14 +169,24 @@ class ReefEvalLab(TaskLab):
         if (
             agent.get("import_path") != TREE_AGENT
             or not isinstance(kwargs, Mapping)
-            or kwargs.get("install_kind") != "npm"
             or not isinstance(environment, Mapping)
             or environment.get("type") != "docker"
         ):
             return None
-        return shared_agents.image(
-            NpmAgent.of(kwargs["package"], kwargs["version"], kwargs.get("packages", ()), kwargs.get("commands"))
-        )
+        match kwargs.get("install_kind"):
+            case "npm":
+                return shared_agents.image(
+                    NpmAgent.of(
+                        kwargs["package"], kwargs["version"], kwargs.get("packages", ()), kwargs.get("commands")
+                    )
+                )
+            case "git":
+                extras, overrides = (tuple(kwargs.get(name, ())) for name in ("extras", "overrides"))
+                return shared_agents.image(
+                    GitAgent(kwargs["repository"], kwargs["ref"], kwargs["binary"], extras, overrides)
+                )
+            case _:
+                return None
 
     async def build_environment(self, task_path: Path, *, overrides: Mapping[str, object]) -> str:
         row = await self.run(
