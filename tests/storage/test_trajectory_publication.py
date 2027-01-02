@@ -136,8 +136,8 @@ def test_recovery_skips_the_locked_work_item_and_sees_the_group_after_commit(pub
         assert other.queue.read(claim.queue, claim.id) == claim
         assert visible(other) == other.receipts("acme", claim) == ()
         # Even a reused trajectory with no sets or scenario marks must keep its version until the receipt commits.
-        with other.store.transaction() as connection:
-            items = other.store.items_table.c
+        with other.store.database.transaction() as connection:
+            items = other.store.database.items_table.c
             assert (
                 connection.scalar(select(items.sequence).where(items.item_id == "a").with_for_update(skip_locked=True))
                 is None
@@ -171,7 +171,7 @@ def test_a_failed_commit_and_a_content_conflict_preserve_the_previous_items(publ
     (prior,) = first.store.create("acme", [trajectory("shared", "out", "unrelated")])
     tables = first.queue.database.tables
     # Fail on COMMIT, after the data and receipt writes. There is no counter with ID zero.
-    with first.store.transaction() as connection:
+    with first.store.database.transaction() as connection:
         name = connection.dialect.identifier_preparer.format_table
         connection.exec_driver_sql(
             f"ALTER TABLE {name(first.table)} ADD CONSTRAINT fail_commit FOREIGN KEY (group_number) "
@@ -272,8 +272,8 @@ def test_segment_writers_exclude_reclaim_before_waiting_for_set_holds(publishers
     def check_order(connection, owner, metadata):
         # A queued EXCLUSIVE lock must not get between the advisory lock and a writer's ROW SHARE.
         # Probe from a second session before the writer even asks for the advisory lock.
-        table = connection.dialect.identifier_preparer.format_table(store.segment_table)
-        with pytest.raises(OperationalError) as refused, other.store.transaction() as probe:
+        table = connection.dialect.identifier_preparer.format_table(store.database.segment_table)
+        with pytest.raises(OperationalError) as refused, other.store.database.transaction() as probe:
             probe.exec_driver_sql(f"LOCK TABLE {table} IN EXCLUSIVE MODE NOWAIT")
         assert refused.value.orig.sqlstate == "55P03"
         checked.append(owner)
@@ -307,7 +307,7 @@ def test_a_publication_locks_its_stored_items_before_it_inserts(publishers, monk
         with suppress(threading.BrokenBarrierError):
             first_steps.wait(1)
 
-    insert, rows = first.store.write_new_items, other.store.rows
+    insert, rows = first.store.database.write_new_items, other.store.database.rows
 
     def meet_after_insert(connection, values):
         written = insert(connection, values)
@@ -320,8 +320,8 @@ def test_a_publication_locks_its_stored_items_before_it_inserts(publishers, monk
             meet()
         return found
 
-    monkeypatch.setattr(first.store, "write_new_items", meet_after_insert)
-    monkeypatch.setattr(other.store, "rows", meet_after_lock)
+    monkeypatch.setattr(first.store.database, "write_new_items", meet_after_insert)
+    monkeypatch.setattr(other.store.database, "rows", meet_after_lock)
     with ThreadPoolExecutor(2) as pool:
         published = pool.submit(first.publish, "acme", claim, 0, [new, old])
         if operation == "publish":
@@ -341,7 +341,7 @@ def test_a_write_locks_again_when_an_item_changes_before_its_insert(publishers, 
     a, b = (NewItem(name, atif(name), {"kind": "trajectory"}) for name in ("a", "b"))
     first.store.create("acme", [b if change == "appears" else a])
     claim = take(first.queue)
-    insert, third = first.store.write_new_items, []
+    insert, third = first.store.database.write_new_items, []
 
     def change_first(connection, values):
         if third:
@@ -363,7 +363,7 @@ def test_a_write_locks_again_when_an_item_changes_before_its_insert(publishers, 
             time.sleep(0.01)
         return written
 
-    monkeypatch.setattr(first.store, "write_new_items", change_first)
+    monkeypatch.setattr(first.store.database, "write_new_items", change_first)
     with ThreadPoolExecutor(1) as pool:
         if change == "appears":
             written = first.publish("acme", claim, 0, [a, b]).items
@@ -378,12 +378,12 @@ def test_reclaim_is_excluded_but_the_claim_can_change_during_segment_io(publishe
     first, other = publishers
     claim = take(first.queue)
     monkeypatch.setattr(writes, "CREATE_SEGMENT_BYTES", 0)
-    original = first.store.segments.check_readable
+    original = first.store.database.segments.check_readable
     checked = []
 
     def assert_pinned(segments):
-        with other.store.transaction() as connection:
-            segment = other.store.segment_table.c.segment_id
+        with other.store.database.transaction() as connection:
+            segment = other.store.database.segment_table.c.segment_id
             query = select(segment).where(segment.in_(segments))
             assert set(connection.scalars(query)) == set(segments)
             assert connection.scalar(query.with_for_update(skip_locked=True)) is None
@@ -392,14 +392,14 @@ def test_reclaim_is_excluded_but_the_claim_can_change_during_segment_io(publishe
         assert_pinned(segments)
         original(owner, segments)
         checked.extend(segments)
-        with other.store.transaction() as connection:
+        with other.store.database.transaction() as connection:
             work = other.queue.table.c
             row = select(work.item_id).where(work.queue == claim.queue).with_for_update(skip_locked=True)
             assert connection.scalar(row) == claim.id
         if takeover:
             assert other.queue.maintenance.requeue_expired(now=claim.lease_expires_at + 1)
 
-    monkeypatch.setattr(first.store.segments, "check_readable", check_readable)
+    monkeypatch.setattr(first.store.database.segments, "check_readable", check_readable)
     write = first.store.item_writes.write_creates
 
     def check_pin(*args, **kwargs):
@@ -431,7 +431,7 @@ def test_a_committed_receipt_after_purge_needs_no_new_segment_read(publishers, m
     def unreadable(owner, segments):
         raise OSError("unavailable staged segment")
 
-    monkeypatch.setattr(first.store.segments, "check_readable", unreadable)
+    monkeypatch.setattr(first.store.database.segments, "check_readable", unreadable)
     assert first.publish("acme", claim, 0, items) == receipt
     with pytest.raises(ItemConflictError):
         first.publish("acme", claim, 0, [trajectory("changed")])

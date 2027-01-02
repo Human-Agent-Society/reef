@@ -256,10 +256,10 @@ def test_a_patch_of_the_benchmarks_waits_only_for_the_holders_of_the_sets_that_c
         store.task_collections.write("acme", TaskCollection("suite", benchmarks=("math",)))
         store.holds.hold("acme", "coding", "benchmark", "math", "train")
         store.holds.hold("acme", "review", "collection", "suite", "eval")
-        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+        with ThreadPoolExecutor(1) as pool, store.database.transaction() as holder:
             # Another write holds the locks of the holders of the benchmark that the task stays in, one through a
             # collection.
-            store.lock_scenarios(holder, "acme", ["coding", "review"])
+            store.database.lock_scenarios(holder, "acme", ["coding", "review"])
             assert pool.submit(store.update, "acme", ["add"], {"benchmarks": ["math", "lists"]}).result(timeout=60)
             leaves = pool.submit(store.update, "acme", ["add"], {"benchmarks": ["lists"]})
             with pytest.raises(FutureTimeoutError):
@@ -380,7 +380,7 @@ def test_expanded_collection_and_its_task_ids_share_one_snapshot(store, tmp_path
     def edit_between_reads(connection, owner, benchmarks):
         # Only the file-backed stores permit a concurrent write. Make the old expansion stale
         # before a new task joins it. No snapshot should see both the old collection and this task.
-        if not isinstance(store, SQLiteDataStore) or store.wal_file is not None:
+        if not isinstance(store, SQLiteDataStore) or store.database.wal_file is not None:
             store.task_collections.write("acme", TaskCollection("inner", ("b",)))
             store.create("acme", [benchmark_task(tmp_path, "new", "a")])
         return read_members(connection, owner, benchmarks)
@@ -405,7 +405,7 @@ def test_the_task_counts_of_benchmarks_and_collections_count_a_shared_task_once(
 
     def after_a_write(connection, owner, benchmarks):
         # A store in memory has one connection, so no write can commit between its reads.
-        if not isinstance(store, SQLiteDataStore) or store.wal_file is not None:
+        if not isinstance(store, SQLiteDataStore) or store.database.wal_file is not None:
             store.create("acme", [benchmark_task(tmp_path, "t3", "b2")])
         return collection_count(connection, owner, benchmarks)
 
@@ -474,7 +474,7 @@ def test_collection_counts_batch_more_than_1000_benchmarks_and_count_shared_task
         if isinstance(parameters, (tuple, list, dict)):
             param_counts.append(len(parameters))
 
-    sqlalchemy.event.listen(store.engine, "before_cursor_execute", record)
+    sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", record)
     try:
         held = store.holds.hold("acme", "math", "collection", "wide", "eval")
         expected = ScenarioHold("math", "collection", "wide", "eval", 1, generation=held.generation)
@@ -482,7 +482,7 @@ def test_collection_counts_batch_more_than_1000_benchmarks_and_count_shared_task
         assert store.holds.of_scenario("acme", "math") == (expected,)
         assert store.holds.holds_of_set("acme", "collection", "wide") == (expected,)
     finally:
-        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record)
+        sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", record)
     assert param_counts and max(param_counts) <= IN_LIST_SIZE + 10
     assert store.holds.holds_of_set("acme", "benchmark", names[0]) == (
         ScenarioHold("math", "benchmark", names[0], "eval", 1, via="wide"),

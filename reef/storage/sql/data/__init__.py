@@ -3,9 +3,10 @@
 - ``tables`` defines the current tables and indexes (``data_tables``) and the matching query expressions.
 - ``schema`` defines the ordered upgrades of earlier versions (``DATA_SCHEMA_STEPS``).
 - ``database`` holds the database of the store (``SQLDataDatabase``): its tables, its transactions and the hooks of
-  each SQL database, and the row reads and segment writes that the operations share.
-- ``store`` holds the data store (``SQLDataStore``), which gives each operation of ``DataStore`` to the object of
-  its module, and its SQLite and PostgreSQL subclasses (``SQLiteDataStore``, ``PostgresDataStore``).
+  each SQL database, and the row reads and segment writes that the operations share. ``sqlite`` and ``postgres``
+  hold the two kinds of it (``SQLiteDataDatabase``, ``PostgresDataDatabase``).
+- ``store`` holds the data store (``SQLDataStore``), which has a database and gives each operation of ``DataStore``
+  to the object of its module. ``SQLiteDataStore`` and ``PostgresDataStore`` open it with their database.
 - The operations, each an object that runs its SQL in the transactions of the database:
 
   - ``reads``: the reads of items by ID, by query and by group (``ItemReads``).

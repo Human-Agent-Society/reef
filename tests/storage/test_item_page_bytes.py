@@ -106,9 +106,9 @@ def test_a_small_page_reads_only_the_segment_lines_that_it_returns(store, monkey
     monkeypatch.setattr(reads, "BYTE_PAGE_ROWS", 2)
     store.create("acme", [trajectory(f"t{index}") for index in range(20)])
     texts = []
-    item_texts = store.item_texts
+    item_texts = store.database.item_texts
     monkeypatch.setattr(
-        store,
+        store.database,
         "item_texts",
         lambda connection, owner, rows: texts.append(len(rows)) or item_texts(connection, owner, rows),
     )

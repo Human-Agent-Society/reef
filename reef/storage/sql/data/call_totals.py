@@ -66,6 +66,18 @@ def rollout_queries(
             yield statement.where(evaluation, tuple_(c.task_index, c.repeat).in_(batch))
 
 
+def start_call_total_fill(connection: Connection, database: SQLDataDatabase) -> None:
+    """Give ``data_evaluation_call_total_fill`` its row when it has none: the store keeps the call totals from now
+    on, and ``CallTotals.fill_call_totals`` counts the calls up to the largest sequence that the database holds now. A
+    new database holds none, so its row is complete at once. The caller holds the lock of the stores that open the
+    database together."""
+    fill = database.call_total_fill_table
+    if connection.execute(select(fill.c.id)).first() is not None:
+        return
+    end = int(connection.execute(select(func.coalesce(func.max(database.items_table.c.sequence), 0))).scalar_one())
+    connection.execute(insert(fill).values(id=1, end_sequence=end, through_sequence=0))
+
+
 class CallTotals(EvaluationCallTotalStore):
     """The call totals of the evaluation rollouts of a data store (RFC #1770).
 
@@ -80,19 +92,6 @@ class CallTotals(EvaluationCallTotalStore):
 
     def __init__(self, database: SQLDataDatabase) -> None:
         self.database = database
-
-    def start_call_total_fill(self, connection: Connection) -> None:
-        """Give ``data_evaluation_call_total_fill`` its row when it has none: the store keeps the call totals from now
-        on, and ``fill_call_totals`` counts the calls up to the largest sequence that the database holds now. A new
-        database holds none, so its row is complete at once. The caller holds the lock of the stores that open the
-        database together."""
-        fill = self.database.call_total_fill_table
-        if connection.execute(select(fill.c.id)).first() is not None:
-            return
-        end = int(
-            connection.execute(select(func.coalesce(func.max(self.database.items_table.c.sequence), 0))).scalar_one()
-        )
-        connection.execute(insert(fill).values(id=1, end_sequence=end, through_sequence=0))
 
     def call_fill_state(self, connection: Connection, *, lock: bool = False) -> tuple[int, int]:
         """``(end_sequence, through_sequence)`` of ``data_evaluation_call_total_fill``. With ``lock``, the row stays

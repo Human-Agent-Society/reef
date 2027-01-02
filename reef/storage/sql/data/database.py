@@ -4,18 +4,16 @@ and the row reads and segment writes that the operations of the store share."""
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from pathlib import Path
+from operator import itemgetter
 from threading import Lock
 from typing import Any, Literal, NamedTuple
 
-from sqlalchemy import Text, any_, bindparam, insert, select
+from sqlalchemy import LargeBinary, Text, any_, bindparam, cast, func, insert, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -26,8 +24,6 @@ from reef.core.trajectory.atif_calls import provider_payload
 from reef.protocol.base import ReefError
 from reef.storage.data.items import StoredItem
 from reef.storage.data.segments import (
-    DirectoryStore,
-    LocalDirectoryStore,
     SegmentLine,
     SegmentNotFoundError,
     SegmentPartition,
@@ -35,11 +31,21 @@ from reef.storage.data.segments import (
     segment_lines,
 )
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.sql.data.tables import DataTables, item_id_in
+from reef.storage.sql.data.tables import (
+    DataTables,
+    item_evaluation_id,
+    item_id_in,
+    item_id_prefix,
+    item_is_inference,
+    use_id_prefix,
+)
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import ScopedTable, batches
 
+#: The most rows that one statement inserts into ``data_item``. A row can hold the whole content of an item, so this
+#: also bounds the bytes of the statement.
+ITEM_INSERT_ROWS = 45
 #: The ``Connection.info`` flag marking a transaction that deleted or purged rows in ``data_item`` or
 #: ``data_deleted_item``.
 DELETED_ROWS_INFO_KEY = "reef_deleted_rows"
@@ -93,22 +99,19 @@ def stored_items(rows: Sequence[RowMapping], texts: Mapping[int, ItemText] | Non
 
 
 class SQLDataDatabase(ABC):
-    """The database of a SQL data store: its tables, its task files, segments and job directories, its transactions,
-    and the reads and writes of rows that the operations of the store share.
+    """The database of a SQL data store: its tables, its task files and segments, its transactions, and the reads and writes of rows that the operations of the store share.
 
     Values: ``sqlite`` is ``True`` for SQLite and ``False`` for PostgreSQL. The tables are those of ``data_tables``, in its order, each as ``<name>_table``. ``segments`` is None, or
     the segment store that keeps the content of trajectory items and nodes in the partition of each owner.
-    ``job_directory_store`` keeps the job data directories: ``job_directories`` when given, else the
-    ``directories`` of ``segments``, else a local directory store in a new temporary directory,
-    ``private_job_directory``, that the store removes when it closes. ``delete_generation`` advances once a
+    ``delete_generation`` advances once a
     transaction marked with ``mark_delete`` commits (``finish_delete_mark``), letting ``RecordRetention.prune``
     detect in-process deletes and purges in O(1) time. ``data_version`` optionally exposes a backend
-    external-commit counter; ``in_memory`` reports whether the database has no external writers. A subclass gives
-    ``transaction``, ``write_new_items``, the column expressions of its dialect and, where transactions run at once,
-    ``lock_scenarios`` and ``pack_lock``.
+    external-commit counter; ``in_memory`` reports whether the database has no external writers. A subclass
+    (``SQLiteDataDatabase``, ``PostgresDataDatabase``) gives ``transaction``, ``savepoint``, ``close``,
+    ``metadata_string`` and, where transactions run at once, ``reserve_sequences``, ``lock_scenarios`` and ``pack_lock``.
 
-    Purpose: ``SQLDataStore`` is one, and gives itself to the objects of its operations (``ItemReads``,
-    ``ItemWrites`` and the others), which run their SQL in its transactions.
+    Purpose: ``SQLDataStore`` holds one and gives it to the objects of its operations (``ItemReads``, ``ItemWrites``
+    and the others), which run their SQL in its transactions. They see no operation of each other through it.
     """
 
     #: Whether the database is SQLite; else it is PostgreSQL. Each subclass sets it.
@@ -119,7 +122,6 @@ class SQLDataDatabase(ABC):
         tables: DataTables,
         task_files: TaskFileStore,
         segments: SegmentStore | None,
-        job_directories: DirectoryStore | None = None,
     ) -> None:
         self.items_table = tables.items
         self.uses_table = tables.uses
@@ -142,14 +144,6 @@ class SQLDataDatabase(ABC):
         self.delete_generation_lock = Lock()
         self.delete_generation = 0
         self.inactive_generation = 0
-        self.private_job_directory: Path | None = None
-        if job_directories is not None:
-            self.job_directory_store = job_directories
-        elif segments is not None:
-            self.job_directory_store = segments.directories
-        else:
-            self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
-            self.job_directory_store = LocalDirectoryStore(self.private_job_directory)
 
     def mark_sync(self, connection: Connection, owner: str, scenarios: Iterable[str]) -> None:
         """Coalesce use changes until the transaction has finished taking its item and scenario locks."""
@@ -220,21 +214,10 @@ class SQLDataDatabase(ABC):
         """The backend's external-commit version counter, or ``None`` when the backend does not expose one."""
         return None
 
-    def release_private_job_directory(self) -> None:
-        """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""
-        if self.private_job_directory is not None:
-            shutil.rmtree(self.private_job_directory)
-            self.private_job_directory = None
-
-    @contextmanager
-    def releasing_private_job_directory(self) -> Iterator[None]:
-        """Release the private job directory when the block raises. A subclass opens its database in the block: no
-        caller gets a store that failed to start, so no caller can close it."""
-        try:
-            yield
-        except BaseException:
-            self.release_private_job_directory()
-            raise
+    @abstractmethod
+    def close(self) -> bool:
+        """End the connections; each later transaction raises ``ReefError``. Return whether this call closed the
+        database: False when it was closed already."""
 
     @abstractmethod
     @contextmanager
@@ -265,7 +248,6 @@ class SQLDataDatabase(ABC):
         in a store whose transactions already run one at a time."""
         return {}
 
-    @abstractmethod
     def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
         """Insert the ``data_item`` rows ``values``, at least one, each with its own ID, unless the owner has its ID already;
         return the sequence of each row that it inserted, by item ID and in rising order. They keep the order of ``values``, and
@@ -275,6 +257,25 @@ class SQLDataDatabase(ABC):
         The insert never fails on the unique ``(owner, item_id)``: a row that another transaction inserts first wins,
         and the caller compares digests after the insert.
         """
+        # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
+        dialect_insert = sqlite_insert if self.sqlite else postgresql_insert
+        statement = (
+            dialect_insert(self.items_table)
+            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
+            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
+        )
+        # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
+        # lists, whose order gives the sequences that the rows do not name. A skipped row returns nothing, so the item
+        # ID names each result.
+        sequences = self.reserve_sequences(connection, [row["item_id"] for row in values])
+        by_id = {row["item_id"]: row for row in values}
+        rows: Sequence[Mapping[str, Any]] = values
+        if sequences:
+            rows = [{**by_id[item_id], "sequence": number} for item_id, number in sequences.items()]
+        written = connection.execute(
+            statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
+        )
+        return {item_id: int(sequence) for item_id, sequence in sorted(written, key=itemgetter(1))}
 
     def lock_scenarios(
         self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
@@ -294,34 +295,38 @@ class SQLDataDatabase(ABC):
         """The string under ``key`` in the ``metadata_json`` of an item row, or NULL when the value there is not a
         string. ``key`` passes ``GROUP_KEY``."""
 
-    @abstractmethod
     def evaluation_id(self) -> ColumnElement[Any]:
         """The ``evaluation_id`` of the metadata of an item row, as the index ``data_item_by_evaluation_sequence``
         holds it (``item_evaluation_id``)."""
+        return item_evaluation_id(self.items_table, sqlite=self.sqlite)
 
-    @abstractmethod
     def has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
         """The condition that the ``item_id`` of an item row starts with ``prefix``, in the form of an index
         (``item_id_prefix``)."""
+        return item_id_prefix(self.items_table, prefix, sqlite=self.sqlite)
 
     def has_id_in(self, item_ids: Sequence[str]) -> ColumnElement[bool]:
         """The condition that the ``item_id`` of an item row is one of ``item_ids``, in the form of an index
         (``item_id_in``)."""
         return item_id_in(self.items_table, item_ids, sqlite=self.sqlite)
 
-    @abstractmethod
     def use_has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
         """The condition that the ``item_id`` of a use row starts with ``prefix``, in a form that no index of the
         uses serves (``use_id_prefix``)."""
+        return use_id_prefix(self.uses_table, prefix, sqlite=self.sqlite)
 
-    @abstractmethod
     def is_inference(self) -> ColumnElement[bool]:
         """The condition that an item row is a record item of the source ``inference``, which ``RecordRetention.prune``
         counts and deletes (``item_is_inference``)."""
+        return item_is_inference(self.items_table, sqlite=self.sqlite)
 
-    @abstractmethod
     def item_content_bytes(self) -> ColumnElement[int]:
         """The UTF-8 size of inline item content, or NULL when the row has no inline content."""
+        # length(text) counts characters. Match the UTF-8 bytes that the writer and segment store count.
+        content = self.items_table.c.content_json
+        if self.sqlite:
+            return func.length(cast(content, LargeBinary))
+        return func.octet_length(func.convert_to(content, "UTF8"))
 
     @contextmanager
     def pack_lock(self, owner: str) -> Iterator[bool]:

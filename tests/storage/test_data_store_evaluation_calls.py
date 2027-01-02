@@ -104,13 +104,13 @@ def test_a_call_listing_advances_by_indexed_sequence_only_as_each_page_is_consum
     store.create("acme", [evaluation_call_item("coding", "a1", f"other-{i}", call) for i in range(64)])
     expected = store.create("acme", items)[::2]
     if isinstance(store, SQLiteDataStore):
-        with store.transaction() as connection:
+        with store.database.transaction() as connection:
             connection.exec_driver_sql("ANALYZE data_item")
     query = store.query
     starts = []
     statements = []
 
-    @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
+    @sqlalchemy.event.listens_for(store.database.engine, "before_cursor_execute")
     def capture(connection, cursor, statement, parameters, context, executemany):
         if statement.startswith("SELECT") and "ORDER BY" in statement:
             statements.append((statement, parameters))
@@ -136,13 +136,13 @@ def test_a_call_listing_advances_by_indexed_sequence_only_as_each_page_is_consum
         assert starts == [0, *(page[-1].sequence for page in batched(expected, page_size))]
         assert len(statements) == len(starts)
         # A literal JSON path makes the equality constraint match the expression in the installed index.
-        with store.transaction(read_only=True) as connection:
-            if store.engine.dialect.name == "postgresql":
+        with store.database.transaction(read_only=True) as connection:
+            if store.database.engine.dialect.name == "postgresql":
                 definition = connection.scalar(
                     sqlalchemy.text(
                         "SELECT indexdef FROM pg_indexes WHERE schemaname = :schema AND indexname = 'data_item_by_evaluation_sequence'"
                     ),
-                    {"schema": store.schema},
+                    {"schema": store.database.schema},
                 )
                 assert (
                     "owner," in definition and "'evaluation_id'" in definition and definition.endswith(", sequence)")
@@ -214,9 +214,9 @@ def test_a_store_counts_the_calls_that_it_kept_before_it_kept_their_totals(open_
         store.create("acme", [rollout_call(1, 1, index) for index in range(3)])
         store.create("acme", [trajectory("t1"), rollout_call(2, 1, 0), rollout_call(1, 1, 0, scenario="other")])
         # The database of an earlier Reef has the items and no table of totals.
-        with store.transaction() as connection:
-            store.call_totals_table.drop(connection)
-            store.call_total_fill_table.drop(connection)
+        with store.database.transaction() as connection:
+            store.database.call_totals_table.drop(connection)
+            store.database.call_total_fill_table.drop(connection)
     with closing(open_durable_store()) as store:
         assert store.call_totals.read("acme", "coding", "e1", None) is None, "the earlier calls are not counted"
         store.call_totals.write("acme", "coding", "e1", (1, 0), totals((1, "agent", 9, 0, 0, 0)))
@@ -252,7 +252,7 @@ def test_sqlite_probes_sequences_sets_and_evaluations_before_statistics_exist():
     with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
         plans = []
 
-        @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
+        @sqlalchemy.event.listens_for(store.database.engine, "before_cursor_execute")
         def explain(connection, cursor, statement, parameters, context, executemany):
             if statement.startswith("SELECT") and "data_item" in statement:
                 plan = cursor.execute("EXPLAIN QUERY PLAN " + statement, parameters).fetchall()
@@ -261,8 +261,8 @@ def test_sqlite_probes_sequences_sets_and_evaluations_before_statistics_exist():
         store.query("acme", ItemFilter(kind="record", group=("evaluation_id", "e1"), origin="coding"), content=False)
         store.query("acme", ItemFilter(kind="record", id_prefix="coding/"), content=False)
         store.query("acme", ItemFilter(kind="trajectory", trajectory_set="examples"), content=False)
-        with store.transaction(read_only=True) as connection:
-            store.metadata_of(connection, "acme", list(range(64)))
+        with store.database.transaction(read_only=True) as connection:
+            store.database.metadata_of(connection, "acme", list(range(64)))
         evaluation, prefix, members, sequence = plans
         assert "data_item_by_evaluation_sequence" in evaluation
         assert "item_id>?" in prefix and "item_id<?" in prefix
@@ -281,21 +281,21 @@ def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_
                 statements.append(statement)
 
         store.create("acme", [rollout_call(1, 1, 0)])
-        sqlalchemy.event.listen(store.engine, "before_cursor_execute", keep)
+        sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", keep)
         try:
             assert [
                 item.item_id
                 for item in evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(1, 0))
             ]
         finally:
-            sqlalchemy.event.remove(store.engine, "before_cursor_execute", keep)
+            sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", keep)
         # An expression of the sequence, which the primary key does not order, so PostgreSQL reads the ID range.
         assert statements and all("ORDER BY reef" in text and ".sequence + " in text for text in statements)
 
 
 def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_sqlite(tmp_path):
     with closing(SQLiteDataStore(None, LocalTaskFileStore(tmp_path))) as store:
-        with store.transaction(read_only=True) as connection:
+        with store.database.transaction(read_only=True) as connection:
             sqlite = connection.connection.driver_connection
         store.create("acme", [rollout_call(0, 1, 0), rollout_call(11, 1, 0)])
 
@@ -330,7 +330,7 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_sqlite(tmp_path):
         assert crowded_items <= 2 * item_steps + 10
         assert crowded_totals <= 2 * total_steps + 10
         # Statistics can change the plan for a multi-task page from an index seek to a table scan.
-        with store.transaction() as connection:
+        with store.database.transaction() as connection:
             connection.exec_driver_sql("ANALYZE data_evaluation_call_total")
         _, analyzed_totals = read_sparse_rollouts()
         assert analyzed_totals <= 2 * total_steps + 10
@@ -366,8 +366,8 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
     for call, item in (first, second, no_reply, error, retried):
         assert stored_evaluation_call(store.read("acme", item.item_id)) == call
     # The node of a continued call keeps only the messages after its parent's.
-    nodes, items = store.nodes_table, store.items_table
-    with store.transaction() as connection:
+    nodes, items = store.database.nodes_table, store.database.items_table
+    with store.database.transaction() as connection:
         kept = connection.execute(
             select(nodes.c.entries_json)
             .join(items, (items.c.owner == nodes.c.owner) & (items.c.sequence == nodes.c.node_sequence))
@@ -393,9 +393,9 @@ def test_an_evaluation_call_links_only_within_its_attempt_and_is_no_scenarios_da
     with pytest.raises(ValueError, match="never changes"):
         store.update("acme", [ids[0]], {"evaluation_id": "e2"})
     # The budget holds the bytes of the scenario's own calls and of their nodes, not of the evaluation calls.
-    items, nodes = store.items_table, store.nodes_table
+    items, nodes = store.database.items_table, store.database.nodes_table
     own = items.c.item_id.in_(["coding/call-1", "coding/call-2"])
-    with store.transaction(read_only=True) as connection:
+    with store.database.transaction(read_only=True) as connection:
         held = connection.execute(select(func.sum(func.length(items.c.content_json))).where(own)).scalar_one()
         held += connection.execute(
             select(func.sum(nodes.c.body_bytes))

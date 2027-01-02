@@ -21,7 +21,7 @@ item keeps its trajectory node and its segment line until a purge removes its ro
 rollouts of an evaluation reads no call. The writes of the calls change it in their transaction. The calls that the
 database kept before the table are added by ``maintain`` (``CallTotals.fill_call_totals``).
 
-``SQLDataStore`` is the database of these operations (``SQLDataDatabase``), and gives each operation of ``DataStore``
+``SQLDataStore`` holds the database of these operations (``SQLDataDatabase``), and gives each operation of ``DataStore``
 to the object of its module: ``reads``, ``writes``, ``trajectory_writes``, ``deletes``, ``uses``, ``sets``,
 ``call_totals``, ``retention``, ``compaction`` and ``job_directories``. The SQLite and PostgreSQL subclasses supply the
 connections, the locks and the SQL of their dialect.
@@ -29,27 +29,17 @@ connections, the locks and the SQL of their dialect.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
-from operator import itemgetter
+import shutil
+import tempfile
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
-from queue import LifoQueue
-from threading import Lock, RLock
-from typing import Any, Literal
+from typing import Any
 
-from sqlalchemy import URL, LargeBinary, MetaData, case, cast, create_engine, func, select
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import insert as postgresql_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection, Engine
-from sqlalchemy.exc import TimeoutError as PoolTimeoutError
-from sqlalchemy.pool import NullPool
-from sqlalchemy.schema import CreateSchema
-from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy import select
 
 from reef.core.trajectory.index import RecordLink
 from reef.core.work.data import MAX_QUERY_LIMIT, ItemKind
-from reef.protocol.base import ReefError
 from reef.storage.data.item_kinds import TaskFilesReference, task_partition
 from reef.storage.data.items import ItemGroup, NewItem, SetMembers, StoredItem
 from reef.storage.data.job_data import JOB_DATA_PREFIX, job_task_files
@@ -66,58 +56,30 @@ from reef.storage.sql.data.compaction import SegmentCompaction
 from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.deletes import ItemDeletes
 from reef.storage.sql.data.job_directories import SQLJobDirectoryUses
+from reef.storage.sql.data.postgres import PostgresDataDatabase
 from reef.storage.sql.data.reads import ItemReads
 from reef.storage.sql.data.retention import RecordRetention
-from reef.storage.sql.data.schema import DATA_SCHEMA_STEPS, VERSION_TABLE
 from reef.storage.sql.data.sets import ItemSets
+from reef.storage.sql.data.sqlite import SQLiteDataDatabase
 from reef.storage.sql.data.stored_sets import SQLStoredSets
-from reef.storage.sql.data.tables import (
-    DataTables,
-    data_tables,
-    item_evaluation_id,
-    item_id_prefix,
-    item_is_inference,
-    use_id_prefix,
-)
 from reef.storage.sql.data.trajectory_writes import SQLTrajectoryWrites
 from reef.storage.sql.data.uses import SQLItemUses
 from reef.storage.sql.data.writes import ItemWrites
-from reef.storage.sql.pool_holders import PoolHolders
-from reef.storage.sql.schema_upgrades import upgrade_schema
-from reef.storage.sql.setup import (
-    POSTGRES_POOL_SIZE,
-    advisory_lock_key,
-    advisory_lock_namespace_of,
-    configure_sqlite_wal,
-    optimize_sqlite,
-    postgres_url,
-    validate_postgres_schema,
-)
 
 #: The seconds that one ``maintain`` gives ``CallTotals.fill_call_totals``; the next call goes on where it stopped.
 CALL_TOTAL_FILL_SECONDS = 240.0
-#: The most rows that one statement inserts into ``data_item``. A row can hold the whole content of an item, so this
-#: also bounds the bytes of the statement.
-ITEM_INSERT_ROWS = 45
-#: The most connections that the reads of one SQLite data store use at once. A further read waits for one of them.
-READ_CONNECTIONS = 4
-#: The size of a SQLite data store's WAL file at which the next write empties it first. SQLite empties it only when no
-#: read is running, so reads that always overlap would let it grow without limit.
-WAL_LIMIT_BYTES = 32 * 2**20
-#: The most milliseconds that emptying the WAL waits for the running reads. Writes wait with it.
-WAL_WAIT_MS = 1000
 
 
-class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
-    """A data store in the tables of ``data_tables``, whose operations are objects that share its database.
+class SQLDataStore(DataStore, RolloutTrajectoryReads):
+    """A data store in a SQL database, whose operations are objects that share the database.
 
-    Values: the store is its own database (``SQLDataDatabase``): a subclass sets ``sqlite`` (``True`` for SQLite,
-    ``False`` for PostgreSQL) and gives the tables, ``transaction`` (one database transaction on one connection),
-    ``metadata_string`` and, where transactions run at once, ``lock_scenarios``. The store builds the dialect's
-    insert of new items (``write_new_items``) and its JSON expressions from ``sqlite``. Each operation of ``DataStore`` is a method of one object of
-    the store, which runs its SQL in the store's transactions: ``item_reads``, ``item_writes``, ``deleted_items``,
-    ``uses``, ``holds``, ``call_totals``, ``trajectory_writes``, ``record_retention`` and ``segment_compaction``. Its
-    ``job_directories`` record their uses in its table ``data_job_directory`` (``SQLJobDirectoryUses``).
+    Values: ``database`` holds the tables and runs the transactions (``SQLDataDatabase``), and the store closes it.
+    Each operation of ``DataStore`` is a method of one object of the store, which runs its SQL in those transactions:
+    ``item_reads``, ``item_writes``, ``deleted_items``, ``uses``, ``holds``, ``call_totals``, ``trajectory_writes``,
+    ``record_retention`` and ``segment_compaction``. Its ``job_directories`` record their uses in the table
+    ``data_job_directory`` (``SQLJobDirectoryUses``). They are in ``job_directories`` when given, else in the
+    ``directories`` of the segment store, else in a new temporary directory, ``private_job_directory``, that the store
+    removes when it closes.
 
     Item changes and their scenario uses commit together. A job directory's first use commits before publication.
     A failed publication can leave a use record and files. Expiration removes both after their last use.
@@ -125,44 +87,63 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     ``ItemConflictError``, never in a failed insert. ``create``, ``update`` and ``delete`` take ``lock_scenarios`` for
     the scenarios that they give a use or whose trajectory nodes they change. Concurrent creates of one owner and one
     set of scenarios in this process share one transaction (a group commit), because only one of them can hold
-    the lock at a time. The store closes its segment store with itself. A SQLite store in a directory, and a
-    PostgreSQL store from its config, keep the job data directories in ``job-directories`` under their directory, so
-    they outlive a restart.
+    the lock at a time. The store closes its segment store with itself. When the constructor raises, it closes
+    ``database`` and leaves the segment store to the caller.
 
     Purpose: the deployment's data store, in SQLite (``SQLiteDataStore``) or PostgreSQL (``PostgresDataStore``).
     """
 
-    #: Whether the database is SQLite; else it is PostgreSQL. Each subclass sets it.
-    sqlite: bool
-
     def __init__(
         self,
-        tables: DataTables,
-        task_files: TaskFileStore,
-        segments: SegmentStore | None,
+        database: SQLDataDatabase,
         job_directories: DirectoryStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
-        SQLDataDatabase.__init__(self, tables, task_files, segments, job_directories)
-        self.job_directories = JobDirectories(
-            self.job_directory_store,
-            task_files,
-            SQLJobDirectoryUses(self),
-            ttl_seconds=job_directory_ttl_seconds,
-            writers=job_data_writers,
-        )
-        self.holds: ItemSets = ItemSets(self)
-        self.uses: SQLItemUses = SQLItemUses(self, self.holds)
-        self.call_totals: CallTotals = CallTotals(self)
-        self.item_reads = ItemReads(self)
-        self.deleted_items: ItemDeletes = ItemDeletes(self, self.uses, self.holds, self.call_totals)
-        self.item_writes = ItemWrites(self, self.uses, self.holds, self.call_totals, self.deleted_items)
-        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(self, self.item_writes)
-        self.record_retention: RecordRetention = RecordRetention(self, self.deleted_items)
-        self.segment_compaction = SegmentCompaction(self)
-        self.task_collections = SQLTaskCollections(self, self.holds)
-        self.stored_sets: SQLStoredSets = SQLStoredSets(self, self.holds)
+        self.database = database
+        self.task_files = database.task_files
+        self.private_job_directory: Path | None = None
+        try:
+            if job_directories is None and database.segments is not None:
+                job_directories = database.segments.directories
+            if job_directories is None:
+                self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
+                job_directories = LocalDirectoryStore(self.private_job_directory)
+            self.job_directories = JobDirectories(
+                job_directories,
+                database.task_files,
+                SQLJobDirectoryUses(database),
+                ttl_seconds=job_directory_ttl_seconds,
+                writers=job_data_writers,
+            )
+        except BaseException:
+            # No caller gets a store that failed to start, so no caller can close it.
+            self.release_private_job_directory()
+            database.close()
+            raise
+        self.holds: ItemSets = ItemSets(database)
+        self.uses: SQLItemUses = SQLItemUses(database, self.holds)
+        self.call_totals: CallTotals = CallTotals(database)
+        self.item_reads = ItemReads(database)
+        self.deleted_items: ItemDeletes = ItemDeletes(database, self.uses, self.holds, self.call_totals)
+        self.item_writes = ItemWrites(database, self.uses, self.holds, self.call_totals, self.deleted_items)
+        self.trajectory_writes: SQLTrajectoryWrites = SQLTrajectoryWrites(database, self.item_writes)
+        self.record_retention: RecordRetention = RecordRetention(database, self.deleted_items)
+        self.segment_compaction = SegmentCompaction(database)
+        self.task_collections = SQLTaskCollections(database, self.holds)
+        self.stored_sets: SQLStoredSets = SQLStoredSets(database, self.holds)
+
+    def release_private_job_directory(self) -> None:
+        """Delete the job directory that this store made for itself, if it made one. A second call does nothing."""
+        if self.private_job_directory is not None:
+            shutil.rmtree(self.private_job_directory)
+            self.private_job_directory = None
+
+    def close(self) -> None:
+        if self.database.close():
+            if self.database.segments is not None:
+                self.database.segments.close()
+            self.release_private_job_directory()
 
     def groups(
         self,
@@ -188,7 +169,7 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
         limit: int = MAX_QUERY_LIMIT,
     ) -> tuple[ListedSet, ...]:
         check_sets(owner, kind, scenario, names, source_key, after_name, limit)
-        with self.transaction(read_only=True) as connection:
+        with self.database.transaction(read_only=True) as connection:
             if source_key is not None:
                 # The source key names at most one stored set: the listing is that set, with its items.
                 keyed = self.stored_sets.rows(connection, owner, kind, names=names, source_key=source_key)
@@ -333,17 +314,17 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
 
     def referenced_task_files(self, candidates: set[tuple[str, str]]) -> set[tuple[str, str]]:
         """Read live and restorable tasks in one snapshot. Jobs and deferred evaluations can pin older versions."""
-        items, deleted = self.items_table, self.deleted_table
+        items, deleted = self.database.items_table, self.database.deleted_table
         query = (
             select(items.c.owner, items.c.digest)
             .where(items.c.kind == "task")
             .union_all(select(deleted.c.owner, deleted.c.digest).where(deleted.c.kind == "task"))
         )
-        with self.transaction(read_only=True) as connection:
+        with self.database.transaction(read_only=True) as connection:
             used = {(task_partition(owner), digest) for owner, digest in connection.execute(query)}
             if candidates <= used:
                 return used
-            keys = tuple(connection.scalars(select(self.job_directory_table.c.key)))
+            keys = tuple(connection.scalars(select(self.database.job_directory_table.c.key)))
         directories = self.job_directories.directories
         for key in keys:
             uri = directories.read_directory_uri(f"{JOB_DATA_PREFIX}/{key}")
@@ -361,67 +342,11 @@ class SQLDataStore(DataStore, SQLDataDatabase, RolloutTrajectoryReads):
     def record_trajectories(self, owner: str, item_ids: Sequence[str]) -> dict[str, tuple[tuple[str, int], ...]]:
         return self.item_reads.record_trajectories(owner, item_ids)
 
-    def savepoint(self, connection: Connection) -> AbstractContextManager[object]:
-        return connection.begin_nested()
-
-    def write_new_items(self, connection: Connection, values: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-        # SQLAlchemy has no ON CONFLICT construct for every dialect: each dialect's insert has its own.
-        insert = sqlite_insert if self.sqlite else postgresql_insert
-        statement = (
-            insert(self.items_table)
-            .on_conflict_do_nothing(index_elements=["owner", "item_id"])
-            .returning(self.items_table.c.item_id, self.items_table.c.sequence)
-        )
-        # The rows are parameters, so the statement compiles once. SQLAlchemy puts them in input order into VALUES
-        # lists, whose order gives the sequences that the rows do not name. A skipped row returns nothing, so the item
-        # ID names each result.
-        sequences = self.reserve_sequences(connection, [row["item_id"] for row in values])
-        by_id = {row["item_id"]: row for row in values}
-        rows: Sequence[Mapping[str, Any]] = values
-        if sequences:
-            rows = [{**by_id[item_id], "sequence": number} for item_id, number in sequences.items()]
-        written = connection.execute(
-            statement, rows, execution_options={"insertmanyvalues_page_size": ITEM_INSERT_ROWS}
-        )
-        return {item_id: int(sequence) for item_id, sequence in sorted(written, key=itemgetter(1))}
-
-    def is_inference(self) -> ColumnElement[bool]:
-        return item_is_inference(self.items_table, sqlite=self.sqlite)
-
-    def item_content_bytes(self) -> ColumnElement[int]:
-        # length(text) counts characters. Match the UTF-8 bytes that the writer and segment store count.
-        content = self.items_table.c.content_json
-        if self.sqlite:
-            return func.length(cast(content, LargeBinary))
-        return func.octet_length(func.convert_to(content, "UTF8"))
-
-    def evaluation_id(self) -> ColumnElement[Any]:
-        return item_evaluation_id(self.items_table, sqlite=self.sqlite)
-
-    def has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
-        return item_id_prefix(self.items_table, prefix, sqlite=self.sqlite)
-
-    def use_has_id_prefix(self, prefix: str) -> ColumnElement[bool]:
-        return use_id_prefix(self.uses_table, prefix, sqlite=self.sqlite)
-
 
 class SQLiteDataStore(SQLDataStore):
-    """The data store in a SQLite file, ``<directory>/data-store.sqlite3``, or in memory without a directory.
-
-    ``connection`` runs the write transactions, one at a time under ``lock``; it is None once the store is closed. In
-    a file, each read-only transaction runs on another connection, so with WAL it neither waits for a write nor delays
-    one. ``read_connections`` holds ``READ_CONNECTIONS`` entries while no read runs, each an idle read connection, or
-    None for a connection that is not open yet. A read takes an entry and gives its connection back. It holds
-    ``read_turn`` while it waits for the entry, so a thread that reads without a pause cannot take each free entry
-    before the threads that wait. In memory, a second connection would open another database, so there the reads also
-    use ``connection`` under ``lock``.
-    ``wal_file`` is the absolute path of the WAL of the file, or None in memory. A write empties it first when it has
-    at least ``wal_limit_bytes`` bytes (``empty_large_wal``). A read that has its entry takes ``read_start`` while it
-    begins its transaction and takes its snapshot, so no read gets a snapshot while a write holds it, and the write
-    does not wait for a read that has no entry or no snapshot.
-    """
-
-    sqlite = True
+    """The data store in a SQLite file, ``<directory>/data-store.sqlite3``, or in memory without a directory
+    (``SQLiteDataDatabase``). With a directory and no segment store, the job data directories are in
+    ``<directory>/job-directories`` by default, so they outlive a restart."""
 
     def __init__(
         self,
@@ -432,181 +357,15 @@ class SQLiteDataStore(SQLDataStore):
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
     ) -> None:
-        metadata = MetaData()
-        tables = data_tables(metadata, sqlite=self.sqlite)
         if directory is not None and segments is None and job_directories is None:
             job_directories = LocalDirectoryStore(directory / "job-directories" / "directories")
-        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
-        with self.releasing_private_job_directory():
-            self.wal_file = None if directory is None else directory.absolute() / "data-store.sqlite3-wal"
-            if directory is None:
-                database = ":memory:"
-            else:
-                directory.mkdir(parents=True, exist_ok=True)
-                database = str(directory / "data-store.sqlite3")
-            self.engine = create_engine(
-                URL.create("sqlite+pysqlite", database=database),
-                connect_args={"timeout": 30, "check_same_thread": False},
-                poolclass=NullPool,
-                hide_parameters=True,
-            )
-            self.lock = RLock()
-            self.connection: Connection | None = self.open_connection()
-            # Last in, first out: reads that follow each other share one connection, and the others stay unopened.
-            self.read_connections: LifoQueue[Connection | None] = LifoQueue()
-            for _ in range(READ_CONNECTIONS):
-                self.read_connections.put(None)
-            self.read_turn = Lock()
-            self.read_start = Lock()
-            self.wal_limit_bytes = WAL_LIMIT_BYTES
-            with self.connection.begin():
-                # Serialize the table creation of concurrent openers.
-                self.connection.exec_driver_sql("BEGIN IMMEDIATE")
-                upgrade_schema(
-                    self.connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
-                )
-                self.call_totals.start_call_total_fill(self.connection)
-                optimize_sqlite(self.connection)
-
-    @contextmanager
-    def transaction(
-        self,
-        *,
-        read_only: bool = False,
-        single_read: bool = False,
-        segment_access: Literal["read", "reclaim"] | None = None,
-    ) -> Iterator[Connection]:
-        read_only = read_only or single_read
-        if read_only and self.wal_file is not None:
-            with self.read_connection() as connection:
-                yield connection
-        else:
-            with self.lock:
-                if self.connection is None:
-                    raise ReefError("the data store is closed")
-                if self.wal_file is not None:
-                    self.empty_large_wal(self.connection, self.wal_file)
-                committed = False
-                try:
-                    with self.connection.begin():
-                        # Another process can hold the file: take the write lock now, within the busy timeout, so a read
-                        # never has to upgrade to a write, which SQLite refuses at once under contention.
-                        self.connection.exec_driver_sql("BEGIN" if read_only else "BEGIN IMMEDIATE")
-                        yield self.connection
-                        if not read_only and not single_read:
-                            self.write_sync_revisions(self.connection)
-                    committed = True
-                finally:
-                    self.finish_delete_mark(self.connection, committed=committed)
-
-    @property
-    def in_memory(self) -> bool:
-        """Whether this SQLite store uses an in-memory database with no other connections."""
-        return self.wal_file is None
-
-    def data_version(self) -> int | None:
-        """SQLite's ``PRAGMA data_version`` on the write connection of a file-backed store, or ``None`` in memory.
-
-        It advances when another connection commits a write to the database file and does not change for commits made
-        on this store's own write connection.
-        """
-        if self.wal_file is None:
-            return None
-        with self.lock:
-            if self.connection is None:
-                raise ReefError("the data store is closed")
-            return int(self.connection.connection.execute("PRAGMA data_version").fetchone()[0])
-
-    def open_connection(self) -> Connection:
-        """A new connection to the database. The services of one host open the same file at once; the first switches
-        it to WAL."""
-        connection = self.engine.connect()
-        if self.wal_file is not None:
-            try:
-                configure_sqlite_wal(
-                    connection, str(self.engine.url.database), timeout_seconds=30.0, retry_seconds=0.01
-                )
-                connection.commit()
-            except BaseException:
-                connection.close()
-                raise
-        return connection
-
-    @contextmanager
-    def read_connection(self) -> Iterator[Connection]:
-        """A read connection of the file for the block, which the block has alone, in a read-only transaction that
-        already has its snapshot. It waits while ``READ_CONNECTIONS`` reads run. Raise ``ReefError`` when the store is
-        closed."""
-        with self.read_turn:
-            connection = self.read_connections.get()
-        try:
-            with self.read_start:
-                if self.connection is None:
-                    raise ReefError("the data store is closed")
-            if connection is None:
-                connection = self.open_connection()
-                connection.exec_driver_sql("PRAGMA query_only = ON")
-                connection.commit()
-            with connection.begin():
-                with self.read_start:
-                    # The store can close while the connection opens.
-                    if self.connection is None:
-                        raise ReefError("the data store is closed")
-                    # The driver begins no transaction for a SELECT: without BEGIN, each read sees its own snapshot.
-                    connection.exec_driver_sql("BEGIN")
-                    # SQLite takes the snapshot at the first read, so read once while no write empties the WAL.
-                    connection.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").all()
-                yield connection
-        finally:
-            self.read_connections.put(connection)
-
-    def empty_large_wal(self, connection: Connection, wal_file: Path) -> None:
-        """Move a WAL of at least ``wal_limit_bytes`` bytes into the database file and empty it. No read of this store
-        begins meanwhile, so it waits only for the reads that run. When a read outlasts ``WAL_WAIT_MS``, such as one
-        of another process, the WAL grows by ``WAL_LIMIT_BYTES`` more before the next attempt. The caller holds
-        ``lock``, with no transaction on ``connection``."""
-        size = wal_file.stat().st_size
-        if size < self.wal_limit_bytes:
-            return
-        with self.read_start:
-            busy_timeout_ms = connection.exec_driver_sql("PRAGMA busy_timeout").scalar_one()
-            connection.exec_driver_sql(f"PRAGMA busy_timeout = {WAL_WAIT_MS}")
-            try:
-                # The first column of the row is 1 when a read or another checkpoint blocked this one.
-                blocked = connection.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").scalar_one()
-            finally:
-                connection.exec_driver_sql(f"PRAGMA busy_timeout = {busy_timeout_ms}")
-                connection.commit()
-        self.wal_limit_bytes = size + WAL_LIMIT_BYTES if blocked else WAL_LIMIT_BYTES
-
-    def metadata_string(self, key: str) -> ColumnElement[str]:
-        path = f"$.{key}"
-        metadata = self.items_table.c.metadata_json
-        return case((func.json_type(metadata, path) == "text", func.json_extract(metadata, path)))
-
-    def close(self) -> None:
-        with self.lock:
-            if self.connection is not None:
-                connection, self.connection = self.connection, None
-                # Take every entry, so that each running read ends first. Then give them back empty, so that a read
-                # that still waits for one finds the store closed.
-                for reader in [self.read_connections.get() for _ in range(READ_CONNECTIONS)]:
-                    if reader is not None:
-                        reader.close()
-                    self.read_connections.put(None)
-                connection.close()
-                self.engine.dispose()
-                if self.segments is not None:
-                    self.segments.close()
-                self.release_private_job_directory()
+        database = SQLiteDataDatabase(directory, task_files, segments)
+        super().__init__(database, job_directories, job_directory_ttl_seconds, job_data_writers)
 
 
 class PostgresDataStore(SQLDataStore):
-    """The data store in a PostgreSQL schema. Deployments that name one database and schema share their items.
-
-    ``advisory_lock_namespace`` scopes the advisory lock keys (``advisory_lock_namespace_of``)."""
-
-    sqlite = False
+    """The data store in a PostgreSQL schema (``PostgresDataDatabase``). Deployments that name one database and schema
+    share their items. ``advisory_lock_namespace`` scopes the advisory lock keys."""
 
     def __init__(
         self,
@@ -620,126 +379,10 @@ class PostgresDataStore(SQLDataStore):
         job_data_writers: int = JOB_DATA_WRITERS,
         advisory_lock_namespace: str | None = None,
     ) -> None:
-        validate_postgres_schema(schema)
-        self.advisory_lock_namespace = advisory_lock_namespace_of(schema, advisory_lock_namespace)
-        metadata = MetaData(schema=schema)
-        tables = data_tables(metadata, sqlite=self.sqlite)
-        super().__init__(tables, task_files, segments, job_directories, job_directory_ttl_seconds, job_data_writers)
-        with self.releasing_private_job_directory():
-            try:
-                self.engine: Engine | None = create_engine(
-                    postgres_url(database_url),
-                    pool_pre_ping=True,
-                    hide_parameters=True,
-                    pool_size=POSTGRES_POOL_SIZE,
-                    max_overflow=0,
-                )
-            except ModuleNotFoundError:
-                raise ReefError("the PostgreSQL data store requires the reef-infra[postgres] extra") from None
-            key = advisory_lock_key("reef-data-schema", namespace=self.advisory_lock_namespace)
-            self.schema = schema
-            #: The threads in a transaction, for the report of a pool with no free connection.
-            self.holders = PoolHolders(f"the data store {schema}")
-            with self.engine.begin() as connection:
-                # Serialize the check-then-create of the schema across deployments that start together.
-                connection.execute(select(func.pg_advisory_xact_lock(key)))
-                connection.execute(CreateSchema(schema, if_not_exists=True))
-                upgrade_schema(
-                    connection, metadata, DATA_SCHEMA_STEPS, version_table=VERSION_TABLE, first_table="data_item"
-                )
-                self.call_totals.start_call_total_fill(connection)
-
-    @contextmanager
-    def transaction(
-        self,
-        *,
-        read_only: bool = False,
-        single_read: bool = False,
-        segment_access: Literal["read", "reclaim"] | None = None,
-    ) -> Iterator[Connection]:
-        if self.engine is None:
-            raise ReefError("the data store is closed")
-        if single_read and segment_access is not None:
-            raise ValueError("a segment lock needs a transaction")
-        isolation = "AUTOCOMMIT" if single_read else "REPEATABLE READ" if read_only else "READ COMMITTED"
-        try:
-            pooled = self.engine.connect()
-        except PoolTimeoutError:
-            # This caller waited in vain: the log names the threads that hold the connections.
-            self.holders.report()
-            raise
-        with (
-            self.holders.holding(),
-            pooled.execution_options(isolation_level=isolation) as connection,
-        ):
-            committed = False
-            try:
-                with connection.begin():
-                    if self.segments is not None and segment_access is not None:
-                        # LOCK precedes the first snapshot. Readers and publishers can overlap. Only reclamation waits.
-                        mode = "EXCLUSIVE" if segment_access == "reclaim" else "ROW SHARE"
-                        table = connection.dialect.identifier_preparer.format_table(self.segment_table)
-                        connection.exec_driver_sql(f"LOCK TABLE {table} IN {mode} MODE")
-                    yield connection
-                    if not read_only and not single_read:
-                        self.write_sync_revisions(connection)
-                committed = True
-            finally:
-                self.finish_delete_mark(connection, committed=committed)
-
-    def reserve_sequences(self, connection: Connection, item_ids: Sequence[str]) -> dict[str, int]:
-        # An insert waits for another transaction that inserted the same ID, until that one ends. So two transactions
-        # that insert the same IDs must take them in one order, which is the ID order.
-        ordered = sorted(item_ids)
-        if ordered == list(item_ids):
-            return {}
-        table = connection.dialect.identifier_preparer.format_table(self.items_table)
-        next_sequence = func.nextval(func.pg_get_serial_sequence(table, self.items_table.c.sequence.name))
-        reserved = sorted(connection.scalars(select(next_sequence).select_from(func.generate_series(1, len(ordered)))))
-        sequences = dict(zip(item_ids, reserved, strict=True))
-        return {item_id: sequences[item_id] for item_id in ordered}
-
-    def metadata_string(self, key: str) -> ColumnElement[str]:
-        metadata = cast(self.items_table.c.metadata_json, JSONB)
-        return case((func.jsonb_typeof(metadata[key]) == "string", metadata[key].astext))
-
-    @contextmanager
-    def pack_lock(self, owner: str) -> Iterator[bool]:
-        # A session lock on its own connection: a pack runs several transactions and writes segments between them.
-        if self.engine is None:
-            raise ReefError("the data store is closed")
-        key = advisory_lock_key("reef-data-pack", owner, namespace=self.advisory_lock_namespace)
-        with self.engine.connect() as connection:
-            locked = bool(connection.scalar(select(func.pg_try_advisory_lock(key))))
-            connection.commit()
-            try:
-                yield locked
-            finally:
-                if locked:
-                    connection.execute(select(func.pg_advisory_unlock(key)))
-                    connection.commit()
-
-    def lock_scenarios(
-        self, connection: Connection, owner: str, scenarios: Iterable[str], *, shared: Iterable[str] = ()
-    ) -> None:
-        # Identity values are given at insert time, not at commit time. A lock per scenario makes the two orders the
-        # same within the scenario, also across deployments that share the schema. A commit makes its rows visible
-        # before it releases the lock, so a reader of one scenario misses none. A sequence means nothing across
-        # scenarios, so no reader may keep one cursor over several (RFC #1219). The items of a shared write are in
-        # no listing of the scenario, so their order does not matter to such a reader.
-        alone = set(scenarios)
-        for scenario in sorted(alone | set(shared)):
-            key = advisory_lock_key("reef-data-use", owner, scenario, namespace=self.advisory_lock_namespace)
-            lock = func.pg_advisory_xact_lock(key) if scenario in alone else func.pg_advisory_xact_lock_shared(key)
-            connection.execute(select(lock))
-
-    def close(self) -> None:
-        if self.engine is not None:
-            self.engine.dispose()
-            self.engine = None
-            if self.segments is not None:
-                self.segments.close()
-            self.release_private_job_directory()
+        database = PostgresDataDatabase(
+            database_url, task_files, segments, schema=schema, advisory_lock_namespace=advisory_lock_namespace
+        )
+        super().__init__(database, job_directories, job_directory_ttl_seconds, job_data_writers)
 
 
 __all__ = [

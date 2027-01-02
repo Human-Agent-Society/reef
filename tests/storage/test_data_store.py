@@ -51,9 +51,12 @@ from reef.storage.data.tasks import TaskFilesNotFoundError
 from reef.storage.scenario.record_items import (
     record_item,
 )
-from reef.storage.sql.data import store as sql_data
+from reef.storage.sql.data import database as sql_database
+from reef.storage.sql.data import sqlite as sql_sqlite
 from reef.storage.sql.data import writes as sql_writes
-from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data.database import ITEM_INSERT_ROWS
+from reef.storage.sql.data.sqlite import READ_CONNECTIONS
+from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
 from reef.storage.sql.tables import IN_LIST_SIZE
 from tests.support.conversations import calls, conversation
@@ -96,14 +99,14 @@ def test_sync_revisions_follow_direct_marks_holds_and_lost_uses(open_durable_sto
         assert all(removed[key][0] != created[key][0] for key in scopes)
 
         # Fail after recording notifications, before commit. Even a subsequent write cannot leak them.
-        write = store.write_sync_revisions
+        write = store.database.write_sync_revisions
 
         def fail(connection):
             write(connection)
             raise InterruptedError("before commit")
 
         with monkeypatch.context() as patch:
-            patch.setattr(store, "write_sync_revisions", fail)
+            patch.setattr(store.database, "write_sync_revisions", fail)
             with pytest.raises(InterruptedError):
                 store.deleted_items.restore("acme", ["t"])
         store.create("acme", [trajectory("unmarked")])
@@ -147,7 +150,7 @@ def test_sync_repairs_change_only_the_requested_scope_and_preserve_uses(names):
 @example(MAX_QUERY_LIMIT)
 def test_sync_revision_lookups_bound_the_variables_of_each_scope_pair(count):
     with closing(LocalTaskFileStore()) as files, closing(SQLiteDataStore(None, files)) as store:
-        with store.transaction(read_only=True) as connection:
+        with store.database.transaction(read_only=True) as connection:
             connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
         scopes = [("acme", f"s{i}") for i in range(count)]
         # Keep a token in every chunk. Another owner of the same scenario must stay out of the result.
@@ -256,7 +259,7 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
     with closing(open_durable_store()) as writer, closing(open_durable_store()) as reader:
         writer.create("acme", [trajectory("old")])
         inserted, resume = threading.Event(), threading.Event()
-        original = writer.write_new_items
+        original = writer.database.write_new_items
 
         def wait_after_first_insert(connection, values):
             result = original(connection, values)
@@ -265,7 +268,7 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
                 assert resume.wait(60)
             return result
 
-        monkeypatch.setattr(writer, "write_new_items", wait_after_first_insert)
+        monkeypatch.setattr(writer.database, "write_new_items", wait_after_first_insert)
         with ThreadPoolExecutor(1) as pool:
             job = pool.submit(
                 writer.replace_trajectories, "acme", iter([trajectory("one"), trajectory("two")]), ["old"]
@@ -275,8 +278,8 @@ def test_a_reader_sees_only_whole_trajectory_revisions(open_durable_store, monke
                 if isinstance(reader, SQLiteDataStore):
                     # SQLiteDataStore serializes API operations with BEGIN IMMEDIATE. A plain WAL reader
                     # can inspect the previous committed revision while that writer is still running.
-                    table = reader.items_table
-                    with reader.engine.connect() as connection:
+                    table = reader.database.items_table
+                    with reader.database.engine.connect() as connection:
                         assert list(connection.scalars(select(table.c.item_id).where(table.c.owner == "acme"))) == [
                             "old"
                         ]
@@ -509,8 +512,8 @@ def test_harness_items_store_the_current_kind_and_its_digest(store, kind, adapte
     metadata = {"kind": "artifact", **({"adapter": adapter} if adapter else {})}
     (made,) = store.create("acme", [NewItem("tree", {**content, "kind": kind}, metadata)])
     assert made.digest == json_digest(content)
-    with store.transaction(read_only=True) as connection:
-        assert connection.scalar(select(store.items_table.c.content_json)) == canonical_json(content)
+    with store.database.transaction(read_only=True) as connection:
+        assert connection.scalar(select(store.database.items_table.c.content_json)) == canonical_json(content)
     assert store.read("acme", "tree").content == content
     # A retry in either spelling finds the stored item.
     for retry in ("harness_plugin", "harness"):
@@ -1028,8 +1031,8 @@ def test_writes_of_one_scenario_wait_and_writes_of_another_do_not(postgres_confi
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
         new = {"kind": "trajectory", "scenarios": {"s1": "train"}}
-        with ThreadPoolExecutor(2) as pool, store.transaction() as holder:
-            store.lock_scenarios(holder, "acme", ["s1"])
+        with ThreadPoolExecutor(2) as pool, store.database.transaction() as holder:
+            store.database.lock_scenarios(holder, "acme", ["s1"])
             waits = pool.submit(store.create, "acme", [NewItem("a", ATIF, new)])
             other = {**new, "scenarios": {"s2": "train"}}
             assert pool.submit(store.create, "acme", [NewItem("b", ATIF, other)]).result(timeout=60)
@@ -1044,9 +1047,9 @@ def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_co
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with closing(task_files), closing(PostgresDataStore(url, task_files, schema=schema)) as store:
         first, second = (item for _, item in (evaluation_call(1, 1, 0), evaluation_call(2, 1, 1)))
-        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+        with ThreadPoolExecutor(1) as pool, store.database.transaction() as holder:
             # Another process writes evaluation calls of the scenario.
-            store.lock_scenarios(holder, "acme", [], shared=["coding"])
+            store.database.lock_scenarios(holder, "acme", [], shared=["coding"])
             assert pool.submit(store.create, "acme", [first]).result(timeout=60)
             # A call of another run locks the scenario shared too.
             assert pool.submit(store.create, "acme", [run_call(1, "s1", 0)]).result(timeout=60)
@@ -1054,9 +1057,9 @@ def test_evaluation_calls_of_one_scenario_do_not_wait_for_each_other(postgres_co
             with pytest.raises(FutureTimeoutError):
                 own.result(timeout=0.5)
         assert own.result(timeout=60), "a write of the scenario's own records waits for the shared lock"
-        with ThreadPoolExecutor(1) as pool, store.transaction() as holder:
+        with ThreadPoolExecutor(1) as pool, store.database.transaction() as holder:
             # A release of the scenario's nodes, or the end of its generation, locks it alone.
-            store.lock_scenarios(holder, "acme", ["coding"])
+            store.database.lock_scenarios(holder, "acme", ["coding"])
             waits = pool.submit(store.create, "acme", [second])
             with pytest.raises(FutureTimeoutError):
                 waits.result(timeout=0.5)
@@ -1083,8 +1086,8 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
 
         def held(*item_ids):
             # The first create takes itself from the queue and waits for the lock; the others queue behind it.
-            with ThreadPoolExecutor(len(item_ids)) as pool, store.transaction() as holder:
-                store.lock_scenarios(holder, "acme", ["s1"])
+            with ThreadPoolExecutor(len(item_ids)) as pool, store.database.transaction() as holder:
+                store.database.lock_scenarios(holder, "acme", ["s1"])
                 futures = [pool.submit(store.create, "acme", [NewItem(item_ids[0], ATIF, new)])]
                 until(0)
                 for item_id in item_ids[1:]:
@@ -1093,7 +1096,7 @@ def test_creates_that_wait_for_one_scenario_share_a_transaction(postgres_config,
                 until(len(item_ids) - 1)
             return futures
 
-        sqlalchemy.event.listen(store.engine, "before_cursor_execute", listener)
+        sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", listener)
         futures = held("a", "b", "c", "d")
         assert [future.result(timeout=60)[0].item_id for future in futures] == ["a", "b", "c", "d"]
         assert len(inserts) == 2
@@ -1139,7 +1142,7 @@ def test_one_call_takes_more_items_than_one_statement_has_variables(number, roll
         with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
             # The lower bound keeps the test short. A list of 500 IDs fits in a statement, and 500 rows do not.
             for read_only in (False, True):
-                with store.transaction(read_only=read_only) as connection:
+                with store.database.transaction(read_only=read_only) as connection:
                     connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
             ids = [f"t{index:04d}" for index in range(number)]
             created = store.create("acme", [trajectory(item_id) for item_id in ids])
@@ -1163,7 +1166,7 @@ def test_one_create_takes_calls_of_more_scenarios_than_one_statement_has_variabl
     task_files = LocalTaskFileStore(tmp_path / "task-files")
     with closing(task_files), closing(SQLiteDataStore(tmp_path / "data", task_files)) as store:
         for read_only in (False, True):
-            with store.transaction(read_only=read_only) as connection:
+            with store.database.transaction(read_only=read_only) as connection:
                 connection.connection.driver_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 600)
         scenarios = [f"s{index:04d}" for index in range(610)]
         for name, count in (("first", 1), ("next", 3)):
@@ -1196,11 +1199,11 @@ def test_a_create_of_many_records_takes_as_many_statements_as_a_create_of_one(op
         def listener(conn, cursor, statement, *_):
             statements.append(statement)
 
-        sqlalchemy.event.listen(store.engine, "before_cursor_execute", listener)
+        sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", listener)
         try:
             return store.create("acme", items)
         finally:
-            sqlalchemy.event.remove(store.engine, "before_cursor_execute", listener)
+            sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", listener)
 
     with closing(open_durable_store()) as store:
         store.create("acme", calls(1))
@@ -1340,7 +1343,7 @@ def test_the_deployment_builds_the_data_store_it_names_and_closes_it(tmp_path, d
     finally:
         dispatcher.close()
     assert (tmp_path / "records" / "data" / "data-store.sqlite3").is_file()
-    assert store.connection is None
+    assert store.database.connection is None
 
 
 @pytest.mark.parametrize(
@@ -1395,7 +1398,7 @@ def test_a_postgres_delete_between_insert_and_read_writes_the_create_again(postg
         closing(PostgresDataStore(url, files, schema=schema)) as deleter,
     ):
         store.create("acme", [trajectory("gone"), trajectory("kept")])
-        insert = store.write_new_items
+        insert = store.database.write_new_items
         attempts = []
 
         def delete_conflict(connection, rows):
@@ -1405,7 +1408,7 @@ def test_a_postgres_delete_between_insert_and_read_writes_the_create_again(postg
                 assert deleter.delete("acme", "gone")
             return result
 
-        monkeypatch.setattr(store, "write_new_items", delete_conflict)
+        monkeypatch.setattr(store.database, "write_new_items", delete_conflict)
         rows = store.create("acme", [trajectory(name) for name in ("gone", "kept", "new")])
         assert [row.inserted for row in rows] == [True, False, True]
         assert attempts == [["gone", "kept", "new"]] * 2
@@ -1418,7 +1421,7 @@ def test_a_postgres_delete_between_insert_and_read_writes_the_create_again(postg
 def test_repeated_creates_recover_when_a_conflicting_row_vanishes(times):
     with closing(SQLiteDataStore(None, LocalTaskFileStore())) as store, pytest.MonkeyPatch.context() as patch:
         # Simulate READ COMMITTED. A skipped ID can disappear before the next statement's snapshot.
-        insert = store.write_new_items
+        insert = store.database.write_new_items
 
         def skip_conflict(connection, rows):
             nonlocal times
@@ -1427,7 +1430,7 @@ def test_repeated_creates_recover_when_a_conflicting_row_vanishes(times):
                 rows = [row for row in rows if row["item_id"] != "gone"]
             return insert(connection, rows) if rows else {}
 
-        patch.setattr(store, "write_new_items", skip_conflict)
+        patch.setattr(store.database, "write_new_items", skip_conflict)
         rows = store.create("acme", [trajectory("gone"), trajectory("new")])
         assert len(rows) == 2 and all(row.inserted for row in rows)
         assert store.count("acme", ItemFilter()) == 2
@@ -1522,7 +1525,7 @@ def test_item_metadata_revision_advances_on_changes_and_guards_updates(store):
 
 
 def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has_no_connection(tmp_path, monkeypatch):
-    monkeypatch.setattr(sql_data, "WAL_WAIT_MS", 1)
+    monkeypatch.setattr(sql_sqlite, "WAL_WAIT_MS", 1)
     with (
         closing(LocalTaskFileStore(tmp_path / "tasks")) as files,
         ThreadPoolExecutor(READ_CONNECTIONS + 2) as pool,
@@ -1530,10 +1533,10 @@ def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has
     ):
         store.create("acme", [trajectory("t1")])
         reading, finish = threading.Barrier(READ_CONNECTIONS + 1), threading.Event()
-        count = select(func.count()).select_from(store.items_table)
+        count = select(func.count()).select_from(store.database.items_table)
 
         def slow_read() -> tuple[int, int]:
-            with store.transaction(read_only=True) as connection:
+            with store.database.transaction(read_only=True) as connection:
                 before = connection.scalar(count)
                 reading.wait(60)
                 assert finish.wait(60)
@@ -1546,11 +1549,11 @@ def test_a_closing_sqlite_store_waits_for_its_reads_and_refuses_the_one_that_has
             time.sleep(0.05)
             # The reads hold every read connection, and one more read waits. A write goes on, also when it first tries
             # to empty the WAL.
-            store.wal_limit_bytes = 1
+            store.database.wal_limit_bytes = 1
             store.create("acme", [trajectory("t2")])
             closed = pool.submit(store.close)
             deadline = time.monotonic() + 60
-            while store.connection is not None:
+            while store.database.connection is not None:
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
             assert not closed.done() and not waiting.done()
@@ -1590,8 +1593,8 @@ def test_a_sqlite_read_has_its_snapshot_when_its_transaction_begins(tmp_path):
     # The block of a read starts with its snapshot, so a write that commits in the block is not visible to it. This
     # test does not observe ``read_start``: ``read_connection`` takes the snapshot while it holds that lock.
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
-        count = select(func.count()).select_from(store.items_table)
-        with store.transaction(read_only=True) as connection:
+        count = select(func.count()).select_from(store.database.items_table)
+        with store.database.transaction(read_only=True) as connection:
             store.create("acme", [trajectory("t1")])
             assert connection.scalar(count) == 0
         assert store.count("acme", ItemFilter()) == 1
@@ -1599,12 +1602,12 @@ def test_a_sqlite_read_has_its_snapshot_when_its_transaction_begins(tmp_path):
 
 def test_a_write_empties_a_large_sqlite_wal_unless_a_read_outlasts_its_wait(tmp_path, monkeypatch):
     wal = tmp_path / "data-store.sqlite3-wal"
-    monkeypatch.setattr(sql_data, "WAL_LIMIT_BYTES", 2**20)
-    monkeypatch.setattr(sql_data, "WAL_WAIT_MS", 1)
+    monkeypatch.setattr(sql_sqlite, "WAL_LIMIT_BYTES", 2**20)
+    monkeypatch.setattr(sql_sqlite, "WAL_WAIT_MS", 1)
     with closing(LocalTaskFileStore(tmp_path / "tasks")) as files, closing(SQLiteDataStore(tmp_path, files)) as store:
         store.create("acme", [trajectory("t1", "x" * 2**20)])
-        count = select(func.count()).select_from(store.items_table)
-        with store.transaction(read_only=True) as connection:
+        count = select(func.count()).select_from(store.database.items_table)
+        with store.database.transaction(read_only=True) as connection:
             assert connection.scalar(count) == 1
             store.create("acme", [trajectory("t2")])
             assert connection.scalar(count) == 1
@@ -1725,13 +1728,13 @@ def test_postgres_finds_listed_items_and_their_uses_by_the_code_point_index(post
         stored = [f"processing/run/evaluation/rollout:{number:04}" for number in range(300)]
         store.create("acme", [trajectory(item_id, scenarios={"coding": "train"}) for item_id in stored])
         # In a small table without statistics, each index of the owner costs the same, and PostgreSQL can choose any.
-        with store.engine.begin() as connection:
+        with store.database.engine.begin() as connection:
             for table in ("data_item", "data_item_use"):
                 connection.exec_driver_sql(f'ANALYZE "{schema}".{table}')
         ids = stored[:3]
         plans = []
 
-        @sqlalchemy.event.listens_for(store.engine, "before_cursor_execute")
+        @sqlalchemy.event.listens_for(store.database.engine, "before_cursor_execute")
         def explain(connection, cursor, statement, parameters, context, executemany):
             if statement.startswith("SELECT") and "data_item" in statement:
                 cursor.execute("SET LOCAL enable_seqscan = off")
@@ -1762,9 +1765,9 @@ def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_co
             if "INSERT INTO" in statement and "data_item " in statement.replace('"', ""):
                 statements.append([value for key, value in parameters.items() if key.startswith("item_id")])
 
-        sqlalchemy.event.listen(store.engine, "before_cursor_execute", record_ids)
+        sqlalchemy.event.listen(store.database.engine, "before_cursor_execute", record_ids)
         created = store.create(owner, [trajectory(name, scenarios={"coding": "train"}) for name in names])
-        sqlalchemy.event.remove(store.engine, "before_cursor_execute", record_ids)
+        sqlalchemy.event.remove(store.database.engine, "before_cursor_execute", record_ids)
         assert statements == [sorted(names)]
         assert [item.item_id for item in created] == list(names)
         new = [name for name in names if name not in stored]
@@ -1774,7 +1777,7 @@ def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_co
 
 
 def test_creates_of_the_same_new_ids_in_opposite_orders_do_not_deadlock(postgres_config, tmp_path, monkeypatch):
-    monkeypatch.setattr(sql_data, "ITEM_INSERT_ROWS", 1)
+    monkeypatch.setattr(sql_database, "ITEM_INSERT_ROWS", 1)
     url, schema = postgres_config
     first_rows = threading.Barrier(2)
     with (
@@ -1791,7 +1794,7 @@ def test_creates_of_the_same_new_ids_in_opposite_orders_do_not_deadlock(postgres
                     first_rows.wait(1)
 
         for store in (one, two):
-            sqlalchemy.event.listen(store.engine, "after_cursor_execute", meet_after_first_row)
+            sqlalchemy.event.listen(store.database.engine, "after_cursor_execute", meet_after_first_row)
         jobs = [
             pool.submit(store.create, "acme", [trajectory(name) for name in names])
             for store, names in ((one, "ab"), (two, "ba"))
@@ -1820,7 +1823,7 @@ def test_replacements_in_several_batches_do_not_deadlock(postgres_config, tmp_pa
     ):
         one.create("acme", [trajectory("old")])
         for store in (one, two):
-            insert = store.write_new_items
+            insert = store.database.write_new_items
 
             def meet_after_first_insert(connection, values, insert=insert):
                 written = insert(connection, values)
@@ -1828,9 +1831,9 @@ def test_replacements_in_several_batches_do_not_deadlock(postgres_config, tmp_pa
                     first_writes.wait(1)
                 return written
 
-            monkeypatch.setattr(store, "write_new_items", meet_after_first_insert)
+            monkeypatch.setattr(store.database, "write_new_items", meet_after_first_insert)
         if conflict == "previous":
-            rows = two.rows
+            rows = two.database.rows
 
             def meet_after_lock(connection, owner, item_ids, *, lock=False, content=True):
                 found = rows(connection, owner, item_ids, lock=lock, content=content)
@@ -1839,7 +1842,7 @@ def test_replacements_in_several_batches_do_not_deadlock(postgres_config, tmp_pa
                         first_writes.wait(1)
                 return found
 
-            monkeypatch.setattr(two, "rows", meet_after_lock)
+            monkeypatch.setattr(two.database, "rows", meet_after_lock)
             jobs = [
                 pool.submit(one.replace_trajectories, "acme", [named("a")], ["old"]),
                 pool.submit(two.trajectory_writes.publish, "acme", ["s"], [named("a")], ["old"], []),
@@ -1868,10 +1871,10 @@ def test_a_restore_inserts_in_id_order(postgres_config, names):
         for name in names:
             store.delete(owner, name)
         store.deleted_items.restore(owner, names)
-        with store.transaction(read_only=True) as connection:
+        with store.database.transaction(read_only=True) as connection:
             rows = connection.scalars(
-                sqlalchemy.select(store.items_table.c.item_id)
-                .where(store.items_table.c.owner == owner)
+                sqlalchemy.select(store.database.items_table.c.item_id)
+                .where(store.database.items_table.c.owner == owner)
                 .order_by(sqlalchemy.literal_column("ctid"))
             )
             assert list(rows) == sorted(names)
@@ -1888,13 +1891,13 @@ def test_a_replacement_inserts_in_id_order_and_numbers_in_the_order_given(postgr
     ):
         patch.setattr(sql_writes, "GROUP_COMMIT_ITEMS", batch_items)
         owner = uuid.uuid4().hex
-        inserted, insert = [], store.write_new_items
+        inserted, insert = [], store.database.write_new_items
 
         def record_rows(connection, values):
             inserted.extend(row["item_id"] for row in values)
             return insert(connection, values)
 
-        patch.setattr(store, "write_new_items", record_rows)
+        patch.setattr(store.database, "write_new_items", record_rows)
         # A repeated trajectory keeps its use. One with a set gets a second use from the hold.
         store.create(owner, [trajectory("b", scenarios={"coding": "train"})])
         inserted.clear()
