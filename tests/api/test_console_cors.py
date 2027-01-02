@@ -159,6 +159,26 @@ def test_preflight_allows_conditional_delete_with_if_match():
     asyncio.run(run())
 
 
+def test_preflight_allows_a_data_transfer_with_an_idempotency_key():
+    async def run():
+        client, calls = make_client()
+        async with client:
+            preflight = await client.options(
+                "/reef/namespaces/acme/data/imports",
+                headers={
+                    "Origin": ORIGIN,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "authorization, content-type, idempotency-key",
+                },
+            )
+            assert preflight.status == 204
+            allowed = {name.strip().lower() for name in preflight.headers["Access-Control-Allow-Headers"].split(",")}
+            assert "idempotency-key" in allowed
+            assert calls == []
+
+    asyncio.run(run())
+
+
 def test_streaming_responses_and_errors_have_cors_headers():
     async def run():
         client, _ = make_client()
