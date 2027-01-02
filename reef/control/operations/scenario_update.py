@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from typing import Any
 
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.service import ArtifactEvaluations
 from reef.core.errors import RequestStatusError
 from reef.core.http.scenarios import UPDATED_SETTINGS, TrafficWeights
 from reef.protocol.base import canonical_json

@@ -7,7 +7,7 @@ import json
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, cast
 
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.progress import (
     current_rollout_attempt,
     rollout_ended,
     rollout_outcome,

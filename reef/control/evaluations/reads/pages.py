@@ -6,14 +6,14 @@ import threading
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.progress import (
     rollout_cancelled,
     rollout_ended,
     rollout_failed,
     rollout_result,
     rollout_waits,
 )
-from reef.control.evaluation_work import EvaluationWork
+from reef.control.evaluations.work import EvaluationWork
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, item_position, rollout_item_id
 from reef.core.work.queue import FINAL_STATES, WorkItem, WorkOutcome
 from reef.protocol.evaluation.scores import RolloutScore, mean_score

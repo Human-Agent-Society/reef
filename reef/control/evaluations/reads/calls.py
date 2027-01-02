@@ -7,14 +7,14 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from typing import Any
 
-from reef.control.evaluation_trajectories import (
+from reef.control.evaluations.reads.trajectories import (
     StoredCalls,
     attempt_trajectories,
     conversation_positions,
     iter_attempt_trajectories,
     verifier_trajectory,
 )
-from reef.control.evaluation_work import EvaluationWork
+from reef.control.evaluations.work import EvaluationWork
 from reef.core.evaluation.calls import Caller, EvaluationCall, EvaluationCallSummary
 from reef.core.work.evaluation import (
     EVALUATIONS_QUEUE,

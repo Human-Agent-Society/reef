@@ -242,6 +242,20 @@ class StorageSection(SettingsSection):
         retained_bytes = self.agent_record_retention_max_bytes
         if isinstance(retained_bytes, bool) or not isinstance(retained_bytes, int) or retained_bytes < 1:
             raise ValueError("storage.agent-record-retention-max-bytes must be a positive integer")
+        self.check_artifacts()
+        if self.record_backend not in ("sqlite", "postgres"):
+            raise ValueError("storage.record-backend must be sqlite or postgres")
+        self.check_work_limits()
+        if self.coordination_backend not in (None, "sqlite", "postgres"):
+            raise ValueError("storage.coordination-backend must be sqlite or postgres")
+        if self.data_store not in (None, "sqlite", "postgres"):
+            raise ValueError("storage.data-store must be sqlite or postgres")
+        self.check_data_database()
+        self.check_file_backends()
+        self.check_record_database()
+
+    def check_artifacts(self) -> None:
+        """Check the artifact backend and the artifact source readers."""
         if self.artifact_backend != "git_lfs":
             if isinstance(self.artifact_backend, str) and ":" not in self.artifact_backend:
                 raise ValueError("storage.artifact-backend must be git_lfs or 'package.module:ClassName'")
@@ -253,8 +267,9 @@ class StorageSection(SettingsSection):
                 )
         for reader in self.artifact_sources:
             ArtifactSourceReader.reference(reader, setting="storage.artifact-sources")
-        if self.record_backend not in ("sqlite", "postgres"):
-            raise ValueError("storage.record-backend must be sqlite or postgres")
+
+    def check_work_limits(self) -> None:
+        """Check the attempt, retention, and writer limits of the work queue."""
         if isinstance(self.work_max_attempts, bool) or not isinstance(self.work_max_attempts, int):
             raise ValueError("storage.work-max-attempts must be an integer")
         if self.work_max_attempts < 1:
@@ -267,10 +282,9 @@ class StorageSection(SettingsSection):
             raise ValueError("storage.job-data-writers must be an integer")
         if self.job_data_writers < 1:
             raise ValueError("storage.job-data-writers must be at least 1")
-        if self.coordination_backend not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.coordination-backend must be sqlite or postgres")
-        if self.data_store not in (None, "sqlite", "postgres"):
-            raise ValueError("storage.data-store must be sqlite or postgres")
+
+    def check_data_database(self) -> None:
+        """Check that the data database fields match the selected data store."""
         data_store = self.data_store or self.record_backend
         if data_store == "postgres":
             if self.data_database_url is None and self.record_backend != "postgres":
@@ -284,6 +298,9 @@ class StorageSection(SettingsSection):
             raise ValueError(
                 "storage.data-database-url and storage.data-database-schema require storage.data-store: postgres"
             )
+
+    def check_file_backends(self) -> None:
+        """Check the segment and task-file backends."""
         if self.segment_backend not in (None, "local"):
             if isinstance(self.segment_backend, str) and ":" not in self.segment_backend:
                 raise ValueError("storage.segment-backend must be local or 'package.module:ClassName'")
@@ -292,6 +309,9 @@ class StorageSection(SettingsSection):
             if isinstance(self.task_file_backend, str) and ":" not in self.task_file_backend:
                 raise ValueError("storage.task-file-backend must be local or 'package.module:ClassName'")
             TaskFileStore.reference(self.task_file_backend, setting="storage.task-file-backend")
+
+    def check_record_database(self) -> None:
+        """Check that the record database fields match the record and coordination backends."""
         if "postgres" in (self.record_backend, self.coordination_backend):
             if not isinstance(self.record_database_url, str) or not self.record_database_url:
                 raise ValueError(

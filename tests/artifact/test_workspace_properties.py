@@ -1,11 +1,13 @@
-"""Reclamation after a scenario is deleted, including files recreated by a late writer."""
+"""Reclamation after a scenario is deleted, including files recreated by a late writer, and checkouts of named files."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
+from reef.artifact.artifact import Artifact
+from reef.artifact.files import DirectoryFiles
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_refs import encoded_scenario
 
@@ -33,3 +35,30 @@ def test_repeated_local_cleanup_reclaims_only_the_deleted_scenarios_clone(sequen
             assert set(backend.persisted_local_scenarios()) == remaining
             for other in remaining:
                 assert (path / "work" / encoded_scenario(other) / "repository" / "owned").read_text() == other
+
+
+@settings(max_examples=15, deadline=None)
+@given(
+    st.sets(st.text("ab\n\r\\?*[ ", max_size=3).map("x{}.bin".format), min_size=1, max_size=6).flatmap(
+        lambda names: st.tuples(st.just(names), st.sets(st.sampled_from(sorted(names)), min_size=1))
+    )
+)
+@example(({"x\n.bin", "xa.bin"}, {"x\n.bin"}))
+def test_a_checkout_of_named_files_holds_those_files_alone(names_and_named):
+    names, named = names_and_named
+    with TemporaryDirectory() as temporary:
+        path = Path(temporary)
+        (path / "root").mkdir()
+        for name in names:
+            (path / "root" / name).write_bytes(f"bytes of {name}".encode())
+        writer, reader = (
+            GitLFSRepositoryBackend("s", path / "origin", work_dir=base / "work", cache_dir=base / "cache")
+            for base in (path / "writer", path / "reader")
+        )
+        ref = writer.register(Artifact.local(path / "root"), metadata={})
+        read = reader.materialize_component_files(ref, None, tuple(sorted(named)))
+        assert read.local_path is not None
+        files = DirectoryFiles(read.local_path)
+        assert {name: files.read_bytes(name) for name in files.paths()} == {
+            name: f"bytes of {name}".encode() for name in named
+        }

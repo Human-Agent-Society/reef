@@ -529,7 +529,7 @@ def read_task_rollout_results_since(directory: Path, offset: int) -> tuple[tuple
         appended = handle.read()
     chunk = appended[: appended.rfind(b"\n") + 1]
     results: list[TaskRolloutResult] = []
-    for line in chunk.decode("utf-8").splitlines():
+    for line in chunk.split(b"\n"):
         if not line:
             continue
         record = json.loads(line)

@@ -19,14 +19,14 @@ from hypothesis import strategies as st
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.activation.activations import ACTIVATION_ATTEMPTS
+from reef.control.evaluations.activation.automatic import NewArtifact, NewArtifacts
+from reef.control.evaluations.progress import (
     CANCELLED_ERROR,
     ROLLOUTS_LOST_ERROR,
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.evaluations.activations import ACTIVATION_ATTEMPTS
-from reef.control.evaluations.automatic import NewArtifact, NewArtifacts
 from reef.control.workers import work_retention
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.errors import CommitPendingError, InternalError, ServiceUnavailableError
@@ -417,7 +417,7 @@ def test_an_activation_that_waits_for_a_commit_is_tried_again_until_the_commit_i
 ) -> None:
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
-    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr("reef.control.evaluations.activation.activations.ACTIVATION_RETRY_SECONDS", 0.05)
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
@@ -453,7 +453,7 @@ def test_an_activation_that_waits_for_a_commit_does_not_hold_up_the_end_of_anoth
     dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
     queue = dispatcher.coordination.work_queue
     # The next try is far away: a reader of the results that waited for it would end no evaluation meanwhile.
-    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 60.0)
+    monkeypatch.setattr("reef.control.evaluations.activation.activations.ACTIVATION_RETRY_SECONDS", 60.0)
 
     async def run() -> None:
         evaluations = assemble_evaluations(dispatcher)
@@ -562,7 +562,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
         raise InternalError("the serving store failed")
 
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
-    monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr("reef.control.evaluations.activation.activations.ACTIVATION_RETRY_SECONDS", 0.01)
     request = ArtifactEvaluationRequest("a1", "weights", harness={"name": "terminus-2"})
     results.activations.retry_later("s", request, tries=1, order=1, commit_number=None)
     results.open()

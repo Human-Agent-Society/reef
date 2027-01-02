@@ -236,6 +236,67 @@ class RemoteInferenceWeights:
             return web.json_response({"ok": True, "replaced": result})
         return web.json_response({"ok": True})
 
+    async def receive_upload(self, request: web.Request) -> Path:
+        """Unpack the archive in the body of ``request`` into a new directory of this component. A failure leaves no
+        directory."""
+        directory = self.work_dir / uuid4().hex
+        loop = asyncio.get_running_loop()
+        space_event = asyncio.Event()
+        reader = StreamQueueReader(loop, space_event)
+
+        def run_unpack() -> None:
+            try:
+                unpack_archive(reader, directory)
+            finally:
+                reader.notify_space()
+
+        async def enqueue(item: bytes | None) -> None:
+            while True:
+                if extract_task.done():
+                    extract_task.result()
+                    return
+                space_event.clear()
+                try:
+                    reader.chunks.put_nowait(item)
+                    return
+                except queue.Full:
+                    if extract_task.done():
+                        extract_task.result()
+                        return
+                    await space_event.wait()
+
+        # Unpack straight from the incoming stream so multi-gigabyte uploads never stage a .tar file on disk.
+        extract_task = asyncio.create_task(asyncio.to_thread(run_unpack))
+        # Wake any producer waiting on a full queue after extract_task.done() becomes True.
+        extract_task.add_done_callback(lambda _task: space_event.set())
+        failed = False
+        try:
+            try:
+                async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
+                    if chunk:
+                        await enqueue(chunk)
+                await enqueue(None)
+            except BaseException as exc:
+                reader.abort(exc)
+                raise
+            finally:
+                try:
+                    await asyncio.wait({extract_task})
+                except asyncio.CancelledError:
+                    reader.abort()
+                    await wait_ended(extract_task)
+                    if not extract_task.cancelled():
+                        extract_task.exception()
+                    raise
+            extract_task.result()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if failed:
+                shutil.rmtree(directory, ignore_errors=True)
+        return directory
+
     async def load_weights(self, request: web.Request) -> web.StreamResponse:
         group = self.control.authorized_group(request)
         try:
@@ -251,62 +312,7 @@ class RemoteInferenceWeights:
             if not directory.is_absolute() or not await asyncio.to_thread(directory.is_dir):
                 raise web.HTTPBadRequest(text="a path names an absolute weight directory on this host")
         else:
-            directory = self.work_dir / uuid4().hex
-            loop = asyncio.get_running_loop()
-            space_event = asyncio.Event()
-            reader = StreamQueueReader(loop, space_event)
-
-            def run_unpack() -> None:
-                try:
-                    unpack_archive(reader, directory)
-                finally:
-                    reader.notify_space()
-
-            async def enqueue(item: bytes | None) -> None:
-                while True:
-                    if extract_task.done():
-                        extract_task.result()
-                        return
-                    space_event.clear()
-                    try:
-                        reader.chunks.put_nowait(item)
-                        return
-                    except queue.Full:
-                        if extract_task.done():
-                            extract_task.result()
-                            return
-                        await space_event.wait()
-
-            # Unpack straight from the incoming stream so multi-gigabyte uploads never stage a .tar file on disk.
-            extract_task = asyncio.create_task(asyncio.to_thread(run_unpack))
-            # Wake any producer waiting on a full queue after extract_task.done() becomes True.
-            extract_task.add_done_callback(lambda _task: space_event.set())
-            failed = False
-            try:
-                try:
-                    async for chunk in request.content.iter_chunked(UPLOAD_CHUNK_BYTES):
-                        if chunk:
-                            await enqueue(chunk)
-                    await enqueue(None)
-                except BaseException as exc:
-                    reader.abort(exc)
-                    raise
-                finally:
-                    try:
-                        await asyncio.wait({extract_task})
-                    except asyncio.CancelledError:
-                        reader.abort()
-                        await wait_ended(extract_task)
-                        if not extract_task.cancelled():
-                            extract_task.exception()
-                        raise
-                extract_task.result()
-            except BaseException:
-                failed = True
-                raise
-            finally:
-                if failed:
-                    shutil.rmtree(directory, ignore_errors=True)
+            directory = await self.receive_upload(request)
         files = WeightFiles(directory, "full" if layout == "full" else "adapter")
         loaded = False
         backend_loaded = False

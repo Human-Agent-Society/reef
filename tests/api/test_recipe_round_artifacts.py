@@ -22,7 +22,7 @@ from reef.artifact.components import ComponentSpec
 from reef.artifact.sources import DirectorySource
 from reef.control.api.app import create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.control.operations import recipe_artifacts
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import RecipeRun

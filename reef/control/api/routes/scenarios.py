@@ -10,7 +10,7 @@ from typing import Any
 from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations.service import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.recipe_rounds import check_recipe_run, start_recipe_run
 from reef.control.operations.scenario_update import settings_digest, update_scenario

@@ -15,7 +15,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.backend import DefaultStart
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.control.operations import recipe_actions, recipe_sets
 from reef.control.operations.recipe_rounds import stop_recipe_run
 from reef.control.recipe.rounds.loop import RoundLoop
