@@ -10,6 +10,7 @@ import asyncio
 import dataclasses
 import json
 import math
+import shutil
 import threading
 import urllib.error
 import urllib.request
@@ -43,6 +44,7 @@ from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH, 
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
+    RolloutFields,
     SampleFields,
     TaskRolloutResult,
     apply_fields,
@@ -452,6 +454,67 @@ def test_cancelling_a_rollout_cancels_its_own_loop_and_waits_for_its_cleanup(tmp
     assert lab.cleaned.is_set()
     # An aborted rollout is no result: Slime drops its group.
     assert read_task_rollout_results(Path(source.job_directory)) == ()
+
+
+class QuotaLab(AgentLab):
+    """A lab of a provider that runs at most ``quota`` sandboxes and refuses more.
+
+    ``started`` holds the routes of the tasks in the order of their starts, refused ones too. Each accepted rollout ends
+    once ``release`` is set.
+    """
+
+    def __init__(self, quota: int) -> None:
+        super().__init__()
+        self.quota = threading.BoundedSemaphore(quota)
+        self.release = threading.Event()
+        self.started: list[str] = []
+
+    async def run(self, task_path, agent, *, key, tags, overrides) -> RolloutRow:
+        self.started.append(task_path.name)
+        if not self.quota.acquire(blocking=False):
+            raise SandboxCapacityError("no capacity")
+        try:
+            while not self.release.is_set():
+                await asyncio.sleep(0.01)
+            return await super().run(task_path, agent, key=key, tags=tags, overrides=overrides)
+        finally:
+            self.quota.release()
+
+
+@pytest.mark.integration
+def test_a_provider_that_refuses_more_loses_few_rollouts_and_the_others_wait_in_order(tmp_path, sessions) -> None:
+    source = source_of(tmp_path, concurrency=4)
+    ((_, path),) = source.tasks
+    tasks = []
+    for index in range(12):
+        task = tmp_path / "tasks" / f"task-{index:02}"
+        shutil.copytree(path, task)
+        tasks.append(task)
+    lab = QuotaLab(quota=2)
+    session = sessions(source, lab)
+
+    async def scenario() -> list[RolloutFields]:
+        running = [asyncio.create_task(session.run(task.name, task, 0)) for task in tasks]
+        cancelled = asyncio.create_task(session.run("cancelled", Path(path), 0))
+        while session.slot_limit.limit != 2 or session.slot_limit.taken != 2:
+            await asyncio.sleep(0.01)
+        # The provider is full, so the session asks for no more, and a cancelled wait leaves no rollout behind.
+        await asyncio.sleep(0.05)
+        assert len(lab.started) == 4
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        lab.release.set()
+        return await asyncio.gather(*running)
+
+    fields = asyncio.run(scenario())
+    assert sum(value.is_removed for value in fields) == 2
+    assert sorted(lab.started[:4]) == [task.name for task in tasks[:4]]
+    # Two run at once now, so each can overtake only the one that started with it.
+    assert all(abs(int(name[-2:]) - place) <= 1 for place, name in enumerate(lab.started[4:], start=4))
+    rows = read_task_rollout_results(tmp_path / "job")
+    assert [row.cause for row in rows].count("sandbox_capacity") == 2 and len(rows) == len(tasks)
+    assert session.slot_limit.taken == 0
 
 
 @pytest.mark.integration
