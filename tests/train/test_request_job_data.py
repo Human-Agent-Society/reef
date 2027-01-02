@@ -166,7 +166,7 @@ def test_the_write_stops_at_the_first_sample_that_the_image_does_not_train_on(
     assert sum(reads) <= 2 * JOB_DATA_WRITERS
     assert reports.counts[0] == (0, 101)
     assert all(written <= 1 for written, _ in reports.counts), "nothing after the image is written"
-    assert job_data.written is None and list(job_data.job_directories.directories.root.iterdir()) == []
+    assert job_data.written is None and list(job_data.job_directories.directories.root.parent.iterdir()) == []
 
     # The same request trains with an image that takes images, and with no check, as before.
     written = job_data.write(request, lambda kind: TEXT_AND_IMAGES)
