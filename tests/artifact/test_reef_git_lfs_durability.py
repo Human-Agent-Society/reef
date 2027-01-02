@@ -23,7 +23,7 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.artifact import git_lfs_clone, git_lfs_local, git_lfs_tree
+from reef.artifact import git_lfs_clone, git_lfs_local, git_lfs_objects, git_lfs_tree
 from reef.artifact.artifact import (
     Artifact,
     ArtifactPublicationError,
@@ -939,3 +939,23 @@ def test_ref_durability_orders_both_creation_and_deletion_before_ancestors(survi
         git_lfs_local.fsync_local_refs(root, names, fsync_packed_refs=True)
         assert events[0] == packed and events[-1] == root
         assert len(events) == len(directories) + 1 and set(events[1:]) == directories
+
+
+def test_the_largest_files_are_stored_first_and_answered_in_the_order_of_the_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sizes = {"a": 1, "b": 3000, "c": 0, "d": 200}
+    for name, size in sizes.items():
+        (tmp_path / name).write_bytes(name.encode() * size)
+    linked: list[str] = []
+
+    def link(source: str, target: str) -> None:
+        linked.append(Path(source).name)
+        os.link(source, target)
+
+    monkeypatch.setattr(git_lfs_objects, "HASH_THREAD_COUNT", 1)
+    monkeypatch.setattr(git_lfs_objects, "link_or_copy", link)
+    stored = git_lfs_objects.link_lfs_objects(tmp_path, list(sizes), tmp_path / "objects", durable=False)
+    assert linked == ["b", "d", "a"]
+    digests = {name: hashlib.sha256(name.encode() * size).hexdigest() if size else "" for name, size in sizes.items()}
+    assert [(object_id, size) for object_id, size, _ in stored] == [(digests[name], sizes[name]) for name in sizes]

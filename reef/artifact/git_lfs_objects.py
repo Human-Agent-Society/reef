@@ -223,8 +223,11 @@ def link_lfs_objects(
         else:
             temp_dir.mkdir(parents=True, exist_ok=True)
         device = temp_dir.stat().st_dev
+        # The largest first: one that starts last keeps the others waiting for its one thread.
+        ordered = sorted(paths, key=lambda path: (root / path).stat().st_size, reverse=True)
         with ThreadPoolExecutor(min(HASH_THREAD_COUNT, len(paths))) as pool:
-            return list(pool.map(ingest, paths))
+            stored = dict(zip(ordered, pool.map(ingest, ordered), strict=True))
+        return [stored[path] for path in paths]
     except OSError as exc:
         raise ArtifactPublicationError(f"failed to store the LFS objects of {root}: {exc}") from exc
 
