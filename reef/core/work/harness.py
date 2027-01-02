@@ -12,15 +12,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Self, TypeGuard, get_args
 
+from reef.core.message_fields import BOOLEAN, STRING, TEXT, choice, listed
 from reef.core.messages import (
+    DeclarativeMessage,
     EmptyMessage,
     Message,
-    read_bool,
+    message_field,
     read_object,
     read_optional_object,
-    read_string,
-    read_text,
-    read_texts,
 )
 from reef.core.work.queue import QueueContract, WorkKind
 from reef.protocol.base import JsonValue, MessageError
@@ -35,68 +34,40 @@ REFUSAL_KINDS: tuple[RefusalKind, ...] = get_args(RefusalKind)
 BASE_ARTIFACT_ERROR = "artifact_id must be a non-empty string"
 
 
-@dataclass(frozen=True)
-class HarnessImportAnswer(Message):
+class HarnessImportAnswer(DeclarativeMessage):
     """The answer of a harness sync: the ``answer`` object of a ``HarnessSyncResult``, and the body of a
     ``POST /reef/harness/import`` response.
-
-    JSON keys:
-
-    - ``parent_artifact_id`` (string): the non-empty ID of the active artifact that the sync merged the files onto.
-    - ``merged`` (boolean): whether the active tree differs from the tree of the artifact that the client installed,
-      so that the sync merged the client's changes onto a newer tree.
-    - ``files`` (list of string): the non-empty paths of the tree after the sync, sorted.
-    - ``ignored`` (list of string): the client's paths that no part of the harness takes, sorted; a path can be empty.
-    - ``artifact_id`` (string): the non-empty ID of the active harness artifact after the sync.
-    - ``changed`` (boolean): whether the sync published a new artifact; when false, ``artifact_id`` is
-      ``parent_artifact_id``.
 
     Purpose: control makes it in ``harness_import``, and its ``HarnessSyncWorker`` stores it in a
     ``HarnessSyncResult``; the harness service's ``import_answer`` reads it, and the harness routes send it to the
     client.
     """
 
-    artifact_id: str
-    parent_artifact_id: str
-    changed: bool
-    merged: bool
-    files: tuple[str, ...]
-    ignored: tuple[str, ...]
-
-    def __post_init__(self) -> None:
-        read_text({"artifact_id": self.artifact_id}, "artifact_id")
-        read_text({"parent_artifact_id": self.parent_artifact_id}, "parent_artifact_id")
-        read_bool({"changed": self.changed}, "changed")
-        read_bool({"merged": self.merged}, "merged")
-        if not isinstance(self.files, tuple) or not all(isinstance(path, str) and path for path in self.files):
-            raise MessageError("files must be a list of non-empty strings")
-        if not isinstance(self.ignored, tuple) or not all(isinstance(path, str) for path in self.ignored):
-            raise MessageError("ignored must be a list of strings")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "parent_artifact_id": self.parent_artifact_id,
-            "merged": self.merged,
-            "files": list(self.files),
-            "ignored": list(self.ignored),
-            "artifact_id": self.artifact_id,
-            "changed": self.changed,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        ignored = value.get("ignored")
-        # A client can send a file at the empty path, which no part takes.
-        if not isinstance(ignored, list) or not all(isinstance(path, str) for path in ignored):
-            raise MessageError("ignored must be a list of strings")
-        return cls(
-            read_text(value, "artifact_id"),
-            read_text(value, "parent_artifact_id"),
-            read_bool(value, "changed"),
-            read_bool(value, "merged"),
-            read_texts(value, "files"),
-            tuple(str(path) for path in ignored),
-        )
+    parent_artifact_id: str = message_field(
+        "parent_artifact_id", TEXT, "the non-empty ID of the active artifact that the sync merged the files onto."
+    )
+    merged: bool = message_field(
+        "merged",
+        BOOLEAN,
+        "whether the active tree differs from the tree of the artifact that the client installed, so that the sync "
+        "merged the client's changes onto a newer tree.",
+    )
+    files: tuple[str, ...] = message_field(
+        "files", listed(TEXT), "the non-empty paths of the tree after the sync, sorted."
+    )
+    ignored: tuple[str, ...] = message_field(
+        "ignored",
+        listed(STRING),
+        "the client's paths that no part of the harness takes, sorted; a path can be empty.",
+    )
+    artifact_id: str = message_field(
+        "artifact_id", TEXT, "the non-empty ID of the active harness artifact after the sync."
+    )
+    changed: bool = message_field(
+        "changed",
+        BOOLEAN,
+        "whether the sync published a new artifact; when false, ``artifact_id`` is ``parent_artifact_id``.",
+    )
 
 
 def is_file_map(value: object) -> TypeGuard[Mapping[str, str]]:
@@ -171,38 +142,21 @@ class HarnessSyncRequest(Message):
         return cls(dict(files), base_artifact_id, extra)
 
 
-@dataclass(frozen=True)
-class ImportRefusal(Message):
+class ImportRefusal(DeclarativeMessage):
     """Why control refused a harness sync: the ``refused`` object of a ``HarnessSyncResult``.
-
-    JSON keys:
-
-    - ``kind`` (string): ``"conflict"`` (the active tree and the files both changed one file; HTTP 409),
-      ``"scenario_not_found"`` (no such scenario; 404), ``"not_found"`` (no such harness component or artifact; 404)
-      or ``"invalid"`` (the files or the scenario refuse the sync; 400).
-    - ``message`` (string): the error, for the person.
 
     Purpose: control's ``HarnessSyncWorker`` stores it in a ``HarnessSyncResult``; the harness service's
     ``import_answer`` reads it and raises its error.
     """
 
-    kind: RefusalKind
-    message: str
-
-    def __post_init__(self) -> None:
-        read_string({"message": self.message}, "message")
-        if self.kind not in REFUSAL_KINDS:
-            raise MessageError(f"kind is one of {', '.join(REFUSAL_KINDS)}")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {"kind": self.kind, "message": self.message}
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        kind = next((name for name in REFUSAL_KINDS if name == value.get("kind")), None)
-        if kind is None:
-            raise MessageError(f"kind is one of {', '.join(REFUSAL_KINDS)}")
-        return cls(kind, read_string(value, "message"))
+    kind: RefusalKind = message_field(
+        "kind",
+        choice(REFUSAL_KINDS),
+        '``"conflict"`` (the active tree and the files both changed one file; HTTP 409), '
+        '``"scenario_not_found"`` (no such scenario; 404), ``"not_found"`` (no such harness component or '
+        'artifact; 404) or ``"invalid"`` (the files or the scenario refuse the sync; 400).',
+    )
+    message: str = message_field("message", STRING, "the error, for the person.")
 
 
 @dataclass(frozen=True)

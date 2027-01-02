@@ -471,7 +471,7 @@ class TrainingJobWorker(QueueWorker):
                             JOBS_QUEUE,
                             item.id,
                             self.worker_id,
-                            StoredCheckpoint(stored).to_json(),
+                            StoredCheckpoint.of(stored).to_json(),
                             number=progress_count,
                             claim=item,
                         )

@@ -19,7 +19,7 @@ from reef.core.errors import ScenarioLimitReachedError
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.evaluation.scores import ROLLOUT_FAILURE_CAUSES
-from reef.core.messages import Message
+from reef.core.messages import DeclarativeMessage, Message
 from reef.core.plugin_references import PluginConfigError
 from reef.core.plugins import ConfiguredPlugin, Plugin, PluginReference
 from reef.core.serving import ServedArtifact
@@ -48,6 +48,7 @@ __all__ = [
     "AlwaysActivate",
     "ArtifactEvaluationRequest",
     "ConfiguredPlugin",
+    "DeclarativeMessage",
     "DockerfileTemplateBuilder",
     "EvaluationReads",
     "EvaluationRollout",

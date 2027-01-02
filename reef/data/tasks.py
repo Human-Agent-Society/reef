@@ -10,6 +10,7 @@ from reef.core.http.data import closed_fields, optional_time, parse_time, task_i
 from reef.core.http.resources import RESOURCES
 from reef.core.messages import (
     Message,
+    declared_fields,
     read_bool,
     read_int,
     read_object,
@@ -103,8 +104,9 @@ def submitted_payload(
     canonical = parsed.to_json()
     if isinstance(parsed, JobPayload):
         # These nullable fields have explicit defaults in the training job contract.
-        for field in JobPayload.nullable_fields:
-            payload.setdefault(field, None)
+        for field in declared_fields(JobPayload):
+            if field.declaration.missing is None and not field.declaration.omit:
+                payload.setdefault(field.declaration.json_key, None)
     if canonical != payload:
         raise ValueError(f"unexpected or noncanonical fields for {resource.path}")
     if (

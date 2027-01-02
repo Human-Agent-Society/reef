@@ -167,7 +167,7 @@ def test_template_retry_and_rollout_share_only_images_for_the_resolved_task(tmp_
 def test_queue_round_trips_current_and_legacy_rollouts_and_rejects_malformed_results():
     with pytest.raises(ValueError, match="only a rollout on e2b requires prepared templates"):
         replace(rollout(), requires_prepared_templates=True)
-    with pytest.raises(ValueError, match="owner is a non-empty string or None"):
+    with pytest.raises(ValueError, match="owner must be a non-empty string"):
         replace(e2b_rollout(), owner="")
     value = replace(e2b_rollout(), owner="workspace-7", requires_prepared_templates=True)
     owned = value
@@ -296,12 +296,15 @@ def test_queue_round_trips_current_and_legacy_rollouts_and_rejects_malformed_res
         ({"tree": {"adapter": "codex", "api": "responses"}}, "tree: files must be a JSON object"),
         ({"log_probs": "yes"}, "log_probs must be true or false"),
         ({"model": None}, "a rollout without a model has no candidate artifact"),
-        ({"artifact_id": None, "component": None, "selection": {}}, "artifact_id must be a non-empty string"),
+        (
+            {"artifact_id": None, "component": None, "selection": {}},
+            "a rollout of a candidate names its artifact_id and its component",
+        ),
         (
             {"model": None, "artifact_id": None, "component": None, "selection": {}},
             "a rollout without a model runs an agent that calls no model",
         ),
-        ({"artifact_id": None}, "artifact_id must be a non-empty string"),
+        ({"artifact_id": None}, "a rollout of a candidate names its artifact_id and its component"),
         (
             {"served": {"artifact_id": "a", "url": "http://engine", "model_name": "m"}},
             "served is the ServedArtifact that a rollout of a harness tree or of no candidate calls",
