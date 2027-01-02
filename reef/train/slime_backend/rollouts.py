@@ -46,6 +46,7 @@ from reef.train.slime_backend.objectives.native import (
     DATASET_SOURCE_PATH,
     SLIME_DEFAULT_SOURCE_PATH,
     SLIME_SYNC_ROLLOUT_PATH,
+    TASK_ASYNC_ROLLOUT_PATH,
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
@@ -93,6 +94,11 @@ def head_count(args: SlimeArguments) -> int:
     return args.score_centering_top_k if args.use_score_centering else 0
 
 
+def overlaps_training(args: SlimeArguments) -> bool:
+    """Whether a task job's rollouts go on while the workers train (``TASK_ASYNC_ROLLOUT_PATH``)."""
+    return args.rollout_function_path == TASK_ASYNC_ROLLOUT_PATH
+
+
 def check_task_job_options(args: SlimeArguments) -> None:
     """Raise ``ValueError`` for each option of Slime's parsed ``args`` that a task job cannot work with.
 
@@ -110,8 +116,16 @@ def check_task_job_options(args: SlimeArguments) -> None:
             "--data-source-path: Reef's data source serves the tasks",
         ),
         (
-            args.rollout_function_path != SLIME_SYNC_ROLLOUT_PATH,
-            f"--rollout-function-path other than {SLIME_SYNC_ROLLOUT_PATH}",
+            args.rollout_function_path not in (SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH),
+            f"--rollout-function-path other than {SLIME_SYNC_ROLLOUT_PATH} or {TASK_ASYNC_ROLLOUT_PATH}",
+        ),
+        (
+            overlaps_training(args) and (args.colocate or args.offload_rollout),
+            f"--colocate or --offload-rollout and {TASK_ASYNC_ROLLOUT_PATH}: overlapping rollouts need --rollout-num-gpus",
+        ),
+        (
+            overlaps_training(args) and args.flush_cache_interval != 1,
+            "--flush-cache-interval other than 1: the engines would change weights inside a model call without a record",
         ),
         (args.partial_rollout, "--partial-rollout: a Harbor rollout cannot continue later"),
         (
@@ -420,6 +434,7 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
         max_context_tokens=rollout_context_tokens(args),
         topk_logprobs=top_k,
         template_kwargs=args.apply_chat_template_kwargs,
+        continue_aborted=overlaps_training(args),
     )
     SESSIONS[token] = HarborRolloutSession(source, chat=chat, model=model, top_k=top_k)
     return SESSIONS[token]
@@ -447,4 +462,10 @@ async def generate_task_rollout(args: SlimeArguments, sample: Any, sampling_para
 generate_task_rollout.abort_mode = "request"  # type: ignore[attr-defined]
 
 
-__all__ = ["GENERATE_FUNCTION_PATH", "HarborRolloutSession", "check_task_job_options", "generate_task_rollout"]
+__all__ = [
+    "GENERATE_FUNCTION_PATH",
+    "HarborRolloutSession",
+    "check_task_job_options",
+    "generate_task_rollout",
+    "overlaps_training",
+]

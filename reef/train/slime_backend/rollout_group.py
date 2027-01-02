@@ -32,6 +32,7 @@ from reef.train.slime_backend.objectives.native import (
     DATASET_SOURCE_PATH,
     SLIME_DEFAULT_SOURCE_PATH,
     SLIME_SYNC_ROLLOUT_PATH,
+    TASK_ASYNC_ROLLOUT_PATH,
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.train_groups import SlimeTrainGroup
@@ -59,8 +60,10 @@ SLIME_ASYNC_ROLLOUT_PATH = (
 )
 #: Data source paths built into Slime or Reef that do not pass arbitrary training fields to user hooks.
 DEFAULT_DATA_SOURCE_PATHS = frozenset({None, SLIME_DEFAULT_SOURCE_PATH, SLIME_QUEUE_SOURCE_PATH, DATASET_SOURCE_PATH})
-#: Rollout and evaluation function paths built into Slime.
-DEFAULT_ROLLOUT_FUNCTION_PATHS = frozenset({None, SLIME_SYNC_ROLLOUT_PATH, SLIME_ASYNC_ROLLOUT_PATH})
+#: Rollout and evaluation function paths built into Slime or Reef.
+DEFAULT_ROLLOUT_FUNCTION_PATHS = frozenset(
+    {None, SLIME_SYNC_ROLLOUT_PATH, SLIME_ASYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH}
+)
 #: Slime rollout-manager hook flags whose callables receive ``args`` directly.
 #: When any of these (or a non-default data source, rollout/eval function, or per-dataset eval hook) is set,
 #: ``serving_session_args`` keeps the full namespace so custom hooks can read training fields such as
@@ -359,6 +362,10 @@ class SlimeRolloutGroup:
         actor_group.update_weights()
         if self.colocated:
             ray.get(self.manager.onload_kv.remote())
+
+    def weight_version(self) -> int | None:
+        """The version of the weights that every engine holds, one more after each ``sync``; None without engines."""
+        return ray.get(self.manager.get_weight_version.remote())
 
     def release(self) -> None:
         """Free the colocated engines' GPU memory for training; engines on their own GPUs keep it."""

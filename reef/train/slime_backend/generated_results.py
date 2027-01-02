@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from statistics import mean
 from typing import Any
 
-from reef.storage.durable_files import read_json, write_json
+from reef.storage.durable_files import append_line, read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend.jobs import ROLLOUT_FILE
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
+    TRAINED_GROUPS_FILE,
+    TaskBatch,
     TaskJobSource,
     TaskRolloutResult,
     check_rollout_can_train,
@@ -66,14 +69,27 @@ class GeneratedResults:
             failed=self.failed,
         )
 
-    def record(self, rollout_id: int, step: int, args: SlimeArguments) -> float:
-        """Persist the result count before any decision that a restarted driver must replay."""
+    def record(self, rollout_id: int, step: int, args: SlimeArguments, batch: TaskBatch | None = None) -> float:
+        """Persist the result count before any decision that a restarted driver must replay.
+
+        ``batch`` names the groups of this rollout when rollouts overlap training: their rows can be older than the
+        last rollout, and the rows since then can belong to later groups. Without it, the appended rows are the
+        rollout's.
+        """
         rows = self.read_appended()
         write_json(
             self.directory / ROLLOUT_FILE,
-            {"rollout_id": rollout_id, "step": step, "result_count": len(self.results)},
+            {
+                "rollout_id": rollout_id,
+                "step": step,
+                "result_count": len(self.results),
+                **({} if batch is None else {"rollout_cursor": batch.cursor}),
+            },
         )
         self.check_limit()
+        if batch is not None:
+            groups = {group.group_index for group in batch.groups}
+            rows = tuple(row for row in self.results if row.group_index in groups)
         current = [row for row in rows if row.token == self.source.token]
         try:
             check_rollout_can_train(current, group_size=2 if has_group_baseline(args) else 1)
@@ -83,3 +99,28 @@ class GeneratedResults:
             ) from exc
         # Two finite scores can overflow a float sum even when their mean fits.
         return mean(result.reward for result in current if result.reward is not None)
+
+    def record_groups(self, batch: TaskBatch, step: int, weight_version: int | None) -> dict[str, float]:
+        """Append the weights of each group of ``batch`` to ``TRAINED_GROUPS_FILE`` and return their age.
+
+        The engines held ``weight_version`` when the batch was complete: the weights after ``step - 1`` steps of the
+        job. Each update adds one to the version, so an older version names the weights of an earlier step. The age
+        of a group is the number of steps trained since its oldest weights.
+        """
+        trained = step - 1
+        ages = []
+        with (self.directory / TRAINED_GROUPS_FILE).open("ab", buffering=0) as rows:
+            for group in batch.groups:
+                steps = [] if weight_version is None else [trained - weight_version + v for v in group.weight_versions]
+                if steps:
+                    ages.append(trained - steps[0])
+                row = {
+                    "step": step,
+                    "rollout_id": batch.rollout_id,
+                    "prompt_id": group.prompt_id,
+                    "task": group.task,
+                    "group_index": group.group_index,
+                    "weights_steps": steps,
+                }
+                append_line(rows.fileno(), json.dumps(row), sync=False)
+        return {"rollout/weights_age_mean": mean(ages), "rollout/weights_age_max": max(ages)} if ages else {}

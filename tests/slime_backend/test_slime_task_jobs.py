@@ -27,15 +27,22 @@ from reef.storage.durable_files import read_json, write_json
 from reef.train.component import JobFailedWithMetricsError
 from reef.train.slime_backend import generated_results
 from reef.train.slime_backend import rollout_group as rollout_group_module
+from reef.train.slime_backend.checkpoints import SlimeStart
 from reef.train.slime_backend.dataset import DATASET_FILE
 from reef.train.slime_backend.jobs import DRIVER_ERROR_FILE
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.importance_sampling import ImportanceSamplingAlgorithm
+from reef.train.slime_backend.objectives.native import TASK_ASYNC_ROLLOUT_PATH
 from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings
 from reef.train.slime_backend.rollout_group import SlimeRolloutGroup
 from reef.train.slime_backend.rollout_state import (
     TASK_ROLLOUTS_FILE,
+    TRAINED_GROUPS_FILE,
+    RolloutCursorState,
+    TaskBatch,
+    TaskGroup,
     TaskJobSource,
+    TaskPrompts,
     read_task_rollout_results_since,
 )
 from reef.train.task_rollouts import TooManyRolloutsFailedError
@@ -515,6 +522,208 @@ def test_resuming_tasks_skips_only_saved_rollouts_including_a_stop_before_genera
     assert metrics["trained_steps"] == 2
     assert events == ["sync", "generate:0", "release", "sync", "generate:1", "release"]
     assert len(read_task_rollout_results(directory)) == 4
+
+
+class OverlappingRolloutGroup(TaskRolloutGroup):
+    """Stand in for the serving engines of a job whose rollouts overlap training.
+
+    Two batches of groups run at a time. ``order`` picks the position of the next group to finish among the running
+    ones. The rows of every started group are written when it starts, so they come before the batch that trains it.
+    Task ``task-N`` has the reward ``N``. Every ``sync`` publishes the next weight version.
+    """
+
+    def __init__(self, events: list[str], root: Path) -> None:
+        super().__init__(events, root)
+        self.version = 0
+        self.order: Any = lambda running: 0
+        self.token = ""
+        self.cursor = RolloutCursorState()
+        self.running: list[tuple[str, str, int, int]] = []
+        self.started = 0
+        self.trained: list[str] = []
+
+    def sync(self, actor_group) -> None:
+        super().sync(actor_group)
+        self.version += 1
+
+    def weight_version(self) -> int:
+        return self.version
+
+    def start_groups(self, source: TaskJobSource) -> None:
+        batch_size = 2
+        total = math.ceil(len(source.tasks) / batch_size) * batch_size
+        prompts = TaskPrompts([name for name, _ in source.tasks], seed=0)
+        room = 2 * batch_size - len(self.running)
+        left = total - self.cursor.finished(len(prompts)) - len(self.running)
+        if min(room, left) <= 0:
+            return
+        batch, _ = self.cursor.next_batch(prompts, min(room, left), shuffle=False)
+        with open(Path(source.job_directory) / TASK_ROLLOUTS_FILE, "a", encoding="utf-8") as results:
+            for prompt_id, name in batch:
+                self.running.append((prompt_id, name, self.started, self.version))
+                for _ in range(2):
+                    row = {
+                        "token": source.token,
+                        "task": name,
+                        "group_index": self.started,
+                        "reward": float(name.removeprefix("task-")),
+                        "assembled": True,
+                        "error": "",
+                    }
+                    results.write(json.dumps(row) + "\n")
+                self.started += 1
+
+    def generate(self, rollout_id: int) -> str:
+        self.events.append(f"generate:{rollout_id}")
+        record = read_json(self.root / DATASET_FILE)
+        assert record is not None
+        source = TaskJobSource.from_record(record)
+        if source.token != self.token:
+            assert source.cursor_state is not None
+            self.token, self.cursor, self.running = source.token, source.cursor_state, []
+        self.start_groups(source)
+        groups = []
+        for _ in range(2):
+            prompt_id, name, index, version = self.running.pop(self.order(len(self.running)))
+            self.cursor.finish(prompt_id, status="completed")
+            # A group that ran across an update has tokens of both weights.
+            groups.append(TaskGroup(prompt_id, name, index, tuple(sorted({version, self.version}))))
+        self.start_groups(source)
+        TaskBatch(source.token, rollout_id, tuple(groups), self.cursor.to_record()).write(Path(source.job_directory))
+        self.trained.extend(group.task for group in groups)
+        return f"rollout-data-{rollout_id}"
+
+
+@contextmanager
+def overlapping_stack():
+    with isolated_task_stack() as (root, stack, events, _, patch):
+        group = OverlappingRolloutGroup(events, stack.root)
+        stack.component.rollout_group = group
+        stack.args.rollout_function_path = TASK_ASYNC_ROLLOUT_PATH
+        stack.args.colocate = stack.args.offload_rollout = False
+        stack.args.flush_cache_interval = 1
+        yield root, stack, group, patch
+
+
+def trained_rows(directory: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (directory / TRAINED_GROUPS_FILE).read_text().splitlines()]
+
+
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(st.integers(2, 9), st.integers(1, 3), st.lists(st.integers(0, 3), min_size=12, max_size=12), st.data())
+def test_overlapping_rollouts_train_every_group_once_across_a_restart(count, interval, picks, data):
+    with overlapping_stack() as (root, stack, group, patch):
+        order = iter(picks)
+        group.order = lambda running: min(next(order, 0), running - 1)
+        job = task_job(stack, root, count=count, save_interval=interval)
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+        total = math.ceil(count / 2)
+        stop_after = data.draw(st.integers(0, total // interval), label="checkpoints before the restart")
+        patch.setattr(stack.component, "stopping", lambda _: len(stack.group.saved) >= stop_after)
+        stack.component.run(job, directory)
+        saved = stack.component.saved(directory)
+        # Groups of steps after the last checkpoint train again, on weights that never saw them.
+        kept = group.trained[: 2 * (saved[-1].step if saved else 0)]
+        patch.setattr(stack.component, "stopping", lambda _: False)
+        group.trained.clear()
+        metrics = stack.component.run(job, directory)
+        assert metrics["trained_steps"] == total
+        names = [f"task-{index}" for index in range(count)]
+        assert sorted(kept + group.trained) == sorted(names + names[: 2 * total - count])
+        for checkpoint in stack.component.saved(directory):
+            cursor = SlimeStart.read(Path(checkpoint.path)).rollout_cursor
+            assert cursor is not None
+            assert RolloutCursorState.from_record(cursor).finished(count) == 2 * checkpoint.step
+
+
+@pytest.mark.integration
+def test_overlapping_steps_report_the_rewards_and_the_weights_of_their_own_groups() -> None:
+    with overlapping_stack() as (root, stack, group, _):
+        # task-0 is slow: the other groups train first.
+        group.order = lambda running: min(1, running - 1)
+        job = task_job(stack, root, count=6, save_interval=1)
+        stack.component.submit(job)
+        status = finished(stack.component, job.job_id)
+        assert status.state == "finished", status.error
+        assert group.trained == ["task-1", "task-2", "task-3", "task-4", "task-5", "task-0"]
+        assert [checkpoint.metrics["rollout/raw_reward"] for checkpoint in status.checkpoints] == [1.5, 3.5, 2.5]
+        rows = trained_rows(stack.component.job_directory(job.job_id))
+        assert [(row["step"], row["task"], row["weights_steps"]) for row in rows] == [
+            (1, "task-1", [0]),
+            (1, "task-2", [0]),
+            (2, "task-3", [0, 1]),
+            (2, "task-4", [0, 1]),
+            (3, "task-5", [0, 2]),
+            (3, "task-0", [0, 2]),
+        ]
+        assert [checkpoint.metrics["rollout/weights_age_max"] for checkpoint in status.checkpoints] == [0, 1, 2]
+
+
+@pytest.mark.integration
+def test_a_recovered_overlapping_rollout_publishes_its_cursor_without_training_again() -> None:
+    with overlapping_stack() as (root, stack, group, patch):
+        group.order = lambda running: min(1, running - 1)
+        job = task_job(stack, root, count=6, save_interval=1)
+        directory = stack.component.job_directory(job.job_id)
+        directory.mkdir(parents=True)
+
+        def interrupt(*args, **kwargs):
+            raise OSError("checkpoint catalog unavailable")
+
+        with patch.context() as failure:
+            failure.setattr(stack.storage, "complete", interrupt)
+            with pytest.raises(OSError, match="checkpoint catalog unavailable"):
+                stack.component.run(job, directory)
+        restarted = Stack(root, start_rollout_id=1, loss_family=FAMILY, rollout_group=group, storage=stack.storage)
+        restarted.args.rollout_function_path = TASK_ASYNC_ROLLOUT_PATH
+        with closing(restarted.component):
+            restarted.component.run(job, directory)
+            assert sorted(group.trained) == [f"task-{index}" for index in range(6)]
+            assert [step for step, _ in restarted.group.train_calls] == [1, 2]
+
+
+@pytest.mark.integration
+def test_a_new_task_job_continues_the_plan_of_its_start_checkpoint_or_refuses() -> None:
+    with overlapping_stack() as (root, stack, group, patch):
+        group.order = lambda running: min(1, running - 1)
+        job = task_job(stack, root, count=6, save_interval=1)
+
+        def run(job_id: str, start: str, step: int) -> Path:
+            directory = stack.component.job_directory(job_id)
+            directory.mkdir(parents=True, exist_ok=True)
+            options = {**job.parameters, "resume_step": step}
+            stack.component.run(replace(job, job_id=job_id, start=start, parameters=options), directory)
+            return directory
+
+        with pytest.raises(ValueError, match="records no rollout cursor"):
+            run("refused", job.start, 1)
+        patch.setattr(stack.component, "stopping", lambda _: len(stack.group.saved) == 2)
+        start = stack.component.saved(run("first", job.start, 0))[-1].path
+        patch.setattr(stack.component, "stopping", lambda _: False)
+        assert group.trained == ["task-1", "task-2", "task-3", "task-4"]
+        for step, message in (
+            (1, "records 4 finished task groups, not the 2 of 1 steps"),
+            (4, "resume_step 4 exceeds the plan of 3 rollouts"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                run("refused", start, step)
+        assert len(group.trained) == 4
+        run("continued", start, 2)
+        assert sorted(group.trained) == [f"task-{index}" for index in range(6)]
+
+
+@pytest.mark.integration
+def test_a_new_synchronous_task_job_skips_the_rollouts_before_its_resume_step(tmp_path, task_stack) -> None:
+    stack, events, group = task_stack
+    job = task_job(stack, tmp_path, count=6)
+    stack.component.submit(replace(job, parameters={**job.parameters, "resume_step": 2}))
+    status = finished(stack.component, job.job_id)
+    assert status.state == "finished", status.error
+    assert [record["skip_rollouts"] for record in group.records] == [2]
+    assert [event for event in events if event.startswith("generate")] == ["generate:0"]
+    assert [checkpoint.step for checkpoint in status.checkpoints] == [3]
 
 
 @pytest.mark.integration

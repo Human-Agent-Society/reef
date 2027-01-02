@@ -114,6 +114,10 @@ class SlimeArguments(Namespace):
     data_source_path: str | None
     rollout_function_path: str
     partial_rollout: bool
+    # Slime's --flush-cache-interval: 1 aborts the running model calls at each weight update, and another value pauses them.
+    flush_cache_interval: int = 1
+    # Slime's --fully-async-group-prefetch-factor: the batches of task groups that overlapping rollouts run ahead.
+    fully_async_group_prefetch_factor: int = 1
     dynamic_sampling_filter_path: str | None
     use_rollout_routing_replay: bool
     use_score_centering: bool
