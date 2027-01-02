@@ -311,7 +311,7 @@ suppression|tests/slime_backend/test_single_job.py|2
 suppression|tests/slime_backend/test_slime_component_startup.py|2
 suppression|tests/slime_backend/test_slime_driver_process.py|1
 suppression|tests/slime_backend/test_slime_objectives.py|1
-suppression|tests/slime_backend/test_slime_rollouts.py|1
+suppression|tests/slime_backend/test_slime_rollout_records.py|1
 suppression|tests/storage/test_data_queue_messages.py|4
 suppression|tests/storage/test_data_store_sets.py|1
 suppression|tests/storage/test_evaluation_store.py|1
