@@ -92,7 +92,7 @@ def carried_changes(
     """Reuse Git blobs for files hard linked from the same path in the parent."""
     carried: dict[str, str] = {}
     linked = {path for path in paths if same_file(root / path, carried_from / path)}
-    for entry in client.git("ls-tree", "-r", "-z", parent).split("\0") if linked else ():
+    for entry in client.records(("git", "ls-tree", "-r", "-z", parent), cwd=client.clone_dir) if linked else ():
         descriptor, _, path = entry.partition("\t")
         if path in linked:
             git_mode, _, blob = descriptor.split()
@@ -112,7 +112,7 @@ def lfs_filters(client: GitClient, root: Path, paths: Sequence[str]) -> set[str]
         (attr_git_dir / "refs").mkdir()
         (attr_git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         (attr_git_dir / "info" / "attributes").write_text(LFS_ATTRIBUTES, encoding="utf-8")
-        answer = client.run(
+        answer = client.records(
             (
                 "git",
                 f"--git-dir={attr_git_dir}",
@@ -124,7 +124,7 @@ def lfs_filters(client: GitClient, root: Path, paths: Sequence[str]) -> set[str]
             ),
             cwd=client.clone_dir,
             input_text="\0".join(paths),
-        ).split("\0")
+        )
     # The answer repeats path, attribute and value for each path.
     return {path for path, value in zip(answer[0::3], answer[2::3], strict=False) if value == "lfs"}
 

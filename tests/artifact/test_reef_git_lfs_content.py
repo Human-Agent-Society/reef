@@ -430,17 +430,19 @@ def test_a_named_file_is_downloaded_without_a_nested_file_of_its_name(
     assert len(git_lfs_server.downloaded) == 1
 
 
-def test_a_named_lfs_file_may_end_in_a_space(tmp_path: Path, git_lfs_server: GitLFSServer) -> None:
+@pytest.mark.parametrize("space", [" ", "\u0085", "\u00a0", "\u3000", " \u3000"])
+def test_a_named_lfs_file_may_end_in_a_space(tmp_path: Path, git_lfs_server: GitLFSServer, space: str) -> None:
     writer, reader = (
         GitLFSRepositoryBackend("s", git_lfs_server.url, work_dir=base / "work", cache_dir=base / "cache")
         for base in (tmp_path / "writer", tmp_path / "reader")
     )
-    files = {"sub/.gitattributes": "model* filter=lfs\n", "sub/model ": "weights"}
+    name = f"sub/model{space}"
+    files = {"sub/.gitattributes": "model* filter=lfs\n", name: "weights"}
     root = writer.register(root_tree(tmp_path / "root", files), metadata={})
 
-    read = reader.materialize_component_files(root, None, ("sub/model ",))
+    read = reader.materialize_component_files(root, None, (name,))
 
-    assert read.local_path is not None and (read.local_path / "sub/model ").read_text() == "weights"
+    assert read.local_path is not None and (read.local_path / name).read_text() == "weights"
     assert len(git_lfs_server.downloaded) == 1
 
 
@@ -701,7 +703,7 @@ def test_a_snapshot_of_several_components_uploads_once_and_a_carried_component_i
     )
     root = backend.register(root_tree(tmp_path / "root", {"rules.md": "seed"}), metadata={})
     commands: list[tuple[str, ...]] = []
-    run = GitClient.run
+    run = GitClient.raw_output
 
     def recorded_run(client: GitClient, command: Sequence[str], **options: Any) -> str:
         commands.append(tuple(command))
@@ -710,7 +712,7 @@ def test_a_snapshot_of_several_components_uploads_once_and_a_carried_component_i
     def recorded(name: str) -> list[tuple[str, ...]]:
         return [command for command in commands if command[1] == name]
 
-    monkeypatch.setattr(GitClient, "run", recorded_run)
+    monkeypatch.setattr(GitClient, "raw_output", recorded_run)
     weights = root_tree(tmp_path / "weights", {"model.safetensors": "weights-payload"})
     harness = root_tree(tmp_path / "harness", {"prompt.txt": "hello"})
     snapshot = compose_snapshot({"weights": weights, "harness": harness}, directory=tmp_path / "composed")

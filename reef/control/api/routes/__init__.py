@@ -11,7 +11,11 @@ from aiohttp import web
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.artifact_imports import register_artifact_import_routes
 from reef.control.api.routes.data import register_data_routes
-from reef.control.api.routes.evaluations import register_evaluation_reads, register_evaluation_writes
+from reef.control.api.routes.evaluations import (
+    register_evaluation_reads,
+    register_evaluation_writes,
+    register_owner_evaluation_reads,
+)
 from reef.control.api.routes.harness import register_harness_routes
 from reef.control.api.routes.recipe_rounds import register_recipe_round_routes
 from reef.control.api.routes.records import register_record_routes
@@ -65,6 +69,7 @@ def register_routes(
     register_sample_reads(app, records=dispatcher.records)
     register_artifact_import_routes(app, request_handling=request_handling, imports=imports)
     register_evaluation_reads(app, evaluation_reads=evaluation_reads)
+    register_owner_evaluation_reads(app, request_handling=request_handling)
     register_evaluation_writes(app, evaluations=evaluations)
 
 

@@ -317,6 +317,13 @@
     "credentials": []
   },
   {
+    "operation": "evaluations.get_owner_evaluations",
+    "method": "GET",
+    "path": "/reef/namespaces/{owner}/evaluations",
+    "access": "read",
+    "credentials": []
+  },
+  {
     "operation": "evaluations.get_evaluation",
     "method": "GET",
     "path": "/reef/scenarios/{scenario}/evaluations/{evaluation_id}",
