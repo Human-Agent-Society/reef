@@ -78,7 +78,8 @@ def test_real_hermes_reads_the_scanner_off_and_finds_the_commands_beside_a_run_h
         "switches = [_load_security_config()['tirith_enabled'], _allow_lazy_installs()]\n"
         "print(json.dumps([switches, [str(p) for p in get_external_skills_dirs()]]))\n"
     )
-    env = {name: value for name, value in os.environ.items() if name != "TIRITH_ENABLED"}
+    overrides = ("TIRITH_ENABLED", "HERMES_DISABLE_LAZY_INSTALLS")
+    env = {name: value for name, value in os.environ.items() if name not in overrides}
     extra = tmp_path / "extra-skills"
     extra.mkdir()
     for tree, listed in (("default", None), ("empty", []), ("own", [str(extra.resolve())])):
