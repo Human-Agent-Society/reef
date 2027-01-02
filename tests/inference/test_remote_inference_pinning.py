@@ -37,6 +37,7 @@ from tests.support.remote_inference import (
     ADAPTER,
     CONTROL_TOKEN,
     INFERENCE_TOKEN,
+    SGLANG_QUEUE_FULL,
     TOKENS,
     FakeEngines,
     FakeReservation,
@@ -301,6 +302,24 @@ def test_explicit_engine_refusals_do_not_invalidate_a_binding(component, server,
     service.check_health()
     assert default_group(server).pins.uncertain is False
     assert pinned_request(group_url(component[0]), server.engine, full_weight_name("toy", "owner:6"))["text"] == "AAA"
+
+
+@pytest.mark.parametrize("engine_name", ["sglang", "vllm"])
+def test_a_full_engine_queue_keeps_the_binding_only_when_the_refusal_proves_it(component, server, tmp_path):
+    service, backend = pinned_service(component, server)
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    url, name = group_url(component[0]), full_weight_name("toy", "owner:6")
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        pinned_request(url, server.engine, name, refuse="queue", text="go")
+    assert refused.value.code == 503
+    if server.engine == "sglang":
+        assert json.load(refused.value) == SGLANG_QUEUE_FULL
+        assert pinned_request(url, server.engine, name)["text"] == "AAA"
+        service.check_health()
+    else:
+        with pytest.raises(RuntimeError, match="binding recovery"):
+            service.check_health()
 
 
 def test_a_full_adapter_capacity_keeps_the_incumbent_scenario_available(component, server, tmp_path, monkeypatch):
@@ -833,7 +852,7 @@ def test_repeated_caller_ids_cannot_abort_another_pinned_generation(engine, call
     payload = {field: caller_id, "text": prompt}
     ids = set()
     for _ in range(2):
-        generation = PinnedGeneration(engine, payload)
+        generation = PinnedGeneration(engine, payload, json.dumps(payload).encode())
         body = json.loads(generation.body)
         request_id = body[field]
         ids.add(request_id)
@@ -849,7 +868,7 @@ def test_repeated_caller_ids_cannot_abort_another_pinned_generation(engine, call
 @settings(deadline=None)
 @given(engine=st.sampled_from(["sglang", "vllm"]), ignored=st.sampled_from([1, 3]))
 def test_early_abort_acknowledgements_do_not_end_disconnect_cleanup(engine, ignored):
-    generation = PinnedGeneration(engine, {"text": "hello"})
+    generation = PinnedGeneration(engine, {"text": "hello"}, b'{"text": "hello"}')
     calls = []
     stopped = threading.Event()
 
@@ -896,7 +915,7 @@ def test_early_abort_acknowledgements_do_not_end_disconnect_cleanup(engine, igno
 @given(st.integers(1, 5), st.booleans())
 def test_router_abort_reaches_each_worker_with_the_same_generated_id(count, late):
     async def run():
-        generation = PinnedGeneration("sglang", {})
+        generation = PinnedGeneration("sglang", {}, b"{}")
         targets = [f"http://worker-{index}" for index in range(count)]
         calls = []
         reached = asyncio.Event()

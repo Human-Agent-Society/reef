@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 import time
 import uuid
 from collections.abc import Collection, Mapping, Sequence
@@ -14,7 +13,6 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.artifact.artifact import (
-    ARTIFACT_ID_METADATA_KEY,
     MANIFEST_FILE,
     Artifact,
     ArtifactConflictError,
@@ -43,7 +41,7 @@ from reef.artifact.git_lfs_contents import (
     read_manifest,
     token_config,
 )
-from reef.artifact.git_lfs_local import file_state, fsync_local_refs, fsync_tree
+from reef.artifact.git_lfs_local import file_state, fsync_local_refs
 from reef.artifact.git_lfs_objects import LFS_ATTRIBUTES, LocalLFSObjects
 from reef.artifact.git_lfs_refs import HUB_REFS, REEF_REFS, REF_LAYOUTS, RefLayout, encoded_scenario, read_remote_refs
 from reef.artifact.git_lfs_tree import removal, same_file, text_change, tree_change
@@ -52,6 +50,7 @@ from reef.core.config import config_option
 from reef.core.plugins import PluginSettings
 from reef.core.snapshot import LOCAL_SNAPSHOT_PREFIX, SnapshotRef
 from reef.storage import durable_files
+from reef.storage.staging import staging_directory, sweep_staging
 
 #: The most seconds of one check of a scenario's registration in the Git repository. Requests wait for it, so a remote
 #: that does not answer gives an error and not an endless wait.
@@ -297,14 +296,6 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         self._workspace.fetch_commits((head,))
         bound = self._workspace.ls_remote(*self.binding_refs(self.stored_snapshot(head).storage_metadata))
         return self.push_snapshot(head, bound, None)
-
-    def metadata(self) -> Mapping[str, object] | None:
-        try:
-            snapshot = self.current()
-        except ArtifactNotFoundError:
-            return None
-        metadata = self.stored_snapshot(snapshot.revision).storage_metadata
-        return {key: value for key, value in metadata.items() if key != ARTIFACT_ID_METADATA_KEY}
 
     def current(self) -> SnapshotRef:
         commit = self._workspace.ls_remote(self.ref_name).get(self.ref_name)
@@ -597,8 +588,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         if destination.is_dir():
             return
         try:
-            with tempfile.TemporaryDirectory(prefix=f".{revision}-", dir=self._workspace.cache_dir) as temporary:
-                tree = Path(temporary) / "artifact"
+            with staging_directory(self._workspace.cache_dir) as temporary:
+                tree = temporary / "artifact"
                 tree.mkdir()
                 linked_unreadable: list[Path] = []
                 for path in paths:
@@ -610,7 +601,7 @@ class GitLFSRepositoryBackend(RepositoryBackend):
                         linked_unreadable.append(target)
                 for path, text in files.items():
                     (tree / path).write_text(text, encoding="utf-8")
-                fsync_tree(tree, skip_files=linked_unreadable)
+                durable_files.fsync_tree(tree, skip_files=linked_unreadable)
                 tree.rename(destination)
                 durable_files.fsync_dir(destination.parent)
             pin_checkout(destination)
@@ -846,7 +837,9 @@ class GitLFSArtifactBackend(ArtifactBackend):
                 entry.unlink(missing_ok=True)
 
     def reclaim_local_checkouts(self) -> None:
-        """Trim only this host's checkouts, without fetching refs or reclaiming shared content."""
+        """Trim only this host's checkouts, and the unfinished ones of killed processes, without fetching refs or
+        reclaiming shared content."""
+        sweep_staging(self._cache_dir)
         markers = self._cache_dir / ".checkouts"
         if os.name != "nt" and markers.is_dir():
             trim_checkouts(markers)

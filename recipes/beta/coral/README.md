@@ -54,10 +54,11 @@ CORAL starts: the inference routes serve only a scenario that exists.
 
 ### 3. Connect CORAL
 
-Install CORAL and Reef's client in the environment that runs CORAL:
+Install CORAL and Reef's client in the environment that runs CORAL. It needs Python 3.12 or 3.13, since the adapter reads
+conversations with Reef's own rule:
 
 ```bash
-pip install reef-client \
+pip install "reef-client>=0.20" \
   "coral @ git+https://github.com/Human-Agent-Society/CORAL.git@0123dfb939b35228cf2c1fde224cd0561e727408"
 ```
 
@@ -130,6 +131,7 @@ the required ones:
 | `score` | number | yes | The grader's score of the attempt. While the recipe runs, Reef answers 400 to a report without it |
 | `metadata.coral.commit_hash` | string | yes | The commit of the attempt. Its first report counts |
 | `metadata.coral.parent_hash` | string or null | no | The commit that the attempt started from, which names its group; null for the root |
+| `metadata.coral.calls` | list of strings | no | The receipts of the attempt's own calls. An agent keeps one conversation over its attempts, and only these calls of it train. Without the list, every call of the conversations trains |
 | `metadata.coral.agent_id`, `status`, `run_id` | string | no | Where the attempt comes from; the recipe does not read them |
 | `feedback` | string or object | no | The grader's feedback; the recipe does not read it |
 
@@ -144,7 +146,7 @@ Each round:
 1. Reads the reports after the last job. A report is one graded attempt, with `metadata.coral`.
 2. Puts the attempts of one parent commit (of no parent: the root) in groups of `group_size`, the first report of a
    commit counting; a parent's later siblings form a new group. A complete group trains when one artifact served all
-   its calls, and that artifact is not stale (`max_artifact_lag`); another group is left as a whole.
+   its attempts' own calls, and that artifact is not stale (`max_artifact_lag`); another group is left as a whole.
 3. Once complete groups hold `job_samples` attempts, registers them (each attempt's calls one sample, the score its
    reward), each group one comparison set (the record's `calls` and `group` in `register_set`), and trains `tttd`. The
    next round proposes the trained artifact, and the recipe, which has no tests, serves it. That round starts no job.

@@ -593,7 +593,8 @@ Starts a background export of items to one tar.gz. `Read an export`_ gives its s
 
    ``uri`` : string : required
        ``file:///absolute/path``: a new file on the data machine, in an existing directory. ``s3://bucket/key``: one
-       object, with boto3's credentials (``uv pip install 'reef-infra[s3]'``).
+       object, with boto3's credentials (``uv pip install 'reef-infra[s3]'``). It replaces an object that has the key,
+       and the key is taken as written, without percent decoding.
 
    ``ids`` : list
        1 to 1000 item IDs. An unknown ID fails the export.

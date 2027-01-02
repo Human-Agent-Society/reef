@@ -30,6 +30,7 @@ from reef.artifact.git_lfs import GitLFSRepositoryBackend
 from reef.artifact.git_lfs_tree import same_file
 from reef.artifact.git_lfs_workspace import GitWorkspace
 from reef.artifact.memory import InMemoryRepositoryBackend
+from reef.storage.staging import STAGING_DIRECTORY
 from tests.support.git_lfs import GitLFSServer
 from tests.support.polling import became_true
 from tests.support.reef_git_lfs import copies_of, link_model_files, root_tree, run_git
@@ -613,7 +614,7 @@ def test_a_reader_with_a_full_disk_gets_an_artifact_error_and_no_part_of_the_sna
         full.setattr("reef.artifact.git_lfs_objects.shutil.copyfile", _no_space)
         with pytest.raises(ArtifactMaterializationError, match="No space left"):
             reader.materialize(snapshot)
-    assert not any((tmp_path / "reader-cache").iterdir())
+    assert [path.name for path in (tmp_path / "reader-cache").rglob("*")] == [STAGING_DIRECTORY]
     local = reader.materialize(snapshot).local_path
     assert local is not None and (local / "model.bin").read_text() == "weights"
 

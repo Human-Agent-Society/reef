@@ -74,7 +74,7 @@ The Reef server: its address, authentication and scenario limits.
        Log directory of the processes that reef serve starts.
 
    ``reef.ready-timeout`` : integer : 30
-       Readiness deadline of the Reef server in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine.
+       Readiness deadline of the Reef server in seconds; with Slime or Reef's serving engines it is at least training.ready-timeout. When set, it is also the deadline of a standalone local engine. The time that control waits as a standby does not count.
 
 **reef.routing-deployment.** The Semantic Router of a deployment with ``reef.routing-manifest``.
 

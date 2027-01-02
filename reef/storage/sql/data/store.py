@@ -108,7 +108,8 @@ class SQLDataStore(DataStore, RolloutTrajectoryReads):
                 job_directories = database.segments.directories
             if job_directories is None:
                 self.private_job_directory = Path(tempfile.mkdtemp(prefix="reef-job-directories-"))
-                job_directories = LocalDirectoryStore(self.private_job_directory)
+                # A directory below it: the store flushes the one above its root, and the system's may not be readable.
+                job_directories = LocalDirectoryStore(self.private_job_directory / "directories")
             self.job_directories = JobDirectories(
                 job_directories,
                 database.task_files,
@@ -346,7 +347,8 @@ class SQLDataStore(DataStore, RolloutTrajectoryReads):
 class SQLiteDataStore(SQLDataStore):
     """The data store in a SQLite file, ``<directory>/data-store.sqlite3``, or in memory without a directory
     (``SQLiteDataDatabase``). With a directory and no segment store, the job data directories are in
-    ``<directory>/job-directories`` by default, so they outlive a restart."""
+    ``<directory>/job-directories`` by default, so they outlive a restart. ``migrate`` converts the calls of an earlier
+    Reef first (``TokenIdMigration``); without it, such a store is a ``ReefError``."""
 
     def __init__(
         self,
@@ -356,16 +358,19 @@ class SQLiteDataStore(SQLDataStore):
         job_directories: DirectoryStore | None = None,
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
+        *,
+        migrate: bool = False,
     ) -> None:
         if directory is not None and segments is None and job_directories is None:
             job_directories = LocalDirectoryStore(directory / "job-directories" / "directories")
-        database = SQLiteDataDatabase(directory, task_files, segments)
+        database = SQLiteDataDatabase(directory, task_files, segments, migrate=migrate)
         super().__init__(database, job_directories, job_directory_ttl_seconds, job_data_writers)
 
 
 class PostgresDataStore(SQLDataStore):
     """The data store in a PostgreSQL schema (``PostgresDataDatabase``). Deployments that name one database and schema
-    share their items. ``advisory_lock_namespace`` scopes the advisory lock keys."""
+    share their items. ``advisory_lock_namespace`` scopes the advisory lock keys. ``migrate`` is as in
+    ``SQLiteDataStore``."""
 
     def __init__(
         self,
@@ -378,9 +383,15 @@ class PostgresDataStore(SQLDataStore):
         job_directory_ttl_seconds: float = JOB_DIRECTORY_TTL_SECONDS,
         job_data_writers: int = JOB_DATA_WRITERS,
         advisory_lock_namespace: str | None = None,
+        migrate: bool = False,
     ) -> None:
         database = PostgresDataDatabase(
-            database_url, task_files, segments, schema=schema, advisory_lock_namespace=advisory_lock_namespace
+            database_url,
+            task_files,
+            segments,
+            schema=schema,
+            advisory_lock_namespace=advisory_lock_namespace,
+            migrate=migrate,
         )
         super().__init__(database, job_directories, job_directory_ttl_seconds, job_data_writers)
 

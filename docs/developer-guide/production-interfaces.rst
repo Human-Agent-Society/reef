@@ -865,6 +865,10 @@ The health counters ``training_stops_pending`` and ``training_stops_repeated`` e
 jobs whose stop has yet to be requested. To retire a backend scope, first stop submitting new
 work to it. Finish or cancel every outstanding job while a compatible worker is still running.
 Then wait for ``training_stops_pending`` to reach zero before stopping the last compatible worker.
+The worker counts the stops in each of its rounds, and ``GET /healthz`` of the training service reports
+the last count. Accept the zero only when ``training_stops_age_seconds`` is shorter than the time from the
+end of the last job to the moment when you sent the request. The counters are null before the first count and after one that failed. While a count or a stop hangs, they keep
+their last values and the age grows.
 
 The arguments and results:
 
@@ -1557,6 +1561,9 @@ One evaluation process holds ``evaluation.max-sandboxes`` sandboxes at once (4 b
   ``RemoteExecutor`` plugs into the harness runs only.
 - The settings ``egress_hosts`` and ``limits`` of the local sandbox do not apply to a cloud sandbox: E2B and Modal
   refuse them.
+- A cloud sandbox image that holds ``reef-native`` needs the one of the Reef release that runs it: build the image again
+  when you upgrade Reef. Older releases do not read the task from standard input, so each run exits with an error before
+  it starts the task, and Reef still scores it.
 - The tests of CI use stand-ins for Docker, E2B and Modal. Only the opt-in tests start a real sandbox.
 
 Harness adapter
@@ -1828,10 +1835,10 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - No: the default is a store that registers in memory only
      - A service asks whether a scenario exists, control lists the scenarios when it starts, a scenario is deleted
      - The registrations that the store keeps between runs
-   * - ``RepositoryBackend.register``, ``current``, ``metadata``
+   * - ``RepositoryBackend.register``, ``current``
      - Yes
      - A scenario is created or loaded
-     - The reference of the scenario's newest stored version, and the metadata of its registration
+     - The reference of the scenario's newest stored version
    * - ``RepositoryBackend.publish``, ``materialize``, ``resolve_snapshot``
      - Yes
      - Control commits a version; a service needs the files of a version
@@ -1851,6 +1858,11 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - After the scenario commits a version that was published without moving the head
      - Nothing
+   * - ``RepositoryBackend.head``, ``RepositoryBackend.metadata``
+     - No: the default reads ``current`` once, and then ``snapshot_metadata`` of that version
+     - A service loads a scenario, or asks whether it has a registration
+     - ``head``: the head and its metadata without the artifact ID, both of one version; ``metadata``: the metadata
+       alone. ``None`` when the scenario has no head.
    * - ``RepositoryBackend.file_downloads``
      - No: the default is ``None``, and Reef serves the files itself
      - The default ``component_downloads`` calls it
@@ -1872,7 +1884,6 @@ its base class ``ArtifactRepository``:
 
    register(root: Artifact, *, metadata: Mapping[str, object]) -> SnapshotRef
    current() -> SnapshotRef
-   metadata() -> Mapping[str, object] | None
    publish(artifact: Artifact, *, expected_parent: SnapshotRef, advance_head: bool = True) -> SnapshotRef
    publish_parts(parts: Mapping[str | None, StoredFiles], *, metadata: Mapping[str, object],
                  expected_parent: SnapshotRef, advance_head: bool) -> SnapshotRef

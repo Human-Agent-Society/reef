@@ -71,9 +71,10 @@ def kept_record(record_id: str) -> dict | None:
 def attempt_of(report: dict) -> dict | None:
     """The attempt of a report row: its commit, its sibling group, its calls and the artifacts that served them. The
     calls are those of the conversation that each referenced call ends, in reference order and each once, or None when
-    the scenario no longer keeps one of them. None for a report that is no graded CORAL attempt: without a finite score
-    or a commit hash, or that the scenario no longer keeps; and for an attempt whose conversations have different
-    tools, as one sample has one list of tools."""
+    the scenario no longer keeps one of them. ``metadata.coral.calls`` names the attempt's own calls: the others of its
+    conversations are of earlier attempts, which have scores of their own. None for a report that is no graded CORAL
+    attempt: without a finite score or a commit hash, or that the scenario no longer keeps; and for an attempt whose
+    conversations have different tools, as one sample has one list of tools."""
     score = report.get("score")
     if not isinstance(score, int | float) or isinstance(score, bool) or not math.isfinite(score):
         return None
@@ -93,14 +94,17 @@ def attempt_of(report: dict) -> dict | None:
         "artifacts": set(),
     }
     ends = [kept_record(reference) for reference in report["references"]]
-    if any(end is None or not all(call["kept"] for call in end["trajectory"]) for end in ends):
+    own = coral.get("calls")
+    if any(end is None for end in ends):
+        return attempt
+    calls = [call for end in ends for call in end["trajectory"] if not isinstance(own, list) or call["record"] in own]
+    if not calls or not all(call["kept"] for call in calls):
         return attempt
     # The calls of one conversation have the same tools, those of the call that ends it. Reef compares the tools as
     # JSON text, in which true and 1 differ, unlike in Python.
     tools = {json.dumps(end["payload"].get("tools") or None, sort_keys=True) for end in ends}
     if len(tools) > 1:
         return None
-    calls = [call for end in ends for call in end["trajectory"]]
     # A dict keeps the order, and each call once.
     attempt["calls"] = list(dict.fromkeys(call["record"] for call in calls))
     attempt["artifacts"] = {call["artifact_id"] for call in calls}

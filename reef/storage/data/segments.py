@@ -11,18 +11,19 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import tempfile
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import unquote, urlparse
 
 from reef.core.plugins import NoSettings, Plugin
 from reef.protocol.base import ReefError
-from reef.storage.durable_files import fsync_dir, mkdir_durable
+from reef.storage.durable_files import fsync_dir, fsync_tree, mkdir_durable
+from reef.storage.staging import staging_directory, sweep_staging
 
 
 class SegmentNotFoundError(ReefError):
@@ -257,8 +258,8 @@ class LocalSegmentStore(SegmentStore):
 class LocalDirectoryStore(DirectoryStore):
     """Keeps each directory ``key`` in a local directory, as ``<root>/<key>``, with the URI ``file://<absolute path>``.
 
-    The store writes a directory under a temporary name and renames it into place. Only the processes of one host, or
-    of one shared volume, can share it.
+    The store writes a directory in a ``staging_directory`` beside it and renames it into place. Each write and delete
+    removes the copies beside its key whose writers were killed. Only the processes of one host, or of one shared volume, can share it.
 
     Purpose: the ``directories`` of a ``LocalSegmentStore``, and the job data directories of a data store without a
     segment store.
@@ -272,22 +273,35 @@ class LocalDirectoryStore(DirectoryStore):
 
     def read_directory_uri(self, key: str) -> str | None:
         path = self.directory_path(key)
-        return path.as_uri() if path.is_dir() else None
+        return self.durable_uri(path) if path.is_dir() else None
 
     def write_directory(self, key: str, source: Path) -> str:
         target = self.directory_path(key)
         if not target.is_dir():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=target.parent))
-            try:
-                shutil.copytree(source, staging, dirs_exist_ok=True)
-                os.replace(staging, target)
-            except OSError:
-                shutil.rmtree(staging, ignore_errors=True)
-                # Another writer of the same key renamed its copy into place first.
-                if not target.is_dir():
-                    raise
-        return target.as_uri()
+            mkdir_durable(target.parent)
+            with staging_directory(target.parent) as staging:
+                copied = shutil.copytree(source, staging / target.name)
+                # Before the rename: a name that survives a power loss has all its files.
+                fsync_tree(copied)
+                try:
+                    os.replace(copied, target)
+                except OSError:
+                    # Another writer of the same key renamed its copy into place first.
+                    if not target.is_dir():
+                        raise
+        return self.durable_uri(target)
+
+    def durable_uri(self, path: Path) -> str:
+        """The URI of the directory ``path`` of this store, after a flush of each name from the store's root to it.
+
+        The caller stores the URI, so the names must survive a power loss. The flush is here also for a directory that
+        was there before: the writer that made it can have failed at its own flush, or not be there yet.
+        """
+        outside = self.root.resolve().parent
+        for parent in takewhile(lambda parent: parent != outside, path.parents):
+            fsync_dir(parent)
+        fsync_dir(outside)
+        return path.as_uri()
 
     def open_directory(self, uri: str) -> Path:
         parsed = urlparse(uri)
@@ -304,10 +318,11 @@ class LocalDirectoryStore(DirectoryStore):
         keeps the record, and a later cleanup tries again. Files that the removal leaves stay under ``.deleted``
         until the next delete removes them.
         """
+        source = self.directory_path(key)
+        sweep_staging(source.parent)
         deleted = self.root / ".deleted"
         for leftover in deleted.iterdir() if deleted.is_dir() else ():
             shutil.rmtree(leftover, ignore_errors=True)
-        source = self.directory_path(key)
         if not source.exists():
             return
         deleted.mkdir(parents=True, exist_ok=True)

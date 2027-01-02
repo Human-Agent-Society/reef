@@ -255,10 +255,10 @@ def test_the_off_thread_projection_yields_and_sends_exactly_the_permitted_fields
         "messages": [
             *batch,
             {"role": "system", "content": "be brief", "name": None},
-            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "x"}}]},
+            {"role": "developer", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "x"}}]},
             {"role": "assistant", "content": None, "tool_calls": [tool_call], "audio": {"id": "a1"}},
             {"role": "tool", "tool_call_id": "call_1", "content": "result"},
-            {"role": "user", "content": "reef_teacher_required", "annotations": [], "reasoning_content": "r"},
+            {"role": "system", "content": "reef_teacher_required", "annotations": [], "reasoning_content": "r"},
         ],
         "temperature": 0.2,
         "stream": True,
@@ -297,10 +297,10 @@ def test_the_off_thread_projection_yields_and_sends_exactly_the_permitted_fields
         "messages": [
             *batch,
             {"role": "system", "content": "be brief", "name": None},
-            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "x"}}]},
+            {"role": "developer", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "x"}}]},
             {"role": "assistant", "content": None, "tool_calls": [tool_call]},
             {"role": "tool", "tool_call_id": "call_1", "content": "result"},
-            {"role": "user", "content": "reef_teacher_required", "reasoning_content": "r"},
+            {"role": "system", "content": "reef_teacher_required", "reasoning_content": "r"},
         ],
     }
     assert headers["Authorization"] == "Bearer " + TOKEN
@@ -751,6 +751,83 @@ def test_input_and_escaped_reply_limits_are_independent_and_refusals_leave_the_s
     asyncio.run(run())
 
 
+def go_text(content: object) -> str:
+    """The text that the pinned router takes from one decoded content (``extractIntentMessageRawText``)."""
+    if isinstance(content, str):
+        return content
+    parts = content if isinstance(content, list) else [content]
+    texts = []
+    for part in parts:
+        if part is None:
+            continue
+        if not isinstance(part, dict):
+            return ""
+        fields = {key.lower(): value for key, value in part.items() if value is not None}
+        kind, text = fields.get("type", ""), fields.get("text", "")
+        if not isinstance(kind, str) or not isinstance(text, str):
+            return ""
+        if text and kind.strip(GO_SPACE).lower() in ("", "text", "input_text"):
+            texts.append(text)
+    return " ".join(texts)
+
+
+def evaluated_text(messages: list[dict[str, object]]) -> str:
+    """The text that the pinned router matches rules against (``resolveIntentSignalInputFromMessages``)."""
+    texts = [
+        (str(message["role"]).strip(GO_SPACE).lower(), go_text(message.get("content")).strip(GO_SPACE))
+        for message in messages
+    ]
+    latest = [text for role, text in texts if role == "user" and text][-1:]
+    return " ".join(latest or [text for role, text in texts if role in ("system", "developer", "assistant") and text])
+
+
+GO_SPACE = "".join(chr(code) for code in range(0x3001) if chr(code).isspace() and not 0x1C <= code <= 0x1F)
+TEXTS = st.text("ab \n\x1c\x85\u2003", max_size=4)
+PARTS = (
+    st.fixed_dictionaries(
+        {},
+        optional={
+            "type": st.sampled_from(["text", " Input_Text", "refusal", "", None, 0, False]),
+            "text": TEXTS | st.sampled_from([None, 0, []]),
+        },
+    )
+    | st.fixed_dictionaries(
+        {"type": st.just("image_url"), "image_url": st.just({"url": "data:image/png;base64,AA=="})}
+    )
+    | st.fixed_dictionaries({"type": st.just("text"), "Text": TEXTS})
+    | st.sampled_from([None, 5, "a"])
+)
+MESSAGES = st.fixed_dictionaries(
+    {
+        "role": st.sampled_from(["user", "user", " User", "user\x1c", "system", "developer", "assistant", "tool"]),
+        "content": st.none() | TEXTS | st.lists(PARTS, max_size=3) | st.integers() | PARTS,
+    }
+)
+
+
+@given(st.lists(MESSAGES, min_size=1, max_size=5))
+@example([{"role": "user", "content": "a"}, {"role": "user", "content": [{"type": "text", "Text": "b"}]}])
+@example([{"role": "user", "content": "a"}, {"role": "user", "content": "\x1c"}])
+@example([{"role": "user", "content": "a"}, {"role": "user", "content": [{"type": 0, "text": "b"}]}])
+def test_the_router_reads_the_same_text_as_in_the_whole_conversation(messages: list[dict[str, object]]) -> None:
+    sent = json.loads(routing_preview.preview_body(CHAT, {"messages": messages}))["messages"]
+
+    assert evaluated_text(sent) == evaluated_text(messages)
+
+
+def test_a_preview_does_not_grow_with_the_conversation() -> None:
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * PREVIEW_BODY_LIMIT_BYTES}}
+    turns = [
+        {"role": "assistant", "content": "x" * 1000},
+        {"role": "tool", "tool_call_id": "c", "content": "y" * 1000},
+    ]
+    user = {"role": "user", "content": [image, {"type": "text", "text": "reef_teacher_required"}]}
+
+    body = routing_preview.preview_body(CHAT, {"messages": [user, *turns * 100]})
+
+    assert json.loads(body)["messages"] == [{"role": "user", "content": "reef_teacher_required"}]
+
+
 @pytest.mark.integration
 def test_bad_message_at_any_position_never_leaves_the_client() -> None:
     async def run():
@@ -770,15 +847,19 @@ def test_bad_message_at_any_position_never_leaves_the_client() -> None:
             deep = [0]
             for _ in range(routing_preview.MAX_JSON_DEPTH):
                 deep = [deep]
-            invalid.extend(
+            # Content is checked where it is sent: in the latest user message, or in a request without user text.
+            unsendable = [
                 {"role": "user", "content": value}
                 for value in (float("nan"), [{1: "text"}], ("a", "b"), "\ud800", deep)
-            )
+            ]
             payloads = [{"model": "auto"}, request_payload(messages=[]), request_payload(messages={"role": "user"})]
             for bad in invalid:
                 payloads.append(request_payload(messages=[bad]))
                 for index in range(len(valid) + 1):
                     payloads.append(request_payload(messages=[*valid[:index], bad, *valid[index:]]))
+            for bad in unsendable:
+                system = {"role": "system", "content": "hello"}
+                payloads += [request_payload(messages=messages) for messages in ([bad], [bad, system], [*valid, bad])]
             for payload in payloads:
                 with pytest.raises(RoutingRequestError) as error:
                     await client.select(ROUTING, CHAT, payload)

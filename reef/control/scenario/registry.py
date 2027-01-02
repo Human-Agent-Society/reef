@@ -199,6 +199,10 @@ class ScenarioRegistry:
         self.admission = admission if admission is not None else ScenarioLimits()
         #: Makes admission serial, so that two loads cannot both take the last load slot.
         self.admission_lock = Lock()
+        #: Makes the admission of creations serial, so that two creations cannot both take the last place.
+        self.creation_lock = Lock()
+        #: The scenarios that admission let create and that may not be registered yet. Each one counts as registered.
+        self.creating: set[str] = set()
         #: The ``time.monotonic()`` value of the last request, record or local cycle of each loaded scenario.
         self.last_used_at: dict[str, float] = {}
         #: The ``time.time()``, ``time.monotonic()`` and ``queue.current_time()`` values before the last read of the
@@ -230,9 +234,17 @@ class ScenarioRegistry:
         with self._lock:
             return dict(self._preload_errors)
 
-    def record_preload_error(self, scenario: str, error: str) -> None:
+    def record_preload_error(self, scenario: str, error: str) -> bool:
+        """Keep ``error`` as why ``scenario`` does not preload, until it loads or is deleted. Return whether it differs
+        from the error that was kept."""
         with self._lock:
+            changed = self._preload_errors.get(scenario) != error
             self._preload_errors[scenario] = error
+        return changed
+
+    def forget_preload_error(self, scenario: str) -> None:
+        with self._lock:
+            self._preload_errors.pop(scenario, None)
 
     def touch(self, scenario: str) -> None:
         """Record a use of a loaded scenario. A scenario that is not loaded is ignored."""
@@ -684,10 +696,24 @@ class ScenarioRegistry:
             self.touch(scenario)
             return current
         created = False if known_existing else not self.factory.backend_factory.has_registration(scenario)
-        if created:
-            self.check_creation(scenario)
+        if not created:
+            return self.load_in_slot(scenario, start, serves, owner, activation, created=False)
+        with self.admitted_creation(scenario):
             if owner is not None:
                 self.check_owner_change(scenario, scenario, owner)
+            return self.load_in_slot(scenario, start, serves, owner, activation, created=True)
+
+    def load_in_slot(
+        self,
+        scenario: str,
+        start: ItemStart | ModelStart | None,
+        serves: bool,
+        owner: str | None,
+        activation: Mapping[str, object] | None,
+        *,
+        created: bool,
+    ) -> Scenario:
+        """Load ``scenario`` into a load slot, and register it first when ``created`` is true."""
         self.take_load_slot(scenario)
         try:
             stored = self.storage.read_settings(scenario)
@@ -721,19 +747,39 @@ class ScenarioRegistry:
         with self._lock:
             self._scenarios[scenario] = current
             self.last_used_at[scenario] = time.monotonic()
+            self._preload_errors.pop(scenario, None)
         self.lifecycle.scenario_loaded(current)
         return current
 
-    def check_creation(self, scenario: str) -> None:
-        """Ask admission whether the new ``scenario`` may be created. If admission refuses it, the error propagates."""
-        registered_count = (
-            len(self.factory.backend_factory.list_registrations()) if self.admission.needs_registered_count() else 0
-        )
+    @contextmanager
+    def admitted_creation(self, scenario: str) -> Iterator[None]:
+        """Create the new ``scenario`` inside the block. If admission refuses it, the error propagates.
+
+        The admission counts the registered scenarios and the other creations whose blocks run, so creations at the
+        same time do not pass the limit together. A creation that fails gives its place back. Only the count and the
+        answer are serial, not the creations.
+        """
+        with self.creation_lock:
+            if self.admission.needs_registered_count():
+                # Read before the list: a creation leaves ``creating`` only once the list holds it, or it failed.
+                with self._lock:
+                    taken = set(self.creating)
+                taken.update(self.factory.backend_factory.list_registrations())
+                registered_count = len(taken)
+            else:
+                registered_count = 0
+            try:
+                self.admission.check_creation(scenario, registered_count=registered_count)
+            except ReefError as exc:
+                logger.warning("refused to create scenario %r: %s", scenario, exc)
+                raise
+            with self._lock:
+                self.creating.add(scenario)
         try:
-            self.admission.check_creation(scenario, registered_count=registered_count)
-        except ReefError as exc:
-            logger.warning("refused to create scenario %r: %s", scenario, exc)
-            raise
+            yield
+        finally:
+            with self._lock:
+                self.creating.discard(scenario)
 
     def take_load_slot(self, scenario: str) -> None:
         """Take a load slot for ``scenario`` before it loads. ``_resolve`` releases the slot after the load.

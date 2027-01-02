@@ -309,6 +309,9 @@ def test_no_group_can_train_on_singletons_or_failures_even_after_saved_steps(tmp
             "failed_rollouts": failed,
             "failed_by_cause": {"harness_error": failed},
             "scored_share": scored / (failed + scored),
+            # This group returns outcomes without a model call, so no prompt repeats tokens.
+            "reusable_prompt_tokens": 0,
+            "recomputed_prompt_share": None,
             "trained_steps": prior,
         }
     assert [cp.step for cp in stack.component.saved(directory)] == list(range(1, prior + 1))
@@ -365,6 +368,9 @@ def test_cumulative_failure_limit_is_inclusive_even_across_checkpoint_restarts(p
             "failed_rollouts": failed,
             "failed_by_cause": {"harness_error": failed},
             "scored_share": scored / total,
+            # This group returns outcomes without a model call, so no prompt repeats tokens.
+            "reusable_prompt_tokens": 0,
+            "recomputed_prompt_share": None,
             "trained_steps": trained,
         }
         assert (metrics if exceed else {k: metrics[k] for k in expected}) == expected

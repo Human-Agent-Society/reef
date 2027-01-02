@@ -699,7 +699,7 @@ if (folder / "fast").exists():
             continue
         old_alive.append(old_pid)
     (folder / f"fast-run-{os.getpid()}").write_text(json.dumps({"at": time.time(), "old_alive": old_alive}))
-    prompt = sys.argv[-1]
+    prompt = sys.stdin.read()
     package = pathlib.Path(sys.argv[sys.argv.index("-e") + 1])
     session_dir = pathlib.Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
     session_dir.mkdir(parents=True, exist_ok=True)

@@ -12,13 +12,21 @@ from hypothesis import strategies as st
 
 from reef.core.model_metadata import ModelMetadata
 from reef.evaluation.harness import runner as runner_module
+from reef.evaluation.harness.evaluator import HarnessCandidate
+from reef.evaluation.harness.policy import ScoreComparison, compare_scores
 from reef.evaluation.harness.runner import BatchRuns, TaskEvaluationWorker
-from reef.evaluation.harness.scoring import ScoredRun, TaskScorer
+from reef.evaluation.harness.scoring import FailureObservation, ScoredRun, TaskScorer
 from reef.execution.processes import CURRENT_PROCESS_SCOPE, ProcessScope
-from reef.execution.sandbox.process import LocalExecutor
+from reef.execution.sandbox.process import (
+    LocalExecutor,
+    ProcessOutcome,
+    ProgramExecutor,
+    ProgramLaunchError,
+    ProgramTimeoutError,
+)
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import TaskResult
+from reef.harness.runs.run import STDIN_FILE, TaskResult
 from reef.harness.runs.trajectory import (
     TRAJECTORY_READERS,
     TrajectoryError,
@@ -26,8 +34,9 @@ from reef.harness.runs.trajectory import (
     read_pi_session,
     reader_for,
 )
-from reef.protocol.evaluation.scores import RolloutScore
-from tests.support.harness_jobs import PI_SEED, harness_backend
+from reef.harness.tree.tree import TreePatch
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
+from tests.support.harness_jobs import PI_SEED, changed_rules, harness_backend
 
 
 # Fixes: 01912698e, 426e0116f
@@ -219,6 +228,63 @@ def test_a_changed_task_directory_never_reuses_the_score_of_its_earlier_files(ve
 
 
 @pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(
+    st.lists(st.tuples(*[st.sampled_from(["solves", "misses", "harms", "hangs"])] * 3), min_size=1, max_size=3),
+    st.lists(st.tuples(st.booleans(), st.sampled_from([1, 2]), st.booleans()), min_size=1, max_size=4),
+)
+@example([("solves", "solves", "misses")], [(True, 1, False), (False, 1, True)])
+@example([("solves", "hangs", "misses"), ("misses", "solves", "misses")], [(False, 1, False), (False, 1, True)])
+@example([("harms", "harms", "misses")], [(False, 2, False), (False, 1, True)])
+def test_a_slow_model_never_makes_a_candidate_win_with_a_cached_score(behaviours, jobs):
+    """Each task names what the current tree and two candidates do with it. Each job is
+    whether the candidate runs alone, its number, and whether the model is so slow that every run passes its limit."""
+    values = {"solves": 1.0, "misses": 0.0, "harms": -1.0, "hangs": 0.0}
+    trees = [PI_SEED, *(PI_SEED.apply(TreePatch(changed_rules(f"candidate {number}\n"))) for number in (1, 2))]
+    tasks = [str(task) for task in range(len(behaviours))]
+    with TemporaryDirectory() as root:
+        backend, _ = harness_backend(Path(root), lambda workspace, services: None)
+        with closing(backend):
+            evaluator = backend.evaluator
+            files = [evaluator.policy_harness(tree).plugin for tree in trees]
+            backend.history.add_candidate(PI_SEED, step=1, origin="seed")
+            for tree in trees[1:]:
+                backend.history.add_candidate(tree, step=1, origin="method", parent=PI_SEED.checksum)
+            slow = False
+
+            def batch(requests):
+                scored = {}
+                for index, request in enumerate(requests):
+                    end = "hangs" if slow else behaviours[int(request.task)][files.index(request.harness.plugin)]
+                    failure = FailureObservation(request.task, "timeout", "too slow") if end == "hangs" else None
+                    scored[index] = ScoredRun(RolloutScore.scored(values[end]), failure)
+                return BatchRuns(len(requests), scored, None)
+
+            evaluator.run_batch = batch
+            for step, (alone, number, slow) in enumerate(jobs, start=1):
+                candidate = HarnessCandidate(
+                    f"{step}",
+                    candidate_tree=trees[number],
+                    current_tree=PI_SEED,
+                    evaluation_tasks=tuple(tasks),
+                    step=step,
+                )
+                if alone:
+                    evaluator.evaluate(candidate, sides=("candidate",))
+                    continue
+                metrics = evaluator.evaluate(candidate).metrics
+                sides = [RolloutScores.from_json(metrics[f"{side}_scores"]) for side in ("candidate", "current")]
+                compared = compare_scores(*sides)
+                wins = sum(values[ends[number]] > values[ends[0]] for ends in behaviours)
+                losses = sum(values[ends[number]] < values[ends[0]] for ends in behaviours)
+                assert compared.wins <= wins
+                if compared.wins > compared.losses:
+                    assert wins > losses
+                if not slow:
+                    assert (compared.wins, compared.losses) == (wins, losses)
+
+
+@pytest.mark.property
 @settings(max_examples=12, deadline=None)
 @given(
     cancel_stage=st.sampled_from(["before_keep", "during_keep", "during_score"]),
@@ -323,6 +389,50 @@ def test_cancelled_evaluation_run_leaves_record_dir_absent_for_next_run(cancel_s
         record = json.loads((record_dir / runner_module.RECORD_RUN_FILE).read_text())
         assert (record["task"], record["score"], record["exit_code"], record["failure"]) == ("task", 1.0, 0, None)
         assert {p.name for p in record_dir.iterdir()} == {"session.jsonl", runner_module.RECORD_RUN_FILE}
+
+
+class ScriptedExecutor(ProgramExecutor):
+    """Ends the run of each task as ``ends`` says: ``answers``, ``hangs`` past its time limit, or ``cannot start``."""
+
+    def __init__(self, ends: dict[str, str]) -> None:
+        self.ends = ends
+
+    def preflight(self) -> None:
+        return None
+
+    def launch(self, argv, *, root, **kwargs) -> ProcessOutcome:
+        end = self.ends[(root / STDIN_FILE).read_text(encoding="utf-8")]
+        if end == "hangs":
+            raise ProgramTimeoutError("run timed out after 30.0s")
+        if end == "cannot start":
+            raise ProgramLaunchError("no such binary")
+        return ProcessOutcome(0, "", "")
+
+
+class AnswerScorer(TaskScorer):
+    def score(self, task: str, result: TaskResult) -> float:
+        return 1.0
+
+
+@pytest.mark.property
+@settings(max_examples=25, deadline=None)
+@given(st.lists(st.tuples(*[st.sampled_from(["answers", "hangs", "cannot start"])] * 2), min_size=1, max_size=5))
+@example([("hangs", "answers")] * 4 + [("answers", "hangs")])
+def test_a_run_that_passes_its_time_limit_loses_and_one_that_cannot_start_is_dropped(pairs):
+    """Only a run that the environment could not start leaves its pair out of the comparison."""
+    tasks = [f"task {index}" for index in range(len(pairs))]
+    sides = []
+    for side in range(2):
+        ends = {task: pair[side] for task, pair in zip(tasks, pairs, strict=True)}
+        worker = TaskEvaluationWorker(get_adapter("pi"), AnswerScorer(), None, 30.0, ScriptedExecutor(ends), False)
+        runs = [worker.run_and_score({}, task, None, None) for task in tasks]
+        assert [run.failure and run.failure.stage for run in runs] == [
+            {"answers": None, "hangs": "timeout", "cannot start": "launch"}[ends[task]] for task in tasks
+        ]
+        sides.append(RolloutScores.by_task(tasks, [run.score for run in runs]))
+    dropped = sum("cannot start" in pair for pair in pairs)
+    wins, losses = pairs.count(("answers", "hangs")), pairs.count(("hangs", "answers"))
+    assert compare_scores(*sides) == ScoreComparison(wins, losses, len(pairs) - dropped - wins - losses, dropped)
 
 
 @pytest.mark.property

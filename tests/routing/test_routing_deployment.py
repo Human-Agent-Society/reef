@@ -8,13 +8,14 @@ import importlib.util
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 from contextlib import redirect_stdout
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypedDict, Unpack
+from typing import Any, TypedDict, Unpack
 
 import pytest
 import yaml
@@ -28,6 +29,9 @@ from reef.routing.managed.renderer import ManagedRoutingRender, generate, render
 from reef.routing.managed.settings import RoutingDeploymentSettings
 from reef.routing.manifest import RoutingSnapshot
 from tests.routing.routing_fakes import DOMAIN_LABELS, FakeRuntime, write_domain_classifier
+
+#: The dollar forms that the router expands in a string (its pkg/config/env_substitution.go).
+ROUTER_VARIABLE = re.compile(r"\$(\$|\{[^}]*\}|[A-Za-z0-9_]+|)")
 
 LABELS = {
     "io.reef.routing.deployment": "test-routing",
@@ -91,6 +95,49 @@ class RenderOptions(TypedDict, total=False):
 def render(manifest: Path, output: Path, **settings: Unpack[RenderOptions]) -> RoutingSnapshot:
     policy = RoutingDeploymentSettings(deployment_id="test-routing", **settings)
     return generate(manifest, output, ManagedRoutingRender(policy, "test-routing", "test-owner", "test-generation"))
+
+
+def router_reading(text: str) -> Any:
+    """The document as the pinned router reads it. Its YAML library takes more plain scalars for numbers than PyYAML
+    does, so a string that starts like a number must be quoted. It then expands ``$NAME`` and ``${NAME}``, here to nothing, and ``$$`` to ``$``."""
+
+    def value(node: yaml.Node) -> Any:
+        if isinstance(node, yaml.MappingNode):
+            return {value(key): value(item) for key, item in node.value}
+        if isinstance(node, yaml.SequenceNode):
+            return [value(item) for item in node.value]
+        if node.tag != "tag:yaml.org,2002:str":
+            return yaml.safe_load(node.value)
+        assert node.style or node.value[:1].isalpha(), f"the router could read {node.value!r} as another type"
+        return ROUTER_VARIABLE.sub(lambda match: "$" if match[1] in ("", "$") else "", node.value)
+
+    return value(yaml.compose(text))
+
+
+@given(
+    st.lists(
+        st.text(st.characters(exclude_categories=["Cc", "Cs"]), min_size=1)
+        | st.text("$${}:-1e0ox_ #'\"\\HOME\x85\u2028\U0001f600", min_size=1, max_size=120),
+        min_size=1,
+        unique=True,
+    ).filter(lambda keywords: all(keyword == keyword.strip() for keyword in keywords))
+)
+@example(["$500"])
+@example(["1e3"])
+@example(["US$500", "${HOME}", "a$$b", "$", "0o17"])
+def test_rendered_keywords_reach_the_router_as_the_manifest_names_them(keywords: list[str]) -> None:
+    with TemporaryDirectory() as directory:
+        source = write_deployment_manifest(Path(directory))
+        manifest = json.loads(source.read_text(encoding="utf-8"))
+        manifest["scenarios"]["code-opd"]["rules"][0]["keywords"] = keywords
+        source.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+        render(source, Path(directory) / "managed")
+        render_external(source, Path(directory) / "external.yaml", RoutingDeploymentSettings(lifecycle="external"))
+
+        for name in ("managed/router.yaml", "managed/router-config/config.yaml", "external.yaml"):
+            document = router_reading((Path(directory) / name).read_text(encoding="utf-8"))
+            assert document["recipes"][0]["routing"]["signals"]["keywords"][0]["keywords"] == keywords
+            assert document["global"]["router"]["model_selection"] == {"enabled": True, "method": "static"}
 
 
 def assert_private_recipes(output):

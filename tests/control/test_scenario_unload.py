@@ -7,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event, Thread
+from threading import Barrier, Event, Semaphore, Thread
+from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given, settings
@@ -21,39 +22,15 @@ from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_re
 from reef.control.scenario.admission import LoadAdmission, LoadedScenario, ScenarioAdmission, ScenarioLimits
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import ScenarioCapacityFullError, ScenarioLimitReachedError
-from reef.core.training_jobs import SavedCheckpoint
 from reef.core.training_request import TrainingRequest
 from reef.protocol.records import AgentRecord, RequestType
-from reef.storage.data.training_job import TrainingJob
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
 from tests.support.coordination import memory_coordination
-from tests.support.harness_jobs import TEST_METHOD
 from tests.support.polling import wait_until
-from tests.support.runtime_stubs import StubTrainingComponent, harness_live_objects
+from tests.support.runtime_stubs import harness_live_objects
 from tests.support.serving import publish_loaded
-
-
-class StepJobs(StubTrainingComponent):
-    """A harness training component whose ``n``-th job saves one checkpoint holding ``model.txt`` = ``step <n>``. With
-    ``block``, a job waits in ``submit``, on the thread of the training worker, so the job keeps running."""
-
-    def __init__(self, artifact_dir: Path) -> None:
-        super().__init__(artifact_dir, name="steps", shares_scenarios=True)
-        self.block = False
-        self.started = Event()
-        self.resume = Event()
-
-    def train(self, job: TrainingJob) -> tuple[SavedCheckpoint, ...]:
-        if self.block:
-            self.started.set()
-            assert self.resume.wait(10), "the test did not release the cycle"
-        step = len(self.submitted)
-        assert self.checkpoint_root is not None
-        path = self.checkpoint_root / f"{job.data.data_id.replace(':', '-')}-{step}"
-        path.mkdir(parents=True)
-        (path / "model.txt").write_text(f"step {step}", encoding="utf-8")
-        return (SavedCheckpoint(0, str(path), str(path)),)
+from tests.support.step_jobs import StepJobs, train_body
 
 
 def make_dispatcher(
@@ -93,11 +70,6 @@ def scored_pair(scenario: str, index: int) -> tuple[AgentRecord, AgentRecord]:
         references=(f"i{index}",),
     )
     return inference, report
-
-
-def train_body() -> dict[str, object]:
-    """A training request, which the harness trainer of a scenario without a recipe answers with one job."""
-    return {"text": "train", "session": "", "artifact_id": "", "parameters": {"objective": TEST_METHOD}}
 
 
 def loaded_names(dispatcher: Dispatcher) -> list[str]:
@@ -332,8 +304,6 @@ def test_preload_retries_only_after_an_active_measurement_releases_capacity(tmp_
 @given(st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=6))
 @example(["a", "b", "a", "c"])
 def test_load_pressure_evicts_only_the_oldest_and_registration_limits_persist(order):
-    from unittest.mock import patch
-
     with TemporaryDirectory() as root:
         tmp_path = Path(root)
         storage = SQLiteScenarioStorage(tmp_path / "records")
@@ -426,6 +396,68 @@ def test_admission_limits_apply_at_capacity_and_evict_the_oldest_first() -> None
             admission = policy.admit_load("new", loaded=loaded)
             assert admission.unload_count == max(0, count + 1 - limit)
             assert admission.candidates == (tuple(map(str, range(count))) if count >= limit else ())
+
+
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(
+    limit=st.integers(1, 4),
+    registered=st.integers(0, 2),
+    creations=st.lists(st.booleans(), min_size=2, max_size=6),
+)
+@example(limit=1, registered=0, creations=[True, True])
+@example(limit=2, registered=1, creations=[False, True, True])
+def test_creations_at_the_same_time_keep_the_scenario_limit(
+    limit: int, registered: int, creations: list[bool]
+) -> None:
+    """``creations`` says of each concurrent creation whether it succeeds once admission let it go on."""
+    with TemporaryDirectory() as root:
+        dispatcher = make_dispatcher(Path(root), admission=ScenarioLimits(max_scenarios=limit))
+        registry = dispatcher.lifecycle.registry
+        before = min(registered, limit)
+        answered = Semaphore(0)
+        proceed = Event()
+        real_load = registry.factory.load_or_create
+
+        def load(name, *args, **kwargs):
+            answered.release()
+            assert proceed.wait(10)
+            if name.startswith("bad"):
+                raise OSError("the creation failed")
+            return real_load(name, *args, **kwargs)
+
+        def create(name: str) -> str:
+            try:
+                dispatcher.lifecycle.create_scenario(name)
+            except ScenarioLimitReachedError:
+                answered.release()
+                return "refused"
+            except OSError:
+                if not name.startswith("bad"):
+                    raise
+                return "failed"
+            return "created"
+
+        try:
+            for index in range(before):
+                dispatcher.lifecycle.create_scenario(f"old-{index}")
+            names = [f"{'good' if good else 'bad'}-{index}" for index, good in enumerate(creations)]
+            with patch.object(registry.factory, "load_or_create", load), ThreadPoolExecutor(len(names)) as pool:
+                answers = [pool.submit(create, name) for name in names]
+                # Every creation has its answer of admission before the first one registers its scenario.
+                for _ in names:
+                    assert answered.acquire(timeout=10)
+                proceed.set()
+                results = [answer.result(10) for answer in answers]
+            assert len(names) - results.count("refused") == min(len(names), limit - before)
+            kept = len(dispatcher.scenarios.names())
+            assert kept == before + results.count("created") <= limit
+            # A creation that failed gave its place back.
+            assert [create(f"new-{index}") for index in range(limit - kept)] == ["created"] * (limit - kept)
+            assert create("over") == "refused"
+        finally:
+            proceed.set()
+            dispatcher.close()
 
 
 @pytest.mark.integration

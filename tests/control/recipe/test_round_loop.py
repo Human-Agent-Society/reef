@@ -3,13 +3,16 @@ trial, decides it from what the trial left, and tries a failed round again befor
 
 from __future__ import annotations
 
+import errno
 import json
+import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given
@@ -217,6 +220,27 @@ def test_a_failed_round_runs_again_and_its_run_fails_after_the_last_attempt(tmp_
         # An ended run takes no more steps.
         loop.step_scenario("s")
         assert dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND]) is None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_step_that_waits_for_a_trial_reads_none_of_its_payload(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, loop, _, _ = open_loop(tmp_path, SRC_ONLY)
+    queue = dispatcher.coordination.work_queue
+    read_items, read = queue.read_items, []
+
+    def keep(*args, **kwargs):
+        found = read_items(*args, **kwargs)
+        read.extend(found)
+        return found
+
+    monkeypatch.setattr(queue, "read_items", keep)
+    monkeypatch.setattr(queue, "read", lambda *_: pytest.fail("the step read the whole item"))
+    try:
+        loop.step_scenario("s")
+        loop.step_scenario("s")
+        assert [(item.state, dict(item.payload)) for item in read] == [("queued", {})]
     finally:
         dispatcher.close()
 
@@ -1066,5 +1090,22 @@ def test_close_unwedges_stored_ended_run_with_bad_reason_without_cancelling_fina
         loop.step_scenario("s")
         queued = dispatcher.coordination.work_queue.take(RECIPE_ROUNDS_QUEUE, "worker", [RECIPE_ROUND_KIND])
         assert following.state == "running" and queued is not None
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
+def test_a_full_disk_while_a_source_unpacks_leaves_the_run_running(tmp_path: Path) -> None:
+    dispatcher, loop, _, run = open_loop(tmp_path, SRC_ONLY)
+    try:
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with patch.object(tarfile.TarFile, "makefile", side_effect=full):
+            loop.run_round()
+        assert rounds_of(dispatcher, run).current() is None
+        loop.run_round()
+        kept = scenario_recipe_runs(dispatcher.lifecycle.registry.require("s")).read(run.run_id)
+        assert kept is not None and kept.state == "running"
+        record = rounds_of(dispatcher, run).current()
+        assert record is not None and (record.round, record.attempt) == (0, 1)
     finally:
         dispatcher.close()

@@ -302,7 +302,7 @@ class Workspace:
         checked = JobOutput(summary=summary, notes=notes or {}, requires=tuple(requires))
         self.output.mkdir(parents=True, exist_ok=True)
         if summary.strip():
-            (self.output / SUMMARY_FILE).write_text(summary.strip() + "\n", encoding="utf-8")
+            (self.output / SUMMARY_FILE).write_text(summary.strip() + "\n", encoding="utf-8", errors="replace")
         if checked.notes:
             write_indented_json(self.output / NOTES_FILE, dict(checked.notes))
         if checked.requires:
@@ -350,9 +350,13 @@ def output_text(path: Path) -> str:
 
 
 def write_indented_json(path: Path, value: Any) -> None:
-    """``value`` as indented JSON at ``path``, creating its directory."""
+    """``value`` as indented JSON at ``path``, creating its directory.
+
+    Half of a surrogate pair, which a model or a client can write as a JSON escape and UTF-8 cannot hold, stays that
+    escape (``backslashreplace``), so the file reads back as ``value``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
+    text = json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n"
+    path.write_text(text, encoding="utf-8", errors="backslashreplace")
 
 
 def client_of(sample: TrajectorySample) -> str:

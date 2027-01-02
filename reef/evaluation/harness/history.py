@@ -11,8 +11,10 @@ The history is one directory::
 
 The runs are the score cache. A run of the same tree, task, repeat
 and evaluation context runs again only when the earlier one failed (the
-environment could not run it); the latest one that did not fail is the cached
-one.
+environment could not run it) or passed its time limit; the latest other one
+is the cached one. A slow model can also cause a timeout, so its 0 counts only
+beside a run of the same job, which met the same model (``run_pairs`` of the
+evaluator).
 Methods read the history. Only the harness backend writes it, from the
 training thread. The history keeps what happened, also in a job that did not
 commit (its method, its evaluation or its commit failed): such a job runs
@@ -35,7 +37,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Self
 
-from reef.evaluation.harness.scoring import FailureObservation, ScoredRun
+from reef.evaluation.harness.scoring import TIMEOUT_STAGE, FailureObservation, ScoredRun
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.evaluation.scores import RolloutScore
 from reef.storage.durable_files import append_line
@@ -172,6 +174,11 @@ class RunRecord:
             transcript_read=scored.transcript_read,
         )
 
+    @property
+    def is_reusable(self) -> bool:
+        """Whether a later job can take this run's score: it did not fail, and did not pass its time limit."""
+        return not self.score.is_failed and (self.failure is None or self.failure.stage != TIMEOUT_STAGE)
+
     def to_json(self) -> dict[str, Any]:
         """The JSONL row of this record; ``from_json`` reads it back as an equal record."""
         row = asdict(self)
@@ -260,7 +267,7 @@ class History:
     Values: ``root`` is the directory. ``candidates`` maps each tree's
     checksum to its record; ``runs`` and ``decisions`` hold the records
     of their JSONL files in file order; ``scored`` maps (tree, task key,
-    repeat, context) to the latest run of that key that did not fail. ``next_run``
+    repeat, context) to the latest reusable run of that key (``RunRecord.is_reusable``). ``next_run``
     is above the number of every run directory and record, so a new
     run never reuses the directory of one that a crash left behind.
     Purpose: the harness backend opens one per scenario and writes it during
@@ -326,7 +333,7 @@ class History:
         return self.root / RUNS_DIR / run_id
 
     def cached(self, checksum: str, task_key: str, repeat: int, context: str) -> RunRecord | None:
-        """The latest run of this tree, task, repeat and context that did not fail; ``None`` when there is none."""
+        """The latest reusable run of this tree, task, repeat and context; ``None`` when there is none."""
         return self.scored.get((checksum, task_key, repeat, context))
 
     # -- writing ---------------------------------------------------------------------------------------------------
@@ -377,7 +384,7 @@ class History:
         return task_run, self.run_dir(task_run)
 
     def add_run(self, record: RunRecord) -> None:
-        """Append one run; one that did not fail joins the cache."""
+        """Append one run; a reusable one joins the cache."""
         if record.tree not in self.candidates:
             raise ValueError(f"run {record.run_id} ran a tree the history does not hold")
         append_jsonl(self.root / RUNS_FILE, record.to_json())
@@ -390,9 +397,8 @@ class History:
         self.decisions.append(record)
 
     def cache(self, record: RunRecord) -> None:
-        """Make a run that did not fail the cache entry of its tree, task, repeat and context; the latest one
-        wins."""
-        if not record.score.is_failed:
+        """Make a reusable run the cache entry of its tree, task, repeat and context; the latest one wins."""
+        if record.is_reusable:
             self.scored[(record.tree, record.task_key, record.repeat, record.context)] = record
 
 

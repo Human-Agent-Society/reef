@@ -22,7 +22,9 @@ VERIFIER_DIR = Path("/logs/verifier")
 
 def finalize(judge_url: str) -> dict:
     try:
-        with urllib.request.urlopen(f"{judge_url}/final", timeout=60) as resp:
+        # The judge answers once it has scored every submission, which can take as long as one program may run. The
+        # verifier's limit in task.toml is above that and ends the wait.
+        with urllib.request.urlopen(f"{judge_url}/final") as resp:
             return json.loads(resp.read())
     except Exception as e:
         return {"reward": 0.0, "reason": f"judge unreachable: {e!r}", "submissions": []}

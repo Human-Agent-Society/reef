@@ -213,7 +213,8 @@ class StreamRelay:
             complete = False
             error = "the engine's stream timed out" if isinstance(exc, TimeoutError) else str(exc)
         except asyncio.CancelledError:
-            client_cut = True
+            # A service that stops cancels a stream too, and its client still waits for the record.
+            client_cut = request.transport is None or request.transport.is_closing()
             complete = False
             error = STREAM_CANCELLED_ERROR
             unhandled = True

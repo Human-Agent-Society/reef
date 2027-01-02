@@ -30,7 +30,7 @@ from reef.storage.scenario.record_items import (
     used_record,
     used_records_named,
 )
-from reef.storage.scenario.records import AppendResult, RecordConflictError
+from reef.storage.scenario.records import AppendResult, RecordConflictError, RecordStore
 from reef.storage.scenario.store import ScenarioSettings
 from reef.storage.sql.data import reads
 from reef.storage.sql.data.store import SQLiteDataStore
@@ -182,6 +182,19 @@ def test_a_scenario_reads_and_retries_its_records_as_record_items(item_records):
     assert item_records.last_sequence("math") == item_records.read_for_audit("math", "report").sequence
 
 
+def test_a_record_that_is_deleted_while_its_artifact_is_read_has_no_entry(item_records, monkeypatch):
+    for item in (conversation("call-1", 1), conversation("call-2", 2)):
+        item_records.append(item)
+    read_many = item_records.read_many
+
+    def after_a_delete(scenario, record_ids):
+        item_records.data.delete("acme", "math/call-1")
+        return read_many(scenario, record_ids)
+
+    monkeypatch.setattr(item_records, "read_many", after_a_delete)
+    assert item_records.artifact_ids("math", ["call-1", "call-2"]) == {"call-2": None}
+
+
 def test_a_read_of_many_records_gives_what_a_read_of_each_gives(item_records):
     data = item_records.data
     first_call = conversation("call-1", 1)
@@ -193,6 +206,19 @@ def test_a_read_of_many_records_gives_what_a_read_of_each_gives(item_records):
         record_id: item_records.read("math", record_id) for record_id in ("call-3", "call-1", "report")
     }
     assert item_records.read_many("code", wanted) == {}
+    served = replace(conversation("call-4", 4), artifact_id="artifact-1")
+    item_records.append(served)
+    # A client can store a record whose payload alone names the artifact.
+    named = record_item(record("named", RequestType.INFERENCE, artifact_id="artifact-2"))
+    assert named.content is not None
+    unnamed = {**named.metadata, "origin": {"scenario": "math", "artifact_id": None}}
+    data.create("acme", [replace(named, content={**named.content, "artifact_id": None}, metadata=unnamed)])
+    wanted += ["call-4", "named"]
+    artifacts = {"call-3": None, "call-1": None, "report": None, "call-4": "artifact-1", "named": "artifact-2"}
+    assert item_records.artifact_ids("math", wanted) == artifacts
+    # The metadata gives what the records give, which a store without metadata reads.
+    assert RecordStore.artifact_ids(item_records, "math", wanted) == artifacts
+    assert item_records.artifact_ids("code", wanted) == {}
     # Scenario code uses a call and the report: it reads them with the IDs and the references of their origin.
     data.scenario_generation("acme", "code")
     data.update("acme", ["math/call-1", "math/report"], {"scenarios": {"code": "train"}})

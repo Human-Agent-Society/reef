@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from pathlib import Path
 from statistics import mean
@@ -25,6 +26,12 @@ from reef.train.slime_backend.rollout_state import (
     untrained_rollout_metrics,
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
+
+logger = logging.getLogger(__name__)
+
+#: A job whose engines computed a larger share of the agents' repeated prompts again logs a warning. On a GPU test, a
+#: share of 2 to 13% cost no throughput, and one of 66% a third of it.
+RECOMPUTED_SHARE_WARNING = 0.15
 
 
 class GeneratedResults:
@@ -59,7 +66,17 @@ class GeneratedResults:
     def final_metrics(self) -> dict[str, Any]:
         """Include late completions without re-reading the finished part of the results file."""
         self.read_appended()
-        return task_job_metrics(self.task_names, self.results)
+        metrics = task_job_metrics(self.task_names, self.results)
+        share = metrics["recomputed_prompt_share"]
+        if share is not None and share > RECOMPUTED_SHARE_WARNING:
+            logger.warning(
+                "The engines computed %.0f%% of %d repeated prompt tokens again. Mostly their KV cache is too small for "
+                "the conversations of agents that wait for a tool. Then set sglang-enable-hierarchical-cache in the "
+                "component's options to keep them in the host's memory.",
+                100 * share,
+                metrics["reusable_prompt_tokens"],
+            )
+        return metrics
 
     def check_limit(self) -> None:
         check_rollout_failure_rate(
