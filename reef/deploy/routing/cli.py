@@ -43,23 +43,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("render requires --config and --output, and only render takes --output")
     if args.action in ("status", "cleanup") and (not args.deployment_id or args.config):
         parser.error("status and cleanup require --deployment-id, without --config")
-    runtime = DockerComposeRuntime()
     try:
-        if args.action == "render":
+        if args.action in ("render", "validate"):
+            # Resolve once with the same environment, selected components and defaults as reef serve.
             path = Path(args.config).expanduser().resolve()
             resolved, _ = resolve_deployment_config(load_config(path, interpolate_env=False), None, path)
             settings = service_config_from_mapping(resolved)
-            if settings.routing_manifest is None:
-                raise ValueError("render needs reef.routing-manifest")
-            snapshot = render_external(Path(settings.routing_manifest), Path(args.output), settings.routing_deployment)
-            print(json.dumps({"output": args.output, "snapshot_version": snapshot.version}))
-            return
-        if args.action == "validate":
-            # The same resolution as ``reef serve``: a public configuration file, its environment and defaults.
-            path = Path(args.config).expanduser().resolve()
-            resolved, _ = resolve_deployment_config(load_config(path, interpolate_env=False), None, path)
-            settings = service_config_from_mapping(resolved)
-            controller = RoutingDeploymentController(settings.routing_deployment, settings.routed_service(), runtime)
+            if args.action == "render":
+                if settings.routing_manifest is None:
+                    raise ValueError("render needs reef.routing-manifest")
+                snapshot = render_external(
+                    Path(settings.routing_manifest), Path(args.output), settings.routing_deployment
+                )
+                print(json.dumps({"output": args.output, "snapshot_version": snapshot.version}))
+                return
+            controller = RoutingDeploymentController(
+                settings.routing_deployment, settings.routed_service(), DockerComposeRuntime()
+            )
             version = controller.validate_candidate()
             result: dict[str, object] = {"valid": True, "snapshot_version": version, "docker_mutations": 0}
             if version is None:
@@ -67,6 +67,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 result["image_resolution_required"] = True
             print(json.dumps(result))
             return
+        runtime = DockerComposeRuntime()
         registry = DeploymentRegistry(args.deployment_id)
         try:
             if args.action == "cleanup":

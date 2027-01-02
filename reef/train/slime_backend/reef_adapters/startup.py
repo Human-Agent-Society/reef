@@ -24,7 +24,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, TASK_IMAGES_VARIABLE
+from reef.execution.sandbox.task_environment import TASK_IMAGES_VARIABLE
+from reef.execution.sandbox.trial_settings import E2B_TRIAL_ENVIRONMENT_VARIABLE
 from reef.train.slime_backend.facts import option_values
 from reef.train.slime_backend.objectives.base import SlimeAlgorithm
 from reef.train.slime_backend.objectives.loss_families import BUILTIN_LOSS_FAMILIES, loss_family_reference

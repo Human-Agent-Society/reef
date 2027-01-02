@@ -11,7 +11,8 @@ from typing import ClassVar, Self
 
 from reef.execution.sandbox import round_machine
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError
-from reef.execution.sandbox.remote import RelayDestination, RemoteSession
+from reef.execution.sandbox.remote import RemoteSession
+from reef.execution.sandbox.tunnel import RelayDestination
 from tests.support.remote_sandbox_plugin import StandInRemoteExecutor
 
 

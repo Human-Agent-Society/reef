@@ -11,7 +11,7 @@ from hypothesis import strategies as st
 from reef.control.collection_reads import collection_revision
 from reef.control.evaluation_trajectories import iter_attempt_trajectories
 from reef.control.evaluations.activations import EvaluationActivations
-from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError, inputs_digest
+from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
 from reef.control.evaluations.retries import (
     RerunSelection,
     RetrySelectionConflictError,
@@ -19,6 +19,7 @@ from reef.control.evaluations.retries import (
     queue_keeps_rollouts,
     selected_retry_rollouts,
 )
+from reef.control.evaluations.tasks import EvaluationTasks, inputs_digest
 from reef.core.errors import RequestStatusError
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary
 from reef.core.evaluation.collection import EvaluationCollection
@@ -329,14 +330,14 @@ def test_digest_checks_precede_sampling_and_distinguish_unpinned_task_loss(tasks
         expected_collection_revision=None,
         sampled_task_names=lambda eligible, _: eligible[:limit],
     )
-    selected, sampled = EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, tasks)
+    selected, sampled = EvaluationTasks.evaluated_tasks(admission, "s", (), settings, tasks)
     assert selected == names[:limit]
     assert sampled.task_names() == frozenset(selected)
     assert sampled.benchmarks == ((left[0], selected),) + ((("b", selected[1:]),) if len(selected) > 1 else ())
 
     def conflict(requested, held):
         with pytest.raises(RequestStatusError) as raised:
-            EvaluationAdmission.evaluated_tasks(admission, "s", requested, settings, held)
+            EvaluationTasks.evaluated_tasks(admission, "s", requested, settings, held)
         assert (raised.value.status, raised.value.code, raised.value.retryable) == (
             409,
             "evaluation_inputs_changed",
@@ -352,8 +353,8 @@ def test_digest_checks_precede_sampling_and_distinguish_unpinned_task_loss(tasks
     conflict(requested, {})
     settings.expected_inputs_digest = None
     with pytest.raises(ValueError, match="holds no task"):
-        EvaluationAdmission.evaluated_tasks(admission, "s", requested, settings, {})
-    assert EvaluationAdmission.evaluated_tasks(admission, "s", requested, settings, tasks) == (selected, None)
+        EvaluationTasks.evaluated_tasks(admission, "s", requested, settings, {})
+    assert EvaluationTasks.evaluated_tasks(admission, "s", requested, settings, tasks) == (selected, None)
 
 
 @pytest.mark.property
@@ -420,7 +421,7 @@ def test_only_first_eval_rows_in_listing_order_feed_task_selection(entries):
     storage = SimpleNamespace(sample_store=lambda name, store: samples)
     admission = SimpleNamespace(access=SimpleNamespace(registry=SimpleNamespace(storage=storage)))
     current = SimpleNamespace(name="s", store=None)
-    held = EvaluationAdmission.eval_split(admission, current)
+    held = EvaluationTasks.eval_split(admission, current)
     order = dict.fromkeys(name for name, split in entries if split == "eval")
     assert list(held.items()) == [(name, str(entries.index((name, "eval")))) for name in order]
     if held:
@@ -430,6 +431,6 @@ def test_only_first_eval_rows_in_listing_order_feed_task_selection(entries):
             expected_inputs_digest=inputs_digest(held, None),
             sampled_task_names=lambda names, _: names,
         )
-        assert EvaluationAdmission.evaluated_tasks(admission, "s", (), settings, held) == (tuple(order), None)
+        assert EvaluationTasks.evaluated_tasks(admission, "s", (), settings, held) == (tuple(order), None)
     samples = None
-    assert EvaluationAdmission.eval_split(admission, current) == {}
+    assert EvaluationTasks.eval_split(admission, current) == {}

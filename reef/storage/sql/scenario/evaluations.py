@@ -102,27 +102,31 @@ def evaluation_table(metadata: MetaData, *, foreign_key: str | None = None) -> T
     )
 
 
-def evaluation_digest_table(metadata: MetaData) -> Table:
-    """The optional task digests of an evaluation, kept outside its list row."""
+def evaluation_detail_table(metadata: MetaData, name: str, *columns: Column[Any]) -> Table:
+    """One row per evaluation when present, removed with that evaluation."""
     return Table(
-        "artifact_evaluation_digest",
+        name,
         metadata,
         Column(
             "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
         ),
-        Column("task_digests_json", Text, nullable=False),
+        *columns,
+    )
+
+
+def evaluation_digest_table(metadata: MetaData) -> Table:
+    """The optional task digests of an evaluation, kept outside its list row."""
+    return evaluation_detail_table(
+        metadata, "artifact_evaluation_digest", Column("task_digests_json", Text, nullable=False)
     )
 
 
 def evaluation_recipe_call_table(metadata: MetaData) -> Table:
     """The recipe call that started an evaluation, kept outside its list row. An evaluation that a client or the
     automatic evaluation started has no row. A new table needs no new schema version: each open creates it."""
-    return Table(
-        "artifact_evaluation_recipe_call",
+    return evaluation_detail_table(
         metadata,
-        Column(
-            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
-        ),
+        "artifact_evaluation_recipe_call",
         Column("trainer", Text, nullable=False),
         Column("call_id", Text, nullable=False),
     )
@@ -132,13 +136,8 @@ def evaluation_model_table(metadata: MetaData) -> Table:
     """The artifact whose weights the scenario served when an evaluation of the served model started
     (``StoredEvaluation.served_artifact_id``), kept outside its list row. An evaluation without one has no row. A new
     table needs no new schema version: each open creates it, and an older Reef reads the evaluation without it."""
-    return Table(
-        "artifact_evaluation_model",
-        metadata,
-        Column(
-            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
-        ),
-        Column("served_artifact_id", Text, nullable=False),
+    return evaluation_detail_table(
+        metadata, "artifact_evaluation_model", Column("served_artifact_id", Text, nullable=False)
     )
 
 
@@ -146,14 +145,7 @@ def evaluation_labels_table(metadata: MetaData) -> Table:
     """The labels that the caller of an evaluation's start gave (``StoredEvaluation.labels``), kept outside its list
     row: ``labels_json`` is a JSON object of strings. An evaluation without labels has no row. A new table needs no new
     schema version: each open creates it, and an older Reef reads the evaluation without its labels."""
-    return Table(
-        "artifact_evaluation_labels",
-        metadata,
-        Column(
-            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
-        ),
-        Column("labels_json", Text, nullable=False),
-    )
+    return evaluation_detail_table(metadata, "artifact_evaluation_labels", Column("labels_json", Text, nullable=False))
 
 
 def evaluation_stop_reason_table(metadata: MetaData) -> Table:
@@ -163,12 +155,9 @@ def evaluation_stop_reason_table(metadata: MetaData) -> Table:
     row. If that end has another error, the row does not count, even at the same time. If it has the same error,
     the error gives the same reason as the row (``evaluation_stop_reason``). So a row that an older Reef left never
     changes what a retry or a resume does. A new table needs no new schema version: each open creates it."""
-    return Table(
-        "artifact_evaluation_stop_reason",
+    return evaluation_detail_table(
         metadata,
-        Column(
-            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
-        ),
+        "artifact_evaluation_stop_reason",
         Column("finished_at", Float(53), nullable=False),
         Column("error", Text, nullable=False),
         Column("stop_reason", String(32), nullable=False),
@@ -180,25 +169,17 @@ def evaluation_pending_activation_table(metadata: MetaData) -> Table:
     that asked for activation: a row counts only while the evaluation is still ``finished`` at that time, so a row
     left by an older Reef after a reopen never activates a stale result. A new table needs no new schema version:
     each open creates it."""
-    return Table(
-        "artifact_evaluation_pending_activation",
-        metadata,
-        Column(
-            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
-        ),
-        Column("finished_at", Float(53), nullable=False),
+    return evaluation_detail_table(
+        metadata, "artifact_evaluation_pending_activation", Column("finished_at", Float(53), nullable=False)
     )
 
 
 def evaluation_progress_table(metadata: MetaData) -> Table:
     """The progress of an ended evaluation, kept outside its list row: ``progress_json`` is the progress that the
     rollouts gave when the evaluation ended at ``finished_at``, or JSON null for an evaluation without rollouts."""
-    return Table(
-        "artifact_evaluation_progress",
+    return evaluation_detail_table(
         metadata,
-        Column(
-            "sequence", BigInteger, ForeignKey("artifact_evaluation.sequence", ondelete="CASCADE"), primary_key=True
-        ),
+        "artifact_evaluation_progress",
         Column("finished_at", Float(53), nullable=False),
         Column("progress_json", Text, nullable=False),
     )

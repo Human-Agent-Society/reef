@@ -29,11 +29,11 @@ from reef.execution.sandbox.process import (
 )
 from reef.execution.sandbox.task_environment import (
     HARBOR_DOCKER_ENVIRONMENT,
-    HARBOR_E2B_ENVIRONMENT,
     HARBOR_MODAL_ENVIRONMENT,
     checked_task_environment,
     environment_config,
 )
+from reef.execution.sandbox.trial_settings import HARBOR_E2B_ENVIRONMENT
 from tests.support.e2b_api import API_KEY as E2B_API_KEY
 from tests.support.e2b_api import CreateRun, FakeE2BApi
 from tests.support.e2b_api import serving as serving_e2b
@@ -943,7 +943,7 @@ def test_image_selection_follows_the_directory_and_never_falls_back_to_a_build(t
 
 
 def test_a_process_names_the_e2b_trial_environment_of_its_deployment(tmp_path: Path, monkeypatch) -> None:
-    from reef.execution.sandbox.task_environment import E2B_TRIAL_ENVIRONMENT_VARIABLE, e2b_trial_environment
+    from reef.execution.sandbox.trial_settings import E2B_TRIAL_ENVIRONMENT_VARIABLE, e2b_trial_environment
 
     assert e2b_trial_environment({}) == HARBOR_E2B_ENVIRONMENT
     assert e2b_trial_environment({E2B_TRIAL_ENVIRONMENT_VARIABLE: "  "}) == HARBOR_E2B_ENVIRONMENT

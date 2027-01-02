@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.core.config import config_option
-from reef.core.plugins import PluginConfigError, PluginSettings
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import PluginSettings
 from reef.harness.tree.tree import HarnessTree
 from reef.train.harness_backend.agent.run import fill
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob

@@ -31,7 +31,8 @@ from typing import Any, Literal, Self
 
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation
-from reef.core.plugins import PluginConfigError, PluginReference, class_reference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import PluginReference, class_reference
 from reef.protocol.base import finite_float
 from reef.protocol.evaluation.scores import RolloutScores, mean_score_values
 from reef.protocol.evaluation.selection import VersionScores

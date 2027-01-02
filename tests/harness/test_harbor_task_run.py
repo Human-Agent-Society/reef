@@ -81,8 +81,6 @@ from reef.harness.runs.run import headless_argv, headless_env
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 
-SESSION_EVENT = {"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "391"}]}}
-
 
 def harbor_task(root: Path) -> Path:
     task = root / "multiply"

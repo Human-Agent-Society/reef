@@ -30,7 +30,7 @@ from reef.control.scenario.registration import ItemStart, ModelStart
 from reef.control.scenario.scenario import Scenario
 from reef.core.activation import ActivationRule
 from reef.core.errors import ScenarioCapacityFullError, ScenarioNotFoundError
-from reef.core.plugins import PluginConfigError
+from reef.core.plugin_references import PluginConfigError
 from reef.core.work.data import check_owner
 from reef.core.work.scenario import DELETES_QUEUE
 from reef.evaluation.activation import check_rule_can_activate, scenario_activation_reference

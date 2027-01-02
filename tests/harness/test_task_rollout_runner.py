@@ -20,11 +20,8 @@ from reef.core.tasks.harbor import HarborTask, write_harbor_task
 from reef.core.tasks.split import TaskSplit, read_split_manifest
 from reef.core.work.images import PreparedImage
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.task_environment import (
-    HARBOR_DOCKER_ENVIRONMENT,
-    HARBOR_E2B_ENVIRONMENT,
-    HARBOR_MODAL_ENVIRONMENT,
-)
+from reef.execution.sandbox.task_environment import HARBOR_DOCKER_ENVIRONMENT, HARBOR_MODAL_ENVIRONMENT
+from reef.execution.sandbox.trial_settings import HARBOR_E2B_ENVIRONMENT
 from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
 from reef.harness.harbor.rollouts import (
     DEFAULT_AGENT,

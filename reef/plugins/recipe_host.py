@@ -17,7 +17,8 @@ from reef.control.recipe.sources import (
     check_source_digest,
     source_digest,
 )
-from reef.core.plugins import Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import Plugin, PluginReference
 
 __all__ = [
     "MAX_SOURCE_BYTES",

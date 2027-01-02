@@ -10,7 +10,8 @@ The base classes of this kind: ``ActivationRule``.
 
 from reef.core.activation import ActivationRule, MadeArtifact
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
-from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import ConfiguredPlugin, Plugin, PluginReference
 from reef.evaluation.activation import AlwaysActivate, EvaluatedActivation, NeverActivate
 
 __all__ = [

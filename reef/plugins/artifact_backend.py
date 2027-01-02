@@ -55,7 +55,8 @@ from reef.control.operations.scenario_files import artifact_directory
 from reef.core.components import ComponentEntry, SnapshotComponents
 from reef.core.evaluation.policy import ArtifactKind
 from reef.core.http.auth import add_signed_download, is_signed_download, signed_download_url
-from reef.core.plugins import ConfiguredPlugin, Plugin, PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import ConfiguredPlugin, Plugin, PluginReference
 from reef.core.snapshot import SCENARIO_METADATA_KEY, SnapshotRef
 from reef.storage.scenario.commits import scenario_metadata_for
 

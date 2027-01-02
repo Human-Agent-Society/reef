@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reef.core import plugins
+from reef.core import plugin_references
 from reef.core.plugins import (
     ConfiguredPlugin,
     PluginConfigError,
@@ -130,7 +130,9 @@ def test_a_name_resolves_as_a_built_in_then_an_entry_point_then_a_reference(monk
 )
 def test_a_name_that_selects_no_class_is_refused(monkeypatch, name, match) -> None:
     point = SimpleNamespace(value=f"{MODULE}:FixedScore")
-    monkeypatch.setattr(plugins, "entry_points", lambda *, group, name: (point, point) if name == "twice" else ())
+    monkeypatch.setattr(
+        plugin_references, "entry_points", lambda *, group, name: (point, point) if name == "twice" else ()
+    )
     for builtins in ({"fixed": FixedScore}, {"fixed": f"{MODULE}:FixedScore"}):
         with pytest.raises(PluginConfigError, match=match):
             resolve_plugin_class(

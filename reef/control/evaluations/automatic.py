@@ -8,14 +8,14 @@ import logging
 import queue
 import threading
 import time
-from contextlib import nullcontext
 from dataclasses import replace
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from reef.control.evaluation_progress import CANCELLED_ERROR, evaluation_stop_reason
-from reef.control.evaluations.admission import EvaluationAdmission, MissingEvaluationTasksError, ModelNotReadyError
+from reef.control.evaluations.admission import EvaluationAdmission, ModelNotReadyError
 from reef.control.evaluations.reruns import PENDING_RERUNS, RELEASED_AUTOMATIC, AutomaticOwnership
+from reef.control.evaluations.tasks import MissingEvaluationTasksError
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
 from reef.core.evaluation.requests import ArtifactEvaluationSettings
 from reef.core.work.evaluation import preparation_id
@@ -64,7 +64,7 @@ class NewArtifacts(CommitObserver):
         self.queue.put(None)
 
 
-class AutomaticEvaluations(AutomaticOwnership):
+class AutomaticEvaluations:
     """Evaluates each new artifact with its scenario's settings, cancels superseded automatic evaluations, and
     finishes queue cleanup for those cancels.
 
@@ -75,10 +75,17 @@ class AutomaticEvaluations(AutomaticOwnership):
     releases automatic ownership when an operator resumes or retries an evaluation.
     """
 
-    def __init__(self, admission: EvaluationAdmission) -> None:
-        super().__init__()
+    def __init__(self, admission: EvaluationAdmission, ownership: AutomaticOwnership | None = None) -> None:
+        self.ownership = ownership if ownership is not None else AutomaticOwnership()
+        self.automatic_lock = self.ownership.automatic_lock
+        self.automatic_evaluations = self.ownership.automatic_evaluations
+        self.pending_cancel_cleanup = self.ownership.pending_cancel_cleanup
+        self.unresolved_cancels = self.ownership.unresolved_cancels
         self.admission = admission
         self.access = admission.access
+
+    def release_automatic_ownership(self, scenario: str, component: str, evaluation_id: str) -> None:
+        self.ownership.release_automatic_ownership(scenario, component, evaluation_id)
 
     def pending(self, scenario: str) -> list[NewArtifact]:
         """Read one journal without loading its scenario. A damaged entry cannot hide later entries."""
@@ -248,6 +255,8 @@ class AutomaticEvaluations(AutomaticOwnership):
             # catalog can still be cached for the previous commit, even after the observer reported this one.
             if start is not None and new.commit_number is not None and current.commit_number < new.commit_number:
                 raise ServiceUnavailableError("the trainer has not finished publishing the artifact")
+            if start is not None and not isinstance(current.store.evaluations, KeyedEvaluationStore):
+                raise ValueError("durable automatic evaluations require keyed starts")
             revisions = {
                 row["snapshot"].revision
                 for row in current.artifact_catalog.artifact_rows()
@@ -258,24 +267,9 @@ class AutomaticEvaluations(AutomaticOwnership):
         if new.revision not in revisions:
             return None
         if start is None:
-            with self.access.locked(new.scenario) if self.admission.pins(settings) else nullcontext():
-                accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
+            accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued")
         else:
-            with self.access.locked(new.scenario) as current:
-                evaluations = current.store.evaluations
-                if not isinstance(evaluations, KeyedEvaluationStore):
-                    raise ValueError("durable automatic evaluations require keyed starts")
-                previous = evaluations.read_started(*start)
-                if previous is not None:
-                    accepted, work = previous
-                    # A lost queue acknowledgement can arrive after the replacement finished.
-                    # Skip work publication in that case, but still supersede the older evaluations.
-                    if accepted.state in ("queued", "running") and work is not None:
-                        accepted = self.admission.results.publish_start(evaluations, accepted, work)
-                else:
-                    accepted = self.admission.accept(
-                        new.scenario, new.artifact_id, settings, state="queued", start=start
-                    )
+            accepted = self.admission.accept(new.scenario, new.artifact_id, settings, state="queued", start=start)
             if accepted.state in ("queued", "running"):
                 self.admission.results.settle(new.scenario, accepted.evaluation_id)
         if accepted is None:

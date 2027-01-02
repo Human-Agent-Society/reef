@@ -39,7 +39,7 @@ from typing import Any
 from reef.harness.adapters import get_adapter
 from reef.harness.adapters.descriptor import RenderError
 from reef.harness.capture import CaptureError, CaptureProxy
-from reef.harness.runners.native import SESSION_VERSION, TOOL_OUTPUT_DIR, Session, _Loop, clean_utf8
+from reef.harness.runners.native import SESSION_VERSION, TOOL_OUTPUT_DIR, Session, _Loop
 from reef.harness.runners.native.artifact_client import (
     ArtifactClient,
     ArtifactClientError,
@@ -75,6 +75,7 @@ from reef.harness.runners.native.serve_types import (
     tree_layout,
     tree_of,
 )
+from reef.harness.runners.native.text import clean_utf8
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.tree.tree import HarnessTree, TreePatch
 from reef.harness.tree.validate import validate_patch

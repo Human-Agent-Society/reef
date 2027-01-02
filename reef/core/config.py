@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, NoReturn, Self, Union, get_args, get_origin, get_type_hints
 
 from reef.core.errors import DeployConfigError, RuntimeConfigError
+from reef.core.plugin_references import PluginConfigError, plugin_class_reference
 
 _CFG_VAR_RE = re.compile(r"\$\{([\w.-]+)\}")
 
@@ -413,8 +414,6 @@ class ConfiguredFactory(ABC):
 
         Raise ``PluginConfigError``, which names ``SETTING``, for any other value.
         """
-        from reef.core.plugins import PluginConfigError, plugin_class_reference
-
         selected: type | str = plugin_class_reference(kind, builtins=cls.BUILTINS, setting=cls.SETTING)
         candidate: object
         if isinstance(selected, type):

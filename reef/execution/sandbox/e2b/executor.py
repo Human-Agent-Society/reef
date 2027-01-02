@@ -31,6 +31,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
+from reef.execution.sandbox.e2b.command_io import RecordedCommandIO
 from reef.execution.sandbox.process import (
     ProcessOutcome,
     ProgramLaunchError,
@@ -449,7 +450,7 @@ class SandboxKeeper(threading.Thread):
         self.stopped.set()
 
 
-class E2BSession(RemoteSession):
+class E2BSession(RemoteSession, RecordedCommandIO):
     """One running E2B sandbox (:class:`RemoteSession`), kept alive by its :class:`SandboxKeeper`."""
 
     provider: ClassVar[str] = "E2B"
@@ -544,7 +545,7 @@ class E2BSession(RemoteSession):
     def execute(self, command: str, *, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
         from reef.execution.sandbox.e2b.commands import run_recorded
 
-        return run_recorded(self, command, env, timeout)
+        return run_recorded(self.sandbox, self, command, env, timeout)
 
     def launch(
         self,

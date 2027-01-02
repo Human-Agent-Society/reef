@@ -16,8 +16,9 @@ from reef.artifact.artifact import Artifact, ArtifactNotFoundError, ArtifactVali
 from reef.artifact.backend import ArtifactBackend
 from reef.artifact.components import ArtifactLayout, ComponentSpec, TextFileTree
 from reef.artifact.files import ArtifactFiles
+from reef.artifact.git_client import RefUpdate
 from reef.artifact.git_lfs import GitLFSRepositoryBackend
-from reef.artifact.git_lfs_workspace import GitWorkspace, RefUpdate
+from reef.artifact.git_lfs_workspace import GitWorkspace
 from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.artifact.sources import DirectorySource
 from reef.control.dispatcher import Dispatcher

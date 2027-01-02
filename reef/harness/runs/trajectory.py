@@ -35,7 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.plain_files import copy_plain_tree
-from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import resolve_plugin_class
 from reef.protocol.base import ReefError
 
 

@@ -19,18 +19,17 @@ from typing import IO, Any
 import pytest
 
 from reef.control.data_access import DataAccess
-from reef.control.operations import data_transfer
+from reef.control.operations import file_export
 from reef.control.operations.data_transfer import (
     EXPORT_HEADER,
     ArchiveWriters,
     FileWriter,
     add_bytes,
-    export_archive_info,
-    export_staging_path,
     run_export,
     start_transfer,
     transfer_status,
 )
+from reef.control.operations.file_export import export_archive_info, export_staging_path
 from reef.core.work.data import DataExportRequest
 from reef.data.worker import DataExport, DataWorker
 from reef.storage.data.items import NewItem
@@ -95,7 +94,7 @@ def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_targ
 
     # With one slot, run_once returns only after the worker reports this attempt.
     with monkeypatch.context() as patch:
-        patch.setattr(data_transfer, "copy_and_sync", run_out_of_space)
+        patch.setattr(file_export, "copy_and_sync", run_out_of_space)
         worker = DataWorker(data.queue, [DataExport(data, ArchiveWriters())], worker_id="failing-worker", slots=1)
         assert worker.run_once()
     failed = transfer_status(data, "acme", "exports", transfer_id)
@@ -521,7 +520,7 @@ def test_retained_export_fsyncs_target_before_dir_and_propagates_errors(
         monkeypatch.setattr(os, "link", no_hard_links)
 
     real_fsync = os.fsync
-    real_fsync_dir = data_transfer.fsync_dir
+    real_fsync_dir = file_export.fsync_dir
     events: list[str] = []
 
     def record_fsync(fd: int) -> None:
@@ -535,7 +534,7 @@ def test_retained_export_fsyncs_target_before_dir_and_propagates_errors(
         real_fsync_dir(path)
 
     monkeypatch.setattr(os, "fsync", record_fsync)
-    monkeypatch.setattr(data_transfer, "fsync_dir", record_fsync_dir)
+    monkeypatch.setattr(file_export, "fsync_dir", record_fsync_dir)
 
     result = writer.write_export(target.as_uri(), archive)
     assert result is not None
@@ -576,7 +575,7 @@ def test_fallback_keeps_complete_target_when_fsync_dir_fails(tmp_path: Path, mon
         raise OSError(errno.EIO, "Directory sync failed")
 
     monkeypatch.setattr(os, "link", no_hard_links)
-    monkeypatch.setattr(data_transfer, "fsync_dir", fail_fsync_dir)
+    monkeypatch.setattr(file_export, "fsync_dir", fail_fsync_dir)
 
     with pytest.raises(OSError) as exc_info:
         writer.write_export(target.as_uri(), archive)
@@ -720,7 +719,7 @@ def test_locked_staging_file_is_read_via_fd_without_reopening_path(
     write_sample_archive(archive, export_id=export_id, payload=b'{"id":"t1"}\n{"id":"t2"}\n')
     staging = export_staging_path(out_dir, export_id)
 
-    real_open_regular_file = data_transfer.open_regular_file
+    real_open_regular_file = file_export.open_regular_file
     real_path_open = Path.open
 
     def deny_staging_open_regular(path: Path) -> Any:
@@ -733,7 +732,7 @@ def test_locked_staging_file_is_read_via_fd_without_reopening_path(
             raise PermissionError(errno.EACCES, "Permission denied by mandatory lock")
         return real_path_open(self, mode, *args, **kwargs)
 
-    monkeypatch.setattr(data_transfer, "open_regular_file", deny_staging_open_regular)
+    monkeypatch.setattr(file_export, "open_regular_file", deny_staging_open_regular)
     monkeypatch.setattr(Path, "open", deny_staging_path_open)
 
     # Idempotent retry reads expected staging metadata through staging_fd rather than reopening staging.
@@ -793,7 +792,7 @@ def test_foreign_files_at_staging_path_are_preserved(tmp_path: Path, foreign_cas
     assert staging_a.read_bytes() == foreign_bytes
 
     # Direct cleanup_deterministic_staging must also leave unowned files intact.
-    data_transfer.cleanup_deterministic_staging(out_dir, export_a)
+    file_export.cleanup_deterministic_staging(out_dir, export_a)
     assert staging_a.exists()
     assert staging_a.stat().st_ino == foreign_inode
     assert staging_a.read_bytes() == foreign_bytes

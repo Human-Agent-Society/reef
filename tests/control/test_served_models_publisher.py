@@ -101,13 +101,6 @@ class Registry:
         return self.scenario if scenario == "math" else None
 
 
-class EmptyRegistry(Registry):
-    """A registry that has loaded no scenario yet."""
-
-    def loaded_scenarios(self) -> tuple[SimpleNamespace, ...]:
-        return ()
-
-
 class Instance(ControlInstance):
     def __init__(self) -> None:
         self.lost = 0

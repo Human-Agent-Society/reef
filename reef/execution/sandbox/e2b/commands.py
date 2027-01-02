@@ -30,7 +30,7 @@ from e2b import (
     TimeoutException,
 )
 
-from reef.execution.sandbox.e2b.executor import E2BSession
+from reef.execution.sandbox.e2b.command_io import RecordedCommandIO
 from reef.execution.sandbox.process import ProcessOutcome, ProgramLaunchError, ProgramTimeoutError
 from reef.execution.sandbox.remote import MAX_OUTPUT_BYTES
 
@@ -131,8 +131,10 @@ def recorded_command(command: str, record: str) -> str:
     )
 
 
-def run_recorded(session: E2BSession, command: str, env: Mapping[str, str], timeout: float) -> ProcessOutcome:
-    """Run ``command`` as root to its end in the sandbox of ``session``, also for hours (``E2BSession.execute``).
+def run_recorded(
+    sandbox: Sandbox, records: RecordedCommandIO, command: str, env: Mapping[str, str], timeout: float
+) -> ProcessOutcome:
+    """Run ``command`` as root to its end in the sandbox, also for hours (``E2BSession.execute``).
 
     The stream and the record give the exit status; the output comes from the record. A status that comes only after
     ``timeout`` seconds does not count: nothing says that the command ended in time.
@@ -141,28 +143,28 @@ def run_recorded(session: E2BSession, command: str, env: Mapping[str, str], time
     deadline = time.monotonic() + timeout
     process: CommandHandle | None = None
     try:
-        process = session.sandbox.commands.run(
+        process = sandbox.commands.run(
             recorded_command(command, record), envs=dict(env), user="root", timeout=timeout, background=True
         )
         try:
-            exit_code = int(wait_process(session.sandbox, process, deadline, RECORDED_RETRIES).exit_code)
+            exit_code = int(wait_process(sandbox, process, deadline, RECORDED_RETRIES).exit_code)
         except CommandExitException as exc:
             exit_code = int(exc.exit_code)
         except NotFoundException:
             # The command ended while no stream was open. It wrote its status last.
-            exit_code = int(session.read_start(f"{record}.status", 16))
+            exit_code = int(records.read_start(f"{record}.status", 16))
         if time.monotonic() >= deadline:
             raise TimeoutException("the exit status came after the deadline")
     except Exception as exc:
         late = time.monotonic() >= deadline
-        session.kill_command(None if process is None else process.pid, record)
+        records.kill_command(None if process is None else process.pid, record)
         if late:
             raise ProgramTimeoutError(f"the command ran past its {timeout:g} s limit in the E2B sandbox") from exc
         failure = "could not run the command" if process is None else "lost the command"
         raise ProgramLaunchError(f"the E2B sandbox {failure}: {exc}") from exc
     try:
         stdout, stderr = (
-            session.read_start(f"{record}.{stream}", MAX_OUTPUT_BYTES).decode("utf-8", "replace")
+            records.read_start(f"{record}.{stream}", MAX_OUTPUT_BYTES).decode("utf-8", "replace")
             for stream in ("out", "err")
         )
     except Exception as exc:

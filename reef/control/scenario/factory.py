@@ -49,7 +49,8 @@ from reef.core.activation import ActivationRule
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.components import RECORDS_COMPONENT, WEIGHTS_COMPONENT, SnapshotComponents, snapshot_components
 from reef.core.errors import DeployConfigError, ScenarioDeletedError
-from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import PluginReference
 from reef.core.snapshot import SCENARIO_METADATA_KEY, RootSource, SnapshotRef
 from reef.core.trainer_stores import TrainerStores
 from reef.evaluation.activation import (

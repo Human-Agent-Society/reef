@@ -9,7 +9,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Self
 
-from reef.artifact.git_lfs_workspace import COMMIT_SHA, KEPT_UPLOADS
+from reef.artifact.git_client import COMMIT_SHA
+from reef.artifact.git_lfs_workspace import KEPT_UPLOADS
 
 
 class CheckoutPin:

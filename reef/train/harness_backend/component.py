@@ -44,7 +44,7 @@ from typing import Any, Self
 
 from reef.core.errors import ConfigError, InternalError
 from reef.core.evaluation.selection import CandidateEvaluationPlugin, EvaluationResult, UpdateCandidate
-from reef.core.plugins import PluginConfigError
+from reef.core.plugin_references import PluginConfigError
 from reef.core.training_jobs import JobStatus, SavedCheckpoint
 from reef.core.training_request import request_from_parameters
 from reef.evaluation.harness.evaluator import HarnessCandidateEvaluator, HarnessTaskEvaluator

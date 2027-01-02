@@ -37,6 +37,7 @@ from reef.core.work.evaluation import (
 from reef.core.work.inference import SERVE_ARTIFACT_KIND, SERVING_QUEUE
 from reef.core.work.queue import NewWork, WorkItem
 from reef.evaluation.service import calls as service_calls
+from reef.evaluation.service.attempt import preparation_of
 from reef.evaluation.service.calls import (
     ModelCallRefusal,
     PendingCalls,
@@ -48,7 +49,7 @@ from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.harnesses import TreeHarness, agent_harness, artifact_agent, harbor_agent, terminus_agent
 from reef.evaluation.service.rollout_results import failed_attempt
 from reef.evaluation.service.trials import EvaluationTrial
-from reef.evaluation.service.worker import EvaluationRolloutWorker, preparation_of
+from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import ItemDeferredError, ItemFailedError
 from reef.harness.harbor.rollouts import DEFAULT_AGENT
 from reef.harness.harbor.terminus import ContextEndedTerminus2, Terminus2WithDeps
@@ -292,7 +293,7 @@ def test_preparation_spans_task_hold_and_observation_but_only_a_clean_close_retu
 def test_a_failed_preparation_or_trial_closes_once_and_never_contaminates_the_next_attempt(
     tmp_path, monkeypatch, ending
 ):
-    monkeypatch.setattr("reef.evaluation.service.worker.LEASE_CHECK_S", 0.01)
+    monkeypatch.setattr("reef.evaluation.service.lease.LEASE_CHECK_S", 0.01)
     lease_lost = threading.Event()
 
     class LeaseLosingLab(SandboxLab):

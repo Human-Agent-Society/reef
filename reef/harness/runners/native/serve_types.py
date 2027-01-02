@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from reef.core.errors import InternalError
-from reef.harness.runners.native import Session, clean_utf8
+from reef.harness.runners.native import Session
 from reef.harness.runners.native.artifact_client import ArtifactClient, EventWriter
 from reef.harness.runners.native.enforce import Enforcer, InProcessEnforcer, Tool
+from reef.harness.runners.native.text import clean_utf8
 from reef.harness.tree.tree import HarnessTree
 
 SERVE_LOG = "serve.jsonl"

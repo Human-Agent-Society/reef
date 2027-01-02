@@ -14,7 +14,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import MappingProxyType
 
-from reef.core.plugins import PluginConfigError, PluginReference
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import PluginReference
 from reef.train.harness_backend.contract import HarnessAlgorithm
 
 #: The built-in methods by name, as references.

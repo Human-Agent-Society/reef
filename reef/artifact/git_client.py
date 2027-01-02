@@ -1,12 +1,14 @@
-"""Small object boundary around git subprocess execution."""
+"""Git subprocess execution and validated ref updates for push commands."""
 
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from reef.artifact.artifact import ArtifactPublicationError, ArtifactSourceError
@@ -17,6 +19,43 @@ DEFAULT_GIT_CONFIG: Mapping[str, str] = {
     "core.eol": "lf",
     "core.safecrlf": "false",
 }
+
+#: The full ID of a Git commit, in a repository with SHA-1 or SHA-256 object names.
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+#: A part of a ref name that ``git check-ref-format`` refuses: a control character, a space, one of ``~^:?*[\``,
+#: ``..``, ``@{``, an empty component, a component that starts with a dot or ends with ``.lock``, or a dot at the end.
+INVALID_REF_PART = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|/\.|\.lock(?:/|$)|[/.]$")
+
+
+@dataclass(frozen=True)
+class RefUpdate:
+    """One change of a remote ref.
+
+    Values: ``name`` is a full ref name that ``git check-ref-format`` accepts. ``commit`` is the full ID of the commit
+    that the ref gets, or None to delete the ref. ``expected`` is a condition on the ref when the change is made: a
+    full commit ID for a ref at that commit, "" for a ref that does not exist, or None for no condition. The
+    constructor checks these and raises ``ValueError``.
+    Purpose: ``GitWorkspace.push`` makes the updates of one operation in one push.
+    """
+
+    name: str
+    commit: str | None
+    expected: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name.startswith("refs/") or INVALID_REF_PART.search(self.name):
+            raise ValueError(f"a ref update needs a full ref name, not {self.name!r}")
+        if self.commit is not None and not COMMIT_SHA.fullmatch(self.commit):
+            raise ValueError(f"a ref update needs a full commit ID, not {self.commit!r}")
+        if self.expected and not COMMIT_SHA.fullmatch(self.expected):
+            raise ValueError(f"a ref update expects a full commit ID, not {self.expected!r}")
+
+    @property
+    def refspec(self) -> str:
+        """The refspec of the update for ``git push``. Without a condition, any commit is replaced."""
+        if self.commit is None:
+            return f":{self.name}"
+        return f"{'+' if self.expected is None else ''}{self.commit}:{self.name}"
 
 
 class GitClient:

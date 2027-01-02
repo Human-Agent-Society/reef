@@ -454,7 +454,7 @@ def assemble_evaluations(
         pin_task_files=pin_task_files,
         require_pinned_inputs=require_pinned_inputs,
     )
-    return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts)
+    return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts, reads=dispatcher.evaluation_reads)
 
 
 class PreloadPriorityListener(StartingScenarioListener):

@@ -10,14 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from reef.core.errors import UpstreamStatusError
 from reef.core.reasoning import ReasoningStreamSplitter
 from reef.inference.chat import (
-    ANTHROPIC_MESSAGES_PATH,
-    CHAT_COMPLETIONS_PATH,
     CapturedGeneration,
     ChatCall,
     NativeGenerateClient,
@@ -28,18 +25,15 @@ from reef.inference.chat import (
     positive_max_tokens,
     requests_logprobs,
     response_json_schema,
-    stream_ids,
 )
 from reef.inference.chat_streaming import (
     ChatStreamRelay,
     StreamedToolCall,
     StreamingToolParser,
     argument_text,
-    sse_json_event_batches,
-    stream_error_frame,
 )
-from reef.inference.http import HttpInferenceHandler, UpstreamRequestHeaders
-from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
+from reef.inference.native_stream import IncrementalChatHandler, NativeStreamDecoder
+from reef.inference.types import EngineAnswerError
 
 SGLANG_GENERATE_PATH = "/generate"
 #: ``meta_info`` entries that hold per-token tensors; a client never receives them.
@@ -492,7 +486,44 @@ class NativeStreamCapture:
         return answer
 
 
-class SGLangInferenceHandler(TokenNativeChatHandler):
+class SGLangStreamDecoder(NativeStreamDecoder):
+    """Capture disjoint text and token deltas for one SGLang request, with an incremental tool detector when needed."""
+
+    def __init__(self, handler: TokenNativeChatHandler, call: ChatCall) -> None:
+        super().__init__(handler, call)
+        self.capture = NativeStreamCapture(require_logprobs=requests_logprobs(call.request))
+        if call.tool_parser is not None:
+            self.tool_parser = SGLangStreamingToolParser(call.tool_parser)
+
+    async def decode_batch(
+        self,
+        events: list[dict[str, Any]],
+        reasoning: ReasoningStreamSplitter,
+        relay: ChatStreamRelay,
+        frames: list[bytes],
+    ) -> None:
+        for event in events:
+            delta = self.capture.accept(event)
+            for kind, value in reasoning.feed(delta):
+                frames.extend(relay.piece(kind, value))
+            if self.wants_logprobs and self.capture.last_output_tensors is not None:
+                token_ids, log_probs = self.capture.last_output_tensors
+                if self.handler._token_logprob_cache_ready(token_ids):
+                    decoded = self.handler._openai_logprobs(token_ids, log_probs)
+                else:
+                    decoded = await asyncio.to_thread(self.handler._openai_logprobs, token_ids, log_probs)
+                frames.extend(relay.writer.logprobs(decoded))
+
+    async def response(self) -> tuple[str, dict[str, Any]]:
+        captured = self.handler.client.parse(self.capture.response())
+        if self.capture.require_logprobs and captured.rollout_log_probs is None:
+            raise ValueError("SGLang stream completed without output token log probabilities")
+        # The streaming parser has consumed deltas. Parse the complete sample with a fresh instance.
+        response = await asyncio.to_thread(self.handler.build_stream_response, self.call, captured)
+        return captured.finish_reason, response
+
+
+class SGLangInferenceHandler(IncrementalChatHandler):
     """Serve OpenAI or Anthropic chat over SGLang, streaming its incremental output.
 
     It is a ``TokenNativeChatHandler`` whose default client is ``SGLangGenerateClient``, and it adds conditions to
@@ -501,140 +532,13 @@ class SGLangInferenceHandler(TokenNativeChatHandler):
     emits an SSE error frame, raises ``ValueError``, and records no response.
     """
 
-    def __init__(
-        self,
-        upstream_url: str,
-        *,
-        model_path: str,
-        timeout_s: float = 300.0,
-        tokenizer: Any = None,
-        tool_call_parser: str | None = None,
-        sampling_defaults: Mapping[str, Any] | None = None,
-        force_reasoning: bool | None = None,
-        chat_template_kwargs: Mapping[str, Any] | None = None,
-        client: NativeGenerateClient | None = None,
-        request_headers: UpstreamRequestHeaders | None = None,
-    ) -> None:
-        super().__init__(
-            upstream_url,
-            client=SGLangGenerateClient() if client is None else client,
-            model_path=model_path,
-            timeout_s=timeout_s,
-            tokenizer=tokenizer,
-            tool_call_parser=tool_call_parser,
-            sampling_defaults=sampling_defaults,
-            force_reasoning=force_reasoning,
-            chat_template_kwargs=chat_template_kwargs,
-            request_headers=request_headers,
-        )
+    default_client = SGLangGenerateClient
+    stream_decoder = SGLangStreamDecoder
 
-    async def inference_stream(
-        self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
-    ) -> InferenceStream:
-        self._validate_stream_path(path)
-        call = await asyncio.to_thread(self._chat_call, path, payload)
-        # Flush every available decode step. NativeStreamCapture requires
-        # SGLang's disjoint incremental output mode.
+    def stream_parameters(self, call: ChatCall) -> tuple[str, Mapping[str, Any]]:
+        # Flush each decode step by default, keeping a caller's explicit interval.
         call.sampling_params.setdefault("stream_interval", 1)
-        native_payload = self.client.payload(call.request, call.prompt_ids, call.sampling_params, stream=True)
-        chat_id, message_id, created = stream_ids()
-        # The OpenAI writer encodes the model's name when it is made, which can fail: make it before a stream is open.
-        # The Anthropic writer encodes the name in its first frame, so that failure comes after the stream is open.
-        writer = self._stream_writer(call, chat_id, message_id, created)
-        upstream = await HttpInferenceHandler.inference_stream(self, artifact, SGLANG_GENERATE_PATH, native_payload)
-        parser = SGLangStreamingToolParser(call.tool_parser) if call.tool_parser is not None else None
-        relay = ChatStreamRelay(writer, parser)
-
-        async def chunks() -> AsyncIterator[bytes]:
-            # ``stream`` is bound below, before the first chunk is pulled; the
-            # relay records the completed response on it.
-            async for frame in self._relay_stream(stream, upstream, relay, call, chat_id, message_id, created):
-                yield frame
-
-        stream = InferenceStream(
-            status=200,
-            headers={"Content-Type": "text/event-stream; charset=utf-8"},
-            chunks=chunks(),
-            close=upstream.close,
-            record_response_pending=True,
-        )
-        return stream
-
-    async def _relay_stream(
-        self,
-        stream: InferenceStream,
-        upstream: InferenceStream,
-        relay: ChatStreamRelay,
-        call: ChatCall,
-        chat_id: str,
-        message_id: str,
-        created: int,
-    ) -> AsyncIterator[bytes]:
-        """Forward SGLang's incremental events as client frames, then record the exact sample."""
-        require_logprobs = requests_logprobs(call.request)
-        capture = NativeStreamCapture(require_logprobs=require_logprobs)
-        pre_opened = await asyncio.to_thread(self.reasoning_is_pre_opened, call.prompt_ids)
-        reasoning = ReasoningStreamSplitter(enabled=self.SPLIT_REASONING, force_reasoning=pre_opened)
-        wants_logprobs = not call.anthropic and call.request.get("logprobs") is True
-        path = ANTHROPIC_MESSAGES_PATH if call.anthropic else CHAT_COMPLETIONS_PATH
-        try:
-            for frame in relay.writer.start():
-                yield frame
-            # The frames of the events that arrived in one chunk leave in one chunk: an engine that is ahead of
-            # this relay costs one write for each chunk, not one for each token.
-            async for native_events in sse_json_event_batches(upstream.chunks):
-                frames: list[bytes] = []
-                try:
-                    for native_event in native_events:
-                        delta = capture.accept(native_event)
-                        for kind, value in reasoning.feed(delta):
-                            frames.extend(relay.piece(kind, value))
-                        if wants_logprobs and capture.last_output_tensors is not None:
-                            token_ids, log_probs = capture.last_output_tensors
-                            if self._token_logprob_cache_ready(token_ids):
-                                decoded_logprobs = self._openai_logprobs(token_ids, log_probs)
-                            else:
-                                decoded_logprobs = await asyncio.to_thread(self._openai_logprobs, token_ids, log_probs)
-                            frames.extend(relay.writer.logprobs(decoded_logprobs))
-                except Exception:
-                    # The client gets what the events before the failed one gave.
-                    if frames:
-                        yield b"".join(frames)
-                    raise
-                if frames:
-                    yield b"".join(frames)
-            for kind, value in reasoning.finish():
-                for frame in relay.piece(kind, value):
-                    yield frame
-
-            captured = self.client.parse(capture.response())
-            if require_logprobs and captured.rollout_log_probs is None:
-                raise ValueError("SGLang stream completed without output token log probabilities")
-            # Streaming parsers are stateful. Parse the complete sample with a
-            # fresh instance for the canonical response that the record keeps.
-            response = await asyncio.to_thread(self.build_stream_response, call, captured)
-            provider_response, frames = self._finish_frames(
-                call,
-                relay,
-                response,
-                chat_id,
-                message_id,
-                created,
-                engine_finish_reason=captured.finish_reason,
-            )
-            stream.record_response = provider_response
-            for frame in frames:
-                yield frame
-        except UpstreamStatusError as exc:
-            # Emit an explicit SSE error event after start(), then raise ValueError so the inference replica records
-            # the failure message instead of letting UpstreamStatusError escape after HTTP 200 headers went out.
-            yield stream_error_frame(path, str(exc))
-            raise ValueError(str(exc)) from exc
-        except ValueError as exc:
-            yield stream_error_frame(path, str(exc))
-            raise
-        finally:
-            await upstream.close()
+        return SGLANG_GENERATE_PATH, call.sampling_params
 
 
 __all__ = ["NativeStreamCapture", "SGLangGenerateClient", "SGLangInferenceHandler"]
