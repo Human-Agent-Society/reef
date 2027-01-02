@@ -566,8 +566,8 @@ def rendered_job_data(data: JobData, template: ChatTemplate) -> tuple[JobData, t
     A reply of the scenario's own model trains on the token IDs that its call recorded. A reply without valid IDs, or
     of another model, renders from its text (``trajectory_segments``), and so does every reply of a sample that no
     model sampled (``policy_sampled``). A sample with a teacher renders from text, except when the teacher reads the
-    student's own sequence and a single call has ``return_token_ids``: that uses the recorded prompt and reply IDs, and
-    missing or invalid IDs leave the sample out.
+    student's own sequence, a model sampled the reply and a single call has ``return_token_ids``: that uses the
+    recorded prompt and reply IDs, and missing or invalid IDs leave the sample out.
 
     A rendered sample gets ``tokens`` and ``loss_mask`` in its ``extra.reef.training`` and no log-probabilities: the
     training component computes them with its own weights. A trajectory that renders as ``n > 1`` segments becomes
@@ -739,7 +739,7 @@ def rendered_samples(sample: TrajectorySample, template: ChatTemplate) -> Render
     requests = [teacher] if teacher is not None else [request for _, request in candidates]
     own_sequence = bool(requests) and all(request.messages is None for request in requests)
     use_sampled_ids = False
-    if own_sequence and isinstance(records, list) and len(records) == 1:
+    if own_sequence and sample.policy_sampled and isinstance(records, list) and len(records) == 1:
         try:
             payload = recorded_payloads(sample)[0]
         except ValueError as exc:

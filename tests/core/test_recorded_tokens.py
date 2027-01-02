@@ -140,6 +140,9 @@ def test_a_reply_that_trains_from_text_only_ignores_its_ids() -> None:
     sample = conversation(([31], [41]))
     corrected = sample.with_metadata(policy_sampled=False)
     assert rows(rendered(corrected)) == [text_row(sample)]
+    scored = sample.with_metadata(teacher=TeacherRequest().as_json())
+    assert rows(rendered(scored)) == [([31, 41], [1])]
+    assert rows(rendered(scored.with_metadata(policy_sampled=False))) == [text_row(sample)]
     request = TeacherRequest([{"role": "user", "content": "hint"}])
     assert rows(rendered(sample.with_metadata(teacher=request.as_json()))) == [text_row(sample)]
 
