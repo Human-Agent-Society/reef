@@ -264,6 +264,27 @@ def test_a_run_whose_round_is_too_large_for_a_worker_fails_with_the_reason(tmp_p
 
 
 @pytest.mark.integration
+def test_a_step_that_waits_for_a_trial_reads_none_of_its_payload(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, loop, _, _ = open_loop(tmp_path, SRC_ONLY)
+    queue = dispatcher.coordination.work_queue
+    read_items, read = queue.read_items, []
+
+    def keep(*args, **kwargs):
+        found = read_items(*args, **kwargs)
+        read.extend(found)
+        return found
+
+    monkeypatch.setattr(queue, "read_items", keep)
+    monkeypatch.setattr(queue, "read", lambda *_: pytest.fail("the step read the whole item"))
+    try:
+        loop.step_scenario("s")
+        loop.step_scenario("s")
+        assert [(item.state, dict(item.payload)) for item in read] == [("queued", {})]
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.integration
 def test_a_round_keeps_the_times_the_error_and_the_output_of_each_attempt(tmp_path: Path) -> None:
     dispatcher, loop, _, run = open_loop(tmp_path, WITH_TESTS)
     try:

@@ -30,7 +30,7 @@ from reef.execution.sandbox.process import ProgramExecutor, ProgramLaunchError, 
 from reef.harness.adapters.descriptor import AdapterDescriptor
 from reef.harness.gateway import AgentGateway, AgentTool
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import headless_argv, headless_env, launch_agent, read_session
+from reef.harness.runs.run import headless_command, headless_env, launch_agent, read_session
 from reef.harness.tree.render import render_tree
 from reef.harness.tree.tree import HarnessTree
 from reef.protocol.base import ReefError
@@ -211,16 +211,18 @@ def run_agent(
         try:
             run.session = execution.executor.open_session(forward_ports=(gateway.port,), timeout_s=execution.timeout_s)
             try:
+                argv, stdin = headless_command(descriptor, execution.binary, prompt, home)
                 process = launch_agent(
                     descriptor,
                     run.session,
-                    headless_argv(descriptor, execution.binary, prompt, home),
+                    argv,
                     files,
                     env,
                     root=run.root,
                     home=home,
                     cwd=workspace.root,
                     timeout=execution.timeout_s,
+                    stdin=stdin,
                     writable=(workspace.harness, workspace.state, workspace.scratch, workspace.output),
                     readonly=(workspace.material,),
                 )

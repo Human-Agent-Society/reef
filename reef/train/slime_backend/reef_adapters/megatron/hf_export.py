@@ -118,6 +118,7 @@ class MegatronToHfWeightIterator:
             self._rekey_table = build_backup_rekey_table(self.args, self.model)
         renamed = rekey_backup_to_vp_stages(self.args, self.model, renamed, rekey_table=self._rekey_table)
         with _patched_megatron_model(self.model):
+            # AutoBridge makes a new model bridge at each access, so one object holds the override and exports.
             model_bridge = self._bridge._model_bridge
             original_materialize = model_bridge.materialize_adapter_weights
 
@@ -127,7 +128,9 @@ class MegatronToHfWeightIterator:
             model_bridge.materialize_adapter_weights = materialize_from_backup
             try:
                 if weight_type == "lora":
-                    named_weights = self._bridge.export_adapter_weights(self.model, cpu=False, show_progress=False)
+                    named_weights = model_bridge.stream_adapter_weights_megatron_to_hf(
+                        self.model, cpu=False, show_progress=False
+                    )
                 else:
                     tasks = BackupConversionTasks(self._bridge.get_conversion_tasks(self.model), renamed)
                     named_weights = self._bridge.export_hf_weights(

@@ -1,17 +1,20 @@
 """Chat Completions calls to providers that speak the Anthropic Messages API or the OpenAI Responses API.
 
-``reef.inference.dialects`` converts the calls of the other two APIs to Chat Completions. This module converts in the
-other direction. LiteLLM converts the messages, the tools and the answers, and sends nothing itself: the provider's
-handler sends. LiteLLM gets only the fields of the body that it converts, so no field of the body can be a setting of
-LiteLLM. Any other field goes to the provider unchanged, which refuses the ones that it does not know.
+``reef.inference.dialects`` converts the calls of the other two APIs to Chat Completions, without a library. This
+module converts in the other direction. LiteLLM converts the messages, the tools and the answers, and sends nothing
+itself: the provider's handler sends. LiteLLM gets only the fields of the body that it converts, so no field of the body can be a setting of
+LiteLLM. Any other field goes to the provider unchanged, which refuses the ones that it does not know. LiteLLM takes
+seconds to import, so the first call loads it, off the event loop.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from abc import abstractmethod
 from collections.abc import Mapping
+from contextvars import ContextVar
 from types import ModuleType
 from typing import Any
 
@@ -19,7 +22,7 @@ import httpx
 
 from reef.core.errors import UpstreamStatusError
 from reef.inference.contracts import InferenceHandler
-from reef.inference.dialects import LOADED_LITELLM, MESSAGES_PATH, RESPONSES_PATH, ModelCall, load_litellm
+from reef.inference.dialects import MESSAGES_PATH, RESPONSES_PATH, ModelCall
 from reef.inference.types import InferenceArtifact, InferenceStream
 from reef.protocol.base import JsonValue
 
@@ -46,6 +49,24 @@ SERVICE_FIELDS = frozenset(
 )
 #: The roles whose messages have a conversion.
 ROLES = frozenset({"assistant", "developer", "system", "tool", "user"})
+
+
+LOADED_LITELLM: list[tuple[ModuleType, ContextVar[bool]]] = []
+LITELLM_LOAD_LOCK = threading.Lock()
+
+
+def load_litellm() -> tuple[ModuleType, ContextVar[bool]]:
+    """LiteLLM, set up to convert calls: quiet and without telemetry. The second value is its mark of a call that it
+    makes itself. Cached once loaded."""
+    with LITELLM_LOAD_LOCK:
+        if not LOADED_LITELLM:
+            import litellm
+            from litellm._internal_context import is_internal_call
+
+            litellm.telemetry = False
+            litellm.suppress_debug_info = True
+            LOADED_LITELLM.append((litellm, is_internal_call))
+        return LOADED_LITELLM[0]
 
 
 class ChatConversionCall(ModelCall):
@@ -135,7 +156,8 @@ class ChatConversionCall(ModelCall):
 
     async def send(self, artifact: InferenceArtifact) -> dict[str, Any]:
         litellm, is_internal_call = LOADED_LITELLM[0] if LOADED_LITELLM else await asyncio.to_thread(load_litellm)
-        # LiteLLM does not log a call that it takes for one of its own (``ConvertedCall.exchanged``).
+        # LiteLLM logs each call on one worker of the process, which breaks when calls run on several event loops, as
+        # the rollouts of an evaluation do. It does not log a call that it takes for one of its own.
         token = is_internal_call.set(True)
         try:
             return await self.convert(litellm, artifact)

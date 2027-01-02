@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from reef.train.learning_rate import LearningRateScheduleState
@@ -116,6 +117,7 @@ def initialize_megatron_objective(args) -> None:
     resolve_objective_paths(args)
     _install_external_batch_keys(args)
     _install_step_batch_size()
+    install_rope_scaling_factor(args)
     install_response_only_logits_hooks(args)
     _install_metric_capture()
     _install_rollout_logging()
@@ -144,6 +146,19 @@ def _install_external_batch_keys(args) -> None:
     marked_get_batch: Any = get_batch
     marked_get_batch._reef_external_keys = True
     model.get_batch = get_batch
+
+
+def install_rope_scaling_factor(args) -> None:
+    """Build Slime's models with ``--rope-scaling-factor``.
+
+    Slime's model provider gives ``GPTModel`` only ``--use-rope-scaling``, and Megatron then scales by 8.
+    """
+    if not getattr(args, "use_rope_scaling", False):
+        return
+    from slime.backends.megatron_utils import model_provider
+
+    # A new install replaces the factor of an earlier one and keeps what else a user's hook bound.
+    model_provider.GPTModel = partial(model_provider.GPTModel, rope_scaling_factor=args.rope_scaling_factor)
 
 
 def install_response_only_logits_hooks(args) -> None:
