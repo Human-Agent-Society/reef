@@ -161,7 +161,8 @@ class LocalEngineRuntime(InferenceProxyRuntime):
             return False
         url = urlsplit(self.health_url)
         try:
-            check_server_owner(url.hostname or "", url.port or 80, process.pid)
+            port = url.port or (443 if url.scheme == "https" else 80)
+            check_server_owner(url.hostname or "", port, process.pid)
         except PortConflictError:
             raise
         except RuntimeError:

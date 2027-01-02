@@ -22,10 +22,12 @@ from typing import Any
 
 import psutil
 import pytest
+import requests
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.harness.capture import wait_for_proxy
+from reef.inference import local_engine
 from reef.inference.engines import process as shared_process
 from reef.inference.engines.process import wait_ready
 from reef.inference.local_engine import LocalEngineRuntime, LocalEngineSettings, stop_process
@@ -668,6 +670,26 @@ def test_another_server_on_the_port_does_not_make_the_engine_ready(tmp_path: Pat
         with pytest.raises(StartupFailedError, match="another process listens"):
             runtime.endpoint_model_name("math", str(tmp_path))
     assert runtime.process is None and runtime.serving_model is None
+
+
+@pytest.mark.property
+@given(scheme=st.sampled_from(["http", "https"]), port=st.none() | st.integers(1, 65535))
+@example("https", None)
+@example("http", None)
+def test_the_owner_check_looks_at_the_port_that_the_url_means(scheme: str, port: int | None) -> None:
+    checked = []
+    runtime = LocalEngineRuntime(
+        command=["engine", "{model_path}", "{served_model_name}"],
+        base_url=f"{scheme}://127.0.0.1" + ("" if port is None else f":{port}"),
+        health_path="/health",
+        ready_timeout_seconds=1,
+    )
+    this_process: Any = SimpleNamespace(pid=7)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(requests.Session, "get", lambda *arguments, **options: SimpleNamespace(status_code=200))
+        patch.setattr(local_engine, "check_server_owner", lambda *arguments: checked.append(arguments))
+        assert runtime.is_ready(this_process)
+    assert checked == [("127.0.0.1", port or {"http": 80, "https": 443}[scheme], 7)]
 
 
 @pytest.mark.property
