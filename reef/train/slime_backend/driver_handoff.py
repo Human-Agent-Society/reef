@@ -47,6 +47,9 @@ logger = logging.getLogger(__name__)
 
 #: Seconds a driver has to stop after SIGTERM before it is killed.
 DRIVER_STOP_TIMEOUT_S = 60
+#: Seconds between two looks for the result of a job. The job's end and the scenario's next job wait for it, and a look
+#: reads the state of two files.
+RESULT_LOOK_SECONDS = 0.05
 #: A driver that released its workers exits with 0 on EOF, 15 after handling SIGTERM or 1 after a failed job or start.
 #: A negative return code means a signal killed the driver before it could confirm the release.
 RELEASED_EXIT_STATUSES = (0, 1, signal.SIGTERM)
@@ -811,7 +814,7 @@ class DriverOwner:
                                 is_idle = True
                         metrics = result["metrics"]
                         break
-                time.sleep(1)
+                time.sleep(RESULT_LOOK_SECONDS)
         finally:
             if not is_idle:
                 try:
