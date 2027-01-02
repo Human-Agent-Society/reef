@@ -6,6 +6,7 @@ import asyncio
 import json
 import shlex
 import shutil
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -127,7 +128,7 @@ def test_an_agent_that_reads_its_task_from_stdin_gets_an_instruction_longer_than
     position = environment.commands.index(command)
     # Harbor may probe the shell for pipefail support before running the requested command.
     assert any(cmd.endswith(f"chmod a+r {CONTAINER_INSTRUCTION}") for cmd in environment.commands[:position])
-    assert environment.commands[position + 1].endswith(f"rm -f {CONTAINER_INSTRUCTION}")
+    assert environment.commands[position + 1].startswith(f"rm -f {CONTAINER_INSTRUCTION} ")
 
 
 class TimedOutContainer(RecordingEnvironment):
@@ -144,11 +145,11 @@ class TimedOutContainer(RecordingEnvironment):
         self.downloads: list[tuple[str, Path]] = []
 
     async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
-        if "mkdir -p" in command or "chmod -R" in command or "chmod a+r" in command or "rm -f" in command:
+        if "mkdir -p" in command or "chmod -R" in command or "chmod a+r" in command:
             self.commands.append(command)
             self.events.append(command)
             return SimpleNamespace(return_code=0, stdout="", stderr="")
-        if command.startswith("for manager in ") or command == PLATFORM_COMMAND or command == "uname -m":
+        if command.startswith(("for manager in ", "rm -f")) or command == PLATFORM_COMMAND or command == "uname -m":
             return await super().exec(command, user=user, env=env, cwd=cwd, timeout_sec=timeout_sec)
         # The agent's command: wait until Harbor cancels the run.
         self.commands.append(command)
@@ -188,7 +189,9 @@ def test_a_run_cancelled_at_the_time_limit_still_collects_its_files_and_removes_
     # removed from the container's log directory, so Harbor's upload cannot bring it back.
     assert [source for source, _ in environment.downloads] == [f"{CONTAINER_ROOT}/{pi.trajectory_path}"]
     assert (logs / SESSIONS_DIR / "session.jsonl").is_file()
-    assert any(f"rm -f /logs/agent/{TRAJECTORY_FILES}" in command for command in environment.commands)
+    assert any(
+        f"rm -f {CONTAINER_INSTRUCTION} /logs/agent/{TRAJECTORY_FILES}" in command for command in environment.commands
+    )
     # The record says that the command did not end, also when the agent left a record of its own.
     assert json.loads((logs / COMMAND_FILE).read_text(encoding="utf-8"))["exit_code"] is None
 
@@ -615,3 +618,51 @@ def test_claude_and_pi_preserve_leading_prompt_characters(prefix: str, body: str
                     local = headless_argv(adapter, name, instruction, root, resume=resume)
                     assert local[-2:] == ["--", instruction]
                     assert local.count(instruction) == 1
+
+
+@pytest.mark.parametrize("has_sessions", [True, False])
+@pytest.mark.parametrize("removable", [True, False])
+def test_one_shell_command_removes_the_run_files_and_finds_the_sessions(
+    tmp_path: Path, has_sessions: bool, removable: bool
+) -> None:
+    pi = get_adapter("pi")
+    logs, container = tmp_path / "logs", tmp_path / "container"
+    logs.mkdir()
+    sessions = container / CONTAINER_ROOT.strip("/") / pi.trajectory_path
+    planted = container / "logs/agent"
+    planted.mkdir(parents=True)
+    (container / "tmp").mkdir()
+    (container / CONTAINER_INSTRUCTION.strip("/")).write_text("Play.")
+    (planted / "trajectory.cont-1.json").write_text("{}")
+    (planted / "other.json").write_text("{}")
+    if not removable:
+        (planted / "trajectory.json").mkdir()  # rm -f removes no directory
+    if has_sessions:
+        sessions.mkdir(parents=True)
+        (sessions / "session.jsonl").write_text("{}\n")
+
+    class LocalShell(RecordingEnvironment):
+        async def exec(self, command, user=None, env=None, cwd=None, timeout_sec=None):
+            self.commands.append(command)
+            for name in (CONTAINER_ROOT, CONTAINER_INSTRUCTION, "/logs/agent"):
+                command = command.replace(name, f"{container}{name}")
+            ran = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+            return SimpleNamespace(return_code=ran.returncode, stdout=ran.stdout, stderr=ran.stderr)
+
+        async def is_dir(self, path) -> bool:
+            return Path(f"{container}{path}").is_dir()
+
+        async def download_dir(self, source, target) -> None:
+            shutil.copytree(f"{container}{source}", target)
+
+    environment = LocalShell()
+    agent = AdapterAgent(logs, **adapter_agent_kwargs(pi, pi.install, tmp_path / "files", 60.0))
+    if removable:
+        asyncio.run(agent.collect_run_files(environment))
+    else:
+        with pytest.raises(RuntimeError, match="were not removed"):
+            asyncio.run(agent.collect_run_files(environment))
+    assert len(environment.commands) == 1
+    assert not (container / CONTAINER_INSTRUCTION.strip("/")).exists()
+    assert {path.name for path in planted.iterdir()} == {"other.json"} | (set() if removable else {"trajectory.json"})
+    assert (logs / SESSIONS_DIR / "session.jsonl").is_file() == has_sessions
