@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Self
 
-from reef.core.plugins import PluginConfigError
+from reef.core.plugin_references import PluginConfigError
 from reef.harness.adapters import get_adapter
 from reef.train.harness_backend.contract import HarnessAlgorithm, HarnessJob
 from reef.train.harness_backend.methods.reefine.agent import ReefineAgent, answer_with_agent

@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Any, Self
 
 from reef.core.errors import ConfigError
-from reef.core.plugins import Plugin, PluginConfigError
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import Plugin
 from reef.protocol.base import ReefError
 
 #: The most bytes of one recipe source, its ``tar.gz``.

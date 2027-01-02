@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from reef.core.errors import DeployConfigError
-from reef.core.plugins import PluginConfigError, resolve_plugin_class
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import resolve_plugin_class
 from reef.train.deployment import TrainingDeployment
 
 #: The bundled training backends, as references so that reading the table imports no training dependency.

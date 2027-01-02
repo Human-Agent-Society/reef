@@ -13,7 +13,7 @@ from typing import Any
 
 from reef.core.config import ConfiguredFactory
 from reef.core.errors import RuntimeConfigError
-from reef.core.plugins import PluginConfigError
+from reef.core.plugin_references import PluginConfigError
 from reef.inference.contracts import InferenceRuntime
 
 #: Bundled kinds, as references so that importing this module loads no integration.

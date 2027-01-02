@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from reef.core.errors import DeployConfigError, RuntimeConfigError
-from reef.core.plugins import PluginConfigError
+from reef.core.plugin_references import PluginConfigError
 from reef.core.weight_layout import ArtifactFormat, ArtifactWeights
 from reef.execution.executor.arguments import normalize_native_options
 from reef.train.component import TrainingComponentFactory

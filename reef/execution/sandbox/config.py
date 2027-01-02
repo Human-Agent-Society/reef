@@ -9,7 +9,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
-from reef.core.plugins import PluginConfigError, import_plugin_class, resolve_plugin_class
+from reef.core.plugin_references import PluginConfigError
+from reef.core.plugins import import_plugin_class, resolve_plugin_class
 from reef.execution.sandbox.bwrap import BwrapExecutor
 from reef.execution.sandbox.process import LocalExecutor, ProgramExecutor, SandboxExecutor, SandboxUnavailableError
 from reef.execution.sandbox.remote import RemoteExecutor, deployment_owner

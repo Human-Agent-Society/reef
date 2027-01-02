@@ -280,7 +280,7 @@ class TunnelPump:
         self.failure: str | None = None
         self.loop = asyncio.new_event_loop()
         # A session may close before the pump starts. Create the coroutine only in its consumer.
-        self.thread = threading.Thread(target=lambda: self.loop.run_until_complete(self.main()), daemon=True)
+        self.thread = threading.Thread(target=self.run, daemon=True)
         self.task: asyncio.Task[None] | None = None
 
     def evict_completed(self) -> None:
@@ -305,8 +305,24 @@ class TunnelPump:
         if not self.thread.is_alive() and not self.loop.is_closed():
             self.loop.close()
 
+    def run(self) -> None:
+        """Report early exit to start() before signalling readiness, including unexpected client errors."""
+        task = self.loop.create_task(self.main())
+        self.task = task
+        # Wait for completion without re-raising a startup error on the background thread.
+        self.loop.run_until_complete(asyncio.wait((task,)))
+        if self.ready.is_set():
+            task.result()
+            return
+        if task.cancelled():
+            self.failure = "cancelled before the relay answered"
+        elif (error := task.exception()) is not None:
+            self.failure = str(error) or type(error).__name__
+        elif self.failure is None:
+            self.failure = "stopped before the relay answered"
+        self.ready.set()
+
     async def main(self) -> None:
-        self.task = asyncio.current_task()
         try:
             async with (
                 ClientSession(trust_env=True) as tunnel,
@@ -318,8 +334,6 @@ class TunnelPump:
                 await asyncio.gather(*(self.poll(tunnel, local) for _ in range(self.pollers)))
         except asyncio.CancelledError:
             return
-        finally:
-            self.ready.set()
 
     async def wait_ready(self, tunnel: ClientSession) -> bool:
         deadline = self.loop.time() + RELAY_READY_S
