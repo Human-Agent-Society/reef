@@ -116,7 +116,9 @@ class EvaluationRolloutWorker(QueueWorker):
     ``finish_timeout_s`` is None, or, with ``finish`` only, a positive number of seconds: the time from the first
     ``begin_stop`` to the cancellation of the rollouts that still run (``cancel_rollouts``). Each of those goes back
     to the queue, as with ``requeue``; a rollout whose trial has ended keeps its result. A failed rollout is retried: a
-    trial fails for reasons outside its input, such as a sandbox that did not start. A rollout of a harness tree whose
+    trial fails for reasons outside its input, such as a sandbox that did not start. The retry waits
+    ``retry_delay_seconds``, doubled for each earlier failure up to ``retry_delay_max_seconds``, and goes behind the
+    rollouts that wait already. A free slot goes to the evaluation with the fewest running rollouts (``fair_group``). A rollout of a harness tree whose
     task needs what the tree's agent does not give it (``task_agent_tools``) fails for good, and so does a rollout
     that requires prepared templates when its task's template item did not finish, one whose sandbox request the
     sandbox service refused as invalid, and one that a provider's limit left with no score (``score``). A rollout
@@ -129,6 +131,10 @@ class EvaluationRolloutWorker(QueueWorker):
     """
 
     permanent_errors = ()
+    retry_delay_seconds = 30.0
+    requeue_failed_at_back = True
+    #: The ID of a rollout item starts with its evaluation, so each evaluation is one group.
+    fair_group = "id_prefix"
 
     def __init__(
         self,

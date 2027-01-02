@@ -377,7 +377,9 @@ class WorkQueue(ABC):
         its ``id`` must also be one of them. When ``fair_group``
         is None, takes the eligible item with the lowest queue order (``created_sequence``, or the requeue sequence
         set by ``requeue_at_back``). When ``fair_group`` is ``"scenario"``
-        or ``"id_prefix"`` (the substring before the first ``":"`` of ``item_id``), prefers the group with the fewest
+        or ``"id_prefix"`` (the first two parts of an ``item_id`` with three or more parts between ``":"``, such as
+        the kind and the evaluation of ``evaluation_rollout:<evaluation>:<task>:<repeat>``; else the text before its
+        first ``":"``), prefers the group with the fewest
         ``assigned`` or ``running`` items in ``queue``, breaking ties by lowest queue order. The item becomes
         ``assigned``, with ``worker_id``, ``lease_expires_at = now + lease_seconds``, and one more attempt. Its
         ``started_at`` becomes ``now`` when it has none or when every earlier attempt was given back

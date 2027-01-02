@@ -465,7 +465,8 @@ class ServiceSettings:
         public_path=("evaluation", "finish_timeout_s"),
         help=(
             "With evaluation.on-stop finish, the seconds that a stopping evaluation process lets "
-            "its rollouts finish before it requeues the rest; unset is no limit."
+            "its rollouts finish before it requeues the rest; unset is no limit. The stop time of its "
+            "container or process manager must be longer."
         ),
     )
     #: Unset, or a ``TrialObserver`` plugin: ``package.module:ClassName`` or module and config.

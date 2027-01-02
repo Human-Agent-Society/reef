@@ -2472,6 +2472,28 @@ def test_take_fair_group_handles_empty_active_set_prefixes_states_and_queue_isol
     assert taken_a1 is not None and taken_a1.id == "a1"
 
 
+@pytest.mark.property
+def test_the_fair_group_of_an_id_is_its_first_two_parts_when_it_has_three(open_coordination):
+    queue = open_coordination().queue
+    groups = {
+        "kind:e1:0:0": "kind:e1",
+        "kind:e1:0:1": "kind:e1",
+        "kind:e2:0:0": "kind:e2",
+        "kind::0": "kind:",
+        "::": ":",
+        ":a": "",
+        "a:b": "a",
+        "a:": "a",
+        "a": "a",
+        "é:ü:0": "é:ü",
+    }
+    with queue.database.read() as connection:
+        dialect = connection.dialect.name
+        for item_id, group in groups.items():
+            key = queue._group_key(sqlalchemy.literal(item_id), dialect)
+            assert connection.execute(sqlalchemy.select(key)).scalar_one() == group, item_id
+
+
 def test_take_fair_group_order_and_query_plan():
     final_count = 50
     active_count = 100
