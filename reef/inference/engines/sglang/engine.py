@@ -96,7 +96,7 @@ class ReefSGLangEngine(InferenceEngine):
         by_default = host_cache_by_default(options)
         if by_default:
             options["enable_hierarchical_cache"] = True
-        if options.get("enable_hierarchical_cache") and options.keys().isdisjoint(HOST_CACHE_SIZES):
+        if options.get("enable_hierarchical_cache") and all(options.get(name) is None for name in HOST_CACHE_SIZES):
             # The engines of other groups start on this host too, so the group's own GPU count does not do.
             options["hicache_host_memory_fraction"] = host_cache_fraction(
                 self.config.gpus_per_engine,

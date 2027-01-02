@@ -219,7 +219,9 @@ def share_host_cache_memory(args: SlimeArguments, arguments: Sequence[str]) -> N
         if args.reef_optional_host_cache:
             args.sglang_enable_hierarchical_cache = True
     total = DEFAULT_HOST_CACHE_FRACTION if args.reef_optional_host_cache else HOST_CACHE_FRACTION
-    if args.rollout_num_gpus and written.isdisjoint(HOST_CACHE_SIZES):
+    if args.rollout_num_gpus and all(
+        getattr(args, f"sglang_{name}") is None for name in written & {*HOST_CACHE_SIZES}
+    ):
         # The groups of ``sglang_config`` can have engines of any size, and one fraction holds for all of them.
         smallest = args.rollout_num_gpus_per_engine if args.sglang_config is None else 1
         args.sglang_hicache_host_memory_fraction = host_cache_fraction(
