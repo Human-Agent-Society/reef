@@ -18,6 +18,7 @@ from reef.execution.sandbox.config import build_executor
 from reef.execution.sandbox.e2b.executor import DELETE_TIMEOUT_S, E2BExecutor, E2BSession, ensure_template
 from reef.execution.sandbox.process import (
     ProgramLaunchError,
+    ProgramOutputError,
     SandboxCapacityError,
     SandboxCreateError,
     SandboxRequestError,
@@ -150,7 +151,11 @@ def test_startup_probe_starts_a_tool_jail_inside_the_run_jail(tmp_path: Path) ->
     assert shlex.split(probe_command(""))[tool_end + 1 :] == ["/bin/true"]
 
 
-def test_failed_copy_back_cannot_be_scored_as_a_success(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [(OSError("connection lost"), ProgramLaunchError), (UntrustedArchiveError("too large"), ProgramOutputError)],
+)
+def test_failed_copy_back_cannot_be_scored_as_a_success(tmp_path, monkeypatch, failure, error):
     pytest.importorskip("e2b")
     sandbox = Mock()
     sandbox.commands.run.return_value.wait.return_value = SimpleNamespace(exit_code=0, stdout="ok", stderr="")
@@ -159,12 +164,13 @@ def test_failed_copy_back_cannot_be_scored_as_a_success(tmp_path, monkeypatch):
     monkeypatch.setattr(session, "read_start", lambda path, max_bytes: b"")
 
     def fail(root):
-        raise OSError("connection lost")
+        raise failure
 
     monkeypatch.setattr(session, "pull", fail)
     try:
-        with pytest.raises(ProgramLaunchError, match=r"copy .* back"):
+        with pytest.raises(ProgramLaunchError, match=r"copy .* back|refused what the run left") as raised:
             session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=10)
+        assert type(raised.value) is error
     finally:
         session.close()
 

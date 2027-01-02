@@ -142,6 +142,8 @@ class SaoAlgorithm(SlimeAlgorithm):
     name = "sao"
     # SAO keeps Slime's policy loss and replaces only its per-token term, with ``sao_loss`` (``token_loss``).
     loss_type = "policy_loss"
+    # Slime's policy loss reads them. ``sao_advantages`` reads no ``kl-coef``.
+    loss_terms = frozenset({"entropy-coef", "use-kl-loss", "use-tis"})
     # The options of the ``--sao-*`` flags, which the workers read as ``args.sao_<name>``.
     settings_type = SaoSettings
     # The SAO ratio is masked on both sides, so passes after the first stay bounded.

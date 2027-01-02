@@ -83,6 +83,7 @@ class OpenclawrlAlgorithm(SlimeAlgorithm):
     # The options of the ``--openclawrl-*`` flags, which the workers read as ``args.openclawrl_<name>``.
     settings_type = OpenclawrlSettings
     advantages = "required"
+    loss_terms = frozenset({"entropy-coef", "use-kl-loss"})
     # The OPD branch takes its old-policy log-probs from the same actor forward
     # that produces the current ones, so a second pass would train against the
     # wrong policy; ``validate_specific_args`` refuses --num-steps-per-rollout>1 for the same reason.

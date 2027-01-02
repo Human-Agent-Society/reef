@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import re
-import tempfile
 import threading
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 from aiohttp import web
@@ -76,6 +76,7 @@ from reef.control.operations.item_ends import ItemEnds
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import signed_download_url
+from reef.core.http.json_answer import json_response, page_response
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route, attachment_header
@@ -169,12 +170,14 @@ def download_seconds(request: web.Request) -> int:
     return query_int(request, "expires_in", 3600)
 
 
-async def archive_response(request: web.Request, archive: Callable[[Path], ItemArchive]) -> web.StreamResponse:
+async def archive_response(
+    request: web.Request, data: DataAccess, archive: Callable[[Path], ItemArchive]
+) -> web.StreamResponse:
     """The file that ``archive`` writes into the new temporary directory that it gets, as a download in chunks.
     ``archive`` runs in a worker thread (``item_archive``). The ``ETag`` is the item's digest. The directory is removed
     after the last chunk."""
-    with tempfile.TemporaryDirectory(prefix="reef-item-archive-") as work:
-        made = await asyncio.to_thread(archive, Path(work))
+    with data.temporary.directory() as work:
+        made = await asyncio.to_thread(archive, work)
         file = made.file
         response = web.StreamResponse(
             headers={
@@ -211,7 +214,7 @@ async def write_body_file(request: web.Request, path: Path, max_bytes: int) -> N
 
 
 async def run_on_body_archive(
-    request: web.Request, archive_name: str, max_bytes: int, operation: Callable[[Path], DataWrite]
+    request: web.Request, data: DataAccess, archive_name: str, max_bytes: int, operation: Callable[[Path], DataWrite]
 ) -> DataWrite:
     """Write the body of ``request`` to the file ``archive_name`` in a new temporary directory, then return
     ``operation(path of that file)``, which runs in a worker thread. The directory is removed in all cases.
@@ -220,12 +223,12 @@ async def run_on_body_archive(
     when the request is cancelled after the worker starts, the worker removes the directory when it ends. When the
     request is cancelled before the worker starts, the worker does not run, and this function removes the directory.
     """
-    work = tempfile.TemporaryDirectory(prefix="reef-task-archive-")
-    archive = Path(work.name) / archive_name
+    work = ExitStack()
+    archive = work.enter_context(data.temporary.directory()) / archive_name
     try:
         await write_body_file(request, archive, max_bytes)
     except BaseException:
-        work.cleanup()
+        work.close()
         raise
     lock = threading.Lock()
     state = {"started": False, "aborted": False}
@@ -239,7 +242,7 @@ async def run_on_body_archive(
         try:
             return operation(archive)
         finally:
-            work.cleanup()
+            work.close()
 
     try:
         return await asyncio.to_thread(runner)
@@ -249,7 +252,7 @@ async def run_on_body_archive(
             if should_cleanup:
                 state["aborted"] = True
         if should_cleanup:
-            work.cleanup()
+            work.close()
         raise
 
 
@@ -283,7 +286,7 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
     async def create(request: web.Request) -> web.Response:
         body = await read_object(request.clone(client_max_size=MAX_CREATE_BYTES))
         write = await asyncio.to_thread(create_items, data, request.match_info["owner"], body)
-        return web.json_response(await write.answer(syncs), status=201)
+        return json_response(await write.answer(syncs), status=201)
 
     async def query(request: web.Request) -> web.Response:
         content = query_int(request, "content", 0)
@@ -301,15 +304,15 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
             before=query_int(request, "before", 0) or None,
             max_bytes=query_int(request, "max_bytes", 0) if "max_bytes" in request.query else None,
         )
-        return web.json_response(listing)
+        return await page_response(listing)
 
     async def read(request: web.Request) -> web.Response:
         body = await read_object(request)
-        return web.json_response(await asyncio.to_thread(read_items, data, request.match_info["owner"], body))
+        return await page_response(await asyncio.to_thread(read_items, data, request.match_info["owner"], body))
 
     async def count(request: web.Request) -> web.Response:
         body = await read_object(request)
-        return web.json_response(await asyncio.to_thread(count_items, data, request.match_info["owner"], body))
+        return json_response(await asyncio.to_thread(count_items, data, request.match_info["owner"], body))
 
     async def create_trajectories(request: web.Request) -> web.Response:
         if request.content_type not in TRAJECTORY_LINES_TYPES:
@@ -334,7 +337,7 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
             return create_trajectory_items(data, owner, documents, metadata, set_instances=set_instances)
 
         write = await asyncio.to_thread(create)
-        return web.json_response(await write.answer(syncs), status=201)
+        return json_response(await write.answer(syncs), status=201)
 
     async def create_tasks(request: web.Request) -> web.Response:
         """Create task items from a tar.gz of task directories, or by reference to the files in the task file store."""
@@ -342,7 +345,7 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
         if request.content_type == TASK_REFERENCE_TYPE:
             body = await read_object(request.clone(client_max_size=MAX_CREATE_BYTES))
             write = await asyncio.to_thread(create_task_references, data, owner, body)
-            return web.json_response(await write.answer(syncs), status=201)
+            return json_response(await write.answer(syncs), status=201)
         if request.content_type not in TASK_ARCHIVE_TYPES:
             raise web.HTTPUnsupportedMediaType(
                 text="task items come as a tar.gz archive with Content-Type application/gzip, or as references with"
@@ -352,11 +355,12 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
         set_instances = parsed_set_instances(request.query.get("set_instances"))
         write = await run_on_body_archive(
             request,
+            data,
             "tasks.tar.gz",
             max_task_archive_bytes,
             lambda archive: create_task_items(data, owner, archive, metadata, set_instances=set_instances),
         )
-        return web.json_response(await write.answer(syncs), status=201)
+        return json_response(await write.answer(syncs), status=201)
 
     async def replace_task(request: web.Request) -> web.Response:
         """Replace a task item's files with the task directory of a tar.gz body (RFC #1359), or by reference to the
@@ -369,7 +373,7 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
                 replace_task_reference, data, owner, item_id, body, expected_digest=expected
             )
             receipt = await write.answer(syncs)
-            return web.json_response(receipt, headers=digest_etag(receipt["item"]["digest"]))
+            return json_response(receipt, headers=digest_etag(receipt["item"]["digest"]))
         if request.content_type not in TASK_ARCHIVE_TYPES:
             raise web.HTTPUnsupportedMediaType(
                 text="a task's files come as a tar.gz archive with Content-Type application/gzip, or as a reference"
@@ -377,32 +381,33 @@ def register_item_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
             )
         write = await run_on_body_archive(
             request,
+            data,
             "task.tar.gz",
             max_task_archive_bytes,
             lambda archive: replace_task_item(data, owner, item_id, archive, expected_digest=expected),
         )
         receipt = await write.answer(syncs)
-        return web.json_response(receipt, headers=digest_etag(receipt["item"]["digest"]))
+        return json_response(receipt, headers=digest_etag(receipt["item"]["digest"]))
 
     async def sync(request: web.Request) -> web.Response:
         body = await read_object(request)
         receipt = await asyncio.to_thread(repair_sync, data, request.match_info["owner"], body)
-        return web.json_response(receipt, status=202)
+        return json_response(receipt, status=202)
 
     async def update(request: web.Request) -> web.Response:
         body = await read_object(request)
         write = await asyncio.to_thread(update_items, data, request.match_info["owner"], body)
-        return web.json_response(await write.answer(syncs))
+        return json_response(await write.answer(syncs))
 
     async def update_lists(request: web.Request) -> web.Response:
         body = await read_object(request)
         write = await asyncio.to_thread(update_item_lists, data, request.match_info["owner"], body)
-        return web.json_response(await write.answer(syncs))
+        return json_response(await write.answer(syncs))
 
     async def delete_many(request: web.Request) -> web.Response:
         body = await read_object(request)
         write = await asyncio.to_thread(delete_items, data, request.match_info["owner"], body)
-        return web.json_response(await write.answer(syncs))
+        return json_response(await write.answer(syncs))
 
     add_public_route(app, "data.post_create", create)
     add_public_route(app, "data.get_query", query)
@@ -426,7 +431,7 @@ def register_transfer_routes(app: web.Application, data: DataAccess) -> None:
         status = await asyncio.to_thread(
             start_transfer, data, request.match_info["owner"], segment, body, key=idempotency_key(request)
         )
-        return web.json_response(status, status=202)
+        return json_response(status, status=202)
 
     async def transfer(request: web.Request) -> web.Response:
         status = await asyncio.to_thread(
@@ -436,7 +441,7 @@ def register_transfer_routes(app: web.Application, data: DataAccess) -> None:
             request.match_info["transfer"],
             request.match_info["transfer_id"],
         )
-        return web.json_response(status, headers={"Cache-Control": "no-store"})
+        return json_response(status, headers={"Cache-Control": "no-store"})
 
     add_public_route(app, "data.post_start", start)
     add_public_route(app, "data.get_transfer", transfer)
@@ -456,14 +461,14 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
             before=query_int(request, "before", 0) or None,
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
         )
-        return web.json_response(listing)
+        return json_response(listing)
 
     async def sets(request: web.Request) -> web.Response:
         owner, kind = request.match_info["owner"], request.match_info["kind"]
         if request.method == "POST":
             body = await read_object(request)
             made, created, etag = await asyncio.to_thread(create_stored_set, data, owner, kind, body)
-            return web.json_response(made, status=201 if created else 200, headers={"ETag": etag})
+            return json_response(made, status=201 if created else 200, headers={"ETag": etag})
         if "before" in request.query or "before_name" in request.query:
             raise web.HTTPBadRequest(
                 text="the set listing is in name order: give the next_name of a page as after_name"
@@ -479,7 +484,7 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
             after_name=request.query.get("after_name") or None,
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
         )
-        return web.json_response(listing)
+        return json_response(listing)
 
     async def stored_set(request: web.Request) -> web.Response:
         """Read, update, or delete one stored set, by the method."""
@@ -500,7 +505,7 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
                     expected_revision=expected_revision,
                     expected_instance_id=expected_instance_id,
                 )
-                return web.json_response(result, headers={"ETag": etag})
+                return json_response(result, headers={"ETag": etag})
             result = await asyncio.to_thread(
                 delete_stored_set,
                 data,
@@ -508,9 +513,9 @@ def register_set_routes(app: web.Application, data: DataAccess) -> None:
                 expected_revision=expected_revision,
                 expected_instance_id=expected_instance_id,
             )
-            return web.json_response(result)
+            return json_response(result)
         result, etag = await asyncio.to_thread(read_stored_set, data, *names)
-        return web.json_response(result, headers={"ETag": etag})
+        return json_response(result, headers={"ETag": etag})
 
     add_public_route(app, "data.get_groups", groups)
     add_public_route(app, "data.get_sets", sets)
@@ -535,9 +540,10 @@ def register_one_item_routes(app: web.Application, data: DataAccess, syncs: Item
                 await asyncio.to_thread(
                     referenced_item, data, owner, item_id, reference=True, expected_digest=expected
                 )
-            return web.json_response({"url": url, "expires_at": expires_at})
+            return json_response({"url": url, "expires_at": expires_at})
         return await archive_response(
             request,
+            data,
             lambda work: item_archive(data, owner, item_id, work, reference=True, expected_digest=expected),
         )
 
@@ -549,11 +555,11 @@ def register_one_item_routes(app: web.Application, data: DataAccess, syncs: Item
             request.match_info["item_id"],
             reference=request.query.get("reference") == "1",
         )
-        return web.json_response(item, headers=digest_etag(item["digest"]))
+        return json_response(item, headers=digest_etag(item["digest"]))
 
     async def delete(request: web.Request) -> web.Response:
         write = await asyncio.to_thread(delete_item, data, request.match_info["owner"], request.match_info["item_id"])
-        return web.json_response(await write.answer(syncs))
+        return json_response(await write.answer(syncs))
 
     add_public_route(app, "data.get_archive", archive)
     add_public_route(app, "data.get_item", read)
@@ -572,16 +578,16 @@ def register_deleted_item_routes(app: web.Application, data: DataAccess, syncs: 
             before=query_int(request, "before", 0) or None,
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
         )
-        return web.json_response(listing)
+        return json_response(listing)
 
     async def restore(request: web.Request) -> web.Response:
         body = await read_object(request)
         write = await asyncio.to_thread(restore_items, data, request.match_info["owner"], body)
-        return web.json_response(await write.answer(syncs))
+        return json_response(await write.answer(syncs))
 
     async def purge(request: web.Request) -> web.Response:
         receipt = await asyncio.to_thread(purge_item, data, request.match_info["owner"], request.match_info["item_id"])
-        return web.json_response(receipt)
+        return json_response(receipt)
 
     add_public_route(app, "data.get_deleted", deleted)
     add_public_route(app, "data.post_restore", restore)
@@ -592,7 +598,7 @@ def register_collection_routes(app: web.Application, data: DataAccess, syncs: It
     """The routes of the collections of a data owner: list, store, read and delete them, and add one to a scenario."""
 
     async def collections(request: web.Request) -> web.Response:
-        return web.json_response(
+        return json_response(
             await asyncio.to_thread(
                 list_collections, data, request.match_info["owner"], counts=request.query.get("counts") == "true"
             )
@@ -604,18 +610,18 @@ def register_collection_routes(app: web.Application, data: DataAccess, syncs: It
         if request.method == "PUT":
             body = await read_object(request)
             write = await asyncio.to_thread(save_collection, data, owner, name, body)
-            return web.json_response(await write.answer(syncs))
+            return json_response(await write.answer(syncs))
         if request.method == "GET":
             revision = request.query.get("revision") == "true"
-            return web.json_response(await asyncio.to_thread(read_collection, data, owner, name, revision=revision))
-        return web.json_response(await asyncio.to_thread(delete_collection, data, owner, name))
+            return json_response(await asyncio.to_thread(read_collection, data, owner, name, revision=revision))
+        return json_response(await asyncio.to_thread(delete_collection, data, owner, name))
 
     async def collection_scenarios(request: web.Request) -> web.Response:
         body = await read_object(request)
         write = await asyncio.to_thread(
             add_to_scenario, data, request.match_info["owner"], request.match_info["name"], body
         )
-        return web.json_response(await write.answer(syncs))
+        return json_response(await write.answer(syncs))
 
     add_public_route(app, "data.get_collections", collections)
     add_public_route(app, "data.put_collection", collection)
@@ -632,7 +638,7 @@ def register_hold_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
     async def holds(request: web.Request) -> web.Response:
         owner, scenario = request.match_info["owner"], request.match_info["scenario"]
         kind = HOLD_ROUTES[request.match_info["sets"]]
-        return web.json_response(await asyncio.to_thread(list_holds, data, owner, scenario, kind))
+        return json_response(await asyncio.to_thread(list_holds, data, owner, scenario, kind))
 
     async def hold(request: web.Request) -> web.Response:
         """Hold one benchmark, trajectory set or collection, or end its hold, by the method."""
@@ -645,19 +651,19 @@ def register_hold_routes(app: web.Application, data: DataAccess, syncs: ItemEnds
         if request.method == "PUT":
             body = await read_object(request)
             write, etag = await asyncio.to_thread(hold_set, data, *names, body)
-            return web.json_response(await write.answer(syncs), headers=None if etag is None else {"ETag": etag})
+            return json_response(await write.answer(syncs), headers=None if etag is None else {"ETag": etag})
         if_match_headers = request.headers.getall("If-Match", ())
         if len(if_match_headers) > 1:
             raise ValueError('If-Match must be a single strong quoted "<generation>" validator')
         expected_generation = parse_if_match_generation(if_match_headers[0] if if_match_headers else None)
         split = request.query.get("split")
         write = await asyncio.to_thread(release_set, data, *names, split, expected_generation=expected_generation)
-        return web.json_response(await write.answer(syncs))
+        return json_response(await write.answer(syncs))
 
     async def set_holds(request: web.Request) -> web.Response:
         """The holds of one set or collection by the scenarios of the owner, from the query ``kind`` and ``name``."""
         kind, name = request.query.get("kind", ""), request.query.get("name", "")
-        return web.json_response(await asyncio.to_thread(list_holders, data, request.match_info["owner"], kind, name))
+        return json_response(await asyncio.to_thread(list_holders, data, request.match_info["owner"], kind, name))
 
     add_public_route(app, "data.get_holds", holds)
     add_public_route(app, "data.put_hold", hold)

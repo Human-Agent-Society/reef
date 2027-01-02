@@ -7,7 +7,7 @@ from math import ceil
 
 import pytest
 
-from reef.core.trajectory.rendering import render_job_data, render_trajectory
+from reef.core.trajectory.rendering import ChatTemplate, render_job_data, render_trajectory
 from reef.protocol.samples import TrajectorySample
 from reef.protocol.training.job_data import JobData
 from reef.train.slime_backend.objectives.sft import SftAlgorithm
@@ -28,7 +28,7 @@ PROMPT = 10
 END = 11
 
 
-class ConversationTemplate:
+class ConversationTemplate(ChatTemplate):
     """The prefix changes at selected turn boundaries, as when a template rewrites earlier reasoning."""
 
     def __init__(self, versions):
@@ -43,6 +43,9 @@ class ConversationTemplate:
         if prompt:
             tokens.append(PROMPT)
         return tokens
+
+    def with_arguments(self, arguments):
+        return self
 
 
 def check_turns(flags, boundaries):

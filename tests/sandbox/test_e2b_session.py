@@ -284,17 +284,6 @@ def test_a_lost_connection_while_the_output_is_read_does_not_lose_a_run_that_end
     assert not records(tmp_path)
 
 
-@pytest.mark.integration
-def test_an_interrupted_wait_stops_the_command(session: E2BSession, sandbox: Sandbox, monkeypatch) -> None:
-    def interrupt(*args: object) -> None:
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(commands, "wait_process", interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        session.execute("exec sleep 600", env={}, timeout=600)
-    wait_until(lambda: sandbox.commands.started[0].poll() is not None)
-
-
 def drops() -> list[Exception | None]:
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
@@ -399,6 +388,21 @@ def children(tmp_path: Path) -> Iterator[Path]:
 
 #: A command that waits for a child; both ignore a polite stop.
 BUSY = 'trap \'\' TERM HUP INT; sleep 600 & echo $! >"$CHILD.new"; mv "$CHILD.new" "$CHILD"; wait'
+
+
+@pytest.mark.integration
+def test_an_interrupted_wait_stops_the_command_and_its_children(
+    session: E2BSession, sandbox: Sandbox, children, monkeypatch
+) -> None:
+    def interrupt(*args: object) -> None:
+        wait_until(children.exists)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(commands, "wait_process", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        session.execute(BUSY, env={"CHILD": str(children)}, timeout=600)
+    wait_until(lambda: not alive(int(children.read_text())))
+    wait_until(lambda: sandbox.commands.started[0].poll() is not None)
 
 
 @pytest.mark.integration

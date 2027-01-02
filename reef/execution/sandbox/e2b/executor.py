@@ -64,6 +64,8 @@ logger = logging.getLogger(__package__)
 SANDBOX_MAX_TIMEOUT_S = 3600
 #: How long before that deadline the keeper asks for it again, so a slow extension still lands in time.
 SANDBOX_RENEW_MARGIN_S = 300
+#: How long the keeper waits after a failed request before the next one.
+SANDBOX_RENEW_RETRY_S = 10
 #: The header that carries a sandbox's traffic access token to a port of a private sandbox.
 TRAFFIC_ACCESS_TOKEN_HEADER = "e2b-traffic-access-token"
 #: The arguments of ``Sandbox.create`` that ``E2BExecutor.open`` sets; ``sandbox_options`` must not name them.
@@ -430,8 +432,10 @@ class SandboxKeeper(threading.Thread):
     """Hold one sandbox open past E2B's creation ceiling, for as long as its session is.
 
     E2B grants a sandbox at most :data:`SANDBOX_MAX_TIMEOUT_S` when it is created, so an agent run allowed more
-    than that would lose its sandbox mid-run. The keeper asks for the ceiling again before each one expires; it
-    stops with the session, and a refusal ends it rather than repeating against a sandbox that is gone.
+    than that would lose its sandbox mid-run. The keeper asks for the ceiling again
+    :data:`SANDBOX_RENEW_MARGIN_S` before each one expires. After a failure, such as a lost connection, it asks again
+    each :data:`SANDBOX_RENEW_RETRY_S` until the old ceiling expires. It stops with the session, and when the sandbox
+    is gone.
     """
 
     def __init__(self, sandbox: Any) -> None:
@@ -440,13 +444,24 @@ class SandboxKeeper(threading.Thread):
         self.stopped = threading.Event()
 
     def run(self) -> None:
+        from e2b import NotFoundException, SandboxNotRunningException
+
         period = max(SANDBOX_MAX_TIMEOUT_S - SANDBOX_RENEW_MARGIN_S, 1)
-        while not self.stopped.wait(period):
+        expires = time.monotonic() + SANDBOX_MAX_TIMEOUT_S
+        pause = period
+        while not self.stopped.wait(pause):
+            asked = time.monotonic()
             try:
                 self.sandbox.set_timeout(SANDBOX_MAX_TIMEOUT_S)
+                expires, pause = asked + SANDBOX_MAX_TIMEOUT_S, period
+            except (NotFoundException, SandboxNotRunningException) as exc:
+                logger.warning("the E2B sandbox is gone: %s", exc)
+                return
             except Exception as exc:
                 logger.warning("the E2B sandbox's deadline could not be extended, it may end mid-run: %s", exc)
-                return
+                pause = SANDBOX_RENEW_RETRY_S
+                if time.monotonic() + pause >= expires:
+                    return
 
     def stop(self) -> None:
         self.stopped.set()
@@ -593,12 +608,10 @@ class E2BSession(RemoteSession, RecordedCommandIO):
             finished = True
             return outcome
         finally:
-            try:
-                self.pull(root)
-            except Exception as exc:
-                if finished:
-                    raise ProgramLaunchError(f"could not copy {root.name} back from the E2B sandbox") from exc
-                logger.warning("could not copy %s back from the failed E2B process", root.name)
+            if finished:
+                self.pull_outcome(root)
+            else:
+                self.pull_leftovers(root)
 
 
 __all__ = [

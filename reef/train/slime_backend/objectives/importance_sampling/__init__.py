@@ -31,6 +31,7 @@ class ImportanceSamplingAlgorithm(SlimeAlgorithm):
     name = "importance_sampling"
     loss_type = "custom_loss"
     advantages = "required"
+    loss_terms = frozenset()
     loss = "reef.train.slime_backend.objectives.importance_sampling.objective:importance_sampling_loss"
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
