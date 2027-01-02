@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from threading import Event
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -14,16 +17,21 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control.api.app import create_app
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
+from reef.control.workers import serving as serving_module
 from reef.control.workers.serving import ServingWorker
-from reef.core.work.inference import SERVE_KIND_CONTRACT, ServeArtifactRequest
-from reef.inference.contracts import InferenceHandler
+from reef.core.artifact_selection import ArtifactSelection
+from reef.core.work.inference import SERVE_KIND_CONTRACT, SERVING_KIND, ServeArtifactRequest, ServeRequest
+from reef.inference.contracts import ArtifactServingConfigurer, InferenceHandler
 from reef.inference.engine_contracts import FixedEngineClients
 from reef.inference.types import InferenceArtifact
 from reef.protocol.base import JsonValue
 from reef.storage.sql.coordination.store import open_coordination
 from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.api.inference.served_artifacts import NamedInference, serving_dispatcher
+from tests.support.artifact_versions import train
 from tests.support.coordination import memory_coordination
 from tests.support.inference_app import build_inference_app
+from tests.support.polling import wait_until
 from tests.support.runtime_stubs import StubInferenceRuntime, StubTrainingComponent, live_objects
 
 CHAT = {"model": "reef", "messages": [{"role": "user", "content": "hello"}]}
@@ -52,6 +60,35 @@ class ScalingRuntime(StubInferenceRuntime):
 
     def served_model_name(self, scenario: str) -> str:
         return "test-model"
+
+
+class LimitedInference(NamedInference, ArtifactServingConfigurer):
+    """An engine whose ``target`` has a limit for each artifact: ``limits`` maps artifact IDs to it, and any other
+    artifact takes each value. ``events`` lists each accepted config and each activation, in order."""
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.limits: dict[str, int] = {}
+        self.events: list[tuple[Any, ...]] = []
+
+    def serving_config(self, override: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        return dict(override)
+
+    def apply_serving_config(self, scenario: str, override: Mapping[str, JsonValue]) -> None:
+        self.events.append(("plain config", scenario, dict(override)))
+
+    def apply_artifact_serving_config(
+        self, scenario: str, artifact: Artifact, override: Mapping[str, JsonValue]
+    ) -> None:
+        target = override.get("target", 0)
+        limit = self.limits.get(artifact.artifact_id)
+        if limit is not None and isinstance(target, int) and target > limit:
+            raise ValueError(f"target must be at most {limit}")
+        self.events.append(("config", artifact.artifact_id, target))
+
+    def activate_checkpoint(self, artifact: Artifact, *, scenario: str | None = None) -> str:
+        self.events.append(("activate", artifact.artifact_id))
+        return super().activate_checkpoint(artifact, scenario=scenario)
 
 
 class TemperatureHandler(InferenceHandler):
@@ -375,3 +412,66 @@ def test_refused_settings_leave_the_live_route_untouched_until_repair_and_republ
             replacement.stop()
     finally:
         restarted.close()
+
+
+@pytest.mark.integration
+def test_a_switch_checks_the_override_against_the_artifact_that_it_activates(tmp_path) -> None:
+    control, component, _ = serving_dispatcher(tmp_path, LimitedInference)
+    runtime = component.inference
+    assert isinstance(runtime, LimitedInference)
+    table = control.coordination.served_models
+
+    def settled(state: str) -> list[tuple[Any, ...]]:
+        """The events of the newest serving request, which ends in ``state``."""
+        requests = control.coordination.serving_requests
+        wait_until(
+            lambda: requests.current_request("math").state in ("finished", "failed"),
+            interval_seconds=0.01,
+            message="the serving request did not end",
+        )
+        request = requests.current_request("math")
+        assert request.state == state, request
+        events, runtime.events = runtime.events, []
+        return events
+
+    try:
+        train(control, 1)
+        train(control, 2)
+        artifacts = control.lifecycle.registry.get_or_create("math").artifact_catalog.artifacts()
+        large, small = (row["artifact_id"] for row in artifacts[:2])
+        control.serving.activate("math", small)
+        settled("finished")
+        runtime.limits = {small: 64, large: 128}
+
+        # Only the override changes: the artifact that serves already gets it, and nothing activates.
+        control.settings.set_serving_config("math", {"weights": {"target": 50}})
+        assert settled("finished") == [("config", small, 50)]
+
+        control.settings.set_serving_config("math", {"weights": {"target": 96}})
+        assert settled("failed") == []
+        assert table.read_scenario("math")["active"].artifact_id == small
+
+        # The artifact that serves now refuses 96, and the one that the request activates takes it.
+        control.serving.activate("math", large)
+        assert settled("finished") == [("config", large, 96), ("activate", large)]
+        assert table.read_scenario("math")["active"].artifact_id == large
+
+        # The way back fails before the activation, so the route of the other artifact stays.
+        control.serving.activate("math", small)
+        assert settled("failed") == []
+        assert runtime.active_artifact_id == large
+        assert table.read_scenario("math")["active"].artifact_id == large
+    finally:
+        control.close()
+
+
+@pytest.mark.property
+def test_a_selection_without_weights_keeps_the_config_call_without_an_artifact() -> None:
+    runtime = LimitedInference([])
+    worker = ServingWorker(Mock(runtime=runtime), Mock(), Mock(), worker_id="inference")
+    worker.repository = Mock()
+    request = ServeRequest("tree", ArtifactSelection({"harness": "tree"}), (), {}, {"target": 500})
+    item = SimpleNamespace(id="item", scenario="math", kind=SERVING_KIND, progress={})
+    with patch.object(serving_module, "scenario_components", return_value=Mock(loaded_component=None)):
+        worker.start_request(item, request, runtime, Event().is_set)
+    assert runtime.events == [("plain config", "math", {"target": 500})]
