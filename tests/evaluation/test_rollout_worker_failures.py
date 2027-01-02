@@ -33,7 +33,7 @@ from reef.evaluation.service.calls import ModelCallRefusal, PendingCalls, Rollou
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
 from reef.evaluation.service.lease import run_while_held
 from reef.evaluation.service.task_templates import DockerfileTemplateBuilder
-from reef.evaluation.service.template_worker import TaskTemplateWorker
+from reef.evaluation.service.template_worker import TEMPLATE_WAIT_S, TaskTemplateWorker
 from reef.evaluation.service.worker import EvaluationRolloutWorker
 from reef.execution.workers import ItemFailedError, WorkerStoppedError
 from reef.protocol.base import ReefError
@@ -766,6 +766,8 @@ def test_template_deadline_covers_lookup_and_build_and_fences_late_results(monke
     else:
         assert builder.calls == [value.task_name]
         assert builder.cancelled.is_set() == (behavior != "busy")
+    # The recovery shows a build without a deadline problem, so it does not race the short deadline on a busy machine.
+    monkeypatch.setattr("reef.evaluation.service.template_worker.TEMPLATE_WAIT_S", TEMPLATE_WAIT_S)
     recovered = RecordedBuilder()
     assert TaskTemplateWorker(queue, OpenEndpoints(tmp_path), recovered, worker_id="fresh").run_once()
     item = queue.read(EVALUATIONS_QUEUE, item_id)
