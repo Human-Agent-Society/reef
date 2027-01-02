@@ -163,7 +163,8 @@ class PrefixChanges:
     ``changed_sequence`` is above the ``after_sequence`` of the read, in ``created_sequence`` order, each with an
     empty payload as for ``WorkQueue.items``; it can hold others of the set too, up to all of them. ``sequence`` is
     the ``after_sequence`` of the next read, an int from the one of this read: ``items`` holds every change of the
-    set up to it.
+    set up to it. A queue sets ``complete`` when it explicitly read the entire prefix. Equal counts
+    alone cannot identify a complete response when retention runs between the changes and the count.
 
     A reader that keeps the items of the set replaces those in ``items`` by ID. When it then holds another number
     of items than ``count``, an item was removed, or one came between the two parts of the read: it reads the whole
@@ -178,6 +179,7 @@ class PrefixChanges:
     count: int
     items: tuple[WorkItem, ...]
     sequence: int
+    complete: bool = False
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -336,8 +336,8 @@ def test_mismatched_and_borrowed_reads_never_close_the_owner_and_plain_reads_can
         assert reads.evaluation("math", "e1") == stored
 
 
-def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tmp_path, monkeypatch):
-    """Even unchanged finish times do not pin queue history. A hit only needs the page's details."""
+@contextmanager
+def ended_rollouts(tmp_path):
     deployment = settings(tmp_path)
     request = ArtifactEvaluationRequest(
         "artifact-1", "weights", {"name": "native"}, task_names=("a", "b", "c"), rollouts_per_task=500
@@ -352,7 +352,6 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         closing(ScenarioReads.open(deployment)) as reads,
     ):
         queue = coordination.work_queue
-        reader = EvaluationReads(reads, queue, reads.data)
         kind = EVALUATION_ROLLOUT_KIND_CONTRACT
 
         def add(i, j, score, evaluation_id="e1"):
@@ -374,6 +373,14 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
             assert taken.id == rollout.item_id()
             queue.finish(EVALUATIONS_QUEUE, taken.id, "w", {"score": score})
             return taken.id
+
+        yield reads, queue, add
+
+
+def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tmp_path, monkeypatch):
+    """Even unchanged finish times do not pin queue history. A hit only needs the page's details."""
+    with ended_rollouts(tmp_path) as (reads, queue, add):
+        reader = EvaluationReads(reads, queue, reads.data)
 
         def page(failed=False):
             return reader.rollout_page_json(
@@ -425,7 +432,7 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
 
             # A busy feed can return every row. Do not fetch the entire evaluation a second time.
             def whole(name, sequence, **kwargs):
-                return replace(prefix_changes(name, 0, **kwargs), sequence=sequence)
+                return replace(prefix_changes(name, 0, **kwargs), sequence=sequence, complete=True)
 
             feed.setattr(queue, "prefix_changes", whole)
             full_reads = Mock(wraps=queue.items)
@@ -445,3 +452,53 @@ def test_ended_rollout_pages_recheck_replacements_and_retention_during_lookup(tm
         monkeypatch.setattr(queue, "read_items", expire)
         assert page(True)["total"] == 0
         assert page()["rollouts"][0]["state"] == "waiting"
+
+
+@pytest.mark.property
+@hypothesis.settings(max_examples=8, deadline=None)
+@given(st.booleans(), st.booleans(), st.booleans())
+@example(False, False, False)
+@example(True, True, True)
+def test_retention_between_changed_rows_and_count_does_not_cache_deleted_rollouts(
+    lowest_first: bool, reverse: bool, same_count: bool
+) -> None:
+    with TemporaryDirectory() as folder, ended_rollouts(Path(folder)) as (reads, queue, add):
+        reader = EvaluationReads(reads, queue, reads.data)
+
+        def page(source):
+            return source.rollout_page_json(
+                "math",
+                "e1",
+                offset=0,
+                limit=1,
+                calls=False,
+                state="all" if lowest_first else "failed",
+                lowest_first=lowest_first,
+            )
+
+        expired = add(int(reverse), 0, 0.0 if lowest_first else "failed")
+        survivor = add(int(not reverse), 0, 0.75)
+        assert page(reader)["rollouts"][0]["task_index"] == int(reverse)
+        queue.write_metadata(EVALUATIONS_QUEUE, expired, "note", 1)
+        keep = [survivor]
+        if same_count:
+            # A new repeat offsets the deletion, so even the previous count still matches.
+            keep.append(add(int(not reverse), 1, 0.75))
+        prefix_changes = queue.prefix_changes
+
+        def retain_between_reads(name, sequence, **kwargs):
+            # PostgreSQL can see retention between the changed rows and their separate count.
+            delta = prefix_changes(name, sequence, **kwargs)
+            if any(item.id == expired for item in delta.items):
+                assert queue.maintenance.delete_final(finished_before=float("inf"), keep={name: keep}) == 1
+                count = prefix_changes(name, sequence, **kwargs).count
+                assert count == len(delta.items)
+                return replace(delta, count=count)
+            return delta
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(queue, "prefix_changes", retain_between_reads)
+            page(reader)
+        # The delta and the surviving set are the same size, but their identities differ.
+        assert queue.read(EVALUATIONS_QUEUE, expired) is None
+        assert page(reader) == page(EvaluationReads(reads, queue, reads.data))

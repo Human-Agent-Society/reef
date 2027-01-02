@@ -431,7 +431,7 @@ def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_
 
     asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
     with remote_queue(respond) as queue:
-        whole = PrefixChanges(2, tuple(stored), 11)
+        whole = PrefixChanges(2, tuple(stored), 11, complete=True)
         for route in ("changes", "prefix-state-counts"):
             refused.add(route)
             assert queue.prefix_changes("jobs", 11, **asked) == whole
@@ -442,7 +442,7 @@ def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_
         unavailable.clear()
         # The first read: no change of the queue is found, so the next read is a first read again.
         refused.add("changes")
-        assert queue.prefix_changes("jobs", 0, **asked) == PrefixChanges(2, tuple(stored), 0)
+        assert queue.prefix_changes("jobs", 0, **asked) == PrefixChanges(2, tuple(stored), 0, complete=True)
 
 
 def test_changes_keeps_the_latest_row_when_an_item_changes_between_pages():
