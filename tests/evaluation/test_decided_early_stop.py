@@ -656,6 +656,60 @@ def test_the_next_settle_finishes_a_cancel_whose_queue_write_failed(monkeypatch:
 
 
 @pytest.mark.property
+@settings(max_examples=60, deadline=None)
+@given(
+    states=st.lists(st.sampled_from(["queued", "assigned", "finished", "parked"]), min_size=3, max_size=3),
+    template=st.booleans(),
+    failing=st.integers(0, 4),
+    written=st.booleans(),
+)
+@example(states=["parked", "finished", "finished"], template=False, failing=1, written=False)
+@example(states=["finished", "finished", "finished"], template=True, failing=0, written=False)
+def test_the_next_settle_finishes_a_cancel_that_failed_at_any_write(
+    states: list[str], template: bool, failing: int, written: bool
+) -> None:
+    """The ``failing``-th queue write of the cancel fails, before or after it happened (``written``)."""
+    evaluations, queue, store, evaluation_id = make_harness_eval(queued_count=len(states))
+    for state in states:
+        if state == "queued":
+            continue
+        item = present(queue.take(EVALUATIONS_QUEUE, "worker-1", ["evaluation_rollout"]))
+        if state == "finished":
+            result = RolloutResult(RolloutScore.scored(1.0)).to_json()
+            queue.finish(EVALUATIONS_QUEUE, item.id, "worker-1", result)
+        elif state == "parked":
+            parked = {"deferred": True, "final": True, "metadata": {RETRY_WAIT_METADATA: True}}
+            queue.give_back(EVALUATIONS_QUEUE, item.id, "worker-1", error=CAPACITY_WAIT_ERROR, **parked)
+    if template:
+        queue.append(template_work(rollout_of(queue.items(EVALUATIONS_QUEUE)[0])))
+    writes = count()
+
+    def interrupted(write: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            fails = next(writes) == failing
+            if fails and not written:
+                raise OSError("the write failed")
+            result = write(*args, **kwargs)
+            if fails:
+                raise OSError("the reply was lost")
+            return result
+
+        return call
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("cancel_items", "relabel_failed", "write_metadata"):
+            patch.setattr(queue, name, interrupted(getattr(queue, name)))
+        with contextlib.suppress(OSError):
+            evaluations.cancel("s1", evaluation_id)
+    evaluations.results.settle("s1", evaluation_id)
+    assert present(store.read(evaluation_id)).stop_reason == "cancelled"
+    items = queue.items(EVALUATIONS_QUEUE, payload=False)
+    assert all(item.state == "finished" or rollout_cancelled(item) for item in items)
+    assert not any(item.metadata.get(RETRY_WAIT_METADATA) for item in items)
+    assert evaluation_id in store.ended_progress([evaluation_id])
+
+
+@pytest.mark.property
 def test_a_benchmark_is_unscored_exactly_when_every_completion_gives_no_mean() -> None:
     benchmarks = (("bench_a", TASK_NAMES[:2]), ("bench_b", TASK_NAMES[1:3]), ("bench_c", TASK_NAMES[3:]))
     mix = EvaluationCollection(name="mix", average="benchmark", benchmarks=benchmarks)

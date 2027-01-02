@@ -91,6 +91,11 @@ class EvaluationCleanup:
         if stored.finished_at is None or evaluation_id in store.ended_progress([evaluation_id]):
             return
         items = self.reads.rollouts(evaluation_id, scenario, payload=False)
+        if evaluation_stop_reason(stored) == "cancelled":
+            templates = self.reads.templates(evaluation_id, scenario, payload=False)
+            if not all(map(rollout_ended, items)) or not all(template.final for template in templates.values()):
+                self.cancel_rollouts(scenario, store, stored)
+                return
         now = time.time()
         failed_start = False
         if not items:
