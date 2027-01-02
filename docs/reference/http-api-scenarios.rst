@@ -362,6 +362,11 @@ them, and what the scenario serves.
        hold every member at both checks. Without either condition, tasks may arrive later. Deployments with ``evaluation.require-pinned-inputs`` require
        a digest for every policy. Save existing policies again with verified inputs before enabling this setting.
 
+       Each automatic evaluation keeps the ``labels`` of the policy that started it, also after you change the policy.
+       To tell two publications of a policy apart, give each its own label, such as
+       ``{"policy-revision": "2026-11-29.1"}``. Set ``labels`` only once every Reef service of the deployment runs a
+       version that takes them: an older one refuses the stored policy and starts no automatic evaluation with it.
+
    ``activation`` : object or null
        Which new artifacts become active. See `Activation rules <#activation-rules>`__. null restores the default,
        ``always``.
