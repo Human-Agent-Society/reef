@@ -191,7 +191,8 @@ class ScenarioFactory:
         self.local_artifact_dir = local_artifact_dir
         self.experiment_tracker = experiment_tracker
         self.storage = scenario_storage
-        #: This process as the writer of commits, which control assembly sets. None appends without the check.
+        #: This process as the writer of commits, which control assembly sets. None in a process that does not run
+        #: control: it only reads the commits, and leaves the head of the artifact repository alone.
         self.control_writer: ControlWriter | None = None
         self.experiment_reports = (
             experiment_reports if experiment_reports is not None else ExperimentReportQueue(experiment_tracker)
@@ -366,6 +367,7 @@ class ScenarioFactory:
                 checkpoint_head=checkpoint_head,
                 served_at_head=served_at_head,
                 checkpoint=checkpoint,
+                repairs_head=self.control_writer is not None,
             )
             root_artifacts = repository.selection(start_artifact, components.names or (RECORDS_COMPONENT,))
             trainers = self.recovered_trainers(
