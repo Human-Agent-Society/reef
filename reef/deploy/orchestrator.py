@@ -44,6 +44,7 @@ from reef.deploy.configuration import load_service_settings as load_service_sett
 from reef.deploy.diagnostics import startup_report
 from reef.deploy.execution import process_executor_selection, validate_processes
 from reef.deploy.inference import assemble_provider_processes, command_line_config, resolve_model_paths
+from reef.deploy.log_format import configure_logging
 from reef.deploy.process import log_status
 from reef.deploy.stack import _Stack
 from reef.deploy.training import assemble_training_processes, local_model_required
@@ -224,6 +225,7 @@ def run_one_service(config_path: str | None, overrides: dict[str, str] | None, s
     The process starts no other process: the inference engines, the other services and the shared store run on
     their own. It reads and checks the configuration as ``reef serve`` does (``load_deployment``).
     """
+    configure_logging()
     raise_open_file_limit()
     loaded = load_deployment(config_path, overrides)
     log_status(loaded.source)
@@ -525,6 +527,7 @@ def run_service(config_path: str | Path | None = None) -> int:
     selected_config = config_path or os.environ.get("REEF_CONFIG")
     if selected_config is None:
         raise SystemExit("[reef] ERROR: the Reef server process requires REEF_CONFIG")
+    configure_logging()
     raise_open_file_limit()
     settings = service_config_from_mapping(load_config(selected_config))
     from reef.deploy.server.startup import build_app

@@ -40,6 +40,13 @@ HEALTH_INTERVAL_SECONDS = 2.0
 STOP_TIMEOUT_SECONDS = 30.0
 
 
+def command_without_values(command: Sequence[str]) -> str:
+    """``command`` for a log: the program and the names of its options. A value can be a secret, such as a token."""
+    options = [index for index, token in enumerate(command) if token.startswith("--")]
+    program = command[: options[0]] if options else command[:1]
+    return " ".join([*program, *(command[index].partition("=")[0] for index in options)])
+
+
 class LocalEngineRuntime(InferenceProxyRuntime):
     """Proxy each request to one local engine, which starts with the model of the first scenario that serves.
 
@@ -113,7 +120,7 @@ class LocalEngineRuntime(InferenceProxyRuntime):
             raise StartupFailedError(f"the local engine cannot start with model {model!r}: {error}") from error
         bindings = {"{model_path}": str(directory), "{served_model_name}": model}
         command = [bindings.get(token, token) for token in self.command]
-        logger.info("starting the local engine for model %s: %s", model, " ".join(command))
+        logger.info("starting the local engine for model %s: %s", model, command_without_values(self.command))
         token = uuid.uuid4().hex
         # The engine stays in this process's group, so the deployment stops it with the Reef server.
         process = subprocess.Popen(
