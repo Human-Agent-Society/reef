@@ -19,7 +19,13 @@ from reef.execution.sandbox.process import LocalExecutor
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
 from reef.harness.runs.run import TaskResult
-from reef.harness.runs.trajectory import final_assistant_text, reader_for
+from reef.harness.runs.trajectory import (
+    TRAJECTORY_READERS,
+    TrajectoryError,
+    final_assistant_text,
+    read_pi_session,
+    reader_for,
+)
 from reef.protocol.evaluation.scores import RolloutScore
 from tests.support.harness_jobs import PI_SEED, harness_backend
 
@@ -317,3 +323,55 @@ def test_cancelled_evaluation_run_leaves_record_dir_absent_for_next_run(cancel_s
         record = json.loads((record_dir / runner_module.RECORD_RUN_FILE).read_text())
         assert (record["task"], record["score"], record["exit_code"], record["failure"]) == ("task", 1.0, 0, None)
         assert {p.name for p in record_dir.iterdir()} == {"session.jsonl", runner_module.RECORD_RUN_FILE}
+
+
+@pytest.mark.property
+@settings(max_examples=40, deadline=None)
+@given(st.text(min_size=1, max_size=6), st.integers(0, 5))
+@example("caf\u00e9", 1)
+@example("a\U0001f600", 2)
+def test_a_log_cut_at_any_byte_keeps_its_complete_events(text, complete):
+    """A killed agent can stop a write at any byte, also inside a character. The same bytes in mid-log are corrupt."""
+    event = json.dumps({"type": "message", "text": text}, ensure_ascii=False).encode("utf-8", "surrogatepass")
+    with TemporaryDirectory() as directory:
+        log = Path(directory) / "session.jsonl"
+        for cut in range(1, len(event)):
+            log.write_bytes(b'{"type": "session"}\n' * complete + event[:cut])
+            assert read_pi_session(Path(directory)) == ({"type": "session"},) * complete
+            log.write_bytes(event[:cut] + b'\n{"type": "session"}\n')
+            with pytest.raises(TrajectoryError, match="corrupt event at line 1"):
+                read_pi_session(Path(directory))
+
+
+WORDS = ["type", "data", "message", "usage", "content", "reason", "error", "agent", "text", "role", "kind", "payload"]
+TYPES = ["session", "message", "assistant/message", "turn/end", "stage/exit", "tool/result", "response_item", "text"]
+LOG_VALUE = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.floats() | st.sampled_from([*TYPES, "assistant", "toolResult"]),
+    lambda inner: st.lists(inner, max_size=3) | st.dictionaries(st.sampled_from(WORDS), inner, max_size=5),
+    max_leaves=12,
+)
+LOG_EVENT = st.dictionaries(st.sampled_from(WORDS), LOG_VALUE, max_size=6).map(
+    lambda event: {**event, "type": event["type"] if isinstance(event.get("type"), str) else "session"}
+)
+
+
+@pytest.mark.property
+@settings(max_examples=150, deadline=None)
+@given(st.sampled_from(sorted(TRAJECTORY_READERS)), st.lists(LOG_EVENT, max_size=6))
+@example("native-jsonl", [{"type": "session", "data": "x"}])
+@example(
+    "pi-session-jsonl", [{"type": "session"}, {"type": "message", "message": {"role": "assistant", "content": 1}}]
+)
+@example("pi-session-jsonl", [{"role": "assistant", "content": ["text"]}])
+def test_no_event_of_an_agent_stops_the_evaluation_of_its_run(format_, events):
+    """The agent writes its log, so the log can hold any JSON object."""
+    worker = TaskEvaluationWorker(
+        replace(get_adapter("pi"), trajectory_format=format_), ZeroScorer(), None, 30.0, LocalExecutor(), False
+    )
+    scored = worker.score_result(TaskResult(0, "", "", tuple(events), ()), "task", None)
+    assert scored.score.is_failed or scored.score.value == 0
+
+
+class ZeroScorer(TaskScorer):
+    def score(self, task: str, result: TaskResult) -> float:
+        return 0.0

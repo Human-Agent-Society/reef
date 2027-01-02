@@ -25,6 +25,7 @@ A reader that Reef does not bundle is named by the reference
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import tempfile
@@ -37,7 +38,7 @@ from typing import Any
 from reef.core.plain_files import copy_plain_tree
 from reef.core.plugin_references import PluginConfigError
 from reef.core.plugins import resolve_plugin_class
-from reef.protocol.base import ReefError
+from reef.protocol.base import JsonValue, ReefError
 
 
 class TrajectoryError(ReefError):
@@ -127,6 +128,32 @@ def session_copy(path: Path) -> Iterator[Path]:
         yield copied
 
 
+def parse_json(text: str | bytes) -> JsonValue:
+    """The JSON value of ``text``, which an agent wrote. ``ValueError`` when it is none: bytes that are not UTF-8, as
+    a write that stops inside a character leaves, text that is not JSON, and a number or a nesting over a limit."""
+    try:
+        return json.loads(text.decode("utf-8") if isinstance(text, bytes) else text)
+    except (RecursionError, TypeError) as exc:
+        raise ValueError(f"not a JSON text that Reef reads: {exc}") from exc
+
+
+def mapping(value: object) -> Mapping[str, Any]:
+    """``value`` when it is an object, else an empty one. An agent can write any value in its log."""
+    return value if isinstance(value, Mapping) else {}
+
+
+def sequence(value: object) -> Sequence[Any]:
+    """``value`` when it is an array, else an empty one."""
+    return value if isinstance(value, list | tuple) else ()
+
+
+def token_count(value: object) -> int:
+    """The whole part of ``value`` when it is a finite number, else 0."""
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else 0
+    return value if isinstance(value, int) else 0
+
+
 def _read_jsonl_tree(path: Path, label: str) -> tuple[dict[str, Any], ...]:
     """Every ``*.jsonl`` under ``path`` in path order, one event object per line.
 
@@ -139,13 +166,14 @@ def _read_jsonl_tree(path: Path, label: str) -> tuple[dict[str, Any], ...]:
 def read_jsonl_file(file: Path, label: str) -> list[dict[str, Any]]:
     """One event object per line of ``file``, with the tolerance of ``_read_jsonl_tree``."""
     events: list[dict[str, Any]] = []
-    lines = file.read_text(encoding="utf-8").removesuffix("\n").split("\n")
+    # Each line is decoded alone: only the last one can be torn, also inside a character.
+    lines = file.read_bytes().removesuffix(b"\n").split(b"\n")
     for index, line in enumerate(lines):
         if not line.strip():
             continue
         try:
-            event = json.loads(line)
-        except json.JSONDecodeError as exc:
+            event = parse_json(line)
+        except ValueError as exc:
             if index == len(lines) - 1:
                 break  # torn tail from a crash mid-write; the event never landed
             raise TrajectoryError(f"{label} {file} has a corrupt event at line {index + 1}") from exc
@@ -346,7 +374,7 @@ class PiSessionReader(TrajectoryReader):
                 work["steps"] += 1
                 parts = message.get("content")
                 work["tool_calls"] += sum(
-                    isinstance(part, Mapping) and part.get("type") == "toolCall" for part in parts or ()
+                    isinstance(part, Mapping) and part.get("type") == "toolCall" for part in sequence(parts)
                 )
                 usage = message.get("usage")
             elif type_ in ("compaction", "branch_summary"):
@@ -356,8 +384,10 @@ class PiSessionReader(TrajectoryReader):
                     work["tool_errors"] += 1
                 continue
             if isinstance(usage, Mapping):
-                work["input_tokens"] += sum(int(usage.get(key) or 0) for key in ("input", "cacheRead", "cacheWrite"))
-                work["output_tokens"] += int(usage.get("output") or 0)
+                work["input_tokens"] += sum(
+                    token_count(usage.get(key)) for key in ("input", "cacheRead", "cacheWrite")
+                )
+                work["output_tokens"] += token_count(usage.get("output"))
         return {} if work is None else {"root": work}
 
 
@@ -473,11 +503,14 @@ class DeepseekSessionReader(TrajectoryReader):
                 continue
             elif type_ == "tool/result" and isinstance(message := event.get("message"), Mapping):
                 # A log before version 4 has the flag in a ``tool-result`` block, a later one in the message.
-                results = [message, *(block for block in message.get("content") or () if isinstance(block, Mapping))]
+                results = [
+                    message,
+                    *(block for block in sequence(message.get("content")) if isinstance(block, Mapping)),
+                ]
                 work["tool_errors"] += any(bool(result.get("isError")) for result in results)
             elif type_ == "assistant/message" and isinstance(usage := event.get("usage"), Mapping):
-                work["input_tokens"] += int(usage.get("inputTokens") or 0)
-                work["output_tokens"] += int(usage.get("outputTokens") or 0)
+                work["input_tokens"] += token_count(usage.get("inputTokens"))
+                work["output_tokens"] += token_count(usage.get("outputTokens"))
         return {} if work is None else {"root": work}
 
 
@@ -500,13 +533,14 @@ class HermesSessionReader(TrajectoryReader):
         events: list[dict[str, Any]] = []
         for file in sorted(Path(path).rglob("session_*.json")):
             try:
-                snapshot = json.loads(file.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
+                snapshot = parse_json(file.read_bytes())
+            except ValueError as exc:
                 raise TrajectoryError(f"hermes session {file} is not valid JSON") from exc
-            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("messages"), list):
+            messages = snapshot.pop("messages", None) if isinstance(snapshot, dict) else None
+            if not isinstance(snapshot, dict) or not isinstance(messages, list):
                 raise TrajectoryError(f"hermes session {file} is not a session snapshot with a messages list")
-            events.append({"type": "session", **{key: value for key, value in snapshot.items() if key != "messages"}})
-            for message in snapshot["messages"]:
+            events.append({"type": "session", **snapshot})
+            for message in messages:
                 if not isinstance(message, dict):
                     raise TrajectoryError(f"hermes session {file} holds a message that is not an object")
                 events.append({"type": "message", **message})
@@ -542,8 +576,8 @@ class HermesSessionReader(TrajectoryReader):
                 work["steps"] += 1
                 work["tool_calls"] += len(calls) if isinstance(calls := event.get("tool_calls"), list) else 0
                 if isinstance(usage := event.get("usage"), Mapping):
-                    work["input_tokens"] += int(usage.get("prompt_tokens") or 0)
-                    work["output_tokens"] += int(usage.get("completion_tokens") or 0)
+                    work["input_tokens"] += token_count(usage.get("prompt_tokens"))
+                    work["output_tokens"] += token_count(usage.get("completion_tokens"))
         return {} if work is None else {"root": work}
 
 
@@ -575,8 +609,8 @@ class OpencodeSessionReader(TrajectoryReader):
 
         def decoded(table: str, row_id: str, data: str) -> dict[str, Any]:
             try:
-                value = json.loads(data)
-            except json.JSONDecodeError as exc:
+                value = parse_json(data)
+            except ValueError as exc:
                 raise TrajectoryError(f"opencode {table} {row_id} in {database_path} is not valid JSON") from exc
             if not isinstance(value, dict):
                 raise TrajectoryError(f"opencode {table} {row_id} in {database_path} is not an object")
@@ -682,15 +716,15 @@ class NativeSessionReader(TrajectoryReader):
         work: dict[str, dict[str, int]] = {}
         agent: str | None = None
         for event in trajectory:
-            type_, data = event.get("type"), event.get("data") or {}
+            type_, data = event.get("type"), mapping(event.get("data"))
             if type_ == "session":
                 agent = str(data.get("agent") or "root")
                 work.setdefault(agent, dict.fromkeys(AGENT_COUNTERS, 0))["turns"] += 1
             elif agent is None:
                 continue
             elif type_ in ("assistant/message", "context/compacted") and isinstance(data.get("usage"), Mapping):
-                work[agent]["input_tokens"] += int(data["usage"].get("input_tokens", 0) or 0)
-                work[agent]["output_tokens"] += int(data["usage"].get("output_tokens", 0) or 0)
+                work[agent]["input_tokens"] += token_count(data["usage"].get("input_tokens"))
+                work[agent]["output_tokens"] += token_count(data["usage"].get("output_tokens"))
             elif type_ == "step/start":
                 work[agent]["steps"] += 1
             elif type_ == "tool/call":
@@ -717,7 +751,13 @@ def final_assistant_text(trajectory: Sequence[Mapping[str, Any]]) -> str | None:
         if isinstance(content, str):
             return content
         if isinstance(content, list):
-            texts = [part["text"] for part in content if part.get("type") in ("text", "output_text")]
+            texts = [
+                part["text"]
+                for part in content
+                if isinstance(part, Mapping)
+                and part.get("type") in ("text", "output_text")
+                and isinstance(part.get("text"), str)
+            ]
             if texts:
                 return "\n".join(texts)
     return None
@@ -734,7 +774,7 @@ def failed_trial_error(trajectory: Sequence[Mapping[str, Any]]) -> str:
 def root_header(trajectory: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
     """The root's ``session`` line of a native-jsonl trajectory (the agents' files sort first); empty for other formats."""
     for event in trajectory:
-        data = event.get("data") or {}
+        data = mapping(event.get("data"))
         if event.get("type") == "session" and str(data.get("agent") or "root") == "root":
             return data
     return {}
@@ -747,11 +787,11 @@ def stage_path(trajectory: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     errors: dict[str, Mapping[str, Any]] = {}
     agent: str | None = None
     for event in trajectory:
-        type_, data = event.get("type"), event.get("data") or {}
+        type_, data = event.get("type"), mapping(event.get("data"))
         if type_ == "session":
             agent = str(data.get("agent") or "root")
         elif type_ == "turn/end" and agent is not None:
-            details = data.get("reason") or {}
+            details = mapping(data.get("reason"))
             kind = details.get("kind")
             if kind == "error" and isinstance(details.get("error"), Mapping):
                 errors[agent] = details["error"]
