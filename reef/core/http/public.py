@@ -192,6 +192,7 @@ ROUTES = MappingProxyType(
         ),
         "scenario_files.get_jobs": PublicRoute("GET", "/reef/scenarios/{scenario}/jobs", access="read"),
         "scenario_files.get_job": PublicRoute("GET", "/reef/scenarios/{scenario}/jobs/{job_id}", access="read"),
+        "scenario_files.get_owner_jobs": PublicRoute("GET", "/reef/namespaces/{owner}/jobs", access="read"),
         "scenario_files.get_requests": PublicRoute("GET", "/reef/scenarios/{scenario}/requests", access="read"),
         "scenarios.get_scenarios": PublicRoute("GET", "/reef/scenarios", access="read"),
         "scenarios.get_scenario_settings": PublicRoute("GET", "/reef/scenarios/{scenario}/settings", access="read"),
