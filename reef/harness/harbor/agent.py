@@ -67,6 +67,7 @@ from reef.harness.harbor.node_runtime import (
     node_cpu,
 )
 from reef.harness.harbor.rollouts import COMMAND_FILE
+from reef.harness.harbor.shared_agent import LINK_SHARED_AGENT
 from reef.harness.harbor.uv_runtime import (
     glibc_version,
     python_pip_platform,
@@ -432,7 +433,8 @@ class AdapterAgent(BridgedAgent):
     it: the agent then bridges the container's ``127.0.0.1:<bridge_port>`` to
     it while the command runs (:meth:`bridged`). ``packages`` and
     ``commands`` are the npm install's more packages and commands, which an
-    npm agent's bundle holds (``agent_bundle``).
+    npm agent's bundle holds (``agent_bundle``). ``shared_agent`` is true when the container has the agent's prepared
+    files at ``SHARED_AGENT_MOUNT`` (``reef.harness.harbor.shared_agent``).
     Purpose: it is the base of ``TreeAgent``, which the agent spec of a Harbor
     trial names (``tree_agent``); Harbor builds it with these keyword arguments.
     """
@@ -465,9 +467,11 @@ class AdapterAgent(BridgedAgent):
         commands: Mapping[str, str] | None = None,
         extras: Sequence[str] = (),
         overrides: Sequence[str] = (),
+        shared_agent: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(logs_dir, version=version, **kwargs)
+        self.shared_agent = shared_agent
         self.reader = reader_for(trajectory_format)
         if install_kind not in CONTAINER_INSTALL_KINDS:
             raise ValueError(f"install kind {install_kind!r} cannot install in a task's container")
@@ -612,7 +616,13 @@ class AdapterAgent(BridgedAgent):
         runs the package's install scripts offline with ``npm rebuild``. A glibc image also gets the Node that Reef
         uploads. The Node builds for musl need libraries that a bare musl image lacks, so a musl image uses the Node
         of its packages.
+
+        With ``shared_agent``, all of this happened once on the Docker host, and the container only links to the result.
         """
+        if self.shared_agent:
+            linked = await environment.exec(command=LINK_SHARED_AGENT, user="root")
+            if linked.return_code == 0:
+                return
         if await self.has_prebaked_runtime(environment):
             return
         root = shlex.quote(CONTAINER_AGENT_ROOT)

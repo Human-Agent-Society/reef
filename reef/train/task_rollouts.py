@@ -23,7 +23,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,7 @@ from reef_client.sse import synthesize_sse_events
 from reef.core.errors import inference_aborted
 from reef.core.evaluation.policy import RolloutRequest
 from reef.core.evaluation.requests import rename_legacy_sandbox_key
-from reef.execution.sandbox.relay import read_request_body
+from reef.execution.sandbox.relay import CallServer, read_request_body
 from reef.execution.sandbox.task_environment import task_images_from_environ
 from reef.harness.harbor.rollouts import RolloutRow, TaskLab, TaskRolloutError, TaskRolloutRunner
 from reef.protocol.base import finite_float
@@ -347,7 +347,7 @@ class ChatEndpoint:
     def __init__(self, chat: RolloutChat, captures: TrainingCaptures | None = None) -> None:
         self.chat = chat
         self.captures = TrainingCaptures() if captures is None else captures
-        self.server: ThreadingHTTPServer | None = None
+        self.server: CallServer | None = None
         self.url = ""
 
     def __enter__(self) -> ChatEndpoint:
@@ -393,7 +393,7 @@ class ChatEndpoint:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = CallServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, name="task-rollout-chat", daemon=True).start()
         return self

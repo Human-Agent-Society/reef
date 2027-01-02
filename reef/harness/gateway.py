@@ -24,7 +24,7 @@ import secrets
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from typing import Any, ClassVar
 
 from reef_client.provider_protocol import (
@@ -39,7 +39,7 @@ from reef_client.serve import CapturedTurn, Exchange, Relay
 from reef_client.upstream import UpstreamPool
 
 from reef.core.http.wire import parse_content_length
-from reef.execution.sandbox.relay import read_request_body
+from reef.execution.sandbox.relay import CallServer, read_request_body
 from reef.harness.capture import CaptureObserver
 from reef.harness.runs.model_binding import ModelBinding
 
@@ -121,7 +121,7 @@ class AgentGateway:
         self.observer = observer
         self.address = host
         self.token = secrets.token_urlsafe(24)
-        self.server: ThreadingHTTPServer | None = None
+        self.server: CallServer | None = None
         self.pool = UpstreamPool()
 
     @property
@@ -138,8 +138,7 @@ class AgentGateway:
     def start(self) -> None:
         if self.pool.closed:
             self.pool = UpstreamPool()
-        server = ThreadingHTTPServer((self.address, 0), self.handler_class())
-        server.daemon_threads = True
+        server = CallServer((self.address, 0), self.handler_class())
         threading.Thread(target=server.serve_forever, name="reef-agent-gateway", daemon=True).start()
         self.server = server
 

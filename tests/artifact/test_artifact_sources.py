@@ -41,6 +41,7 @@ from reef.artifact.sources import (
     HuggingFaceRevisionFiles,
     S3PrefixFiles,
     S3Reader,
+    SourceChangedError,
     SourceFiles,
     model_directory,
     read_reference,
@@ -372,7 +373,8 @@ def test_first_failure_stops_the_queue_even_when_the_consumer_waits_for_every_fu
 
 class S3Server(ThreadingHTTPServer):
     """An HTTP server that answers boto3 as S3 does for ``objects``, keys to bytes, in every bucket. It ends the
-    data of a key in ``cut`` early, each time, and answers with another part of a key in ``shifted`` than asked."""
+    data of a key in ``cut`` early, each time, and answers with another part of a key in ``shifted`` than asked. While
+    ``stall`` is set, an answer stops after its first half."""
 
     daemon_threads = True
 
@@ -381,6 +383,8 @@ class S3Server(ThreadingHTTPServer):
         self.objects: dict[str, bytes] = {}
         self.cut: set[str] = set()
         self.shifted: set[str] = set()
+        self.stall = threading.Event()
+        self.resumed = threading.Event()
 
 
 class S3Handler(BaseHTTPRequestHandler):
@@ -405,8 +409,12 @@ class S3Handler(BaseHTTPRequestHandler):
             self.answer(200, f"<ListBucketResult>{contents}</ListBucketResult>".encode())
             return
         key = request.path.split("/", 2)[2]
-        data = self.server.objects[key]
-        if "Range" in self.headers:
+        data = self.server.objects.get(key)
+        if data is None:
+            self.answer(404, b"")
+        elif self.headers.get("If-Match", f'"{len(data)}"') != f'"{len(data)}"':
+            self.answer(412, b"")
+        elif "Range" in self.headers:
             start, last = self.headers["Range"].removeprefix("bytes=").split("-")
             first = int(start) + (key in self.server.shifted)
             part = data[first : int(last or len(data)) + 1]
@@ -420,6 +428,10 @@ class S3Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
+            if self.server.stall.is_set():
+                self.wfile.write(data[: len(data) // 2])
+                self.server.resumed.wait(30)
+                data = data[len(data) // 2 :]
             self.wfile.write(data[:-1] if cut else data)
             self.close_connection = cut
 
@@ -467,14 +479,33 @@ def test_multipart_and_single_part_retries_restore_the_original_tree(tmp_path: P
 def test_an_import_that_has_to_stop_ends_within_a_large_s3_object(
     tmp_path: Path, s3_server: S3Server, operation: str
 ) -> None:
-    # boto3 downloads an object of this size in parts, and stage_files reads it in one stream.
+    # copy_into downloads an object of this size in ranges, and stage_files reads it in one stream.
     s3_server.objects = {"set/weights.bin": bytes(64 << 20)}
     files = S3Reader(f"http://127.0.0.1:{s3_server.server_port}").open("s3://bucket/set")
     files.checkpoint = Mock(check=Mock(side_effect=[None] * 3 + [WorkerStoppedError("the worker stops")] * 100))
-    with pytest.raises(WorkerStoppedError):
-        files.copy_into(tmp_path) if operation == "copy_into" else files.stage_files(tmp_path, ["weights.bin"])
-    written = sum(path.stat().st_size for path in tmp_path.iterdir())
+    if operation == "copy_into":
+        s3_server.stall.set()
+    try:
+        with pytest.raises(WorkerStoppedError):
+            files.copy_into(tmp_path) if operation == "copy_into" else files.stage_files(tmp_path, ["weights.bin"])
+    finally:
+        s3_server.resumed.set()
+    # A download in ranges makes the file with its full size, so count the blocks that were written.
+    written = sum(path.stat().st_blocks * 512 for path in tmp_path.iterdir())
     assert written < 64 << 20
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("replacement", [None, bytes(9 << 20)])
+def test_a_large_s3_object_that_changed_after_the_listing_is_not_imported(
+    tmp_path: Path, s3_server: S3Server, replacement: bytes | None
+) -> None:
+    s3_server.objects = {"set/weights.bin": bytes(10 << 20)}
+    files = S3Reader(f"http://127.0.0.1:{s3_server.server_port}").open("s3://bucket/set")
+    files.paths()
+    s3_server.objects = {} if replacement is None else {"set/weights.bin": replacement}
+    with pytest.raises(SourceChangedError):
+        files.copy_into(tmp_path)
 
 
 # Fixes: a4518b4ce

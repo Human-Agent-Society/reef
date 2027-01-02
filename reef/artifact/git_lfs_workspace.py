@@ -7,6 +7,8 @@ of the lifetime of a workspace.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import shutil
 import stat
@@ -52,8 +54,11 @@ from reef.artifact.git_lfs_tree import (
     text_data,
     tree_change,
 )
+from reef.artifact.ranged_downloads import RangedDownloadError, RemoteFile, download_files, reached_directly
 from reef.storage import durable_files
 from reef.storage.staging import staging_directory
+
+logger = logging.getLogger(__name__)
 
 #: How many uploads to a remote repository keep their LFS objects in the clone: the version that serves and the next.
 KEPT_UPLOADS = 2
@@ -64,6 +69,9 @@ COMMITTER = "Reef Repository Backend <reef-artifacts@localhost>"
 #: The prefix of the clone's own refs, one for each commit that the clone fetched or made. They keep the commits in the
 #: clone, and tell the remote which history a fetch need not send. No remote has them.
 CLONE_COMMIT_REFS = "refs/reef-commits/"
+#: The fewest bytes of one checkout that ``fetch_objects`` downloads in ranges. Git LFS has fewer before the processes
+#: of a ranged download have started.
+MIN_RANGED_BYTES = 64 << 20
 # Backend instances in one process can share a working directory.
 WORKSPACE_LOCKS: dict[Path, RLock] = {}
 FETCH_LOCKS: dict[Path, Lock] = {}
@@ -565,11 +573,50 @@ class GitWorkspace:
                 "/" + re.sub(r"[\\*?\[,]|\s\Z", lambda special: "?" * len(special[0].encode()), path) for path in paths
             )
             only = ("--include", ",".join(f"{name}**" if name.endswith("/") else name for name in names))
-        self.client.git("-c", f"lfs.storage={storage.resolve()}", "lfs", "fetch", *only, "origin", commit)
+        self.fetch_objects(
+            storage.resolve(), {(object_id, size) for _, object_id, size in missing}, (*only, "origin", commit)
+        )
         for path, object_id, byte_count in missing:
             # Only this checkout links the objects of its own storage.
             if not link_lfs_object(storage / "objects", path, object_id, byte_count, None):
                 raise ArtifactPublicationError(f"the repository has no LFS object {object_id} of {commit}")
+
+    def fetch_objects(self, storage: Path, missing: Collection[tuple[str, int]], selection: tuple[str, ...]) -> None:
+        """Get the LFS objects ``missing``, each an ID and its byte count, from the remote into the LFS ``storage``.
+        ``selection`` holds the options and arguments of ``git lfs fetch`` that select them.
+
+        Git LFS gets each object over one connection, which an object store limits. So Git LFS only asks the remote
+        where the objects are, and ``download_files`` gets them in parts. ``git lfs fetch`` gets what that cannot: from
+        a remote without HTTP or without ranges, through a proxy, or with a Git LFS before 3.7, which does not tell
+        where the objects are."""
+        fetch = ("-c", f"lfs.storage={storage}", "lfs", "fetch")
+        if sum(size for _, size in missing) >= MIN_RANGED_BYTES:
+            try:
+                self.fetch_ranges(storage, self.client.git(*fetch, "--dry-run", "--json", *selection), missing)
+            except (ArtifactPublicationError, RangedDownloadError, ValueError) as exc:
+                logger.info("Git LFS downloads the objects of %s whole: %s", self.encoded_scenario, exc)
+            else:
+                return
+        self.client.git(*fetch, *selection)
+
+    def fetch_ranges(self, storage: Path, listing: str, missing: Collection[tuple[str, int]]) -> None:
+        """Download the objects ``missing`` from the places that ``listing`` names, the JSON of ``git lfs fetch``.
+
+        An object gets its name in ``storage`` when its SHA-256 is right, since Git LFS takes a file there by its size.
+        Raise ``ValueError`` when the listing does not give each object an HTTP URL that no proxy serves."""
+        downloads = listed_downloads(listing)
+        with tempfile.TemporaryDirectory(prefix="ranges-", dir=storage.parent) as temporary:
+            files = []
+            for object_id, size in sorted(missing):
+                url, headers = downloads.get(object_id, ("", {}))
+                if not reached_directly(url):
+                    raise ValueError("the remote names no direct HTTP address for an object")
+                files.append(RemoteFile(url, Path(temporary) / object_id, size, headers, sha256=object_id))
+            download_files(files)
+            for file in files:
+                stored = lfs_object_path(storage / "objects", file.target.name)
+                stored.parent.mkdir(parents=True, exist_ok=True)
+                file.target.replace(stored)
 
     @contextmanager
     def writing_objects(self) -> Iterator[None]:
@@ -580,3 +627,19 @@ class GitWorkspace:
             return
         with LocalLFSObjects(self.local_repository).writing():
             yield
+
+
+def listed_downloads(listing: str) -> dict[str, tuple[str, dict[str, str]]]:
+    """The URL and the request headers of each object by its ID, in the JSON of ``git lfs fetch --dry-run --json``.
+    Raise ``ValueError`` for other text."""
+    # Git LFS can write lines of progress before the JSON.
+    _, brace, document = listing.partition("{")
+    downloads = {}
+    try:
+        for transfer in json.loads(brace + document)["transfers"]:
+            action = transfer.get("actions", {}).get("download")
+            if action is not None:
+                downloads[str(transfer["oid"])] = (str(action["href"]), dict(action.get("header") or {}))
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("Git LFS listed its downloads in another form") from exc
+    return downloads
