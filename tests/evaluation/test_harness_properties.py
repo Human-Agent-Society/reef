@@ -2,6 +2,7 @@
 
 import json
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -177,6 +178,38 @@ def test_a_wave_retries_only_the_missing_task_repeats(completed, repeats):
             assert replay == records and len(backend.history.runs) == len(expected)
             assert not any(calls[2:])
             assert calls[:2] == [[task for task, _ in expected], [task for task, _ in missed]]
+
+
+@pytest.mark.property
+@settings(max_examples=15, deadline=None)
+@given(st.lists(st.lists(st.integers(0, 2), min_size=2, max_size=2), min_size=2, max_size=5))
+@example([[0, 0], [1, 0], [0, 0]])
+def test_a_changed_task_directory_never_reuses_the_score_of_its_earlier_files(versions):
+    """One evaluator serves many jobs. Each task's score belongs to the files that the run read."""
+    with TemporaryDirectory() as root:
+        backend, _ = harness_backend(Path(root), lambda workspace, services: None)
+        with closing(backend):
+            evaluator = backend.evaluator
+            evaluator.descriptor = replace(evaluator.descriptor, task_on_stdin=False, takes_task_directory=True)
+            backend.history.add_candidate(PI_SEED, step=1, origin="seed")
+            directories = [Path(root) / f"task-{index}" for index in range(2)]
+            for directory in directories:
+                directory.mkdir()
+
+            def batch(requests):
+                scores = [float((Path(request.task) / "answer.txt").read_text()) for request in requests]
+                return BatchRuns(
+                    len(requests), {i: ScoredRun(RolloutScore(score), None) for i, score in enumerate(scores)}, None
+                )
+
+            evaluator.run_batch = batch
+            for step, answers in enumerate(versions, start=1):
+                for directory, answer in zip(directories, answers, strict=True):
+                    (directory / "answer.txt").write_text(str(answer))
+                records = evaluator.runs(PI_SEED, [str(directory) for directory in directories], repeats=2, step=step)
+                assert [record.score.value for record in records] == [answer for answer in answers for _ in range(2)]
+            distinct = {(task, answer) for answers in versions for task, answer in enumerate(answers)}
+            assert len(backend.history.runs) == 2 * len(distinct)
 
 
 @pytest.mark.property
