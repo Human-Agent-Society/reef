@@ -229,14 +229,15 @@ class TaskJobRollouts:
         if [item.task for item in self.tokens] != ran:
             raise ValueError("TaskJobRollouts.tokens holds the tokens of each rollout that ran, in run order")
         names = {task for task, _ in self.scores.tasks}
-        groups = [sample.group_id for sample in self.samples]
-        seen: list[str | None] = []
-        for group in groups:
-            if not seen or seen[-1] != group:
-                if group in seen or group not in names:
-                    raise ValueError("each task's samples form one contiguous group named by a task of the scores")
-                seen.append(group)
-        if any(groups.count(group) < 2 for group in seen):
+        counts: dict[str, int] = {}
+        previous = None
+        for sample in self.samples:
+            group = sample.group_id
+            if group is None or (group != previous and (group in counts or group not in names)):
+                raise ValueError("each task's samples form one contiguous group named by a task of the scores")
+            counts[group] = counts.get(group, 0) + 1
+            previous = group
+        if any(count < 2 for count in counts.values()):
             raise ValueError("a task's group trains only with two or more samples")
 
     def rewards(self) -> dict[str, tuple[float, ...]]:
@@ -258,20 +259,16 @@ class TaskJobRollouts:
         ``unrenderable_samples`` counts the samples left out for their length (``left_out``), when there are any.
         """
         rollouts = sum(len(scores) for _, scores in self.scores.tasks)
+        by_task: dict[str, list[dict[str, int]]] = {name: [] for name, _ in self.scores.tasks}
+        for item in self.tokens:
+            by_task[item.task].append({"response_tokens": item.response_tokens, "trained_tokens": item.trained_tokens})
         return {
             "rollout_rewards": {name: list(values) for name, values in self.rewards().items()},
             "rollout_samples": len(self.samples),
             "removed_rollouts": rollouts - sum(item.assembled for item in self.tokens),
             "failed_rollouts": self.scores.failed_count(),
             "scored_share": self.scores.scored_share(),
-            "rollout_tokens": {
-                name: [
-                    {"response_tokens": item.response_tokens, "trained_tokens": item.trained_tokens}
-                    for item in self.tokens
-                    if item.task == name
-                ]
-                for name, _ in self.scores.tasks
-            },
+            "rollout_tokens": by_task,
             "rollout_response_tokens": sum(item.response_tokens for item in self.tokens),
             "rollout_trained_tokens": sum(item.trained_tokens for item in self.tokens),
             **({"unrenderable_samples": self.left_out} if self.left_out else {}),

@@ -3,7 +3,6 @@ and restart-safe tombstone reclamation."""
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import json
 import logging
@@ -15,7 +14,6 @@ import stat
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -31,8 +29,12 @@ from reef.train.slime_backend.checkpoints import (
     published_export_directory,
     read_root_id,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import (
+    RetentionCandidate,
+    RetentionSettings,
+    retention_plan,
+)
 
-POLICIES = {"latest", "best_reward"}
 Inventory = tuple[list[dict[str, Any]], list[str]]
 
 
@@ -61,73 +63,6 @@ class LockState(threading.local):
 
 
 LOCK_STATE = LockState()
-
-
-@dataclass(frozen=True)
-class RetentionSettings:
-    policy: str = "latest"
-    max_storage_fraction: float | None = 0.8
-    min_free_space_fraction: float = 0.1
-    max_storage_bytes: int | None = None
-    min_free_space_bytes: int | None = None
-
-    def __post_init__(self) -> None:
-        if self.policy not in POLICIES:
-            raise ValueError(f"checkpoint retention policy must be one of {sorted(POLICIES)}, got {self.policy!r}")
-        if self.max_storage_bytes is None and self.max_storage_fraction is None:
-            raise ValueError("checkpoint retention requires a storage cap")
-        if self.max_storage_bytes is not None and self.max_storage_bytes <= 0:
-            raise ValueError("max_storage_bytes must be positive when set")
-        if self.min_free_space_bytes is not None and self.min_free_space_bytes < 0:
-            raise ValueError("min_free_space_bytes must be non-negative")
-        if (self.max_storage_fraction is not None and not 0 < self.max_storage_fraction <= 1) or not (
-            0 <= self.min_free_space_fraction < 1
-        ):
-            raise ValueError("checkpoint storage fractions are out of range")
-        if self.max_storage_bytes is self.min_free_space_bytes is None and (
-            (self.max_storage_fraction or 0) + self.min_free_space_fraction > 1
-        ):
-            raise ValueError("max_storage_fraction + min_free_space_fraction must not exceed 1")
-
-    def capacity_bytes(self, total: int) -> int:
-        configured = self.max_storage_bytes or int(total * (self.max_storage_fraction or 0))
-        return min(configured, total - self.free_floor_bytes(total))
-
-    def free_floor_bytes(self, total: int) -> int:
-        return (
-            int(total * self.min_free_space_fraction)
-            if self.min_free_space_bytes is None
-            else self.min_free_space_bytes
-        )
-
-
-def retention_options(arguments: Sequence[str]) -> tuple[RetentionSettings, list[str]]:
-    """Split Reef's ``--reef-checkpoint-*`` options from ``arguments``; return their config and the other arguments.
-
-    The sizes take a unit (``size_bytes``). An option that is not given keeps
-    its ``RetentionSettings`` default. Raise ``ValueError`` for a config that
-    ``RetentionSettings`` refuses.
-    """
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
-    parser.add_argument("--reef-checkpoint-policy", dest="policy")
-    parser.add_argument("--reef-checkpoint-max-storage-fraction", dest="max_storage_fraction", type=float)
-    parser.add_argument("--reef-checkpoint-min-free-space-fraction", dest="min_free_space_fraction", type=float)
-    parser.add_argument("--reef-checkpoint-max-storage", dest="max_storage_bytes", type=size_bytes)
-    parser.add_argument("--reef-checkpoint-min-free-space", dest="min_free_space_bytes", type=size_bytes)
-    options, remaining = parser.parse_known_args(list(arguments))
-    return RetentionSettings(**vars(options)), remaining
-
-
-def size_bytes(value: str) -> int:
-    """The positive byte count of a size with a unit: ``B``, decimal ``KB`` to ``TB``, or binary ``KiB`` to ``TiB``."""
-    match = re.fullmatch(r"(\d+)\s*(B|[KMGT]i?B)", value.strip(), re.IGNORECASE)
-    if match is None:
-        raise argparse.ArgumentTypeError("size must include a unit such as GB or GiB")
-    unit = match[2].upper()
-    size = int(match[1]) * (1024 if "I" in unit else 1000) ** "BKMGT".index(unit[0])
-    if size <= 0:
-        raise argparse.ArgumentTypeError("size must be positive")
-    return size
 
 
 def checkpoint_record_path(root: Path, rollout_id: int) -> Path:
@@ -1016,19 +951,16 @@ class CheckpointStorage:
         defer_pending: bool = False,
     ) -> dict[str, Any]:
         usage = self._disk_usage(self.root)
-        free_floor = self.config.free_floor_bytes(usage.total)
-        capacity = self.config.capacity_bytes(usage.total)
         records, errors = inventory
         reservation = self._estimate(records)
-        errors = list(errors) + (["cannot estimate one paired checkpoint"] if reservation <= 0 else [])
-        pairs = {int(record["rollout_id"]): record for record in records if record["status"] == "COMPLETE"}
-        pending_exports = {
-            rollout_id: step for rollout_id, pair in pairs.items() if (step := publication_step(pair)) is not None
-        }
-        protected = set(active_rollouts) | pending_exports.keys()
-        protected.update(self._tracker_rollouts())
-        if pairs:
-            protected.add(max(pairs))
+        pairs: dict[int, RetentionCandidate] = {}
+        for record in records:
+            if record["status"] == "COMPLETE":
+                step = publication_step(record)
+                pairs[int(record["rollout_id"])] = RetentionCandidate(
+                    int(record["bytes"]), record.get("reward"), None if step is None else (record["job_id"], step)
+                )
+        protected = {*active_rollouts, *self._tracker_rollouts()}
         source_paths = {path for path in (self.source_hf, self._source_megatron_checkpoint) if path is not None}
         protected.update(
             rollout_id
@@ -1050,53 +982,18 @@ class CheckpointStorage:
                 pending_paths = self.pending_intent_known_paths(pending)
                 known_paths.update(pending_paths)
                 pending_committed_bytes = sum(self._measure(path) for path in pending_paths)
-        unknown = self._unknown_assets(known_paths)
-        live_sizes = {rollout_id: int(record["bytes"]) for rollout_id, record in pairs.items()}
-        keep_ids = protected & live_sizes.keys()
-        kept_bytes = sum(live_sizes[rollout_id] for rollout_id in keep_ids)
-        live_bytes = sum(live_sizes.values())
-        cap_reservation = max(reservation, pending_committed_bytes)
-        remaining_reserve = max(0, reservation - pending_committed_bytes)
-        available_free = usage.free + unowned_deferred_bytes
-        budget = min(
-            capacity - cap_reservation,
-            available_free + live_bytes - remaining_reserve - free_floor,
+        return retention_plan(
+            self.config,
+            pairs,
+            protected=protected,
+            total_bytes=usage.total,
+            free_bytes=usage.free,
+            reservation=reservation,
+            pending_committed_bytes=pending_committed_bytes,
+            unowned_deferred_bytes=unowned_deferred_bytes,
+            errors=errors,
+            unknown=self._unknown_assets(known_paths),
         )
-        for rollout_id in sorted(
-            (rollout_id for rollout_id in pairs if rollout_id not in protected),
-            key=lambda rollout_id: self._rank_key(pairs[rollout_id]),
-        ):
-            if kept_bytes + live_sizes[rollout_id] <= budget:
-                keep_ids.add(rollout_id)
-                kept_bytes += live_sizes[rollout_id]
-        blocked_reasons = errors + ([f"unowned checkpoint assets: {', '.join(unknown)}"] if unknown else [])
-        if kept_bytes + cap_reservation > capacity:
-            blocked_reasons.append("protected checkpoints plus reservation exceed the managed storage cap")
-        if available_free + (live_bytes - kept_bytes) - remaining_reserve < free_floor:
-            blocked_reasons.append("checkpoint reservation would violate the filesystem free-space floor")
-        if blocked_reasons:
-            for rollout_id, step in pending_exports.items():
-                blocked_reasons.append(
-                    f"pending checkpoint publication for job {pairs[rollout_id]['job_id']} step {step} "
-                    f"(rollout {rollout_id})"
-                )
-        return {
-            "blocked": bool(blocked_reasons),
-            "reasons": blocked_reasons,
-            "capacity_bytes": capacity,
-            "min_free_bytes": free_floor,
-            "filesystem_free_bytes": usage.free,
-            "reservation_bytes": reservation,
-            "delete": sorted(live_sizes.keys() - keep_ids),
-        }
-
-    def _rank_key(self, record: Mapping[str, Any]) -> tuple[Any, ...]:
-        rollout_id = int(record["rollout_id"])
-        if self.config.policy == "latest":
-            return (-rollout_id,)
-        if (metric := record.get("reward")) is None:
-            return (1, 0.0, -rollout_id)
-        return (0, -float(metric), -rollout_id)
 
     def _delete(self, record: Mapping[str, Any]) -> None:
         self._validate_record(record)

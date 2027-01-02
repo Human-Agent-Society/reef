@@ -71,12 +71,11 @@ from reef.train.slime_backend.reef_adapters.preflight import PYTORCH_ALLOCATOR_E
 from reef.train.slime_backend.reef_adapters.slime_arguments import (
     configure_reef_loss_args as configure_reef_loss_args_real,
 )
+from reef.train.slime_backend.reef_adapters.training_job.retention import RetentionSettings, retention_options
 from reef.train.slime_backend.reef_adapters.training_job.storage import (
     CheckpointStorage,
-    RetentionSettings,
     _allocated_bytes,
     checkpoint_record_path,
-    retention_options,
     write_hf_export_marker,
 )
 from reef.train.slime_backend.rollout_group import SERVING_FILE, serving_config_digest, serving_session_args

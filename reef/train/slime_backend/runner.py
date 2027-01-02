@@ -32,6 +32,7 @@ from reef.train.learning_rate import (
 )
 from reef.train.slime_backend.arguments import job_slime_arguments
 from reef.train.slime_backend.checkpoints import (
+    JOBS_DIRECTORY,
     PUBLISHED_START,
     START_STATE,
     SlimeRound,
@@ -52,6 +53,11 @@ from reef.train.slime_backend.objectives.native import SLIME_SYNC_ROLLOUT_PATH
 from reef.train.slime_backend.objectives.score_centering import ScoreCentering, settings_from_args
 from reef.train.slime_backend.parameters import SlimeJobParameters
 from reef.train.slime_backend.preparation import prepare_slime_job, slime_payload_steps, to_slime_rollout_data
+from reef.train.slime_backend.publication import (
+    CheckpointPublisher,
+    check_publication_start,
+    publish_saved_checkpoint,
+)
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.reef_adapters.batches import WORKER_SWITCH_KEY, TrainingBatchProcessor
 from reef.train.slime_backend.reef_adapters.preflight import prepare_checkpoint_storage
@@ -97,12 +103,6 @@ from reef.train.slime_backend.rollout_state import (
 )
 from reef.train.slime_backend.rollouts import has_group_baseline
 from reef.train.slime_backend.settings import SlimeSettings
-from reef.train.slime_backend.single_job import (
-    JOBS_DIRECTORY,
-    CheckpointPublisher,
-    check_publication_start,
-    publish_saved_checkpoint,
-)
 from reef.train.task_rollouts import HarborSettings, TooManyRolloutsFailedError, task_name
 
 logger = logging.getLogger(__name__)

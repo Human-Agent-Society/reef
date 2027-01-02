@@ -18,7 +18,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.training_job import TrainingJob
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.train.local_jobs import RESULT_FILE
-from reef.train.slime_backend import component
+from reef.train.slime_backend import driver_handoff
 from reef.train.slime_backend.checkpoints import PUBLISHED_START, SlimeStart, published_start
 from reef.train.slime_backend.reef_adapters.megatron.scheduler_resume import save_scheduler_progress
 from reef.train.slime_backend.reef_adapters.startup import load_start_checkpoint
@@ -39,8 +39,8 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
         stub_slime_parser(Path(directory), patch)
         owner, other = new_service(), new_service()
         owner.root.mkdir(exist_ok=True, parents=True)
-        lock = owner.root / component.DRIVER_LOCK_FILE
-        owner_fd = component.open_lock_file(lock)
+        lock = owner.root / driver_handoff.DRIVER_LOCK_FILE
+        owner_fd = driver_handoff.open_lock_file(lock)
         try:
             assert owner.take_driver_lock(owner_fd) is not None
         finally:
@@ -49,7 +49,7 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
         owner.idle_driver = idle
         owner.is_job_active = busy_polls > 0
         stops = Mock()
-        patch.setattr(component, "stop_driver", stops)
+        patch.setattr(driver_handoff, "stop_driver", stops)
         job = SimpleNamespace(job_id="waiting")
         folder = other.job_directory(job.job_id)
         folder.mkdir(parents=True)
@@ -69,8 +69,8 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
                 stops.assert_not_called()
             polls += 1
 
-        patch.setattr(component, "time", SimpleNamespace(sleep=poll))
-        standby = Mock(lock_file=component.open_lock_file(lock))
+        patch.setattr(driver_handoff, "time", SimpleNamespace(sleep=poll))
+        standby = Mock(lock_file=driver_handoff.open_lock_file(lock))
         try:
             assert other.wait_for_driver_lock(job, folder, standby) is (not cancel)
             assert polls == busy_polls + 1
@@ -87,10 +87,10 @@ def test_driver_handoff_only_after_the_owner_is_idle_and_a_waiter_still_needs_it
             owner.drop_driver_lock()
             other.drop_driver_lock()
         assert not owner.is_driver_requested()
-        assert (owner.root / component.DRIVER_REQUEST_FILE).read_bytes() == b""
+        assert (owner.root / driver_handoff.DRIVER_REQUEST_FILE).read_bytes() == b""
         # A completed or cancelled handoff must leave exactly one slot available again.
-        retry = component.open_lock_file(lock)
-        contender = component.open_lock_file(lock)
+        retry = driver_handoff.open_lock_file(lock)
+        contender = driver_handoff.open_lock_file(lock)
         try:
             assert owner.take_driver_lock(retry) is not None
             assert other.take_driver_lock(contender) is None

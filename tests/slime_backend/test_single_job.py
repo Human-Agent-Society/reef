@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,20 @@ from reef.train.slime_backend.reef_adapters.training_job.storage import (
 )
 from reef.train.slime_backend.single_job import SaveRoot
 from tests.support.objectives import SLIME_ALGORITHMS
+
+
+def test_the_driver_can_import_its_publication_code_without_the_single_job_launcher():
+    # Run in a fresh interpreter, even when the suite already loaded both sides.
+    code = """
+import sys, types
+sys.modules["reef.train.slime_backend.single_job"] = None
+ray = types.ModuleType("ray")
+ray.remote = lambda **kwargs: lambda actor: actor
+sys.modules["ray"] = ray
+from reef.train.slime_backend.runner import SlimeJobRunner
+assert SlimeJobRunner
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 @pytest.mark.property
