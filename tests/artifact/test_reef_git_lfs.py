@@ -37,7 +37,7 @@ from reef.artifact.artifact import (
 )
 from reef.artifact.backend import DefaultStart, RepositoryBackend, RepositoryBackendContext, StoredFiles
 from reef.artifact.composite import compose_snapshot, link_or_copy
-from reef.artifact.git_client import GitClient
+from reef.artifact.git_client import GitClient, RefUpdate
 from reef.artifact.git_lfs import GitLFSArtifactBackend, GitLFSRepositoryBackend
 from reef.artifact.git_lfs_contents import token_config
 from reef.artifact.git_lfs_workspace import (
@@ -45,7 +45,6 @@ from reef.artifact.git_lfs_workspace import (
     WORKSPACE_LOCKS,
     GitWorkspace,
     LocalLFSObjects,
-    RefUpdate,
     encoded_scenario,
     local_directory,
     same_file,
