@@ -1480,7 +1480,8 @@ Lists the benchmarks that the scenario holds directly. The benchmarks of a held 
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count, via}``; ``via`` is null for a hold that the scenario has itself.
+``{scenario, kind, name, split, item_count, via, generation}``; ``via`` is null for a hold that the scenario has itself.
+``generation`` is the value that a conditional release sends (`End a benchmark hold`_).
 
 **Example:**
 
@@ -1495,7 +1496,7 @@ Lists the benchmarks that the scenario holds directly. The benchmarks of a held 
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark",
        "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
-                  "item_count": 1, "via": null}]}
+                  "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75"}]}
 
 Hold a benchmark
 ~~~~~~~~~~~~~~~~
@@ -1565,7 +1566,7 @@ Makes a scenario use the tasks of a benchmark in one split.
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
-       "item_count": 1, "via": null, "synced": true}
+       "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75", "synced": true}
 
 A scenario can hold any benchmark in ``train`` or ``eval``. The ``src`` script of a `recipe run
 <http-api-recipe-runs.rst>`__ trains on the ``train`` tasks.
@@ -1588,6 +1589,20 @@ Ends the hold of a benchmark in one split.
 
    ``split`` : string : required
        ``train`` or ``eval``.
+
+Read the hold before you send ``If-Match``, with `List held benchmarks`_. A service that does not support the header here
+ignores it and releases the hold anyway. Such a service returns holds without ``generation``, so send the header only
+when the hold has a ``generation``. During a rolling upgrade, rely on the header only after you upgrade every process
+that serves the data routes: an upgraded process can answer the read, and an older one the ``DELETE``.
+
+Processes that share one database need a coordinated upgrade instead: stop the older ones first. A hold that an older
+process makes after the upgrade has no valid ``generation``, and each read of the scenario's holds then fails. To repair
+it, find the hold with this query in the database, end it without ``If-Match``, and hold the set again. On PostgreSQL,
+qualify the table with ``storage.data-database-schema``, normally ``reef_data.data_scenario_hold``:
+
+.. code:: sql
+
+   SELECT owner, scenario, kind, name, split FROM data_scenario_hold WHERE generation = '';
 
 **Response:** 200:
 
@@ -1640,7 +1655,8 @@ Lists the trajectory sets that a scenario holds.
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count, via}``; ``via`` is null.
+``{scenario, kind, name, split, item_count, via, generation}``; ``via`` is null. ``generation`` is the value that a
+conditional release sends (`End a trajectory set hold`_).
 
 **Example:**
 
@@ -1655,7 +1671,7 @@ Lists the trajectory sets that a scenario holds.
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "trajectory_set",
        "holds": [{"scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train",
-                  "item_count": 1, "via": null}]}
+                  "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75"}]}
 
 Hold a trajectory set
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1720,7 +1736,7 @@ Makes a scenario train on the trajectories of a set. The deployment must train w
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train",
-       "item_count": 1, "via": null, "synced": true}
+       "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75", "synced": true}
 
 End a trajectory set hold
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1740,6 +1756,10 @@ parameter:
 
    ``split`` : string : train
        Only ``train``.
+
+An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first
+(`List held trajectory sets`_), and during a rolling upgrade wait until every process that serves the data routes is
+upgraded. Stop older processes that share the database before the upgrade. `End a benchmark hold`_ explains both.
 
 **Response:** 200:
 
@@ -1792,7 +1812,8 @@ Lists the collections that a scenario holds. ``item_count`` counts each task of 
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count, via}``; ``via`` is null.
+``{scenario, kind, name, split, item_count, via, generation}``; ``via`` is null. ``generation`` is the value that a
+conditional release sends (`End a collection hold`_).
 
 **Example:**
 
@@ -1807,7 +1828,7 @@ Lists the collections that a scenario holds. ``item_count`` counts each task of 
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "collection",
        "holds": [{"scenario": "my-agent", "kind": "collection", "name": "nightly", "split": "eval",
-                  "item_count": 1, "via": null}]}
+                  "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75"}]}
 
 Hold a collection
 ~~~~~~~~~~~~~~~~~
@@ -1870,7 +1891,7 @@ to the collection or to a collection that it contains.
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "collection", "name": "nightly", "split": "eval",
-       "item_count": 1, "via": null, "synced": true}
+       "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75", "synced": true}
 
 End a collection hold
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1891,6 +1912,10 @@ parameter:
 
    ``split`` : string : required
        ``train`` or ``eval``.
+
+An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first
+(`List held collections`_), and during a rolling upgrade wait until every process that serves the data routes is
+upgraded. Stop older processes that share the database before the upgrade. `End a benchmark hold`_ explains both.
 
 **Response:** 200:
 
@@ -1990,4 +2015,4 @@ scenarios a change to the set reaches, or whether a scenario still uses it.
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard",
        "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "eval",
-                  "item_count": 1, "via": "nightly"}]}
+                  "item_count": 1, "via": "nightly", "generation": null}]}

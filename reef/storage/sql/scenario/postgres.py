@@ -32,6 +32,7 @@ from sqlalchemy import (
     func,
     inspect,
     select,
+    true,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.engine import Connection, Engine
@@ -39,7 +40,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateSchema
 
 from reef.core.closing import CloseErrors
-from reef.core.errors import ScenarioDeletedError
+from reef.core.errors import ScenarioDeletedError, ScenarioNotFoundError
 from reef.core.trainer_stores import TrainerStores
 from reef.protocol.base import ReefError
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -47,6 +48,7 @@ from reef.storage.data.store import DataStore, EvaluationTaskPins
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.automatic import PENDING_EVALUATIONS
 from reef.storage.scenario.commit_history import CommitHistoryScenarioStore
+from reef.storage.scenario.evaluations import EvaluationKey, EvaluationPosition, EvaluationState, EvaluationStore
 from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
@@ -60,6 +62,7 @@ from reef.storage.sql.scenario.evaluations import (
     SQLEvaluationStore,
     active_task_digests,
     evaluation_digest_table,
+    evaluation_key,
     evaluation_labels_table,
     evaluation_model_table,
     evaluation_pending_activation_table,
@@ -68,6 +71,7 @@ from reef.storage.sql.scenario.evaluations import (
     evaluation_start_table,
     evaluation_stop_reason_table,
     evaluation_table,
+    newest_keys_query,
 )
 from reef.storage.sql.scenario.samples import SQLTrainingState, stage_record_log_table, stage_record_table
 from reef.storage.sql.scenario.schema import (
@@ -132,6 +136,11 @@ def postgres_recipe_keys(database_url: str, schema: str) -> frozenset[str]:
             return frozenset(map(str, keys))
     finally:
         engine.dispose()
+
+
+def active_keys(names: Collection[str]) -> list[str]:
+    """The ``active_key`` of the active generation of each of ``names``."""
+    return [hashlib.sha256(name.encode("utf-8")).hexdigest() for name in names]
 
 
 class PostgresRecordDatabase:
@@ -239,16 +248,63 @@ class PostgresRecordDatabase:
     def stored_owners(self, names: Collection[str]) -> dict[str, str]:
         """The owner of each of ``names`` with an active generation (``OwnerReads.stored_owners``), in one query."""
         stores, settings = self._stores, self.settings_table
-        keys = [hashlib.sha256(name.encode("utf-8")).hexdigest() for name in names]
         owner_setting = and_(settings.c.storage_id == stores.c.storage_id, settings.c.name == "owner")
         query = (
             select(stores.c.name, settings.c.value_json)
             .select_from(stores.outerjoin(settings, owner_setting))
-            .where(stores.c.active_key == any_(cast(keys, ARRAY(String))))
+            .where(stores.c.active_key == any_(cast(active_keys(names), ARRAY(String))))
         )
         with self.transaction(single_read=True) as connection:
             rows = connection.execute(query).all()
         return {name: name if value_json is None else json.loads(value_json) for name, value_json in rows}
+
+    def evaluation_store(
+        self, database: SQLScenarioDatabase, storage_id: str, task_files: TaskFileStore | None = None
+    ) -> SQLEvaluationStore:
+        """The artifact evaluations of the generation ``storage_id``, in the transactions of ``database``."""
+        scope = {"storage_id": storage_id}
+        return SQLEvaluationStore(
+            database,
+            ScopedTable(self.evaluation_table, scope=scope),
+            ScopedTable(self.evaluation_start_table, scope=scope),
+            self.evaluation_digest_table,
+            self.evaluation_progress_table,
+            self.evaluation_recipe_call_table,
+            self.evaluation_stop_reason_table,
+            self.evaluation_pending_activation_table,
+            self.evaluation_model_table,
+            self.evaluation_labels_table,
+            task_files,
+        )
+
+    def newest_evaluations(
+        self,
+        names: Collection[str],
+        *,
+        limit: int,
+        state: EvaluationState | None,
+        before: EvaluationPosition | None,
+    ) -> tuple[tuple[str, EvaluationKey], ...]:
+        """The newest evaluations of the active generations of ``names`` (``OwnerReads.newest_evaluations``), in one
+        query. It reads at most ``limit`` index entries of each generation, and then sorts them: an index on the time
+        alone would read the evaluations of every other owner too."""
+        stores, table = self._stores, self.evaluation_table
+        page = (
+            newest_keys_query(table, limit=limit, state=state, before=before, dialect="postgresql")
+            .where(table.c.storage_id == stores.c.storage_id)
+            .correlate(stores)
+            .lateral("page")
+        )
+        query = (
+            select(stores.c.name, page.c.created_at, page.c.evaluation_id, page.c.finished_at)
+            .select_from(stores.join(page, true()))
+            .where(stores.c.active_key == any_(cast(active_keys(names), ARRAY(String))))
+            .order_by(page.c.created_at.desc(), page.c.evaluation_id.collate("C").desc())
+            .limit(limit)
+        )
+        with self.transaction(single_read=True) as connection:
+            rows = connection.execute(query).all()
+        return tuple((name, evaluation_key(*key)) for name, *key in rows)
 
     def read_trainer_stores(self, name: str) -> TrainerStores | None:
         """Read the ``TrainerStores`` of the active generation. A missing or archived name has none."""
@@ -416,20 +472,7 @@ class PostgresScenarioDatabase(SQLScenarioDatabase):
 
     def evaluation_store(self, task_files: TaskFileStore | None = None) -> SQLEvaluationStore:
         """Open the artifact evaluations of this store generation."""
-        scope = {"storage_id": self.storage_id}
-        return SQLEvaluationStore(
-            self,
-            ScopedTable(self._database.evaluation_table, scope=scope),
-            ScopedTable(self._database.evaluation_start_table, scope=scope),
-            self._database.evaluation_digest_table,
-            self._database.evaluation_progress_table,
-            self._database.evaluation_recipe_call_table,
-            self._database.evaluation_stop_reason_table,
-            self._database.evaluation_pending_activation_table,
-            self._database.evaluation_model_table,
-            self._database.evaluation_labels_table,
-            task_files,
-        )
+        return self._database.evaluation_store(self, self.storage_id, task_files)
 
     def commit_history(self) -> SQLCommitHistory:
         """Open the commit history of this store generation."""
@@ -604,6 +647,27 @@ class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins, OwnerRead
 
     def stored_owners(self, scenarios: Collection[str]) -> dict[str, str]:
         return self._database.stored_owners(scenarios)
+
+    def newest_evaluations(
+        self,
+        scenarios: Collection[str],
+        *,
+        limit: int,
+        state: EvaluationState | None = None,
+        before: EvaluationPosition | None = None,
+    ) -> tuple[tuple[str, EvaluationKey], ...]:
+        return self._database.newest_evaluations(scenarios, limit=limit, state=state, before=before)
+
+    @contextmanager
+    def evaluation_reads(self, scenario: str) -> Iterator[EvaluationStore]:
+        """Read the evaluations in one snapshot of the active generation. It does not reserve the name, so it waits for
+        no writer of the scenario."""
+        with self._database.transaction(read_only=True) as connection:
+            storage_id = self._database.active_storage_id(connection, scenario)
+            if storage_id is None:
+                raise ScenarioNotFoundError(f"unknown scenario {scenario!r}")
+            snapshot = PostgresScenarioSnapshot(self._database, connection, storage_id)
+            yield self._database.evaluation_store(snapshot, storage_id)
 
     def holds_scenario(self, scenario: str) -> bool:
         self.wait_for_archive(scenario)

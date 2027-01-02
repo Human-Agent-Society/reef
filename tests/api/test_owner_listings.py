@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
+import math
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient
 
+from reef.control.evaluations.reads.owners import OwnerEvaluations
+from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
+from reef.core.evaluation.requests import ArtifactEvaluationRequest
 from reef.core.http.paging import page_cursor
 from reef.core.work.jobs import JobPayload
 from reef.core.work.queue import NewWork
 from reef.core.work.training import JOBS_QUEUE, job_kind
+from reef.protocol.evaluation.scores import RolloutScore, RolloutScores
 from reef.protocol.training.job_data import JobData
 from reef.storage.data.training_job import TrainingJob
+from reef.storage.scenario.evaluations import EvaluationPosition, EvaluationStart, KeyedEvaluationStore
+from reef.storage.sql.scenario.sqlite import SQLiteScenarioStorage
+from tests.support.coordination import memory_coordination
 from tests.support.job_data import job_data_ref
 from tests.support.trajectory_uploads import TOKEN, dispatcher_for, served, upload_live
 
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 ACME = "/reef/namespaces/acme/jobs"
+RESULT = PolicyEvaluation(
+    PolicyHarness("terminus-2"),
+    PolicyModel("qwen", "tinker://run/sampler"),
+    RolloutScores((("t1", (RolloutScore.scored(1.0),)),)),
+)
 
 
 def queued_job(job_id: str, scenario: str) -> NewWork:
@@ -87,6 +101,25 @@ def test_the_jobs_of_an_owner_are_the_merge_of_the_jobs_of_its_scenarios(tmp_pat
     served(dispatcher, check)
 
 
+@pytest.mark.parametrize("path", ["/reef/namespaces/acme/evaluations", "/reef/scenarios/one/evaluations"])
+def test_a_page_of_evaluations_refuses_a_bad_limit_state_or_cursor(tmp_path: Path, path: str) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    dispatcher.lifecycle.create_scenario("one", owner="acme")
+    bad_cursors = ["x", page_cursor(1), page_cursor(1, "a"), page_cursor(1.0, ""), page_cursor(1.0, "\0")]
+    bad_cursors += [page_cursor(math.nan, "a"), page_cursor(math.inf, "a"), page_cursor(1.0, "\ud800")]
+
+    async def check(client: TestClient) -> None:
+        refused = [{"limit": value} for value in ("0", "-1", "x", str(2**70))]
+        refused += [{"limit": "201"}] if "namespaces" in path else []
+        refused += [{"state": "assigned"}] + [{"before": cursor} for cursor in bad_cursors]
+        for query in refused:
+            response = await client.get(path, params=query, headers=AUTH)
+            assert response.status == 400, query
+        assert (await client.get(path)).status == 401
+
+    served(dispatcher, check)
+
+
 @pytest.mark.parametrize("path", [ACME, "/reef/scenarios/one/jobs"])
 def test_a_page_refuses_a_bad_limit_state_or_cursor(tmp_path: Path, path: str) -> None:
     dispatcher = dispatcher_for(tmp_path, live=upload_live())
@@ -103,6 +136,111 @@ def test_a_page_refuses_a_bad_limit_state_or_cursor(tmp_path: Path, path: str) -
         assert (await client.get(path)).status == 401
 
     served(dispatcher, check)
+
+
+def test_the_evaluations_of_an_owner_are_the_merge_of_its_scenarios_and_load_none(tmp_path: Path) -> None:
+    dispatcher = dispatcher_for(tmp_path, live=upload_live())
+    registry = dispatcher.lifecycle.registry
+    request = ArtifactEvaluationRequest("a", "harness", {"name": "terminus-2"}, task_names=("t1", "t2"))
+    for scenario, owner in (("one", "acme"), ("two", "acme"), ("three", "rival")):
+        dispatcher.lifecycle.create_scenario(scenario, owner=owner)
+
+    def add(scenario: str, evaluation_id: str, created_at: float, *, start_id: str | None = None) -> None:
+        start = None if start_id is None else EvaluationStart(start_id, "0" * 64, "{}")
+        with dispatcher.settings.evaluation_store(scenario) as store:
+            assert isinstance(store, KeyedEvaluationStore)
+            store.create(
+                evaluation_id=evaluation_id, owner="service", request=request, created_at=created_at, start=start
+            )
+
+    def end(scenario: str, evaluation_id: str, *, failed: bool) -> None:
+        with dispatcher.settings.evaluation_store(scenario) as store:
+            if failed:
+                store.fail(evaluation_id, error="stopped", finished_at=100.0)
+            else:
+                store.finish(evaluation_id, result=RESULT, finished_at=100.0)
+            store.keep_ended_progress(evaluation_id, 100.0, None)
+
+    # Equal creation times within a scenario and across two.
+    add("one", "b", 2.0, start_id="request-1")
+    add("two", "a", 2.0)
+    add("one", "d", 2.0)
+    add("two", "e", 1.0)
+    add("three", "c", 2.0)
+    # Every one ends: the service fails a running evaluation without rollouts in the background.
+    for scenario, evaluation_id, failed in (
+        ("one", "b", True),
+        ("two", "e", True),
+        ("two", "a", False),
+        ("one", "d", False),
+        ("three", "c", True),
+    ):
+        end(scenario, evaluation_id, failed=failed)
+    path, one = "/reef/namespaces/acme/evaluations", "/reef/scenarios/one/evaluations"
+
+    async def check(client: TestClient) -> None:
+        merged = []
+        for name in ("one", "two"):
+            listed = await read(client, f"/reef/scenarios/{name}/evaluations", summary="true")
+            merged += [{"scenario": name, **row} for row in listed["evaluations"]]
+        merged.sort(key=lambda row: (row["created_at"], row["evaluation_id"]), reverse=True)
+        assert [row["evaluation_id"] for row in merged] == ["d", "b", "a", "e"]
+        assert [row["start_id"] for row in merged] == [None, "request-1", None, None]
+        for name in ("one", "two", "three"):
+            registry.unload(name)
+        for limit in (1, 2, 4, 200):
+            # The second read takes the ended evaluations from memory.
+            for _ in range(2):
+                assert await pages(client, path, "evaluations", limit=limit) == merged
+        failed = await pages(client, path, "evaluations", state="failed", limit=1)
+        assert [row["evaluation_id"] for row in failed] == ["b", "e"]
+        assert registry.loaded_scenarios() == ()
+
+        # The pages of one scenario, in both forms.
+        for summary in ("true", "false"):
+            rows = await pages(client, one, "evaluations", limit=1, summary=summary)
+            assert [row["evaluation_id"] for row in rows] == ["d", "b"]
+            rows = await pages(client, one, "evaluations", state="finished", summary=summary)
+            assert [row["evaluation_id"] for row in rows] == ["d"]
+        assert len((await read(client, one, limit=1000))["evaluations"]) == 2
+
+        # An evaluation that is added and a scenario that is deleted between two pages.
+        first = await read(client, path, limit=1)
+        add("one", "f", 3.0)
+        end("one", "f", failed=False)
+        assert (await client.delete("/reef/scenarios/two", headers=AUTH)).status == 200
+        rest = await read(client, path, before=first["next"])
+        assert ([row["evaluation_id"] for row in rest["evaluations"]], rest["next"]) == (["b"], None)
+        assert (await read(client, path, limit=1))["evaluations"][0]["evaluation_id"] == "f"
+
+    served(dispatcher, check)
+
+
+def test_a_page_leaves_out_what_changes_between_its_two_reads(tmp_path: Path) -> None:
+    """The keys of a page and its rows are two reads: a scenario can go, and a state can change, between them."""
+    request = ArtifactEvaluationRequest("a", "harness", {"name": "terminus-2"})
+    with closing(SQLiteScenarioStorage(tmp_path)) as storage, closing(memory_coordination()) as coordination:
+        for scenario, evaluation_id in (("one", "a"), ("two", "b"), ("three", "c")):
+            with closing(storage.open(scenario)) as session:
+                session.evaluations.create(
+                    evaluation_id=evaluation_id, owner="service", request=request, created_at=1.0
+                )
+        read_keys = storage.newest_evaluations
+
+        def change_after_read(*args: Any, **kwargs: Any) -> Any:
+            keys = read_keys(*args, **kwargs)
+            storage.archive("two")
+            with closing(storage.open("three")) as session:
+                session.evaluations.fail("c", error="stopped", finished_at=2.0)
+            return keys
+
+        reads = OwnerEvaluations(storage, coordination.work_queue)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(storage, "newest_evaluations", change_after_read)
+            rows, following = reads.page_json(("one", "two", "three"), limit=3, state="running")
+        assert [row["evaluation_id"] for row in rows] == ["a"]
+        # The page was full, so the client goes on after its last key, also when that row is not in the page.
+        assert following == EvaluationPosition(1.0, "a")
 
 
 def test_a_deleted_scenario_does_not_go_to_the_owner_with_its_name(tmp_path: Path) -> None:

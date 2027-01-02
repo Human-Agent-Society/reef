@@ -460,7 +460,7 @@ Metadata keys:
 - ``attempts``: an object of each ended attempt, as a decimal string from 1, to its RolloutAttempt JSON object ({outcome, error, cause, score, trial_exception, started_at, ended_at}); the evaluation worker writes it when an attempt fails or is given back, control archives a final attempt before retrying or resuming it, and evaluation reads expose per-attempt outcomes.
 - ``sandbox_requeue_count``: number of times the worker requeued this rollout at the sandbox provider's request without consuming a retry. Defaults to 0.
 - ``sandbox_stop_record``: provider record used to stop the attempt's sandboxes and confirm they are gone before the rollout runs again. Null or absent when no stop is pending.
-- ``attempt_deadline``: on a template item, {attempt, at}: the Unix time at which its attempt fails when the templates are not ready, and the number of that attempt among those that count, from 1. The evaluation worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.
+- ``attempt_deadline``: on a template item, {attempt, at, waits_for}: the Unix time at which its attempt fails when the templates are not ready, the number of that attempt among those that count, from 1, and, once its builder said that the templates are pending, the builder's reason. The evaluation worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.
 
 ``evaluation_rollout`` items
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

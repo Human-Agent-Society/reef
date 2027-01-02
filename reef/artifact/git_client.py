@@ -80,12 +80,12 @@ class GitClient:
     A command in ``clone_dir`` uses the repository there or none: Git does not go on to a repository above it
     (``GIT_CEILING_DIRECTORIES``), such as the checkout that holds Reef's state.
 
-    ``run`` returns the stripped standard output of a command that ends well. A command that ends with
-    another status, or that the system cannot start, raises ``ArtifactSourceError`` when the caller reads
-    a source (``source_error``) and ``ArtifactPublicationError`` otherwise. The message names the command
-    and the standard error of the command, or the system error when there is no standard error. With
-    ``timeout_s``, a command that takes longer is killed, with the transport processes that Git started, and
-    raises the same error.
+    ``run`` returns the stripped standard output of a command that ends well, and ``records`` the records of one that
+    ends each with a NUL. A command that ends with another status, or that the system cannot start, raises
+    ``ArtifactSourceError`` when the caller reads a source (``source_error``) and ``ArtifactPublicationError``
+    otherwise. The message names the command and the standard error of the command, or the system error when there is
+    no standard error. With ``timeout_s``, a command that takes longer is killed, with the transport processes that Git
+    started, and raises the same error.
 
     A command reads and writes bytes. Text pipes would translate line ends: on Windows each line of the standard input
     would end with a carriage return, which Git takes as part of a path, and everywhere a CRLF of the output is lost.
@@ -124,6 +124,39 @@ class GitClient:
         environment: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> str:
+        return self.raw_output(
+            command,
+            cwd=cwd,
+            source_error=source_error,
+            input_text=input_text,
+            environment=environment,
+            timeout_s=timeout_s,
+        ).strip()
+
+    def records(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        input_text: str | None = None,
+        environment: Mapping[str, str] | None = None,
+    ) -> tuple[str, ...]:
+        """The records that ``command``, a Git command with ``-z``, ends with a NUL each. A record can hold a path, so
+        its whitespace stays."""
+        output = self.raw_output(command, cwd=cwd, input_text=input_text, environment=environment)
+        return tuple(output.split("\0")[:-1])
+
+    def raw_output(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        source_error: bool = False,
+        input_text: str | None = None,
+        environment: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> str:
+        """The standard output of ``command``, whitespace included; ``run`` strips it."""
         ceilings = [str(self.clone_dir.parent), *filter(None, [os.environ.get("GIT_CEILING_DIRECTORIES")])]
         git_environment = {
             "GIT_TERMINAL_PROMPT": "0",
@@ -136,18 +169,14 @@ class GitClient:
         try:
             if timeout_s is not None:
                 return self.run_within(command, timeout_s, cwd=cwd, environment=git_environment, input_text=input_text)
-            return (
-                subprocess.run(
-                    list(command),
-                    cwd=cwd,
-                    check=True,
-                    capture_output=True,
-                    input=None if input_text is None else input_text.encode("utf-8", "surrogateescape"),
-                    env=git_environment,
-                )
-                .stdout.decode("utf-8", "surrogateescape")
-                .strip()
-            )
+            return subprocess.run(
+                list(command),
+                cwd=cwd,
+                check=True,
+                capture_output=True,
+                input=None if input_text is None else input_text.encode("utf-8", "surrogateescape"),
+                env=git_environment,
+            ).stdout.decode("utf-8", "surrogateescape")
         except subprocess.CalledProcessError as exc:
             # The caller reads the text of the standard error from the cause.
             if isinstance(exc.stderr, bytes):
@@ -167,7 +196,7 @@ class GitClient:
         environment: Mapping[str, str],
         input_text: str | None,
     ) -> str:
-        """The stripped standard output of ``command``, which reads ``input_text``. Raise ``TimeoutExpired`` after
+        """The standard output of ``command``, which reads ``input_text``. Raise ``TimeoutExpired`` after
         ``timeout_s`` seconds, and ``CalledProcessError`` for another status than 0. The command gets a process group of
         its own, so a timeout also ends the process that Git started for the remote."""
         with subprocess.Popen(
@@ -196,4 +225,4 @@ class GitClient:
                 raise
         if process.returncode != 0:
             raise subprocess.CalledProcessError(process.returncode, list(command), output, errors)
-        return output.decode("utf-8", "surrogateescape").strip()
+        return output.decode("utf-8", "surrogateescape")

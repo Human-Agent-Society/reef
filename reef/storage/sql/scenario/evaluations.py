@@ -16,6 +16,7 @@ from typing import Any, Literal
 from sqlalchemy import (
     BigInteger,
     Column,
+    ColumnElement,
     Float,
     ForeignKey,
     Identity,
@@ -28,6 +29,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     and_,
+    or_,
     select,
     text,
 )
@@ -42,9 +44,12 @@ from reef.protocol.base import JsonValue, failure_text
 from reef.storage.data.tasks import TaskFileStore
 from reef.storage.scenario.evaluations import (
     AcceptedStart,
+    EvaluationKey,
+    EvaluationPosition,
     EvaluationRecipeCall,
     EvaluationStart,
     EvaluationStartConflictError,
+    EvaluationState,
     EvaluationStateConflictError,
     KeyedEvaluationStore,
     StoredEvaluation,
@@ -207,6 +212,39 @@ def evaluation_start_table(metadata: MetaData, *, foreign_key: str | None = None
             sqlite_where=text("first_work_json IS NOT NULL"),
             postgresql_where=text("first_work_json IS NOT NULL"),
         ),
+    )
+
+
+def code_point_id(column: ColumnElement[str], dialect: str) -> ColumnElement[str]:
+    """``column``, evaluation IDs, in code point order: PostgreSQL otherwise uses the collation of the database."""
+    return column.collate("C") if dialect == "postgresql" else column
+
+
+def newest_keys_query(
+    table: Table, *, limit: int, state: EvaluationState | None, before: EvaluationPosition | None, dialect: str
+) -> Select[float, str, float | None]:
+    """The values of ``evaluation_key`` for ``EvaluationStore.newest_keys``, over every row of ``table`` that the caller
+    adds a condition for."""
+    created_at, evaluation_id = table.c.created_at, code_point_id(table.c.evaluation_id, dialect)
+    query = (
+        select(table.c.created_at, table.c.evaluation_id, table.c.finished_at)
+        .order_by(created_at.desc(), evaluation_id.desc())
+        .limit(limit)
+    )
+    if state is not None:
+        query = query.where(table.c.state == state)
+    if before is not None:
+        # The first condition alone bounds the range of the index.
+        query = query.where(
+            created_at <= before.created_at,
+            or_(created_at < before.created_at, evaluation_id < before.evaluation_id),
+        )
+    return query
+
+
+def evaluation_key(created_at: float, evaluation_id: str, finished_at: float | None) -> EvaluationKey:
+    return EvaluationKey(
+        EvaluationPosition(float(created_at), evaluation_id), None if finished_at is None else float(finished_at)
     )
 
 
@@ -567,18 +605,17 @@ class SQLEvaluationStore(KeyedEvaluationStore):
     def newest_for_list(self, *, limit: int = 50) -> tuple[StoredEvaluation, ...]:
         return self.select_newest(limit, include_task_digests=False)
 
-    def newest_ends(self, *, limit: int = 50) -> tuple[tuple[str, float | None], ...]:
+    def newest_keys(
+        self, *, limit: int = 50, state: EvaluationState | None = None, before: EvaluationPosition | None = None
+    ) -> tuple[EvaluationKey, ...]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
-        table = self.table.table
         with self.database._transaction(write=False) as connection:
-            rows = connection.execute(
-                select(table.c.evaluation_id, table.c.finished_at)
-                .where(self.table.condition())
-                .order_by(table.c.created_at.desc(), table.c.sequence.desc())
-                .limit(limit)
-            ).all()
-        return tuple((str(evaluation_id), None if ended is None else float(ended)) for evaluation_id, ended in rows)
+            query = newest_keys_query(
+                self.table.table, limit=limit, state=state, before=before, dialect=connection.dialect.name
+            )
+            rows = connection.execute(query.where(self.table.condition())).all()
+        return tuple(evaluation_key(created_at, name, finished_at) for created_at, name, finished_at in rows)
 
     def read_for_list(self, evaluation_ids: Sequence[str]) -> tuple[StoredEvaluation, ...]:
         if not evaluation_ids:
@@ -760,6 +797,7 @@ def stored_evaluation(row: RowMapping | Mapping[str, Any]) -> StoredEvaluation:
 __all__ = [
     "SQLEvaluationStore",
     "evaluation_digest_table",
+    "evaluation_key",
     "evaluation_labels_table",
     "evaluation_model_table",
     "evaluation_pending_activation_table",
@@ -768,5 +806,6 @@ __all__ = [
     "evaluation_start_table",
     "evaluation_stop_reason_table",
     "evaluation_table",
+    "newest_keys_query",
     "stored_evaluation",
 ]

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import signal
+import types
 from argparse import Namespace
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -65,3 +69,83 @@ def make_dataset_source(monkeypatch):
         )
 
     return make_source
+
+
+@pytest.fixture
+def stacks():
+    """Build stacks, whose components close after the test (``stack_factory``)."""
+    from tests.support.slime_component_jobs import stack_factory
+
+    with stack_factory() as build:
+        yield build
+
+
+@pytest.fixture
+def build_calls(tmp_path, monkeypatch):
+    """What ``start_slime_runner`` gives the fakes of ``stub_workers``."""
+    from tests.support.slime_component_jobs import stub_workers
+
+    return stub_workers(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def parsed(tmp_path, monkeypatch):
+    """The calls of ``stub_slime_parser``."""
+    from tests.support.slime_driver import stub_slime_parser
+
+    return stub_slime_parser(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def exit_calls(monkeypatch) -> Iterator[list[tuple[Any, ...]]]:
+    """What ``driver.main`` leaves to call at the exit of its process: each function with its arguments.
+
+    Some tests run ``driver.main`` in their own process, whose exit status it must not change.
+    """
+    pytest.importorskip("ray", reason="requires the optional Ray runtime")
+    from reef.train.slime_backend import driver
+
+    calls: list[tuple[Any, ...]] = []
+
+    def _unregister(function: Callable[..., object]) -> None:
+        calls[:] = [call for call in calls if call[0] != function]
+
+    registry = types.SimpleNamespace(register=lambda *call: calls.append(call), unregister=_unregister)
+    monkeypatch.setattr(driver, "atexit", registry)
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        yield calls
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.fixture
+def stepped(tmp_path, parsed):
+    """The component of ``new_service``. A test runs each job (``ran``)."""
+    from tests.support.slime_driver import new_service
+
+    component = new_service()
+    yield component
+    # A test whose driver did not release its workers leaves the failure, which this close would raise.
+    component.driver_owner.release_failure = None
+    component.close()
+
+
+@pytest.fixture
+def reusing(stepped):
+    """The ``stepped`` component with its job thread, which runs each submitted job."""
+    stepped.start_jobs()
+    return stepped
+
+
+@pytest.fixture
+def role_config(tmp_path, parsed) -> Path:
+    """The file of ``--megatron-config-path``, which Slime's own parser reads. It overrides nothing yet."""
+    from tests.support.slime_component import install_slime_parser_stubs
+    from tests.support.slime_driver_checks import write_actor_overrides
+
+    install_slime_parser_stubs()
+    pytest.importorskip("slime.utils.arguments", reason="requires the Slime runtime")
+    path = tmp_path / "megatron.yaml"
+    write_actor_overrides(path, {})
+    return path
