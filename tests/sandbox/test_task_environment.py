@@ -1232,9 +1232,11 @@ def test_only_default_docker_trials_get_an_init_process(
 
 @pytest.mark.parametrize("status", ["Up Less than a second", "Up 1 second (health: starting)", ""])
 @pytest.mark.parametrize("setup", ["alone", "compose", "network-control"])
+@pytest.mark.parametrize("uploads", [False, True])
 def test_only_a_lone_container_without_a_health_check_starts_without_the_compose_wait(
-    monkeypatch, tmp_path: Path, status: str, setup: str
+    monkeypatch, tmp_path: Path, status: str, setup: str, uploads: bool
 ) -> None:
+    """The wait, where there is one, comes before the task's files: the image's start may write to their directory."""
     from harbor.environments.docker.docker import DockerEnvironment
     from harbor.environments.factory import EnvironmentFactory
     from harbor.models.environment_type import EnvironmentType
@@ -1261,18 +1263,60 @@ def test_only_a_lone_container_without_a_health_check_starts_without_the_compose
 
     async def start(self, force_build):
         await asyncio.gather(self._run_docker_compose_command(["up", *type(self).runtime().up_args]))
+        if uploads:
+            await self.upload_dir(tmp_path, "/app")
+        await self.ensure_dirs([])
 
+    async def upload_dir(self, source_dir, target_dir):
+        commands.append(["files", target_dir])
+
+    monkeypatch.setattr(DockerEnvironment, "upload_dir", upload_dir)
     monkeypatch.setattr(DockerEnvironment, "_run_docker_compose_command", run)
     monkeypatch.setattr(DockerEnvironment, "start", start)
-    monkeypatch.setattr(provider, "_engine_cmd", lambda *args: ["printf", "%s", status])
+    later = {"Up 1 second (health: starting)": "Up 2 seconds (healthy)"}.get(status, status)
+    statuses = iter([status, later])
+    monkeypatch.setattr(provider, "_engine_cmd", lambda *args: ["printf", "%s", next(statuses)])
     plain, waiting = ["up", "--detach"], ["up", "--detach", "--wait"]
+    files = [["files", "/app"]] if uploads else []
     if setup == "alone" and not status:
         with pytest.raises(RuntimeError, match="ended while it started"):
             asyncio.run(env.start(force_build=False))
     else:
         asyncio.run(env.start(force_build=False))
     if setup != "alone":
-        assert commands == [waiting]
+        assert commands == [waiting, *files]
+    elif not status:
+        assert commands == [plain, waiting]
     else:
-        assert commands == ([plain] if status == "Up Less than a second" else [plain, waiting])
+        assert commands == [plain, *([] if status == "Up Less than a second" else [waiting]), *files]
     assert provider.runtime().up_args == ["--detach", "--wait"]
+
+
+def test_a_container_that_ends_during_the_start_fails_it(monkeypatch, tmp_path: Path) -> None:
+    from harbor.environments.docker.docker import DockerEnvironment
+    from harbor.models.task.config import EnvironmentConfig
+    from harbor.models.trial.paths import TrialPaths
+
+    from reef.execution.sandbox.docker_trial import DockerTrialEnvironment
+
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")
+    env = DockerTrialEnvironment(
+        environment_dir=tmp_path,
+        environment_name="test",
+        session_id="trial",
+        trial_paths=TrialPaths(tmp_path),
+        task_env_config=EnvironmentConfig(),
+    )
+    statuses = iter(["Up Less than a second", ""])
+
+    async def start(self, force_build):
+        await self.ensure_dirs([])
+
+    async def run(self, command, *args, **kwargs):
+        raise RuntimeError("main exited (3)")
+
+    monkeypatch.setattr(DockerEnvironment, "start", start)
+    monkeypatch.setattr(DockerEnvironment, "_run_docker_compose_command", run)
+    monkeypatch.setattr(DockerTrialEnvironment, "_engine_cmd", lambda *args: ["printf", "%s", next(statuses)])
+    with pytest.raises(RuntimeError, match=r"exited \(3\)"):
+        asyncio.run(env.start(force_build=False))
