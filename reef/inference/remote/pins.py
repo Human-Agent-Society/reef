@@ -228,6 +228,38 @@ def generation_stopped(body: bytes, engine: str) -> bool:
     return has_finish_reason(value, engine)
 
 
+def is_single_generation(payload: Mapping[str, object]) -> bool:
+    """Whether SGLang runs ``payload`` as one generation: one prompt with one sample, not a batch."""
+    token_ids, sampling = payload.get("input_ids"), payload.get("sampling_params")
+    single_prompt = isinstance(payload.get("text"), str) or (
+        isinstance(token_ids, list) and bool(token_ids) and isinstance(token_ids[0], int)
+    )
+    return single_prompt and (sampling is None or (isinstance(sampling, dict) and sampling.get("n") in (None, 1)))
+
+
+def sglang_ended_generation(status: int, body: bytes, payload: Mapping[str, object]) -> bool:
+    """Whether a failed answer of SGLang proves that it no longer runs the generation of ``payload``.
+
+    SGLang answers 503 with its own error object after its scheduler ended the request: the queue was full, or the
+    request waited or ran longer than the limits of the server. The router in front of it writes another object
+    (``{"error": ...}``), which says nothing about an attempt whose connection was lost. A batch is no proof either:
+    the first entry that ends answers for all of them while the others can still run.
+    """
+    if status != 503 or not is_single_generation(payload):
+        return False
+    try:
+        value = json.loads(body)
+    except ValueError:
+        return False
+    return (
+        isinstance(value, dict)
+        and value.get("object") == "error"
+        and value.get("code") == 503
+        and isinstance(value.get("message"), str)
+        and "error" not in value
+    )
+
+
 class RequestPins:
     """Pin admitted requests until their upstream transport ends, before any engine mutation.
 

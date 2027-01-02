@@ -37,6 +37,7 @@ from tests.support.remote_inference import (
     ADAPTER,
     CONTROL_TOKEN,
     INFERENCE_TOKEN,
+    SGLANG_QUEUE_FULL,
     TOKENS,
     FakeEngines,
     FakeReservation,
@@ -301,6 +302,23 @@ def test_explicit_engine_refusals_do_not_invalidate_a_binding(component, server,
     service.check_health()
     assert default_group(server).pins.uncertain is False
     assert pinned_request(group_url(component[0]), server.engine, full_weight_name("toy", "owner:6"))["text"] == "AAA"
+
+
+def test_a_full_sglang_queue_refuses_one_call_and_keeps_the_binding(component, server, tmp_path):
+    service, backend = pinned_service(component, server)
+    load_marker(backend, tmp_path, "A", "owner:6")
+    backend.resume()
+    url, name = group_url(component[0]), full_weight_name("toy", "owner:6")
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        pinned_request(url, server.engine, name, refuse="queue", text="go")
+    assert refused.value.code == 503
+    if server.engine == "sglang":
+        assert json.load(refused.value) == SGLANG_QUEUE_FULL
+        assert pinned_request(url, server.engine, name)["text"] == "AAA"
+        service.check_health()
+    else:
+        with pytest.raises(RuntimeError, match="binding recovery"):
+            service.check_health()
 
 
 def test_a_full_adapter_capacity_keeps_the_incumbent_scenario_available(component, server, tmp_path, monkeypatch):

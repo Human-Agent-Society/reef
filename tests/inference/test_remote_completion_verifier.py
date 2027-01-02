@@ -9,8 +9,13 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from reef.inference.remote.pins import StreamCompletionVerifier, generation_stopped, is_vllm_usage_chunk
-from tests.support.remote_inference import final_frame_bytes
+from reef.inference.remote.pins import (
+    StreamCompletionVerifier,
+    generation_stopped,
+    is_vllm_usage_chunk,
+    sglang_ended_generation,
+)
+from tests.support.remote_inference import SGLANG_QUEUE_FULL, final_frame_bytes
 
 
 @pytest.mark.parametrize("engine", ["sglang", "vllm"])
@@ -146,6 +151,45 @@ def test_a_json_answer_proves_that_its_generation_stopped_only_with_a_finish_rea
     ]
     for name, body, expected in cases:
         assert generation_stopped(body, engine) is expected, name
+
+
+@pytest.mark.property
+@given(
+    status=st.sampled_from([500, 502, 503, 504]),
+    answer=st.one_of(
+        st.just(SGLANG_QUEUE_FULL),
+        st.fixed_dictionaries(
+            {},
+            optional={
+                "object": st.sampled_from(["error", "list"]),
+                "message": st.one_of(st.text(max_size=5), st.none()),
+                "code": st.sampled_from([500, 503, "no_available_workers"]),
+                "error": st.one_of(st.none(), st.just({"code": "no_available_workers", "message": "none"})),
+            },
+        ),
+    ),
+    prompt=st.sampled_from(
+        [{"text": "a"}, {"input_ids": [1, 2]}, {"text": ["a", "b"]}, {"input_ids": [[1], [2]]}, {}]
+    ),
+    samples=st.sampled_from(
+        [{}, {"sampling_params": {}}, {"sampling_params": {"n": 1}}, {"sampling_params": {"n": 2}}]
+    ),
+    cut=st.integers(0, 3),
+)
+def test_only_sglangs_own_503_for_one_generation_proves_that_it_ended(status, answer, prompt, samples, cut):
+    body = json.dumps(answer).encode()
+    body = body[: len(body) - cut]
+    batch = not prompt or any(isinstance(value, list) and not isinstance(value[0], int) for value in prompt.values())
+    own = {"object": "error", "code": 503}.items() <= answer.items() and isinstance(answer.get("message"), str)
+    expected = (
+        status == 503
+        and not cut
+        and not batch
+        and samples.get("sampling_params", {}).get("n", 1) == 1
+        and own
+        and "error" not in answer
+    )
+    assert sglang_ended_generation(status, body, {**prompt, **samples}) is expected
 
 
 @pytest.mark.parametrize("engine", ["sglang", "vllm"])
