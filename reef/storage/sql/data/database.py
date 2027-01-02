@@ -35,7 +35,7 @@ from reef.storage.data.segments import (
     segment_lines,
 )
 from reef.storage.data.tasks import TaskFileStore
-from reef.storage.sql.data.schema import DataTables, item_id_in
+from reef.storage.sql.data.tables import DataTables, item_id_in
 from reef.storage.sql.data.trajectory_nodes import NodeContent, TrajectoryNodes, row_line
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import ScopedTable, batches

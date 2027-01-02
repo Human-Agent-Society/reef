@@ -310,12 +310,25 @@ List jobs
 
    **Served by:** `data <services.rst#data>`__
 
-Lists the scenario's jobs in the jobs queue, oldest first.
+Lists the scenario's jobs in the jobs queue: all of them, oldest first, or a page of them, newest first.
 
-**Request:** no body.
+**Request:** no body. Query parameters:
 
-**Response:** 200 with ``{"scenario": string, "jobs": [job]}`` and ``Cache-Control: no-store``. The times are ISO 8601
-UTC. A job has:
+.. container:: config
+
+   ``state`` : string
+       Only the jobs in this state.
+
+   ``limit`` : integer : 50
+       The most jobs of a page, from 1 to 200.
+
+   ``before`` : string
+       The ``next`` of the previous page.
+
+A request with ``limit`` or ``before`` reads a page, newest first. Without both, the response has every job.
+
+**Response:** 200 with ``{"scenario": string, "jobs": [job]}`` and ``Cache-Control: no-store``. A page also has
+``next``: the ``before`` of the next page, or null after the last job. The times are ISO 8601 UTC. A job has:
 
 .. container:: config
 
@@ -367,6 +380,9 @@ UTC. A job has:
 
 .. container:: errors
 
+   400
+       An unknown ``state``, a ``limit`` outside 1 to 200, or a ``before`` that no page returned.
+
    404
        An unknown scenario.
 
@@ -387,6 +403,40 @@ UTC. A job has:
          "request": {"id": "change-001", "text": "Train on the solved tickets", "parameters": {}},
          "train_from_artifact_id": "artifact-1", "created_at": "2025-12-29T09:20:00+00:00",
          "started_at": "2025-12-29T09:20:12+00:00", "ended_at": null, "experiment": null}]}
+
+List the jobs of an owner
+-------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/jobs``
+
+   **Served by:** `data <services.rst#data>`__
+
+Lists the jobs of every scenario of the owner, newest first, in pages. The jobs of a deleted scenario are not listed.
+
+**Request:** no body. Query parameters: ``state``, ``limit`` and ``before``, as in `List jobs`_.
+
+**Response:** 200 with ``{"owner": string, "jobs": [job], "next": string or null}`` and ``Cache-Control: no-store``. A
+job has the fields of `List jobs`_ and ``scenario``. ``next`` is the ``before`` of the next page, or null after the last
+job. An owner without scenarios has no jobs. A job that is added while you read pages is newer than all of them: read
+the first page again to see it.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       An unknown ``state``, a ``limit`` outside 1 to 200, or a ``before`` that no page returned.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS "http://127.0.0.1:8900/reef/namespaces/acme/jobs?state=running&limit=20" \
+        -H "Authorization: Bearer $REEF_TOKEN"
 
 Read a job
 ----------

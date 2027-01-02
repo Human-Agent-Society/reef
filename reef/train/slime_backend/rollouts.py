@@ -4,18 +4,19 @@ A task job runs as a dataset job (``reef.train.slime_backend.dataset``) whose ge
 records the job in the save root's ``DATASET_FILE`` (``TaskJobSource``), and ``ReefDatasetSource`` serves the job's
 tasks as prompts. Each prompt names ``generate_task_rollout`` as its Slime generate function. That function runs in
 Slime's rollout manager: it runs one Harbor rollout of the prompt's task, and the agent's model calls reach Slime's
-own engines through ``EngineChat``. The assembled rollout becomes the fields of Slime's ``Sample``, with the verifier's
-reward. Slime then computes the advantages and trains its loss as for any other sample. Nothing here depends on an
-objective.
+own engines through ``EngineChat``. The assembled rollout becomes one or more of Slime's ``Sample`` values, one for
+each training row, which share one ``rollout_id`` and the verifier's reward (``apply_rollout``). Slime then computes
+the advantages and trains its loss as for any other sample. Nothing here depends on an objective.
 
 A job that names no agent runs ``TRAINING_AGENT``. When a call's prompt fills the context (``rollout_context_tokens``),
-the chat refuses it, the agent's run ends, and the verifier scores the workspace. The answered calls before it form
-a ``truncated`` sample; a rollout without an answered call is a removed sample.
+the chat refuses it, the agent's run ends, and the verifier scores the workspace. The answered calls before it train,
+and the last row is ``truncated``; a rollout without an answered call is a removed sample.
 
 Each rollout runs on an event loop of its own, on a thread of the session, because Harbor runs in the calling process
 and a blocking agent must not stop Slime's event loop. The session's thread count is ``harbor.concurrency``.
 
-A rollout that fails in the infrastructure, or that does not assemble, becomes a removed sample (``removed_fields``).
+A rollout that fails in the infrastructure, or that does not assemble, becomes a removed sample
+(``RolloutFields.removed``).
 This module imports no Ray, torch or Slime.
 """
 
@@ -27,7 +28,6 @@ import logging
 import threading
 from collections.abc import Coroutine, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -50,20 +50,20 @@ from reef.train.slime_backend.objectives.native import (
 )
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
-    SampleFields,
+    RolloutFields,
+    SlimeSample,
     TaskJobSource,
     TaskRolloutResult,
     append_rollout_row,
-    apply_fields,
+    apply_rollout,
     assembled_fields,
-    removed_fields,
 )
 from reef.train.task_rollouts import (
     NO_VERIFIER_REWARD_ERROR,
     ChatEndpoint,
     TrainingRolloutRunner,
     rollout_assembly,
-    rollout_sample,
+    rollout_rows,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,8 +73,8 @@ GENERATE_FUNCTION_PATH = "reef.train.slime_backend.rollouts.generate_task_rollou
 #: The estimators for which Slime subtracts each prompt group's mean reward (``BatchBuilder._post_process_rewards``).
 GROUP_BASELINE_ESTIMATORS = ("grpo", "gspo", "cispo", "reinforce_plus_plus_baseline")
 #: The Harbor agent of a task job that names none: Terminus 2 without summarization, whose run ends for the verifier
-#: when its context is full. A summary rewrites the history, so the calls after it do not assemble into one linear
-#: sample with the calls before it, and Harbor's summary of a model that it does not know may not shorten the history.
+#: when its context is full. A summary rewrites the history, so the calls after it start another training row, and
+#: Harbor's summary of a model that it does not know may not shorten the history.
 TRAINING_AGENT: Mapping[str, object] = {
     "import_path": CONTEXT_ENDED_TERMINUS,
     "model_name": "openai/{model}",
@@ -97,6 +97,13 @@ def head_count(args: SlimeArguments) -> int:
 def overlaps_training(args: SlimeArguments) -> bool:
     """Whether a task job's rollouts go on while the workers train (``TASK_ASYNC_ROLLOUT_PATH``)."""
     return args.rollout_function_path == TASK_ASYNC_ROLLOUT_PATH
+
+
+def action_discount(args: SlimeArguments) -> float:
+    """The discount of the reward per later sampled token in a task job: ``--gamma`` with Slime's own
+    ``reinforce_plus_plus`` returns, and 1 with every other estimator, which gives each token the whole reward."""
+    discounts = args.advantage_estimator == "reinforce_plus_plus" and args.custom_advantage_function_path is None
+    return args.gamma if discounts else 1.0
 
 
 def check_task_job_options(args: SlimeArguments) -> None:
@@ -137,6 +144,14 @@ def check_task_job_options(args: SlimeArguments) -> None:
         (
             args.use_rollout_routing_replay,
             "--use-rollout-routing-replay: the engines' answers carry no routed experts",
+        ),
+        (
+            args.log_passrate,
+            "--log-passrate: Slime counts one reward per rollout, and a rollout can train as several rows",
+        ),
+        (
+            not args.use_dynamic_batch_size,
+            "a fixed --micro-batch-size, because the training rows of a step vary: set --use-dynamic-batch-size",
         ),
     ):
         if refused:
@@ -202,7 +217,7 @@ class HarborRolloutSession:
     sends. The agent is the job's ``harbor.agent``, or ``TRAINING_AGENT`` when the job names none. ``top_k`` is the
     sampler log-probs per response token, or 0. ``lab`` runs each rollout; None is reef-eval's Harbor lab. Each rollout
     answers its calls with a ``TrialEngineChat`` of its own over ``chat``. ``run`` gives the Slime fields of one
-    rollout and appends its result; a failed rollout gives ``removed_fields``, and cancelling ``run`` cancels the
+    rollout and appends its result; a failed rollout gives ``RolloutFields.removed``, and cancelling ``run`` cancels the
     rollout and waits for its cleanup. At most ``harbor.concurrency`` rollouts and environment builds run at a time.
     ``close`` closes the chat endpoint and lets the threads end when their work ends.
 
@@ -251,14 +266,14 @@ class HarborRolloutSession:
 
     async def run(
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None = None
-    ) -> SampleFields:
+    ) -> RolloutFields:
         """One rollout of ``task``, called on Slime's event loop."""
         build_error, build_cause = await self.built(task_path, group_index)
         if build_error:
             return self.finish(
                 task,
                 group_index,
-                removed_fields(f"the environment of {task} did not start: {build_error}", self.top_k),
+                RolloutFields.removed(f"the environment of {task} did not start: {build_error}", self.top_k),
                 None,
                 cause=build_cause or "sandbox_start_failed",
             )
@@ -294,7 +309,7 @@ class HarborRolloutSession:
 
     async def rollout(
         self, task: str, task_path: Path, group_index: int, sampling_params: Mapping[str, Any] | None
-    ) -> SampleFields:
+    ) -> RolloutFields:
         """Run and assemble one rollout on this thread's own loop."""
         try:
             # The trial's own chat records how the rollout's last call ended, apart from the session's other rollouts.
@@ -307,7 +322,7 @@ class HarborRolloutSession:
             return self.finish(
                 task,
                 group_index,
-                removed_fields(f"the rollout raised: {exc!r}", self.top_k),
+                RolloutFields.removed(f"the rollout raised: {exc!r}", self.top_k),
                 None,
                 cause=sandbox_exception_cause(exc),
             )
@@ -316,47 +331,47 @@ class HarborRolloutSession:
             return self.finish(
                 task,
                 group_index,
-                removed_fields(rollout.error, self.top_k),
+                RolloutFields.removed(rollout.error, self.top_k),
                 None,
                 cause=training_rollout_failure_cause(rollout),
             )
         reward = rollout.reward
-        sample = rollout_sample(rollout, task, self.assembly, self.source.job_id)
-        fields = (
-            None
-            if sample is None
-            else assembled_fields(rollout, sample, self.top_k, context_refused=trial.context_refused)
-        )
+        rows = rollout_rows(rollout, task, self.assembly, self.source.job_id)
+        fields = assembled_fields(rollout, rows, self.top_k, context_refused=trial.context_refused)
         if fields is None:
             if reward is None:
                 error = NO_VERIFIER_REWARD_ERROR
             else:
                 error = rollout.error or "the rollout's model calls do not assemble into a sample"
-            return self.finish(task, group_index, removed_fields(error, self.top_k), reward)
+            return self.finish(task, group_index, RolloutFields.removed(error, self.top_k), reward)
         return self.finish(task, group_index, fields, reward)
 
     def finish(
         self,
         task: str,
         group_index: int,
-        fields: SampleFields,
+        fields: RolloutFields,
         reward: float | None,
         cause: str | None = None,
-    ) -> SampleFields:
+    ) -> RolloutFields:
         """Append the rollout's result and return ``fields`` unchanged.
 
         Store None for a failed trial or a completed trial without a verifier score. A scored trial retains its
-        numeric reward even when its tokens could not be assembled into a sample. When ``fields.remove_sample`` is
+        numeric reward even when its tokens could not be assembled into a sample. When ``fields.is_removed`` is
         False, ``cause`` must be None.
         """
         result = TaskRolloutResult(
-            self.source.token, task, group_index, reward, not fields.remove_sample, fields.error, cause
+            self.source.token,
+            task,
+            group_index,
+            reward,
+            not fields.is_removed,
+            fields.error,
+            cause,
+            len(fields.rows),
         )
-        result_record = asdict(result)
-        if result.cause is None:
-            result_record.pop("cause", None)
         with self.results_lock:
-            append_rollout_row(self.results_directory, result_record)
+            append_rollout_row(self.results_directory, result.to_record())
         return fields
 
     async def on_own_loop(self, work: Coroutine[Any, Any, ResultT]) -> ResultT:
@@ -440,21 +455,22 @@ def task_session(args: SlimeArguments, token: str) -> HarborRolloutSession | Non
     return SESSIONS[token]
 
 
-async def generate_task_rollout(args: SlimeArguments, sample: Any, sampling_params: dict[str, Any]) -> Any:
-    """Slime's generate function of a task job's prompt: run one Harbor rollout of its task, and fill ``sample``.
+async def generate_task_rollout(
+    args: SlimeArguments, sample: Any, sampling_params: dict[str, Any]
+) -> list[SlimeSample]:
+    """Slime's generate function of a task job's prompt: run one Harbor rollout of its task, and give its samples.
 
-    Use sampling_params for this trial's model calls. Set the sample's
-    reward so Slime calls no reward model.
+    Use sampling_params for this trial's model calls. The result holds one sample for each training row of the rollout,
+    made from ``sample`` (``apply_rollout``). Each has its reward, so Slime calls no reward model.
     """
     session = task_session(args, sample.metadata["token"])
     if session is None:
-        fields = removed_fields("a newer driver of the job replaced this rollout's driver", head_count(args))
+        fields = RolloutFields.removed("a newer driver of the job replaced this rollout's driver", head_count(args))
     else:
         fields = await session.run(
             sample.metadata["task"], Path(sample.metadata["path"]), sample.group_index, sampling_params
         )
-    apply_fields(sample, fields)
-    return sample
+    return apply_rollout(sample, fields, action_discount=action_discount(args))
 
 
 # Slime cancels the task of a request-abortable generate function on abort, instead of aborting the engines' requests:

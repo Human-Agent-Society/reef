@@ -20,6 +20,7 @@ pytest.importorskip("slime", reason="requires the pinned Slime")
 pytest.importorskip("torch", reason="requires torch")
 
 from slime.rollout import sglang_rollout
+from slime.rollout.base_types import iter_samples
 from slime.utils.async_utils import get_async_loop
 
 from reef.train.slime_backend.dataset import DATASET_FILE
@@ -29,11 +30,11 @@ from reef.train.slime_backend.fully_async_tasks import generate_task_batch
 from reef.train.slime_backend.reef_adapters.arguments import SlimeArguments
 from reef.train.slime_backend.rollout_state import (
     RolloutCursorState,
+    RolloutFields,
     SampleFields,
     TaskBatch,
     TaskJobSource,
-    apply_fields,
-    removed_fields,
+    apply_rollout,
     task_batch_count,
 )
 from reef.train.slime_backend.rollouts import GENERATE_FUNCTION_PATH
@@ -42,6 +43,8 @@ from reef.train.task_rollouts import HarborSettings
 
 class TaskRuns:
     """Stand in for the Harbor rollouts of a job: what each task's rollout does, and how often it started.
+
+    A rollout that trains gives two training rows.
 
     ``failing`` names tasks whose rollout never gives a sample. ``held`` maps a task to the event that its rollouts
     wait for. ``turns`` is the number of event loop turns that another rollout takes, by task name. ``version`` is
@@ -71,13 +74,11 @@ class TaskRuns:
             raise
         if task == "broken":
             raise RuntimeError("the rollout function is broken")
-        fields = (
-            removed_fields("the sandbox did not start", 0)
-            if task in self.failing
-            else SampleFields((1, 2), 1, (1,), (-0.5,), 1.0, "completed", False, weight_versions=(version,))
+        row = SampleFields((1, 2), 1, (1,), (-0.5,), 1.0, "completed", False, weight_versions=(version,))
+        failed = task in self.failing
+        return apply_rollout(
+            sample, RolloutFields.removed("the sandbox did not start", 0) if failed else RolloutFields((row, row))
         )
-        apply_fields(sample, fields)
-        return sample
 
 
 class Job:
@@ -110,6 +111,7 @@ class Job:
             partial_rollout=False,
             group_rm=False,
             custom_generate_function_path=None,
+            custom_rm_path=None,
             rollout_sample_hook_path=None,
             rollout_sample_filter_path=None,
             rollout_data_transport="object-store",
@@ -132,7 +134,7 @@ class Job:
         output = generate_task_batch(self.args, rollout_id, self.source)
         recorded = TaskBatch.read(self.root, token=self.token, rollout_id=rollout_id)
         assert isinstance(output.samples, list) and len(output.samples) == self.batch_size
-        assert {sample.metadata["prompt_id"] for group in output.samples for sample in group} == {
+        assert {sample.metadata["prompt_id"] for sample in iter_samples(output.samples)} == {
             group.prompt_id for group in recorded.groups
         }
         assert len(self.pool.running) <= self.batch_size * (1 + self.factor)
@@ -231,7 +233,7 @@ def test_a_slow_task_holds_up_neither_the_steps_nor_their_checkpoints_and_trains
         last, samples = job.batch(4)
         slow = next(group for group in last.groups if group.task == "t1")
         assert slow.weight_versions == (1,)
-        assert all(sample.weight_versions == ["1"] for group in samples for sample in group if sample.prompt == "t1")
+        assert all(sample.weight_versions == ["1"] for sample in iter_samples(samples) if sample.prompt == "t1")
         # Slime's own asynchronous functions start a failed task again without end.
         assert runs.started == Counter({f"t{index}": 2 for index in range(8)})
         failed = [group for batch in [*batches, last] for group in batch.groups if group.task == "t2"]

@@ -12,13 +12,28 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Condition, RLock
 
-from sqlalchemy import Column, Float, ForeignKey, MetaData, String, Table, Text, create_engine, func, inspect, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import (
+    Column,
+    Float,
+    ForeignKey,
+    MetaData,
+    String,
+    Table,
+    Text,
+    and_,
+    any_,
+    cast,
+    create_engine,
+    func,
+    inspect,
+    select,
+)
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import CreateSchema
@@ -36,7 +51,7 @@ from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.state_documents import StateStorageReads
-from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.store import OwnerReads, ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import PostgresDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
@@ -220,6 +235,20 @@ class PostgresRecordDatabase:
         with self.transaction(read_only=True) as connection:
             settings = self.active_settings(connection, name)
             return None if settings is None else SQLScenarioDatabase.read_settings_in(connection, settings)
+
+    def stored_owners(self, names: Collection[str]) -> dict[str, str]:
+        """The owner of each of ``names`` with an active generation (``OwnerReads.stored_owners``), in one query."""
+        stores, settings = self._stores, self.settings_table
+        keys = [hashlib.sha256(name.encode("utf-8")).hexdigest() for name in names]
+        owner_setting = and_(settings.c.storage_id == stores.c.storage_id, settings.c.name == "owner")
+        query = (
+            select(stores.c.name, settings.c.value_json)
+            .select_from(stores.outerjoin(settings, owner_setting))
+            .where(stores.c.active_key == any_(cast(keys, ARRAY(String))))
+        )
+        with self.transaction(single_read=True) as connection:
+            rows = connection.execute(query).all()
+        return {name: name if value_json is None else json.loads(value_json) for name, value_json in rows}
 
     def read_trainer_stores(self, name: str) -> TrainerStores | None:
         """Read the ``TrainerStores`` of the active generation. A missing or archived name has none."""
@@ -448,7 +477,7 @@ class PostgresScenarioSnapshot(SQLScenarioDatabase):
         """The owner of the transaction ends it, so closing changes nothing."""
 
 
-class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
+class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins, OwnerReads):
     """Keep every scenario's commits, settings and tasks in one PostgreSQL schema, and its records as record items in
     ``data`` (``ItemRecordStore``).
 
@@ -572,6 +601,9 @@ class PostgresScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
     def read_settings(self, scenario: str) -> ScenarioSettings:
         with self.operation(scenario):
             return self._database.read_settings(scenario)
+
+    def stored_owners(self, scenarios: Collection[str]) -> dict[str, str]:
+        return self._database.stored_owners(scenarios)
 
     def holds_scenario(self, scenario: str) -> bool:
         self.wait_for_archive(scenario)
