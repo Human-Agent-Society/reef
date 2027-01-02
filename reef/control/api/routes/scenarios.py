@@ -4,6 +4,7 @@ scenario, its uploaded recipe directories and its training work."""
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from aiohttp import web
@@ -12,16 +13,17 @@ from reef.control.api.request_handling import RequestHandling
 from reef.control.evaluations.service import ArtifactEvaluations
 from reef.control.operations.artifact_imports import ArtifactImports
 from reef.control.operations.recipe_rounds import check_recipe_run, start_recipe_run
+from reef.control.operations.scenario_update import settings_digest, update_scenario
 from reef.control.recipe.rounds.store import scenario_recipe_runs
 from reef.control.recipe.sources import MAX_SOURCE_BYTES, RecipeSourceError, RecipeSources, check_source_digest
 from reef.control.scenario.registration import ItemStart, ModelStart
+from reef.control.scenario.scenario import Scenario
 from reef.core.errors import MissingResourceError, RequestStatusError, ResourceConflictError, ScenarioNotFoundError
 from reef.core.http.auth import holds_service_token
 from reef.core.http.errors import error_response
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.scenarios import (
     ScenarioRequestError,
-    TrafficWeights,
     artifact_selection,
     check_update,
     creation_fields,
@@ -32,6 +34,39 @@ from reef.core.http.scenarios import (
 from reef.core.http.web import add_public_route
 from reef.protocol.records import RequestType
 from reef.train.service.job_queue import cancel_scenario_job
+
+#: A strong quoted validator. The digest of a scenario's settings is one.
+STRONG_ETAG_PATTERN = re.compile(r'"([\x21\x23-\x7e]+)"')
+
+
+def if_match_digest(request: web.Request) -> str | None:
+    """The one strong quoted validator of the ``If-Match`` header of ``request``, without its quotes, or None without
+    the header. Raise ``ValueError`` for a weak or unquoted validator, a wildcard, a list, or a repeated header."""
+    headers = request.headers.getall("If-Match", ())
+    if not headers:
+        return None
+    match = STRONG_ETAG_PATTERN.fullmatch(headers[0].strip())
+    if match is None or len(headers) > 1:
+        raise ValueError("If-Match must be the single strong quoted ETag of the scenario's settings")
+    return match.group(1)
+
+
+def require_same_start(scenario: Scenario, item_id: str | None, model: str | None) -> None:
+    """Raise ``ResourceConflictError`` when a creation request names another start than that of the existing
+    ``scenario``: the artifact item ``item_id``, or the ``model``. None is a start that the request does not name."""
+    if model is not None and scenario.model != model:
+        has = "was created without a model" if scenario.model is None else f"serves the model {scenario.model!r}"
+        raise ResourceConflictError(
+            f"scenario {scenario.name!r} {has}; a scenario's model is set when it is created: send no model, or "
+            "use another scenario"
+        )
+    if item_id is not None and scenario.start.item != item_id:
+        item = scenario.start.item
+        has = "was not created from an artifact item" if item is None else f"was created from the item {item!r}"
+        raise ResourceConflictError(
+            f"scenario {scenario.name!r} {has}; a scenario's start is set when it is created: send no artifact_id, "
+            "or use another scenario"
+        )
 
 
 def register_scenario_reads(app: web.Application, *, request_handling: RequestHandling) -> None:
@@ -46,7 +81,7 @@ def register_scenario_reads(app: web.Application, *, request_handling: RequestHa
         result = await asyncio.to_thread(
             request_handling.dispatcher.settings.scenario_settings, request.match_info["scenario"]
         )
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return web.json_response(result, headers={"Cache-Control": "no-store", "ETag": f'"{settings_digest(result)}"'})
 
     async def list_artifacts(request: web.Request) -> web.Response:
         scenario = request.match_info["scenario"]
@@ -165,8 +200,10 @@ def register_scenario_changes(
                 raise RequestStatusError("only the service token starts a recipe run", code="forbidden", status=403)
             run_start = await asyncio.to_thread(check_recipe_run, dispatcher.live, name, payload["recipe_run"])
         target = None if component is None else component.strip()
-        # An existing scenario keeps its root: creation is idempotent.
-        item_id = artifact_id.strip() if isinstance(artifact_id, str) and not dispatcher.scenarios.has(name) else None
+        requested_item = None if artifact_id is None else artifact_id.strip()
+        requested_model = None if model is None else model.strip()
+        # An existing scenario keeps its root, so its item is not read again: it can be gone.
+        item_id = None if dispatcher.scenarios.has(name) else requested_item
 
         # Create, set the owner and start the run in one worker call, so that a client disconnect
         # cannot stop midway.
@@ -176,24 +213,15 @@ def register_scenario_changes(
                 # The root snapshot holds the item, read from the owner whose data items the scenario uses (RFC #1028).
                 start = imports.item_start(dispatcher, owner or name, target, item_id)
             else:
-                start = None if model is None else ModelStart(model.strip())
+                start = None if requested_model is None else ModelStart(requested_model)
             # One hold of the lock from the first check to the start of the run: no other request can start a run
             # that refuses this one after it changed the scenario.
             with dispatcher.lifecycle.registry.lock_for(name):
                 scenario, created = dispatcher.lifecycle.create_scenario(
                     name, start, serves=serves, owner=owner, activation=activation
                 )
-                if isinstance(start, ModelStart) and scenario.model != start.model:
-                    # An existing scenario keeps the model of its root.
-                    has = (
-                        "was created without a model"
-                        if scenario.model is None
-                        else f"serves the model {scenario.model!r}"
-                    )
-                    raise ResourceConflictError(
-                        f"scenario {name!r} {has}; a scenario's model is set when it is created: send no model, or "
-                        "use another scenario"
-                    )
+                if not created:
+                    require_same_start(scenario, requested_item, requested_model)
                 if run_start is not None and not created:
                     # Refuse the run before the scenario changes.
                     scenario_recipe_runs(scenario).require_no_run()
@@ -202,7 +230,9 @@ def register_scenario_changes(
                     dispatcher.settings.set_scenario_owner(name, owner)
                     scenario = dispatcher.lifecycle.registry.require(name)
                 components = scenario.active_artifact_ids()
-                answer = scenario_response(scenario.name, dispatcher.settings.scenario_owner(name), components)
+                answer = scenario_response(
+                    scenario.name, dispatcher.settings.scenario_owner(name), components, scenario.start
+                )
                 if run_start is not None:
                     answer["recipe_run"] = start_recipe_run(dispatcher.lifecycle.access, name, run_start).document()
                 return answer, 201 if created else 200
@@ -210,32 +240,21 @@ def register_scenario_changes(
         answer, status = await asyncio.to_thread(run_create)
         return web.json_response(answer, status=status)
 
-    async def update_scenario(request: web.Request) -> web.Response:
+    async def post_update(request: web.Request) -> web.Response:
         payload = await read_object(request)
         check_update(payload)
         component = update_component(payload)
-        name = request.match_info["scenario"]
-        dispatcher = request_handling.dispatcher
-
-        # A disconnected client can cancel the await, but cannot interrupt
-        # the ordered update between two accepted settings.
-        def apply_update() -> dict[str, object]:
-            result: dict[str, object] = {"scenario": name}
-            changes: dict[str, object] = {
-                key: payload[key] for key in ("artifact_evaluation", "activation") if key in payload
-            }
-            if changes:
-                result.update(evaluations.configure(name, changes))
-            if "serving_config" in payload:
-                result.update(dispatcher.settings.set_serving_config(name, payload["serving_config"]))
-            if "served" in payload:
-                if not isinstance(payload["served"], dict):
-                    raise ValueError("served must map artifact IDs to weights that sum to 100, or be empty")
-                served = TrafficWeights.from_json(payload["served"]).by_artifact
-                result.update(dispatcher.serving.set_served(name, served, component))
-            return result
-
-        return web.json_response(await asyncio.to_thread(apply_update))
+        # A disconnected client can cancel the await, but cannot interrupt the update between its two writes.
+        result = await asyncio.to_thread(
+            update_scenario,
+            request_handling.dispatcher,
+            evaluations,
+            request.match_info["scenario"],
+            payload,
+            component,
+            expected_digest=if_match_digest(request),
+        )
+        return web.json_response(result)
 
     async def delete_scenario(request: web.Request) -> web.Response:
         result = await asyncio.to_thread(
@@ -266,7 +285,7 @@ def register_scenario_changes(
         )
 
     add_public_route(app, "scenarios.post_create_scenario", create_scenario)
-    add_public_route(app, "scenarios.post_update_scenario", update_scenario)
+    add_public_route(app, "scenarios.post_update_scenario", post_update)
     add_public_route(app, "scenarios.delete_scenario", delete_scenario)
     add_public_route(app, "scenarios.post_restore_selection", restore_selection)
     add_public_route(app, "scenarios.post_train_from_artifact", train_from_artifact)
