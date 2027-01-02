@@ -411,27 +411,20 @@ class ArtifactEvaluations:
         return reopened
 
     def configure(self, scenario: str, changes: Mapping[str, object]) -> dict[str, object]:
-        """Store how Reef evaluates and activates each new artifact of ``scenario``, and return each changed
-        setting as stored.
+        """Check the settings ``changes`` of ``scenario`` and store them in one write
+        (``DispatcherSettings.change_settings``), and return each changed setting as stored.
 
-        ``changes`` holds ``artifact_evaluation``, ``activation``, or both:
-
-        - ``artifact_evaluation`` is the settings that Reef evaluates each new artifact with, or None to evaluate
-          none. Reef checks them against the scenario's active artifact, as it checks a client's request. The eval
-          tasks can still be missing.
-        - ``activation`` is the scenario's own built-in activation rule, or None for the default rule, ``always``.
-
-        A setting that ``changes`` leaves out keeps its stored value. Reef checks the two settings together, and
-        stores both or neither (``DispatcherSettings.set_evaluation_and_activation``). Raise ``ValueError`` or
-        ``ReefError`` for settings that the scenario cannot run.
+        ``changes`` holds one or more of ``artifact_evaluation``, ``activation`` and ``serving_config``.
+        ``artifact_evaluation`` is the settings that Reef evaluates each new artifact with, or None to evaluate none.
+        Reef checks them against the scenario's active artifact, as it checks a client's request. The eval tasks can
+        still be missing. Raise ``ValueError`` or ``ReefError`` for settings that the scenario cannot run; then
+        nothing is stored.
         """
         with self.access.locked(scenario) as current:
             checked = dict(changes)
             if "artifact_evaluation" in changes:
                 checked["artifact_evaluation"] = self.checked_automatic(current, changes["artifact_evaluation"])
-            artifact_evaluation, activation = self.settings.set_evaluation_and_activation(scenario, checked)
-        changed = {"artifact_evaluation": artifact_evaluation, "activation": activation}
-        return {key: changed[key] for key in changed if key in changes}
+            return self.settings.change_settings(scenario, checked)
 
     def checked_automatic(self, current: Scenario, value: object) -> Mapping[str, object] | None:
         """``value``, the ``artifact_evaluation`` of a request, as ``ScenarioSettings`` stores it; None evaluates none.

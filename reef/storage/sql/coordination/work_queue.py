@@ -18,6 +18,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from reef.core.messages import read_text
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, DATA_SYNC_KIND, IMPORT_SNAPSHOT, check_import_snapshot
 from reef.core.work.queue import (
+    ATTEMPT_DEADLINE,
     DEFERRED_ATTEMPTS,
     FINAL_STATES,
     HELD_STATES,
@@ -614,9 +615,11 @@ class SQLWorkQueue(SQLWorkClaims):
             ):
                 return item
             # The retry waits for capacity as a new item does: an item that failed after its last deferral would
-            # otherwise fail again at the first refusal.
+            # otherwise fail again at the first refusal. Its attempt also gets a new deadline.
             written = {
-                name: value for name, value in item.metadata.items() if keep_deferrals or name != DEFERRED_ATTEMPTS
+                name: value
+                for name, value in item.metadata.items()
+                if keep_deferrals or name not in (DEFERRED_ATTEMPTS, ATTEMPT_DEADLINE)
             }
             written.update(metadata or {})
             return self.write_item(

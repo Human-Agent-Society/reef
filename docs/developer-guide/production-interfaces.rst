@@ -2201,7 +2201,10 @@ These settings also take a class of your own. Each has a base class, and the lin
      - ``evaluation.task-template-builder``
      - ``TaskTemplateBuilder``
      - The evaluation service, for each task of an ``e2b`` evaluation
-     - `task_templates.py <../../reef/evaluation/service/task_templates.py>`__
+     - `task_templates.py <../../reef/evaluation/service/task_templates.py>`__.
+       A builder whose images a service outside Reef makes raises ``TemplatePendingError``, which frees the worker's
+       slot until the next check. Upgrade the data service before the evaluation service, and every evaluation worker
+       before such a builder.
    * - Scenario admission
      - ``reef.scenario-admission``
      - ``ScenarioAdmission``

@@ -1153,6 +1153,29 @@ def test_an_evaluation_on_e2b_builds_the_templates_of_the_next_tasks_ahead(
 
 
 @pytest.mark.integration
+def test_an_evaluation_runs_while_an_outside_service_builds_its_template(dispatcher_stack, tmp_path: Path) -> None:
+    dispatcher = dispatcher_stack.enter_context(dispatcher_for(tmp_path, live=served_weights_live(ArtifactRuntime())))
+    queue = dispatcher.coordination.work_queue
+
+    async def run() -> None:
+        async with TestClient(TestServer(create_app(dispatcher, tokens=TOKEN))) as client:
+            artifact_id = await created(client, tmp_path, "add")
+            body = {"artifact_id": artifact_id, "harness": {"name": "terminus-2"}, "sandbox": "e2b"}
+            response = await client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
+            route = f"/reef/scenarios/s/evaluations/{(await response.json())['evaluation_id']}"
+            # Hold the scenario, so that control first sees the item after the whole check.
+            with dispatcher.lifecycle.access.locked("s"):
+                template = queue.take(EVALUATIONS_QUEUE, "w", [TASK_TEMPLATE_KIND])
+                later = queue.current_time() + 600
+                queue.give_back(EVALUATIONS_QUEUE, template.id, "w", available_at=later, deferred=True, claim=template)
+            async with asyncio.timeout(10):
+                while (await (await client.get(route, headers=AUTH)).json())["state"] != "running":
+                    await asyncio.sleep(0.02)
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 def test_the_template_worker_builds_for_the_owner_of_the_scenarios_record_not_its_name(
     dispatcher_stack, tmp_path: Path
 ) -> None:

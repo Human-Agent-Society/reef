@@ -214,7 +214,7 @@ Import from ``reef.plugins.evaluation``.
 
 **Errors**
 
-``ItemDeferredError``, ``ItemFailedError``, ``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``.
+``ItemDeferredError``, ``ItemFailedError``, ``PluginConfigError``, ``ScenarioLimitReachedError``, ``TaskRolloutError``, ``TemplateNotPreparedError``, ``TemplatePendingError``.
 
 harbor_task
 -----------
@@ -458,4 +458,4 @@ Import from ``reef.plugins.work_queue``.
 
 **Errors**
 
-``ItemAttemptFailedError``, ``ItemDeferredError``, ``ItemFailedError``, ``ItemHandedBackError``, ``WorkConflictError``, ``WorkLeaseLostError``, ``WorkerStoppedError``.
+``ItemAttemptFailedError``, ``ItemDeferredError``, ``ItemFailedError``, ``ItemHandedBackError``, ``ItemPendingError``, ``WorkConflictError``, ``WorkLeaseLostError``, ``WorkerStoppedError``.
