@@ -124,10 +124,10 @@ class _Stack:
                 offset += len(chunk)
                 self._log_offsets[name] = offset
                 # A code point can straddle two chunks or two polls. The mirror survives a terminal hangup.
-                with suppress(OSError):
+                with suppress(OSError, ValueError):
                     print(decoder.decode(chunk), end="", flush=True)
             if final:
-                with suppress(OSError):
+                with suppress(OSError, ValueError):
                     print(decoder.decode(b"", final=True), end="", flush=True)
 
     def _wait_ready(self, process: Mapping[str, Any], executor: Executor, deadline: float) -> None:
@@ -284,21 +284,32 @@ class _Stack:
         while not self._stopping.is_set():
             for name in list(self._executors):
                 try:
-                    alive = self._is_alive(name)
-                    self._drain_log(name)
+                    if self._is_alive(name):
+                        self._drain_log(name)
+                        continue
                 except Exception as exc:
-                    log_status(f"{name}: execution backend failed: {exc}")
-                    alive = False
-                if not alive:
-                    if self._stopping.is_set():
-                        return
-                    log_status(f"{name}: exited; bringing down the stack")
-                    self._unexpected_exit.set()
-                    self._stopping.set()
-                    if self.routing_controller is not None:
-                        self.routing_controller.request_stop()
+                    self._worker_failed(name, exc)
                     return
+                self._worker_failed(name)
+                return
             self._stopping.wait(_WATCHDOG_INTERVAL)
+
+    def _worker_failed(self, name: str, failure: Exception | None = None) -> None:
+        if self._stopping.is_set():
+            return
+        # Wake the main loop and stop routing before a final log RPC or terminal write can block.
+        self._unexpected_exit.set()
+        self._stopping.set()
+        if self.routing_controller is not None:
+            self.routing_controller.request_stop()
+        if failure is None:
+            try:
+                self._drain_log(name)
+            except Exception as exc:
+                failure = exc
+        if failure is not None:
+            log_status(f"{name}: execution backend failed: {failure}")
+        log_status(f"{name}: exited; bringing down the stack")
 
     def block(self) -> None:
         def _request_stop(signum: int, frame: FrameType | None) -> None:
@@ -320,8 +331,8 @@ class _Stack:
         watcher.start()
         while not self._stopping.is_set():
             if self.stop_requested:
-                log_status("received signal, shutting down (press Ctrl-C again to skip the grace period)")
                 self._stopping.set()
+                log_status("received signal, shutting down (press Ctrl-C again to skip the grace period)")
                 break
             if self.routing_controller is not None:
                 try:
@@ -338,9 +349,9 @@ class _Stack:
                     ContainerCommandError,
                     OSError,
                 ) as exc:
-                    log_status(f"routing deployment failed: {exc}")
                     self._unexpected_exit.set()
                     self._stopping.set()
+                    log_status(f"routing deployment failed: {exc}")
             self._stopping.wait(timeout=0.1)
         watcher.join(timeout=15)
 
@@ -369,8 +380,8 @@ class _Stack:
                     if self.routing_controller.failed:
                         self._unexpected_exit.set()
                 except Exception as exc:
-                    log_status(f"routing cleanup incomplete: {exc}")
                     self._unexpected_exit.set()
+                    log_status(f"routing cleanup incomplete: {exc}")
             ordered = list(reversed(self._executors.items()))
             # Signal every dependent before its dependencies, with one grace window.
             for name, executor in ordered:
