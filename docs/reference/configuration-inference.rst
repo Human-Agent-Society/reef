@@ -219,6 +219,10 @@ prefix but keep ``router-``. On the command line:
      --inference.options.mem-fraction-static 0.8
 
 - Set the model, the parallel sizes, the bind address and the API key with Reef settings, not with options.
+- For SGLang adapter snapshots, set ``inference.max-loaded-adapters`` to the number of adapters to keep in CPU memory.
+  By default SGLang can use that many in one batch. To keep three loaded but use only one per batch, set
+  ``inference.max-loaded-adapters: 3`` and ``inference.options.max-loras-per-batch: 1``. A base-only request also
+  counts toward the batch limit. With ``enable-lora-overlap-loading``, keep at most twice the batch limit loaded.
 - A flag such as ``--inference.options.mem-fraction-static`` changes one option. A whole object, such as
   ``--inference.options '{}'``, replaces all options.
 - With SGLang, ``router-*`` options set the router in front of the engines, such as
