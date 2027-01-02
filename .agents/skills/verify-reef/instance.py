@@ -2,7 +2,7 @@
 """Start, check, call and stop one throwaway Reef for a verification run.
 
 Every command names the instance by its directory, which holds the data, the logs, ``instance.json`` with the
-process IDs that this script started, and ``evidence/``. The provider is the repository's stub, which answers ``READY``.
+process IDs that this script started, and ``exchanges/``. The provider is the repository's stub, which answers ``READY``.
 """
 
 from __future__ import annotations
@@ -109,7 +109,7 @@ def start(arguments: argparse.Namespace) -> int:
             raise SystemExit(f"{directory} already runs: stop it, or use another directory")
     elif directory.exists() and any(directory.iterdir()):
         raise SystemExit(f"{directory} is not empty and holds no instance")
-    (directory / "evidence").mkdir(parents=True, exist_ok=True)
+    (directory / "exchanges").mkdir(parents=True, exist_ok=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith("REEF_")}
     env |= {"PYTHONPATH": str(ROOT), "HOME": str(directory), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
     address = directory / "stub.url"
@@ -164,9 +164,9 @@ def doctor(arguments: argparse.Namespace) -> int:
 
 
 def request(arguments: argparse.Namespace) -> int:
-    """Send one request, print the status and the body, and keep the exchange in ``evidence/NAME.json``."""
+    """Send one request, print the status and the body, and keep the exchange in ``exchanges/NAME.json``."""
     instance = read_instance(arguments.directory.resolve())
-    path = arguments.directory / "evidence" / f"{arguments.name}.json"
+    path = arguments.directory / "exchanges" / f"{arguments.name}.json"
     if path.exists():
         raise SystemExit(f"{path} exists: give this request another name")
     headers = {name.lower(): value for name, value in (line.split(": ", 1) for line in arguments.header)}
@@ -201,7 +201,7 @@ def stop(arguments: argparse.Namespace) -> int:
             clean = False
             print(f"killed {name} process {left.pid}, which ignored SIGTERM for 30 s")
             left.kill()
-    print(f"stopped; evidence: {arguments.directory.resolve() / 'evidence'}")
+    print(f"stopped; exchanges: {arguments.directory.resolve() / 'exchanges'}")
     return 0 if clean else 1
 
 
@@ -232,7 +232,7 @@ def main() -> int:
         if function is start:
             command.add_argument("serve", nargs="*", help="more options of reef serve, after --")
         if function is request:
-            command.add_argument("name", help="the evidence file's name; a used name is refused")
+            command.add_argument("name", help="the exchange file's name; a used name is refused")
             command.add_argument("method")
             command.add_argument("path")
             command.add_argument("body", nargs="?")
