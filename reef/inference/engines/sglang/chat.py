@@ -545,8 +545,8 @@ class SGLangInferenceHandler(IncrementalChatHandler):
     default_client = SGLangGenerateClient
     stream_decoder = SGLangStreamDecoder
 
-    def call_sampling_params(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        sampling = super().call_sampling_params(request)
+    def checked_sampling_params(self, request: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
+        sampling = super().checked_sampling_params(request, defaults)
         if sampling.get("stop_token_ids"):
             self.load_tokenizers()
             check_stop_token_ids(sampling, len(self._tokenizer))

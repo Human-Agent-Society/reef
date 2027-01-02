@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.engines.sglang.sampling import SAMPLING_FIELDS
+from reef.inference.types import HandlerFaultError
 from tests.support.tokenizers import FakeTokenizer
 
 pytestmark = pytest.mark.property
@@ -142,3 +143,25 @@ def test_a_stop_token_outside_the_vocabulary_is_refused(stop_token_ids):
     else:
         with pytest.raises(ValueError, match="outside the vocabulary of 100 tokens"):
             handler.call_sampling_params(request)
+
+
+@given(st.sampled_from([None, 99, 100]), st.sampled_from([None, 99, 100]))
+@example(None, 100)
+@example(100, 99)
+@example(99, 100)
+def test_a_wrong_default_is_the_fault_of_the_deployment_only_where_a_call_uses_it(own, default):
+    """An evaluation blames the agent for its own value, and the service for a default."""
+    handler = SGLangInferenceHandler(
+        "http://engine",
+        model_path="model",
+        tokenizer=SizedTokenizer(),
+        sampling_defaults={} if default is None else {"stop_token_ids": [default]},
+    )
+    request = {} if own is None else {"stop_token_ids": [own]}
+    used = default if own is None else own
+    if used != 100:
+        assert handler.call_sampling_params(request).get("stop_token_ids") == (None if used is None else [used])
+        return
+    with pytest.raises(ValueError, match="outside the vocabulary of 100 tokens") as raised:
+        handler.call_sampling_params(request)
+    assert isinstance(raised.value, HandlerFaultError) == (own is None)

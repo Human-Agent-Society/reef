@@ -409,15 +409,18 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     def call_sampling_params(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """The engine's sampling parameters for the normalized ``request``. ``ValueError`` for one that it cannot take,
-        and its subclass ``HandlerFaultError`` when the handler's own defaults are the cause."""
+        and its subclass ``HandlerFaultError`` for one that it could take without the handler's defaults."""
         try:
-            return self._client.sampling_params(request, self._sampling_defaults)
-        except ValueError:
-            try:
-                self._client.sampling_params({}, self._sampling_defaults)
-            except ValueError as fault:
-                raise HandlerFaultError(f"the deployment's sampling defaults are not valid: {fault}") from fault
-            raise
+            return self.checked_sampling_params(request, self._sampling_defaults)
+        except ValueError as exc:
+            # A request that is wrong by itself raises its own error here.
+            self.checked_sampling_params(request, {})
+            raise HandlerFaultError(f"the deployment's sampling defaults are not valid: {exc}") from exc
+
+    def checked_sampling_params(self, request: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
+        """``call_sampling_params`` for any ``defaults``, with ``ValueError`` whatever is wrong. A subclass adds the
+        checks that need its engine or model."""
+        return self._client.sampling_params(request, defaults)
 
     @preparing_request()
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
