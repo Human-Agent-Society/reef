@@ -274,6 +274,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         # that reproduces a reference run pins its effective temperature
         # here (e.g. OpenClaw-RL: 0.6/0.95/20).
         self._sampling_defaults = dict(sampling_defaults or {})
+        # A default that the engine cannot take would refuse each request that omits the field.
+        client.sampling_params({}, self._sampling_defaults)
         # None = read the end of each rendered prompt.
         self.force_reasoning = force_reasoning
         # Chat template arguments for a request that omits them, for example
@@ -295,7 +297,8 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         the override's value of each, else the handler's ``sampling_defaults`` value.
 
         ``temperature`` is a number of at least 0, ``top_p`` a number in (0, 1], and ``top_k`` -1 (no limit) or a
-        positive integer. ``ValueError`` for another field or value."""
+        positive integer. ``ValueError`` for another field or value, and for a value that the engine refuses in a
+        request (``NativeGenerateClient.sampling_params``)."""
         unknown = sorted(set(override) - set(SERVING_SAMPLING_FIELDS))
         if unknown:
             raise ValueError(
@@ -309,11 +312,14 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 raise ValueError("serving field top_p must be a number in (0, 1]")
             if name == "top_k" and not (isinstance(number, int) and (number == -1 or number > 0)):
                 raise ValueError("serving field top_k must be -1 or a positive integer")
-        return {
+        effective = {
             name: override.get(name, self._sampling_defaults.get(name))
             for name in SERVING_SAMPLING_FIELDS
             if name in override or name in self._sampling_defaults
         }
+        # A request without sampling fields of its own sends these values.
+        self._client.sampling_params(effective, self._sampling_defaults)
+        return effective
 
     def request_payload(
         self, payload: Mapping[str, Any], *, serving_config: Mapping[str, JsonValue]
