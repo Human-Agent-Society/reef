@@ -202,6 +202,20 @@ def test_codex_never_sees_a_call_that_the_token_limit_cut():
     assert events[-1]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
 
 
+def test_a_call_after_one_that_was_cut_has_its_own_index():
+    calls = [
+        {"index": place, "id": name, "type": "function", "function": {"name": "shell", "arguments": arguments}}
+        for place, (name, arguments) in enumerate({"a": '{"cmd": "rm -r', "b": '{"cmd": "ls"}'}.items())
+    ]
+    events = events_of(ChatBackend(frames=[chunk({"tool_calls": calls}), chunk({}, "length"), DONE]))
+    added = [event for event in events if event["type"] == "response.output_item.added"]
+    assert [(event["output_index"], event["item"]["call_id"]) for event in added] == [(0, "a"), (1, "b")]
+    places = {event["item_id"]: event["output_index"] for event in events if "item_id" in event}
+    assert places == {event["item"]["id"]: event["output_index"] for event in added}
+    (done,) = (event for event in events if event["type"] == "response.output_item.done")
+    assert (done["output_index"], [done["item"]]) == (1, events[-1]["response"]["output"])
+
+
 def test_the_input_of_a_custom_tool_is_its_text_in_every_event():
     """LiteLLM streamed the JSON around it as the arguments of a function."""
     tools = [NAMESPACE]

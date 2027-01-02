@@ -73,7 +73,8 @@ class ResponsesEvents(ReplyEvents[dict[str, Any]]):
     Codex runs a tool call as soon as its item is done. So a call that the token limit cut never is, and it is not in
     the response. The input of a custom tool goes out when it is whole, because the model writes it as JSON.
 
-    Values: ``response`` is the response so far; at the end it holds the finished items. ``item`` is the open item.
+    Values: ``response`` is the response so far; at the end it holds the finished items. ``item`` is the open item, and
+    ``item_index`` its index, -1 before the first. A call that was cut keeps its index, so that no two items share one.
     Use: send ``start``, then the events of ``add`` for each chunk, then those of ``finish``.
     """
 
@@ -82,6 +83,7 @@ class ResponsesEvents(ReplyEvents[dict[str, Any]]):
         self.tools = tools
         self.event_count = 0
         self.item: dict[str, Any] = {}
+        self.item_index = -1
         self.response: dict[str, Any] = {
             "id": f"resp_{uuid.uuid4().hex}",
             "object": "response",
@@ -107,7 +109,7 @@ class ResponsesEvents(ReplyEvents[dict[str, Any]]):
 
     def item_event(self, kind: str, **fields: object) -> dict[str, Any]:
         """An event of the text or the arguments of the open item."""
-        return self.event(kind, item_id=self.item["id"], output_index=len(self.response["output"]), **fields)
+        return self.event(kind, item_id=self.item["id"], output_index=self.item_index, **fields)
 
     def start(self) -> list[dict[str, Any]]:
         return [self.event(kind, response={**self.response, "output": []}) for kind in ("created", "in_progress")]
@@ -131,7 +133,8 @@ class ResponsesEvents(ReplyEvents[dict[str, Any]]):
 
     def open(self, item: dict[str, Any]) -> dict[str, Any]:
         self.item = item
-        return self.event("output_item.added", output_index=len(self.response["output"]), item=dict(item))
+        self.item_index += 1
+        return self.event("output_item.added", output_index=self.item_index, item=dict(item))
 
     def open_call(self, part: ReplyPart) -> list[dict[str, Any]]:
         tool, code = self.tools.called(part.name), uuid.uuid4().hex
@@ -180,7 +183,7 @@ class ResponsesEvents(ReplyEvents[dict[str, Any]]):
                 self.item_event("refusal.done" if is_refusal else "output_text.done", content_index=0, **said),
                 self.item_event("content_part.done", content_index=0, part=shown),
             ]
-        done = self.event("output_item.done", output_index=len(self.response["output"]), item=self.item)
+        done = self.event("output_item.done", output_index=self.item_index, item=self.item)
         self.response["output"].append(self.item)
         return [*events, done]
 
