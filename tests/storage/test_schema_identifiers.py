@@ -9,7 +9,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex
 
 from reef.storage.sql.coordination.schema import coordination_tables
-from reef.storage.sql.data.schema import data_tables
+from reef.storage.sql.data.tables import data_tables
 from reef.storage.sql.scenario.commits import commit_table
 from reef.storage.sql.scenario.evaluations import (
     evaluation_digest_table,

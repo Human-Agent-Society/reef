@@ -94,8 +94,8 @@ from reef.storage.scenario.record_items import (
     stored_evaluation_call,
 )
 from reef.storage.sql.data import store as sql_data
-from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import ITEM_INSERT_ROWS, READ_CONNECTIONS, PostgresDataStore, SQLiteDataStore
+from reef.storage.sql.data.tables import USES_TABLE
 from reef.storage.sql.data.trajectory_nodes import PROBED_PREFIXES, TrajectoryNodes
 from reef.storage.sql.tables import IN_LIST_SIZE
 from tests.support.conversations import calls, conversation
@@ -6273,7 +6273,7 @@ def test_purge_rows_compiles_for_postgresql():
     from sqlalchemy import MetaData, delete, tuple_
     from sqlalchemy.dialects import postgresql
 
-    from reef.storage.sql.data.schema import data_tables
+    from reef.storage.sql.data.tables import data_tables
 
     deleted = data_tables(MetaData(), sqlite=False)[10]
     statement = (
