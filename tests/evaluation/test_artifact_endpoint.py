@@ -15,6 +15,7 @@ import aiohttp
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from reef_client.sse import SSEAccumulator
 
 from reef.artifact.artifact import Artifact
 from reef.core.errors import UpstreamLimit, UpstreamStatusError
@@ -936,6 +937,71 @@ def test_proxy_preserves_every_sampled_token_and_probability_across_arbitrary_wi
     assert choice["token_ids"] == [token for _, token, _ in samples]
     assert choice["logprobs"]["content"] == entries
     assert choice["message"]["content"] == "".join(text for text, _, _ in samples)
+
+
+class WholeTokenIdsHandler(InferenceHandler):
+    """Gives token IDs as SGLang's OpenAI server does: only in a whole answer. A stream that asks for them gets 400."""
+
+    native_apis = frozenset({"openai"})
+
+    def __init__(self, answer: dict[str, Any]) -> None:
+        self.answer = answer
+        self.streams: list[bool] = []
+
+    async def inference(self, artifact, path, payload):
+        assert payload["return_token_ids"] and payload["logprobs"] and "stream_options" not in payload
+        self.streams.append(payload.get("stream") is True)
+        return self.answer
+
+    async def inference_stream(self, artifact, path, payload):
+        self.streams.append(True)
+        raise UpstreamStatusError(
+            'inference provider returned 400: {"message":"return_token_ids is not supported with streaming on '
+            '/v1/chat/completions. Please set stream=false when using return_token_ids=true."}',
+            status=400,
+        )
+
+
+@pytest.mark.property
+@settings(deadline=None, max_examples=12)
+@given(
+    st.text("abé🚀 ", min_size=1, max_size=12),
+    st.lists(st.integers(1, 500), min_size=1, max_size=6),
+    st.lists(st.integers(1, 500), min_size=1, max_size=6),
+    st.lists(st.sampled_from([PATH, "/v1/messages"]), min_size=1, max_size=4),
+)
+@example("five", [1, 2], [3], [PATH, "/v1/messages", PATH])
+def test_an_engine_that_refuses_to_stream_token_ids_still_answers_a_streaming_agent(text, prompt, sampled, paths):
+    """The agent gets a whole stream with every token ID, and the engine refuses one call of the rollout at most."""
+    logprobs = {"content": [{"token": str(token), "logprob": -0.5} for token in sampled]}
+    choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}
+    answer = {
+        "id": "c1",
+        "model": "m",
+        "choices": [{**choice, "token_ids": sampled, "logprobs": logprobs}],
+        "prompt_token_ids": prompt,
+        "usage": {"prompt_tokens": len(prompt), "completion_tokens": len(sampled)},
+    }
+    runtime = Runtime(any_artifact=True)
+    runtime.handler = handler = WholeTokenIdsHandler(answer)
+    with ArtifactEndpoint(runtime, ARTIFACT, log_probs=True) as endpoint:
+        for path in paths:
+            body = {**CHAT, "stream": True, "max_tokens": 9, **({"stream_options": {}} if path == PATH else {})}
+            request = urllib.request.Request(endpoint.url + path, data=json.dumps(body).encode())
+            with urllib.request.urlopen(request, timeout=10) as response:
+                assert response.headers["Content-Type"] == "text/event-stream"
+                folded = SSEAccumulator()
+                folded.feed(response.read())
+                folded.finish()
+            reply = folded.completion
+            assert reply["prompt_token_ids"] == prompt
+            if path == PATH:
+                assert reply["choices"] == answer["choices"]
+            else:
+                assert (reply["token_ids"], reply["logprobs"]) == (sampled, logprobs)
+                assert [block["text"] for block in reply["content"]] == [text]
+    assert handler.streams == [True] + [False] * len(paths)
+    assert runtime.inference_admission_status == IDLE
 
 
 @pytest.mark.integration

@@ -27,8 +27,8 @@ import math
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Collection, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import ClassVar, Literal
 
@@ -120,6 +120,43 @@ class WorkLogs(ABC):
     ) -> tuple[WorkLogLine, ...]:
         """Up to ``limit`` log lines of attempt ``attempt`` of the item with a number above ``after``, in number
         order. ``limit`` is 1 to 1000 and ``after`` is from -1; ``ValueError`` otherwise."""
+
+
+class JobRecords(ABC):
+    """Which stored records belong to each training job.
+
+    Values: a selection for each job that ended after it registered an upload. A worker's terminal finish or failure
+    selects the records of its own attempt in the same transaction. The selection stays until the scenario is deleted,
+    even after the job expires.
+
+    Purpose: ``WorkQueue.job_records``. Control reads the records of a step through it, and the training worker finds
+    the records that no step uses.
+    """
+
+    @abstractmethod
+    def retained(self, scenario: str, job_id: str) -> str | None:
+        """The name of the selected job records, None for explicit absence, or the legacy name for old history."""
+
+    @abstractmethod
+    def forget(self, scenario: str) -> None:
+        """Forget the selected job records of a deleted scenario after its jobs have been cancelled."""
+
+
+class JobLocks(ABC):
+    """The locks of the jobs in the jobs queue, for a worker that shares the database of the queue.
+
+    Purpose: ``WorkQueue.job_locks``. The training worker cancels a run or releases its resources while no other worker
+    can claim the job.
+    """
+
+    @abstractmethod
+    def hold(self, job_id: str) -> AbstractContextManager[WorkItem | None]:
+        """A context that gives the current item of the job, or None. An existing item cannot change until the block
+        exits.
+
+        The caller may act on local state after checking the current item. The block must not call the queue. Keep
+        it short: a database without row locks, such as SQLite, holds its write lock until the block exits.
+        """
 
 
 #: The error of an item whose lease expired (``WorkMaintenance.requeue_expired``). A reader of a failed item compares
@@ -264,6 +301,7 @@ class WorkQueue(ABC):
     name; each is a positive int. An attempt that its worker gave back (``give_back``) is not one of these times.
 
     ``logs`` keeps the log lines of the attempts. ``maintenance`` returns expired work and deletes old final items.
+    ``job_records`` keeps which records belong to a training job.
 
     Purpose: control and the services add work (``append``, ``request``); workers take, extend, progress, finish,
     fail and give it back; readers follow it (``read_changes``, ``read``) and record facts about it
@@ -276,7 +314,12 @@ class WorkQueue(ABC):
     the write lock. A missing item, invalid lease, or mismatch raises ``WorkLeaseLostError`` without mutation.
     """
 
+    #: The stops of training attempts, or None when the queue cannot keep them.
     training_stops: TrainingStops | None = None
+    #: The locks of training jobs, or None when the queue does not share a database with this process.
+    job_locks: JobLocks | None = None
+    #: Which stored records belong to each training job.
+    job_records: JobRecords
 
     #: Store access failures that can also prevent cleanup after a queue operation failed.
     unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (OSError,)
@@ -590,29 +633,8 @@ class WorkQueue(ABC):
         """
 
     @abstractmethod
-    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
-        """The name of the selected job records, None for explicit absence, or the legacy name for old history.
-
-        A worker's terminal finish or failure selects the records of its own attempt in the same transaction.
-        The selection stays until the scenario is deleted, even after the job expires.
-        """
-
-    @abstractmethod
-    def forget_job_records(self, scenario: str) -> None:
-        """Forget the selected job records of a deleted scenario after its jobs have been cancelled."""
-
-    @abstractmethod
     def read(self, queue: str, item_id: str) -> WorkItem | None:
         """The item, or None."""
-
-    @abstractmethod
-    @contextmanager
-    def locked_item(self, queue: str, item_id: str) -> Iterator[WorkItem | None]:
-        """Yield the current item or None. An existing row cannot change until the block exits.
-
-        The caller may act on local state after checking the current item. The block must not call the queue. Keep
-        it short: a database without row locks, such as SQLite, holds its write lock until the block exits.
-        """
 
     def read_items(self, queue: str, item_ids: Sequence[str], *, payload: bool = True) -> tuple[WorkItem, ...]:
         """The items in ``queue`` in the order of ``item_ids``.
@@ -817,6 +839,8 @@ def clock(now: float | None) -> float:
 __all__ = [
     "LEASE_EXPIRED_ERROR",
     "FairGroup",
+    "JobLocks",
+    "JobRecords",
     "PrefixChanges",
     "ScenarioPages",
     "WorkBacklog",
