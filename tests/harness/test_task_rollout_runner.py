@@ -23,6 +23,7 @@ from reef.execution.sandbox.prepared_images import TaskImages
 from reef.execution.sandbox.task_environment import HARBOR_DOCKER_ENVIRONMENT, HARBOR_MODAL_ENVIRONMENT
 from reef.execution.sandbox.trial_settings import HARBOR_E2B_ENVIRONMENT
 from reef.harness.capture import CaptureObserver, TaggedStore, call_answered
+from reef.harness.harbor.capture_mode import call_aborted
 from reef.harness.harbor.rollouts import (
     DEFAULT_AGENT,
     ReefEvalLab,
@@ -31,7 +32,6 @@ from reef.harness.harbor.rollouts import (
     TaskRolloutError,
     TaskRolloutRunner,
     bound_agent,
-    call_aborted,
     main,
     rollout_line,
     rollout_reward,

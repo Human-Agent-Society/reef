@@ -1828,6 +1828,19 @@ The artifact backend is the store that an object store such as S3 or GCS replace
      - Yes
      - After the scenario commits a version that was published without moving the head
      - Nothing
+   * - ``RepositoryBackend.file_downloads``
+     - No: the default is ``None``, and Reef serves the files itself
+     - The default ``component_downloads`` calls it
+     - A ``FileDownload`` with a signed URL for each file of the version, in path order
+   * - ``RepositoryBackend.component_downloads``
+     - No: the default calls ``file_downloads`` for the whole version, and selects
+     - A client lists the files of an artifact. Override it to sign only the files whose path starts with ``prefix``.
+     - As ``file_downloads``, for those files. Each path stays relative to the version.
+   * - ``materialize_component_files``
+     - No: the default makes the whole component local
+     - A client downloads one file of an artifact, or a service reads a few small files. Override it to fetch only
+       the files of ``paths``.
+     - The component, in a local directory that holds at least those files
 
 The signatures of the abstract methods of a ``RepositoryBackend``. ``materialize(ref) -> Artifact`` is abstract too, in
 its base class ``ArtifactRepository``:

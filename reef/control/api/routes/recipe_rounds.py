@@ -21,6 +21,7 @@ from aiohttp import web
 
 from reef.control.api.request_handling import RequestHandling
 from reef.control.api.routes.data import archive_response
+from reef.control.dispatcher import Dispatcher
 from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.operations import recipe_actions, recipe_artifacts, recipe_evaluations, recipe_sets, recipe_tasks
@@ -50,36 +51,93 @@ MAX_RECORD_PAGE = 100
 NAMESPACES: dict[str, StateNamespace] = {"src": "state", "tests": "tests_state"}
 
 
-def register_recipe_round_routes(
-    app: web.Application,
-    *,
-    request_handling: RequestHandling,
-    evaluations: ArtifactEvaluations,
-    evaluation_reads: EvaluationReads,
-) -> None:
-    """Install the recipe run routes and the round routes of control's app. ``evaluations`` starts the evaluations of a
-    round, and ``evaluation_reads`` reads them."""
-    dispatcher = request_handling.dispatcher
+def credential_of(request: web.Request) -> RoundCredential:
+    credential = round_credential(request)
+    if credential is None:
+        raise RoundPermissionError("the round routes take a round token")
+    return credential
 
-    def credential_of(request: web.Request) -> RoundCredential:
-        credential = round_credential(request)
-        if credential is None:
-            raise RoundPermissionError("the round routes take a round token")
-        return credential
 
-    def owner_of(request: web.Request) -> str:
-        owner = request.match_info["owner"]
-        if owner not in NAMESPACES:
-            raise MissingResourceError("a round's state belongs to src or tests")
-        return owner
+def owner_of(request: web.Request) -> str:
+    owner = request.match_info["owner"]
+    if owner not in NAMESPACES:
+        raise MissingResourceError("a round's state belongs to src or tests")
+    return owner
 
-    def check_access(credential: RoundCredential, owner: str, *, writes: bool) -> StateNamespace:
-        # Called after open_round: a token of a round that moved on gets round_closed, not round_forbidden.
-        if owner == "tests" and credential.phase != "tests":
-            raise RoundPermissionError("only the tests read the tests' state")
-        if writes and credential.phase != owner:
-            raise RoundPermissionError(f"only {owner} writes its state")
-        return NAMESPACES[owner]
+
+def check_access(credential: RoundCredential, owner: str, *, writes: bool) -> StateNamespace:
+    # Called after open_round: a token of a round that moved on gets round_closed, not round_forbidden.
+    if owner == "tests" and credential.phase != "tests":
+        raise RoundPermissionError("only the tests read the tests' state")
+    if writes and credential.phase != owner:
+        raise RoundPermissionError(f"only {owner} writes its state")
+    return NAMESPACES[owner]
+
+
+def script_of(request: web.Request, credential: RoundCredential) -> RoundPhase:
+    # A script names its own evaluations unless it asks for the other script's.
+    return round_phase_of(request.query.get("script", credential.phase))
+
+
+def require_service_token(request: web.Request) -> None:
+    if not holds_service_token(request):
+        raise RequestStatusError(
+            "only the service token starts, reads and stops recipe runs", code="forbidden", status=403
+        )
+
+
+def register_run_routes(app: web.Application, dispatcher: Dispatcher) -> None:
+    """Install the routes that start, read and stop recipe runs with the service token."""
+
+    def read_runs(scenario: str, run_id: str | None) -> dict[str, JsonValue]:
+        if run_id is not None:
+            return read_recipe_run(dispatcher.lifecycle.access, dispatcher.coordination.work_queue, scenario, run_id)
+        with dispatcher.lifecycle.access.locked(scenario) as current:
+            return {"runs": [run.document() for run in scenario_recipe_runs(current).runs()]}
+
+    async def post_start(request: web.Request) -> web.Response:
+        require_service_token(request)
+        body = await read_object(request, strict=True)
+        scenario = request.match_info["scenario"]
+        start = await asyncio.to_thread(check_recipe_run, dispatcher.live, scenario, body)
+        run = await asyncio.to_thread(start_recipe_run, dispatcher.lifecycle.access, scenario, start)
+        return web.json_response(run.document(), status=201)
+
+    async def get_runs(request: web.Request) -> web.Response:
+        require_service_token(request)
+        body = await asyncio.to_thread(read_runs, request.match_info["scenario"], request.match_info.get("run_id"))
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+    async def get_output(request: web.Request) -> web.Response:
+        require_service_token(request)
+        scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
+        try:
+            round_number = int(request.match_info["round"])
+            attempt = query_int(request, "attempt", 0) if "attempt" in request.query else None
+        except ValueError:
+            raise ValueError("a round and an attempt are integers") from None
+        if round_number < 0:
+            raise ValueError("a round is an integer from 0")
+        body = await asyncio.to_thread(
+            read_round_output, dispatcher.lifecycle.access, scenario, run_id, round_number, attempt
+        )
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+    async def post_stop(request: web.Request) -> web.Response:
+        require_service_token(request)
+        scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
+        run = await asyncio.to_thread(stop_recipe_run, dispatcher.lifecycle.access, scenario, run_id)
+        return web.json_response(run.document())
+
+    add_public_route(app, "recipe_runs.post_start", post_start)
+    add_public_route(app, "recipe_runs.get_runs", get_runs)
+    add_public_route(app, "recipe_runs.get_run", get_runs)
+    add_public_route(app, "recipe_runs.get_output", get_output)
+    add_public_route(app, "recipe_runs.post_stop", post_stop)
+
+
+def register_state_routes(app: web.Application, dispatcher: Dispatcher) -> None:
+    """Install the routes that read a round, and read and write the state of its scripts."""
 
     def read_round(credential: RoundCredential) -> dict[str, JsonValue]:
         with dispatcher.lifecycle.access.locked(credential.scenario) as current:
@@ -125,14 +183,15 @@ def register_recipe_round_routes(
         await asyncio.to_thread(write_state, credential, owner, key, None)
         return web.json_response({"key": key, "value": None})
 
-    async def post_propose(request: web.Request) -> web.Response:
-        credential = credential_of(request)
-        body = await read_object(request, strict=True)
-        if set(body) != {"artifact_id"}:
-            raise ValueError("the body is an object with the one key artifact_id")
-        artifact_id = require_text(body["artifact_id"], "artifact_id")
-        record = await asyncio.to_thread(recipe_artifacts.propose, dispatcher, credential, artifact_id)
-        return web.json_response(record)
+    add_public_route(app, "recipe_rounds.get_round", get_round)
+    add_public_route(app, "recipe_rounds.get_state_keys", get_state)
+    add_public_route(app, "recipe_rounds.get_state", get_state)
+    add_public_route(app, "recipe_rounds.put_state", put_state)
+    add_public_route(app, "recipe_rounds.delete_state", delete_state)
+
+
+def register_data_routes(app: web.Application, dispatcher: Dispatcher) -> None:
+    """Install the routes of the scenario's records, trajectory sets and tasks."""
 
     async def get_records(request: web.Request) -> web.Response:
         credential = credential_of(request)
@@ -194,6 +253,27 @@ def register_recipe_round_routes(
         item_id = request.match_info["item_id"]
         return await archive_response(request, partial(recipe_tasks.task_archive, dispatcher, credential, item_id))
 
+    add_public_route(app, "recipe_rounds.get_records", get_records)
+    add_public_route(app, "recipe_rounds.get_record", get_record)
+    add_public_route(app, "recipe_rounds.post_set", post_set)
+    add_public_route(app, "recipe_rounds.get_set", get_set)
+    add_public_route(app, "recipe_rounds.post_tasks", post_tasks)
+    add_public_route(app, "recipe_rounds.get_tasks", get_tasks)
+    add_public_route(app, "recipe_rounds.get_task_archive", get_task_archive)
+
+
+def register_action_routes(app: web.Application, dispatcher: Dispatcher) -> None:
+    """Install the routes that train, handle artifacts, propose a candidate, and end a round or its run."""
+
+    async def post_propose(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        if set(body) != {"artifact_id"}:
+            raise ValueError("the body is an object with the one key artifact_id")
+        artifact_id = require_text(body["artifact_id"], "artifact_id")
+        record = await asyncio.to_thread(recipe_artifacts.propose, dispatcher, credential, artifact_id)
+        return web.json_response(record)
+
     async def post_train(request: web.Request) -> web.Response:
         credential = credential_of(request)
         body = await read_object(request, strict=True)
@@ -217,9 +297,33 @@ def register_recipe_round_routes(
             await asyncio.to_thread(recipe_artifacts.import_artifact, dispatcher, credential, body)
         )
 
-    def script_of(request: web.Request, credential: RoundCredential) -> RoundPhase:
-        # A script names its own evaluations unless it asks for the other script's.
-        return round_phase_of(request.query.get("script", credential.phase))
+    async def post_resume(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_actions.resume_when, dispatcher, credential, body))
+
+    async def post_finish(request: web.Request) -> web.Response:
+        credential = credential_of(request)
+        body = await read_object(request, strict=True)
+        return web.json_response(await asyncio.to_thread(recipe_actions.finish, dispatcher, credential, body))
+
+    add_public_route(app, "recipe_rounds.post_propose", post_propose)
+    add_public_route(app, "recipe_rounds.post_train", post_train)
+    add_public_route(app, "recipe_rounds.get_training", get_training)
+    add_public_route(app, "recipe_rounds.get_artifact_tree", get_artifact_tree)
+    add_public_route(app, "recipe_rounds.post_artifact", post_artifact)
+    add_public_route(app, "recipe_rounds.post_resume", post_resume)
+    add_public_route(app, "recipe_rounds.post_finish", post_finish)
+
+
+def register_evaluation_routes(
+    app: web.Application,
+    dispatcher: Dispatcher,
+    *,
+    evaluations: ArtifactEvaluations,
+    evaluation_reads: EvaluationReads,
+) -> None:
+    """Install the routes that start and read a round's evaluations."""
 
     async def post_evaluation(request: web.Request) -> web.Response:
         credential = credential_of(request)
@@ -268,86 +372,23 @@ def register_recipe_round_routes(
         )
         return web.json_response(read, headers={"Cache-Control": "no-store"})
 
-    async def post_resume(request: web.Request) -> web.Response:
-        credential = credential_of(request)
-        body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_actions.resume_when, dispatcher, credential, body))
-
-    async def post_finish(request: web.Request) -> web.Response:
-        credential = credential_of(request)
-        body = await read_object(request, strict=True)
-        return web.json_response(await asyncio.to_thread(recipe_actions.finish, dispatcher, credential, body))
-
-    def require_service_token(request: web.Request) -> None:
-        if not holds_service_token(request):
-            raise RequestStatusError(
-                "only the service token starts, reads and stops recipe runs", code="forbidden", status=403
-            )
-
-    def read_runs(scenario: str, run_id: str | None) -> dict[str, JsonValue]:
-        if run_id is not None:
-            return read_recipe_run(dispatcher.lifecycle.access, dispatcher.coordination.work_queue, scenario, run_id)
-        with dispatcher.lifecycle.access.locked(scenario) as current:
-            return {"runs": [run.document() for run in scenario_recipe_runs(current).runs()]}
-
-    async def post_start(request: web.Request) -> web.Response:
-        require_service_token(request)
-        body = await read_object(request, strict=True)
-        scenario = request.match_info["scenario"]
-        start = await asyncio.to_thread(check_recipe_run, dispatcher.live, scenario, body)
-        run = await asyncio.to_thread(start_recipe_run, dispatcher.lifecycle.access, scenario, start)
-        return web.json_response(run.document(), status=201)
-
-    async def get_runs(request: web.Request) -> web.Response:
-        require_service_token(request)
-        body = await asyncio.to_thread(read_runs, request.match_info["scenario"], request.match_info.get("run_id"))
-        return web.json_response(body, headers={"Cache-Control": "no-store"})
-
-    async def get_output(request: web.Request) -> web.Response:
-        require_service_token(request)
-        scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
-        try:
-            round_number = int(request.match_info["round"])
-            attempt = query_int(request, "attempt", 0) if "attempt" in request.query else None
-        except ValueError:
-            raise ValueError("a round and an attempt are integers") from None
-        if round_number < 0:
-            raise ValueError("a round is an integer from 0")
-        body = await asyncio.to_thread(
-            read_round_output, dispatcher.lifecycle.access, scenario, run_id, round_number, attempt
-        )
-        return web.json_response(body, headers={"Cache-Control": "no-store"})
-
-    async def post_stop(request: web.Request) -> web.Response:
-        require_service_token(request)
-        scenario, run_id = request.match_info["scenario"], request.match_info["run_id"]
-        run = await asyncio.to_thread(stop_recipe_run, dispatcher.lifecycle.access, scenario, run_id)
-        return web.json_response(run.document())
-
-    add_public_route(app, "recipe_runs.post_start", post_start)
-    add_public_route(app, "recipe_runs.get_runs", get_runs)
-    add_public_route(app, "recipe_runs.get_run", get_runs)
-    add_public_route(app, "recipe_runs.get_output", get_output)
-    add_public_route(app, "recipe_runs.post_stop", post_stop)
-    add_public_route(app, "recipe_rounds.get_round", get_round)
-    add_public_route(app, "recipe_rounds.get_state_keys", get_state)
-    add_public_route(app, "recipe_rounds.get_state", get_state)
-    add_public_route(app, "recipe_rounds.put_state", put_state)
-    add_public_route(app, "recipe_rounds.delete_state", delete_state)
-    add_public_route(app, "recipe_rounds.post_propose", post_propose)
-    add_public_route(app, "recipe_rounds.get_records", get_records)
-    add_public_route(app, "recipe_rounds.get_record", get_record)
-    add_public_route(app, "recipe_rounds.post_set", post_set)
-    add_public_route(app, "recipe_rounds.get_set", get_set)
-    add_public_route(app, "recipe_rounds.post_tasks", post_tasks)
-    add_public_route(app, "recipe_rounds.get_tasks", get_tasks)
-    add_public_route(app, "recipe_rounds.get_task_archive", get_task_archive)
-    add_public_route(app, "recipe_rounds.post_train", post_train)
-    add_public_route(app, "recipe_rounds.get_training", get_training)
-    add_public_route(app, "recipe_rounds.get_artifact_tree", get_artifact_tree)
-    add_public_route(app, "recipe_rounds.post_artifact", post_artifact)
     add_public_route(app, "recipe_rounds.post_evaluation", post_evaluation)
     add_public_route(app, "recipe_rounds.get_evaluation", get_evaluation)
     add_public_route(app, "recipe_rounds.get_evaluation_rollout", get_evaluation_rollout)
-    add_public_route(app, "recipe_rounds.post_resume", post_resume)
-    add_public_route(app, "recipe_rounds.post_finish", post_finish)
+
+
+def register_recipe_round_routes(
+    app: web.Application,
+    *,
+    request_handling: RequestHandling,
+    evaluations: ArtifactEvaluations,
+    evaluation_reads: EvaluationReads,
+) -> None:
+    """Install the recipe run routes and the round routes of control's app. ``evaluations`` starts the evaluations of a
+    round, and ``evaluation_reads`` reads them."""
+    dispatcher = request_handling.dispatcher
+    register_run_routes(app, dispatcher)
+    register_state_routes(app, dispatcher)
+    register_data_routes(app, dispatcher)
+    register_action_routes(app, dispatcher)
+    register_evaluation_routes(app, dispatcher, evaluations=evaluations, evaluation_reads=evaluation_reads)

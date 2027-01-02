@@ -23,10 +23,57 @@ from reef.inference.api.call_records import CallRecords, write_record
 from reef.inference.api.served_models import TrafficChoice
 from reef.inference.api.streaming import UNSET_AGGREGATED_TEXT, SSERelay, receipt_sse_events
 from reef.inference.dialects import ModelCall
-from reef.inference.types import InferenceArtifact, RuntimeLoadMismatchError
+from reef.inference.types import InferenceArtifact, InferenceStream, RuntimeLoadMismatchError
 from reef.protocol.base import JsonValue
 
 logger = logging.getLogger(__name__)
+
+
+def client_headers(upstream: Mapping[str, str], artifact_id: str) -> dict[str, str]:
+    """The headers of the engine's answer for the client, with the artifact that answered."""
+    excluded = (RECORD_HEADER, ARTIFACT_HEADER, "content-length", "transfer-encoding")
+    headers = {key: value for key, value in upstream.items() if key.lower() not in excluded}
+    headers[ARTIFACT_HEADER] = artifact_id
+    return headers
+
+
+def stream_error(upstream: InferenceStream, relay: SSERelay | None) -> str | None:
+    """Why the engine's stream, read to its end, is not complete; None for a complete one (``relay_stream``)."""
+    if not 200 <= upstream.status < 300:
+        return f"the engine's stream returned HTTP {upstream.status}"
+    if upstream.record_response_pending and upstream.record_response is None:
+        return "the engine's stream ended without its promised capture"
+    if upstream.record_response is not None and inference_aborted(upstream.record_response):
+        return INFERENCE_ABORT_ERROR
+    if relay is not None and relay.error is not None:
+        return relay.error
+    if relay is not None and relay.terminal is None:
+        return "the engine's SSE stream ended without a terminal event"
+    return None
+
+
+async def relay_chunks(
+    upstream: InferenceStream,
+    response: web.StreamResponse,
+    relay: SSERelay | None,
+    body: bytearray | None,
+    *,
+    captured_stream: bool,
+) -> None:
+    """Write the engine's chunks to the client, through ``relay`` for an SSE stream, and keep them in ``body`` for the
+    record of a stream without a capture."""
+    async for chunk in upstream.chunks:
+        if body is not None and upstream.record_response is None:
+            body.extend(chunk)
+        if relay is None:
+            await response.write(chunk)
+        else:
+            terminal = await relay.feed(chunk)
+            if terminal and not captured_stream:
+                # Ordinary opaque proxies keep their terminal-frame contract; they are not qualified pins.
+                break
+    if relay is not None and (captured_stream or relay.terminal is None):
+        await relay.finish()
 
 
 @dataclass(frozen=True)
@@ -43,6 +90,31 @@ class StreamRelay:
     records: CallRecords
     timeout_seconds: float
     stream_rewrites: tuple[str, ...]
+
+    async def open_upstream(
+        self, call: ModelCall, served: ServedArtifact, serving_config: Mapping[str, JsonValue]
+    ) -> InferenceStream:
+        """Send ``call`` to the engine of ``served`` and return its open stream. Raise ``RuntimeLoadMismatchError``
+        when the engine refuses the model name (421), and a 502 or 504 when it does not answer."""
+        try:
+            return await asyncio.wait_for(
+                call.open_stream(
+                    InferenceArtifact(
+                        served.artifact_id, served_model=served.model_name, serving_config=serving_config
+                    )
+                ),
+                timeout=self.timeout_seconds,
+            )
+        except UpstreamStatusError as exc:
+            if exc.status == 421:
+                raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
+            raise
+        # A timeout of the connection is both a TimeoutError and a ClientError.
+        # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
+        except TimeoutError as exc:
+            raise web.HTTPGatewayTimeout(text=f"the engine at {served.url} did not answer in time") from exc
+        except aiohttp.ClientError as exc:
+            raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
 
     async def relay_stream(
         self,
@@ -76,25 +148,7 @@ class StreamRelay:
         appended, while the receipt goes out, leaves Reef's record.
         """
         deadline = asyncio.get_running_loop().time() + self.timeout_seconds
-        try:
-            upstream = await asyncio.wait_for(
-                call.open_stream(
-                    InferenceArtifact(
-                        served.artifact_id, served_model=served.model_name, serving_config=serving_config
-                    )
-                ),
-                timeout=self.timeout_seconds,
-            )
-        except UpstreamStatusError as exc:
-            if exc.status == 421:
-                raise RuntimeLoadMismatchError("the engine refused the selected binding") from exc
-            raise
-        # A timeout of the connection is both a TimeoutError and a ClientError.
-        # Keep plain-text 502/504; RequestStatusError adds a "<code>: " prefix on model routes.
-        except TimeoutError as exc:
-            raise web.HTTPGatewayTimeout(text=f"the engine at {served.url} did not answer in time") from exc
-        except aiohttp.ClientError as exc:
-            raise web.HTTPBadGateway(text=f"the engine at {served.url} failed: {exc}") from exc
+        upstream = await self.open_upstream(call, served, serving_config)
         body = bytearray()
         complete = False
         error: str | None = None
@@ -105,12 +159,7 @@ class StreamRelay:
         relay: SSERelay | None = None
         captured_stream = upstream.record_response_pending or upstream.record_response is not None
         try:
-            headers = {
-                key: value
-                for key, value in upstream.headers.items()
-                if key.lower() not in (RECORD_HEADER, ARTIFACT_HEADER, "content-length", "transfer-encoding")
-            }
-            headers[ARTIFACT_HEADER] = served.artifact_id
+            headers = client_headers(upstream.headers, served.artifact_id)
             content_type = next((value for key, value in headers.items() if key.lower() == "content-type"), "")
             response = web.StreamResponse(status=upstream.status, headers=headers)
             await response.prepare(request)
@@ -120,30 +169,11 @@ class StreamRelay:
                 else None
             )
             async with asyncio.timeout_at(deadline):
-                async for chunk in upstream.chunks:
-                    if record and upstream.record_response is None:
-                        body.extend(chunk)
-                    if relay is None:
-                        await response.write(chunk)
-                    else:
-                        terminal = await relay.feed(chunk)
-                        if terminal and not captured_stream:
-                            # Ordinary opaque proxies keep their terminal-frame contract; they are not qualified pins.
-                            break
-                if relay is not None and (captured_stream or relay.terminal is None):
-                    await relay.finish()
-            if not 200 <= upstream.status < 300:
-                error = f"the engine's stream returned HTTP {upstream.status}"
-            elif upstream.record_response_pending and upstream.record_response is None:
-                error = "the engine's stream ended without its promised capture"
-            elif upstream.record_response is not None and inference_aborted(upstream.record_response):
-                error = INFERENCE_ABORT_ERROR
-            elif relay is not None and relay.error is not None:
-                error = relay.error
-            elif relay is not None and relay.terminal is None:
-                error = "the engine's SSE stream ended without a terminal event"
-            else:
-                complete = True
+                await relay_chunks(
+                    upstream, response, relay, body if record else None, captured_stream=captured_stream
+                )
+            error = stream_error(upstream, relay)
+            complete = error is None
             if relay is not None and relay.terminal is not None:
                 if complete:
                     frames: tuple[bytes, ...] = (relay.terminal,)
