@@ -133,6 +133,9 @@ RELAY_DIR = "/tmp/reef-relay"
 RELAY_TUNNEL_PORT = 47811
 #: The exchanges that the bridge keeps waiting at once: the model calls that it can answer at the same time.
 BRIDGE_POLLERS = 4
+#: The longest answer, as ASCII JSON in shell quotes, that the bridge gives to the next exchange as an argument. A
+#: longer one is uploaded as a file first. Linux refuses an argument over 128 KiB, and the command is one argument.
+INLINE_ANSWER_BYTES = 96 * 1024
 #: How long the bridge waits before it tries a failed exchange or upload again.
 BRIDGE_RETRY_SECONDS = 1.0
 #: Maximum wait for an exchange or upload, and for retries after its first failure.
@@ -353,11 +356,15 @@ class BridgedAgent(BaseInstalledAgent):
             if request["id"] in taken:
                 continue
             taken.add(request["id"])
-            piece = await self.answer(local, request)
+            piece = json.dumps(await self.answer(local, request))
+            inline = shlex.quote(piece)
+            if len(inline) <= INLINE_ANSWER_BYTES:
+                reply = f"{request['id']} {inline}"
+                continue
             path = f"{RELAY_DIR}/replies/{request['id']}.json"
             with tempfile.TemporaryDirectory(prefix="reef-relay-") as staging:
                 staged = Path(staging) / "piece.json"
-                staged.write_text(json.dumps(piece), encoding="utf-8")
+                staged.write_text(piece, encoding="utf-8")
                 upload = functools.partial(environment.upload_file, staged, path)
                 await retry_bridge(upload, "bridge answer upload", concurrent_polls)
             reply = f"{request['id']} {path}"

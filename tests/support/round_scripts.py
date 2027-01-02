@@ -20,6 +20,7 @@ from pathlib import Path
 from reef.artifact.backend import DefaultStart
 from reef.control.api.app import create_app
 from reef.control.operations.recipe_sets import MAX_SET_RECORDS
+from reef.control.recipe.rounds.models import SetPlan
 from reef.control.recipe.rounds.store import scenario_recipe_rounds, scenario_recipe_runs
 from reef.control.recipe.rounds.worker import RoundTrialWorker, named_models_url, round_routes_url, served_model_url
 from reef.core.http.auth import RoundCredential, round_token_for
@@ -171,19 +172,24 @@ def accept_reports(dispatcher, count: int, *, artifact_id: str | None = None, **
         dispatcher.records.accept_record(report(f"r{number}", f"i{number}", scenario="s", **payload))
 
 
+def set_plan(reef: ServedReef, run_id: str, key: str) -> SetPlan | None:
+    """The plan of the set that the ``register_set`` request ``key`` of the run ``run_id`` wrote, or None."""
+    store = reef.dispatcher.data.store
+    found = store.stored_sets.read("s", "trajectory_set", source_key=f"recipe-round:s:{run_id}:{key}")
+    with reef.dispatcher.lifecycle.access.locked("s") as current:
+        return scenario_recipe_rounds(current, run_id).set_plan(key, found[0].name) if found else None
+
+
 def set_plan_sizes(reef: ServedReef, run_id: str, prefix: str, count: int) -> list[int | None]:
     """The number of records of the ``register_set`` requests ``<prefix>-0`` to ``<prefix>-<count - 1>`` of round 0
     of the run ``run_id``; None for a key that no request used."""
-    with reef.dispatcher.lifecycle.access.locked("s") as current:
-        rounds = scenario_recipe_rounds(current, run_id)
-        plans = [rounds.set_plan(f"{prefix}-{index}") for index in range(count)]
+    plans = [set_plan(reef, run_id, f"{prefix}-{index}") for index in range(count)]
     return [None if plan is None else plan.records for plan in plans]
 
 
 def registered_trajectories(reef: ServedReef, run_id: str, key: str) -> list[dict]:
     """The trajectories of the set that the ``register_set`` request ``key`` of the run ``run_id`` wrote."""
-    with reef.dispatcher.lifecycle.access.locked("s") as current:
-        plan = scenario_recipe_rounds(current, run_id).set_plan(key)
+    plan = set_plan(reef, run_id, key)
     if plan is None:
         raise LookupError(f"the run registered no set {key!r}")
     items = reef.dispatcher.data.store.query("s", ItemFilter(kind="trajectory", trajectory_set=plan.set_name))

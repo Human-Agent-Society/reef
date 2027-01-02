@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import secrets
 import shlex
 import time
 from collections.abc import Mapping, Sequence
@@ -241,12 +242,11 @@ class ModalSession(RemoteSession):
         return bytes(self.sandbox.filesystem.read_bytes(path))
 
     def run(self, command: str, *, as_root: bool = False) -> None:
-        process = self.sandbox.exec("/bin/sh", "-c", command)
+        process = self.sandbox.exec("/bin/sh", "-c", command, text=False)
         process.wait()
         if process.returncode != 0:
-            raise ProgramLaunchError(
-                f"the Modal sandbox command exited with {process.returncode}: {process.stderr.read().strip()}"
-            )
+            reason = process.stderr.read().decode("utf-8", "replace").strip()
+            raise ProgramLaunchError(f"the Modal sandbox command exited with {process.returncode}: {reason}")
 
     def start(self, command: str, *, as_root: bool = False) -> None:
         self.background.append(self.sandbox.exec("/bin/sh", "-c", command))
@@ -273,22 +273,29 @@ class ModalSession(RemoteSession):
         command, envs = remote_command(argv, {**env, **self.env}, root)
         command = protected_command(command, envs, root, workspace, writable_paths, readonly_paths)
         seconds = max(math.ceil(timeout), 1)
+        # Modal takes at most 64 KiB of arguments, and the quotes of a task grow with each shell that reads them, so the
+        # command goes in a file. The jail has a /tmp of its own, so the program does not see it.
+        script = f"/tmp/reef-command-{secrets.token_hex(8)}.sh"
         # Modal keeps the standard input of a process open. A program that reads it to its end, as pi does, would
         # wait for the life of the sandbox, so the process gets an empty one, as the local executor gives.
-        limited = f"timeout --kill-after={KILL_AFTER_S} {seconds} /bin/sh -c {shlex.quote(command)} < /dev/null"
+        limited = f"timeout --kill-after={KILL_AFTER_S} {seconds} /bin/sh {script} < /dev/null"
         cwd = f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}"
         finished = False
         try:
             self.push(root)
+            self.write_file(script, command.encode("utf-8", "surrogateescape"))
             started = time.monotonic()
+            # The SDK's text mode fails for output that is not UTF-8.
             process = self.sandbox.exec(
-                "/bin/sh", "-c", limited, workdir=cwd, env=envs, timeout=seconds + KILL_AFTER_S + 30
+                "/bin/sh", "-c", limited, workdir=cwd, env=envs, timeout=seconds + KILL_AFTER_S + 30, text=False
             )
             process.wait()
             status = process.returncode
             if status in TIMEOUT_STATUSES and time.monotonic() - started >= timeout:
                 raise ProgramTimeoutError(f"the process ran past its {timeout:g} s limit in the Modal sandbox")
-            outcome = ProcessOutcome(status, process.stdout.read(), process.stderr.read())
+            outcome = ProcessOutcome(
+                status, *(stream.read().decode("utf-8", "replace") for stream in (process.stdout, process.stderr))
+            )
             finished = True
             return outcome
         except ProgramTimeoutError:

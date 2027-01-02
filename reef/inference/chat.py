@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,8 +41,10 @@ from reef.inference.training_capture import training_capture
 from reef.inference.types import (
     REQUEST_SESSION_KEY,
     EngineAnswerError,
+    HandlerFaultError,
     InferenceArtifact,
     InferenceStream,
+    RequestRefusedError,
     parse_full_weight_name,
 )
 from reef.protocol.base import JsonValue, finite_float
@@ -222,6 +225,18 @@ def template_kwargs_of(value: Any, label: str) -> dict[str, Any]:
 SERVING_SAMPLING_FIELDS = ("temperature", "top_p", "top_k")
 
 
+@contextmanager
+def preparing_request() -> Iterator[None]:
+    """Code that reads the body of a call: a ``ValueError`` in it is a ``RequestRefusedError``, except a
+    ``HandlerFaultError``."""
+    try:
+        yield
+    except HandlerFaultError:
+        raise
+    except ValueError as exc:
+        raise RequestRefusedError(str(exc)) from exc
+
+
 class TokenNativeChatHandler(HttpInferenceHandler):
     """Serve OpenAI or Anthropic chat over an engine's token-native generate API.
 
@@ -383,7 +398,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         if path == ANTHROPIC_COUNT_TOKENS_PATH:
             return await asyncio.to_thread(self._anthropic_count_tokens, artifact, payload)
         if path not in {CHAT_COMPLETIONS_PATH, ANTHROPIC_MESSAGES_PATH}:
-            raise ValueError(
+            raise RequestRefusedError(
                 "chat training inference supports only "
                 f"{CHAT_COMPLETIONS_PATH}, {ANTHROPIC_MESSAGES_PATH}, and {ANTHROPIC_COUNT_TOKENS_PATH}"
             )
@@ -418,9 +433,21 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         return self._response_from_capture(call, captured, self._configured_tool_parser(call.request))
 
     def call_sampling_params(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """The engine's sampling parameters for the normalized ``request``. ``ValueError`` for one that it cannot take."""
-        return self._client.sampling_params(request, self._sampling_defaults)
+        """The engine's sampling parameters for the normalized ``request``. ``ValueError`` for one that it cannot take,
+        and its subclass ``HandlerFaultError`` for one that it could take without the handler's defaults."""
+        try:
+            return self.checked_sampling_params(request, self._sampling_defaults)
+        except ValueError as exc:
+            # A request that is wrong by itself raises its own error here.
+            self.checked_sampling_params(request, {})
+            raise HandlerFaultError(f"the deployment's sampling defaults are not valid: {exc}") from exc
 
+    def checked_sampling_params(self, request: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
+        """``call_sampling_params`` for any ``defaults``, with ``ValueError`` whatever is wrong. A subclass adds the
+        checks that need its engine or model."""
+        return self._client.sampling_params(request, defaults)
+
+    @preparing_request()
     def _chat_call(self, path: str, payload: dict[str, Any]) -> ChatCall:
         """Normalize the provider request and render the prompt once for either endpoint."""
         anthropic = path == ANTHROPIC_MESSAGES_PATH
@@ -513,6 +540,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     # -- Streaming --------------------------------------------------------------
 
+    @preparing_request()
     def _validate_stream_path(self, path: str) -> None:
         if path == ANTHROPIC_COUNT_TOKENS_PATH:
             raise ValueError("Anthropic count_tokens does not support streaming")
@@ -620,6 +648,7 @@ class TokenNativeChatHandler(HttpInferenceHandler):
 
     # -- Anthropic Messages -----------------------------------------------------
 
+    @preparing_request()
     def _anthropic_count_tokens(self, artifact: InferenceArtifact, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Count the exact templated input."""
         request = anthropic_request({**payload, "max_tokens": 1})
@@ -631,23 +660,38 @@ class TokenNativeChatHandler(HttpInferenceHandler):
         """Load the two tokenizers of the model and make the prompt encoder at the first call. A handler with a
         supplied tokenizer loads nothing and has no prompt encoder. After this call, ``_tokenizer`` renders prompts
         under ``tokenizer_lock`` and a tool parser gets it, and ``decoding_tokenizer`` decodes under
-        ``decoding_lock``."""
+        ``decoding_lock``. Raise ``HandlerFaultError`` when the handler has no model, or one that does not load."""
         if self.decoding_tokenizer is not None:
             return
         with self.tokenizer_lock:
             if self.decoding_tokenizer is not None:
                 return
             if not self._model_path:
-                raise ValueError("token-native chat needs a model_path or a tokenizer to render a request")
+                raise HandlerFaultError("token-native chat needs a model_path or a tokenizer to render a request")
             from transformers import AutoTokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
-            # A second load costs less than a copy, and gives the state that the first load gave.
-            decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+                # A second load costs less than a copy, and gives the state that the first load gave.
+                decoding_tokenizer = AutoTokenizer.from_pretrained(self._model_path, trust_remote_code=True)
+            except ValueError as exc:
+                raise HandlerFaultError(f"the tokenizer of {self._model_path} does not load: {exc}") from exc
             self.prompt_encoder = prompt_encoder(decoding_tokenizer)
             self._tokenizer = tokenizer
             # Set last: the check without the lock reads it.
             self.decoding_tokenizer = decoding_tokenizer
+
+    def lacks_chat_template(self, render_kwargs: Mapping[str, Any], error: ValueError) -> bool:
+        """Whether ``error``, which rendering a prompt with ``render_kwargs`` raised, says that the tokenizer has no
+        template to render with. The lookup of ``transformers`` then fails with the same text. A tokenizer that
+        renders without a template may fail in this lookup too, but with another text than its own errors."""
+        try:
+            self._tokenizer.get_chat_template(render_kwargs.get("chat_template"), render_kwargs.get("tools"))
+        except ValueError as missing:
+            return str(missing) == str(error)
+        except AttributeError:
+            return False  # A tokenizer that is not one of ``transformers``.
+        return False
 
     def _render_prompt(self, payload: Mapping[str, Any]) -> list[int]:
         messages = payload.get("messages")
@@ -682,11 +726,15 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 # A template that refuses the messages raises, as the transformers one does: the caller's messages are
                 # the fault, so the reason of the template goes to the caller as a 400.
                 raise ValueError(f"the model's chat template refuses these messages: {exc}") from exc
+            except ValueError as exc:
+                if self.lacks_chat_template(render_kwargs, exc):
+                    raise HandlerFaultError(f"the model has no chat template for a request: {exc}") from exc
+                raise
         if encoder is not None:
             # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
             prompt_ids = encoder.encode(rendered)
             if not prompt_ids:
-                raise ValueError("chat template input_ids must be a non-empty integer list")
+                raise HandlerFaultError("chat template input_ids must be a non-empty integer list")
             return prompt_ids
         if isinstance(rendered, Mapping):
             rendered = rendered.get("input_ids")
@@ -694,16 +742,19 @@ class TokenNativeChatHandler(HttpInferenceHandler):
             rendered = rendered.tolist()
         if isinstance(rendered, list) and rendered and isinstance(rendered[0], list):
             if len(rendered) != 1:
-                raise ValueError("chat template unexpectedly returned a batched token tensor")
+                raise HandlerFaultError("chat template unexpectedly returned a batched token tensor")
             rendered = rendered[0]
-        return integer_tokens(rendered, "chat template input_ids")
+        try:
+            return integer_tokens(rendered, "chat template input_ids")
+        except ValueError as exc:
+            raise HandlerFaultError(str(exc)) from exc
 
     def _configured_tool_parser(self, request: Mapping[str, Any]) -> Any:
         tools = self._request_tools(request)
         if tools is None or request.get("tool_choice") == "none":
             return None
         if not self._tool_call_parser:
-            raise ValueError(
+            raise HandlerFaultError(
                 "tool calls require inference_handler_config.tool_call_parser to match the engine's configuration"
             )
         self.load_tokenizers()

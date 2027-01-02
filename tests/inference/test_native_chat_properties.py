@@ -23,7 +23,7 @@ from reef.inference.dialects import MessagesCall
 from reef.inference.engines.sglang.chat import NativeStreamCapture, SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.engines.vllm.chat import VLLMGenerateClient, VLLMInferenceHandler, VLLMStreamCapture
 from reef.inference.http import HttpInferenceHandler
-from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream
+from reef.inference.types import EngineAnswerError, InferenceArtifact, InferenceStream, RequestRefusedError
 from reef.protocol.samples import TrajectorySample
 from reef.samples.student_call import student_call
 from tests.support.chat_templates import CharTemplate
@@ -162,7 +162,7 @@ def test_template_failures_keep_their_cause_and_allow_a_repaired_template_to_ren
 
     template = Template()
     engine = handler(client, template)
-    with pytest.raises(jinja2.TemplateSyntaxError if broken else ValueError) as caught:
+    with pytest.raises(jinja2.TemplateSyntaxError if broken else RequestRefusedError) as caught:
         engine._chat_call(CHAT, BODY)
     assert reason in str(caught.value)
     if broken:
@@ -185,7 +185,7 @@ def test_refusing_forced_tools_leaves_the_next_ordinary_request_and_its_template
         tool = {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
         choice = {"type": "function", "function": {"name": name}} if named else "required"
     engine = handler(client, tokenizer)
-    with pytest.raises(ValueError, match="tool_choice"):
+    with pytest.raises(RequestRefusedError, match="tool_choice"):
         engine._chat_call(MESSAGES if native else CHAT, {**BODY, "tools": [tool], "tool_choice": choice})
     assert tokenizer.rendered_messages is None
     assert engine._chat_call(MESSAGES if native else CHAT, BODY).prompt_ids == [10, 11]

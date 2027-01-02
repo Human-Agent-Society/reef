@@ -31,6 +31,16 @@ from reef.storage.sql.data.database import SQLDataDatabase
 from reef.storage.sql.data.sets import HOLDS_LOCK, ItemSets
 
 
+def checked_set(
+    owner: str, kind: str, name: str | None, source_key: str | None, attributes: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Check the arguments of ``StoredSets.create``, and return the attributes of the new set; else ``ValueError``."""
+    check_owner(owner)
+    check_set_key(kind, name, source_key)
+    check_no_nul((name, source_key), "a set's name or source_key")
+    return check_set_attributes({} if attributes is None else attributes)
+
+
 class SQLStoredSets(StoredSets):
     """The stored sets of the owners of a SQL data store.
 
@@ -99,40 +109,49 @@ class SQLStoredSets(StoredSets):
         source_key: str | None = None,
         attributes: Mapping[str, Any] | None = None,
     ) -> tuple[StoredSet, bool]:
-        check_owner(owner)
-        check_set_key(kind, name, source_key)
-        check_no_nul((name, source_key), "a set's name or source_key")
-        checked = check_set_attributes({} if attributes is None else attributes)
+        checked = checked_set(owner, kind, name, source_key, attributes)
         with self.database.transaction() as connection:
-            # The creates of an owner run one at a time, so two writers of one source make one set.
-            self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
-            named = () if name is None else self.rows(connection, owner, kind, names=[name], source_key=None)
-            keyed = () if source_key is None else self.rows(connection, owner, kind, names=None, source_key=source_key)
-            found = existing_set(named[0] if named else None, keyed[0] if keyed else None)
-            if found is not None:
-                return found, False
-            made = StoredSet(
-                kind,
-                name or str(uuid.uuid4()),
-                source_key,
-                checked,
-                time.time(),
-                revision=1,
-                instance_id=uuid.uuid4().hex,
+            return self.create_within(connection, owner, kind, name, source_key, checked)
+
+    def create_within(
+        self,
+        connection: Connection,
+        owner: str,
+        kind: str,
+        name: str | None,
+        source_key: str | None,
+        attributes: Mapping[str, Any],
+    ) -> tuple[StoredSet, bool]:
+        """``create`` inside the transaction of ``connection``, with arguments that ``checked_set`` checked."""
+        # The creates of an owner run one at a time, so two writers of one source make one set.
+        self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+        named = () if name is None else self.rows(connection, owner, kind, names=[name], source_key=None)
+        keyed = () if source_key is None else self.rows(connection, owner, kind, names=None, source_key=source_key)
+        found = existing_set(named[0] if named else None, keyed[0] if keyed else None)
+        if found is not None:
+            return found, False
+        made = StoredSet(
+            kind,
+            name or str(uuid.uuid4()),
+            source_key,
+            dict(attributes),
+            time.time(),
+            revision=1,
+            instance_id=uuid.uuid4().hex,
+        )
+        connection.execute(
+            insert(self.database.stored_sets_table).values(
+                owner=owner,
+                kind=kind,
+                name=made.name,
+                source_key=source_key,
+                attributes_json=canonical_json(made.attributes),
+                created_at=made.created_at,
+                revision=made.revision,
+                instance_id=made.instance_id,
             )
-            connection.execute(
-                insert(self.database.stored_sets_table).values(
-                    owner=owner,
-                    kind=kind,
-                    name=made.name,
-                    source_key=source_key,
-                    attributes_json=canonical_json(checked),
-                    created_at=made.created_at,
-                    revision=made.revision,
-                    instance_id=made.instance_id,
-                )
-            )
-            return made, True
+        )
+        return made, True
 
     def read(
         self, owner: str, kind: str, *, names: Sequence[str] | None = None, source_key: str | None = None
