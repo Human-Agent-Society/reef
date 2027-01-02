@@ -372,7 +372,7 @@ def exercise_interrupted_start(
                 store.fail(interrupted.evaluation_id, error="worker failed", finished_at=time.time())
             reader = assemble_evaluations(dispatcher) if restart else evaluations
             if expired:
-                reader.results.work_retention_seconds = 1e-9
+                reader.results.cleanup.work_retention_seconds = 1e-9
             if restart:
                 reader.results.fail_stopped()
             reader.automatic.deliver(second)
@@ -571,7 +571,7 @@ def test_a_failed_waiting_activation_does_not_stop_the_results_reader(
         # The reader took the waiting activation, logged its failure, and goes on reading.
         assert called == [("s", "a1", "weights")]
         assert results.activations.due_activations == {}
-        assert results.thread is not None and results.thread.is_alive()
+        assert results.reader.thread is not None and results.reader.thread.is_alive()
     finally:
         results.close()
 
@@ -921,7 +921,7 @@ def test_a_dedicated_start_survives_control_restart_and_cannot_admit_after_cance
                 ready[0].set()
                 assert await asyncio.to_thread(entered[1].wait, 30)
                 evaluations.results.close()
-                evaluations.results.due_settles.clear()
+                evaluations.results.schedule.due.clear()
                 evaluations.results.open()
                 evaluations.results.settle("s", evaluation_id)
                 assert not queue.items(EVALUATIONS_QUEUE)

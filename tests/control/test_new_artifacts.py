@@ -15,6 +15,7 @@ from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
+from reef.control.evaluations.reruns import AutomaticOwnership
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
@@ -295,7 +296,7 @@ def test_evaluate_new_does_not_cancel_older_when_accept_fails(evaluation_scenari
     evaluations, _ = evaluation_scenario(LockedScenario(artifact_rows=(NEW_ARTIFACT_ROW,)), automatic_settings(True))
     cancelled: list[str] = []
     monkeypatch.setattr(
-        evaluations.results, "cancel_active", lambda scenario, store, eval_id: cancelled.append(eval_id)
+        evaluations.results.cleanup, "cancel_active", lambda scenario, store, eval_id: cancelled.append(eval_id)
     )
 
     def fail_accept(*args, **kwargs):
@@ -324,7 +325,7 @@ def test_evaluate_new_continues_cancelling_when_one_cancel_fails(evaluation_scen
         if eval_id == "old-2":
             raise RuntimeError("transient cancel failure")
 
-    monkeypatch.setattr(evaluations.results, "cancel_active", flaky_cancel)
+    monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", flaky_cancel)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:new", "model", "storage:2"))
     assert attempted == ["old-2", "old-1"]
     assert evaluations.automatic.automatic_evaluations[("s", "model")] == {"new", "old-2"}
@@ -379,12 +380,12 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
             by_id[eval_id] = stored_evaluation(eval_id, 2.0, state="failed", stop_reason="cancelled")
             raise RuntimeError("cancel_items failed mid-way")
 
-    monkeypatch.setattr(evaluations.results, "cancel_active", partial_cancel)
+    monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", partial_cancel)
     monkeypatch.setattr(evaluations.reads, "rollouts", lambda eid, s, payload=False: (SimpleNamespace(id="r1"),))
     monkeypatch.setattr(evaluations.reads, "templates", lambda eid, s, payload=False: {})
-    monkeypatch.setattr(evaluations.results, "clear_wait_marks", lambda s, eid, err: ())
+    monkeypatch.setattr(evaluations.results.cleanup, "clear_wait_marks", lambda s, eid, err: ())
     monkeypatch.setattr(
-        evaluations.results,
+        evaluations.results.cleanup,
         "keep_progress",
         lambda s, store, ended_eval, *, items=None, only_if_missing=False: None,
     )
@@ -393,7 +394,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
 
     # 3. Next automatic evaluation retries remaining cleanup for failed/cancelled active-auto.
     monkeypatch.setattr(evaluations.admission, "accept", lambda scenario, artifact_id, settings, state: next_eval)
-    monkeypatch.setattr(evaluations.results, "cancel_active", lambda scenario, store, eval_id: None)
+    monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", lambda scenario, store, eval_id: None)
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert ("s", "model") not in evaluations.automatic.pending_cancel_cleanup
     assert queue.cancelled_items == [("evaluations", ["r1"])]
@@ -405,7 +406,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     evaluations.automatic.pending_cancel_cleanup[("s", "model")] = {"active-auto"}
     cancelled_calls: list[str] = []
     monkeypatch.setattr(
-        evaluations.results, "cancel_active", lambda scenario, store, eval_id: cancelled_calls.append(eval_id)
+        evaluations.results.cleanup, "cancel_active", lambda scenario, store, eval_id: cancelled_calls.append(eval_id)
     )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert cancelled_calls == []
@@ -435,7 +436,7 @@ def test_supersede_prunes_disabled_discovers_beyond_200_and_retries_partial_canc
     evaluations.automatic.unresolved_cancels[("s", "model")] = {"active-auto"}
     retried_cancels: list[str] = []
     monkeypatch.setattr(
-        evaluations.results, "cancel_active", lambda scenario, store, eval_id: retried_cancels.append(eval_id)
+        evaluations.results.cleanup, "cancel_active", lambda scenario, store, eval_id: retried_cancels.append(eval_id)
     )
     evaluations.automatic.evaluate_new(NewArtifact("s", "art:next", "model", "storage:3"))
     assert retried_cancels == ["active-auto"]
@@ -500,7 +501,7 @@ def test_superseding_cannot_restore_released_ownership_or_drop_a_concurrent_addi
             raise RuntimeError("cancel failed")
 
         monkeypatch.setattr(auto, "retry_pending_cancel_cleanup", cleanup)
-        monkeypatch.setattr(evaluations.results, "cancel_active", cancel)
+        monkeypatch.setattr(evaluations.results.cleanup, "cancel_active", cancel)
         auto.supersede_older_automatic("s", store.read("new"))
         assert sorted(cancelled) == ["released-failing", "untracked-failing"]
         assert auto.automatic_evaluations[key] == ({"new", "untracked-failing"} | ({"concurrent"} if add else set()))
@@ -711,7 +712,7 @@ def test_automatic_work_after_an_uncertain_commit_follows_the_journal_in_order(o
         access = SimpleNamespace(
             registry=registry, locked=lambda name: contextlib.nullcontext(SimpleNamespace(store=session))
         )
-        reader = AutomaticEvaluations(SimpleNamespace(access=access))
+        reader = AutomaticEvaluations(SimpleNamespace(access=access), SimpleNamespace(ownership=AutomaticOwnership()))
         delivered = []
         complete = threading.Event()
 
@@ -790,7 +791,9 @@ def test_recovery_notice_without_a_journal_cannot_drop_waiting_publications(monk
     from reef.control.evaluations.admission import ModelNotReadyError
 
     registry = SimpleNamespace(storage=SimpleNamespace(journals_automatic_evaluations=False))
-    reader = AutomaticEvaluations(SimpleNamespace(access=SimpleNamespace(registry=registry)))
+    reader = AutomaticEvaluations(
+        SimpleNamespace(access=SimpleNamespace(registry=registry)), SimpleNamespace(ownership=AutomaticOwnership())
+    )
     observer = NewArtifacts()
     attempts = []
 

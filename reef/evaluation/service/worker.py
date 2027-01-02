@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import tempfile
 import threading
@@ -50,23 +49,18 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from reef.core.evaluation.policy import RolloutRequest
-from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
 from reef.core.serving import ServedArtifact
 from reef.core.work.evaluation import (
-    ATTEMPTS_METADATA,
     CAPACITY_WAIT_ERROR,
     EVALUATION_ROLLOUT_KIND,
     EVALUATIONS_QUEUE,
-    FAILURE_CAUSE_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_STOP_RECORD_METADATA,
     EvaluationRollout,
-    RolloutAttempt,
     RolloutResult,
     candidate_work,
     compact_attempt_error,
     preparation_id,
-    recorded_attempt_metadata,
     rollout_of,
     sandbox_requeue_count,
     sandbox_requeue_metadata,
@@ -82,11 +76,10 @@ from reef.evaluation.service.harnesses import TreeHarness
 from reef.evaluation.service.lease import MovableAttempt, run_while_held, stop_sandboxes
 from reef.evaluation.service.policy import ON_STOP_CHOICES, SERVE_POLL_S, SERVE_WAIT_S, check_finish_timeout
 from reef.evaluation.service.rollout_preparer import RolloutPreparer
-from reef.evaluation.service.rollout_results import RolloutRecords, trial_result
-from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
+from reef.evaluation.service.rollout_results import RolloutRecords, attempt_metadata, trial_result
+from reef.evaluation.service.trials import TrialObserver
 from reef.execution.sandbox.handoff import HandoffRecordError, SandboxHandoff
 from reef.execution.sandbox.prepared_images import TaskImages
-from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS
 from reef.execution.workers import (
     ItemFailedError,
     ItemHandedBackError,
@@ -94,9 +87,7 @@ from reef.execution.workers import (
     WorkerStoppedError,
     check_grace_seconds,
 )
-from reef.harness.harbor.releases import PACKAGE
-from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner, trial_exception_type
-from reef.harness.harbor.runner import trial_directory
+from reef.harness.harbor.rollouts import TaskLab, TaskRolloutRunner
 from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples.generator import TaskRollout
 from reef.storage.coordination.work_queue import WorkLeaseLostError, WorkQueue
@@ -283,11 +274,7 @@ class EvaluationRolloutWorker(QueueWorker):
         delay_seconds = self.deferral_seconds(item)
         detail = compact_attempt_error(reason) or CAPACITY_WAIT_ERROR
         logger.info("worker %s parks %s for %.0f s: %s", self.worker_id, item.id, delay_seconds, detail)
-        attempts = recorded_attempt_metadata(
-            item,
-            item.attempt_count,
-            RolloutAttempt("deferred", error=detail, started_at=item.attempt_started_at, ended_at=now),
-        )
+        metadata = attempt_metadata(item, "deferred", detail, now, {RETRY_WAIT_METADATA: True})
         try:
             self.queue.give_back(
                 EVALUATIONS_QUEUE,
@@ -298,30 +285,21 @@ class EvaluationRolloutWorker(QueueWorker):
                 deferred=True,
                 claim=item,
                 final=True,
-                metadata={RETRY_WAIT_METADATA: True, ATTEMPTS_METADATA: attempts},
+                metadata=metadata,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
 
     def give_back_stopped(self, item: WorkItem) -> None:
         """Give ``item`` back because this worker is stopping, recording the attempt in ``ATTEMPTS_METADATA``."""
-        attempts = recorded_attempt_metadata(
-            item,
-            item.attempt_count,
-            RolloutAttempt(
-                "stopped",
-                error="the worker stopped",
-                started_at=item.attempt_started_at,
-                ended_at=self.queue.current_time(),
-            ),
-        )
+        metadata = attempt_metadata(item, "stopped", "the worker stopped", self.queue.current_time())
         try:
             self.queue.give_back(
                 EVALUATIONS_QUEUE,
                 item.id,
                 self.worker_id,
                 claim=item,
-                metadata={ATTEMPTS_METADATA: attempts},
+                metadata=metadata,
             )
         except WorkLeaseLostError:
             logger.warning("worker %s lost %s", self.worker_id, item.id)
@@ -329,44 +307,15 @@ class EvaluationRolloutWorker(QueueWorker):
     def give_back_handed_back(self, item: WorkItem, reason: str, metadata: Mapping[str, JsonValue]) -> None:
         """Give ``item`` back for a sandbox handoff, recording the attempt in ``ATTEMPTS_METADATA``."""
         detail = compact_attempt_error(reason) or "the worker handed the attempt back"
-        attempts = recorded_attempt_metadata(
-            item,
-            item.attempt_count,
-            RolloutAttempt(
-                "handed_back",
-                error=detail,
-                started_at=item.attempt_started_at,
-                ended_at=self.queue.current_time(),
-            ),
-        )
-        super().give_back_handed_back(item, reason, {**metadata, ATTEMPTS_METADATA: attempts})
+        updated = attempt_metadata(item, "handed_back", detail, self.queue.current_time(), metadata)
+        super().give_back_handed_back(item, reason, updated)
 
     def fail(
         self, item: WorkItem, error: str, *, retryable: bool, metadata: Mapping[str, JsonValue] | None = None
     ) -> None:
         """Fail ``item`` and record the attempt's failure and cause in ``ATTEMPTS_METADATA`` in the same change."""
         detail = compact_attempt_error(error) or "the work item failed"
-        updated = dict(metadata or {})
-        cause_record = updated.get(FAILURE_CAUSE_METADATA)
-        cause = OTHER_FAILURE_CAUSE
-        if (
-            isinstance(cause_record, Mapping)
-            and cause_record.get("attempt") == item.attempt_count
-            and isinstance(cause_record.get("cause"), str)
-            and cause_record["cause"] in ROLLOUT_FAILURE_CAUSES
-        ):
-            cause = cause_record["cause"]
-        updated[ATTEMPTS_METADATA] = recorded_attempt_metadata(
-            item,
-            item.attempt_count,
-            RolloutAttempt(
-                "failed",
-                error=detail,
-                cause=cause,
-                started_at=item.attempt_started_at,
-                ended_at=self.queue.current_time(),
-            ),
-        )
+        updated = attempt_metadata(item, "failed", detail, self.queue.current_time(), metadata)
         super().fail(item, error, retryable=retryable, metadata=updated)
 
     def served_candidate(
@@ -473,44 +422,18 @@ class EvaluationRolloutWorker(QueueWorker):
                     contextlib.nullcontext() if rollout.model is None else self.endpoints.open(rollout, served)
                 ) as endpoint,
             ):
+                work_dir = Path(work)
                 runner = self.rollout_runner(
-                    held.effective, endpoint, Path(work), held.task_directory, held.images, calls
+                    held.effective, endpoint, work_dir, held.task_directory, held.images, calls
                 )
-                try:
-                    runner.lab = held.prepared.wrap_lab(runner.lab)
-                except asyncio.CancelledError as exc:
-                    # As in ``preparation_of``: ``QueueWorker`` catches no cancellation.
-                    raise ReefError("the rollout preparation was cancelled while it wrapped the lab") from exc
-                if held.services is not None:
-                    overlay_path = Path(work) / "services.yaml"
-                    overlay_path.write_text(json.dumps(held.services), encoding="utf-8")
-                    runner.application_overlay = overlay_path
-                elif rollout.agent is not None and rollout.agent.get("name") == PACKAGE:
-                    runner.offline_agent = True
-                request = RolloutRequest(runner.harness, runner.policy_model, str(held.task_directory))
+                request = held.prepare_runner(runner, work_dir)
                 try:
                     [result] = asyncio.run(self.run_trial(runner, request, lease_lost, movable))
                 finally:
                     calls.close()
                     self.records.write_agent_calls(rollout, attempt, calls.submitted)
                 # The trial directory is under ``work``, so read it before the block removes it.
-                trial = trial_directory(result.trial_uri)
-                self.records.keep_verifier_output(rollout, attempt, trial)
-                exception_type = trial_exception_type(result.trial_uri)
-                self.records.observe_trial(
-                    rollout,
-                    EvaluationTrial(
-                        rollout.scenario,
-                        rollout.evaluation_id,
-                        rollout.task_index,
-                        rollout.task_name,
-                        rollout.repeat,
-                        attempt,
-                        trial,
-                        result.error,
-                        deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
-                    ),
-                )
+                exception_type = self.records.capture_trial(rollout, attempt, result)
                 return trial_result(attempt, runner, result, calls, exception_type)
 
     async def run_trial(

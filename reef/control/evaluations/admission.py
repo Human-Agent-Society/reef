@@ -16,7 +16,6 @@ from reef.artifact.sources import ArtifactSources
 from reef.control.candidates import ScenarioCandidates
 from reef.control.data_access import DataAccess, DataStoreUnavailableError
 from reef.control.evaluations.accepted import AcceptedEvaluations, EvaluationPlan
-from reef.control.evaluations.results import EvaluationResults
 from reef.control.evaluations.tasks import EvaluationTasks, MissingEvaluationTasksError, inputs_changed
 from reef.control.scenario.scenario import Scenario
 from reef.core.errors import RequestStatusError, ServiceUnavailableError
@@ -178,9 +177,7 @@ class EvaluationAdmission:
     Purpose: ``accept`` is the one entry point. ``ArtifactEvaluations.start`` and
     ``AutomaticEvaluations.evaluate_new`` call it, and ``ArtifactEvaluations.configure`` calls ``checked``.
 
-    The ScenarioCandidates in candidates reads task owners. The EvaluationResults in results settles
-    each accepted evaluation; ``accepted`` stores it and queues its first work (``AcceptedEvaluations``).
-    The reader and DataAccess share the same deployment and work queue.
+    ScenarioCandidates reads task owners. AcceptedEvaluations publishes a validated plan and resolves keyed replays.
     ``sources`` reads the harness tree of an artifact item. ``task_sandbox_provider`` is the deployment's
     ``sandbox.tasks.provider``: the sandbox of each evaluation whose settings name none.
     ``requires_prepared_templates`` is the deployment's ``evaluation.require_prepared_templates``: each new evaluation
@@ -195,7 +192,7 @@ class EvaluationAdmission:
     def __init__(
         self,
         candidates: ScenarioCandidates,
-        results: EvaluationResults,
+        accepted: AcceptedEvaluations,
         data: DataAccess,
         *,
         task_sandbox_provider: str,
@@ -207,12 +204,10 @@ class EvaluationAdmission:
         require_pinned_inputs: bool = False,
     ) -> None:
         self.candidates = candidates
-        self.access = results.access
+        self.access = accepted.access
         self.data = data
         self.tasks = EvaluationTasks(self.access, data)
-        self.queue = results.reads.queue
-        self.results = results
-        self.accepted = AcceptedEvaluations(self.access, self.queue, results)
+        self.accepted = accepted
         self.task_sandbox_provider = task_sandbox_provider
         self.sources = sources
         self.served_models = served_models

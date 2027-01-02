@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from reef.core.evaluation.policy import RolloutRequest
 from reef.core.work.evaluation import (
     TASK_TEMPLATE_KIND_CONTRACT,
     EvaluationRollout,
@@ -30,6 +31,7 @@ from reef.execution.workers import (
 )
 from reef.harness.adapters import get_adapter
 from reef.harness.harbor.releases import PACKAGE, bind_release, scope_of
+from reef.harness.harbor.rollouts import TaskRolloutRunner
 from reef.harness.harbor.runner import task_agent_tools
 from reef.protocol.base import ReefError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
@@ -123,6 +125,22 @@ class PreparedAttempt:
     task_directory: Path
     images: tuple[PreparedImage, ...]
     services: dict[str, Any] | None
+
+    def prepare_runner(self, runner: TaskRolloutRunner, work_dir: Path) -> RolloutRequest:
+        """Wrap the lab once and apply this attempt's package settings before starting its trial."""
+        try:
+            runner.lab = self.prepared.wrap_lab(runner.lab)
+        except asyncio.CancelledError as exc:
+            # As in ``preparation_of``, QueueWorker catches no cancellation.
+            raise ReefError("the rollout preparation was cancelled while it wrapped the lab") from exc
+        agent = self.prepared.rollout.agent
+        if self.services is not None:
+            overlay_path = work_dir / "services.yaml"
+            overlay_path.write_text(json.dumps(self.services), encoding="utf-8")
+            runner.application_overlay = overlay_path
+        elif agent is not None and agent.get("name") == PACKAGE:
+            runner.offline_agent = True
+        return RolloutRequest(runner.harness, runner.policy_model, str(self.task_directory))
 
 
 @contextlib.contextmanager

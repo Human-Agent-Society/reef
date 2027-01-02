@@ -7,21 +7,32 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from reef.core.evaluation.scores import CAUSE_ACTIONS, OTHER_FAILURE_CAUSE, TRIAL_EXCEPTION_CAUSES
+from reef.core.evaluation.scores import (
+    CAUSE_ACTIONS,
+    OTHER_FAILURE_CAUSE,
+    ROLLOUT_FAILURE_CAUSES,
+    TRIAL_EXCEPTION_CAUSES,
+)
 from reef.core.work.evaluation import (
     AGENT_CALLS_METADATA,
+    ATTEMPTS_METADATA,
     EVALUATIONS_QUEUE,
     FAILURE_CAUSE_METADATA,
     EvaluationRollout,
+    RolloutAttempt,
+    RolloutAttemptOutcome,
     RolloutResult,
+    recorded_attempt_metadata,
 )
+from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import RolloutCalls, verifier_output, verifier_rewards
 from reef.evaluation.service.endpoints import CandidateEndpoints
 from reef.evaluation.service.trials import EvaluationTrial, TrialObserver
 from reef.execution.sandbox.process import SANDBOX_CAPACITY_ERRORS, SANDBOX_REQUEST_ERRORS
 from reef.execution.workers import ItemAttemptFailedError, ItemDeferredError, ItemFailedError
-from reef.harness.harbor.rollouts import TaskRolloutRunner, missing_reward_error
-from reef.protocol.base import ReefError
+from reef.harness.harbor.rollouts import TaskRolloutRunner, missing_reward_error, trial_exception_type
+from reef.harness.harbor.runner import trial_directory
+from reef.protocol.base import JsonValue, ReefError
 from reef.protocol.samples.generator import TaskRollout
 from reef.storage.coordination.work_queue import WorkQueue
 
@@ -56,15 +67,32 @@ class RolloutRecords:
         except Exception:
             logger.exception("could not count the agent calls of attempt %d of rollout %s", attempt, rollout.item_id())
 
-    def observe_trial(self, rollout: EvaluationRollout, trial: EvaluationTrial) -> None:
-        """Give ``trial`` of ``rollout`` to the trial observer, when there is one. Its failure is logged, and the
-        rollout and its score do not change."""
-        if self.trial_observer is None:
-            return
-        try:
-            self.trial_observer.observe(trial)
-        except Exception:
-            logger.exception("the trial observer failed on rollout %s", rollout.item_id())
+    def capture_trial(self, rollout: EvaluationRollout, attempt: int, result: TaskRollout) -> str | None:
+        """Retain verifier output and notify the observer before the trial directory goes away.
+
+        Read the exception once, before the observer runs. The observer and scorer use that same value
+        to decide whether the attempt was deferred.
+        """
+        directory = trial_directory(result.trial_uri)
+        self.keep_verifier_output(rollout, attempt, directory)
+        exception_type = trial_exception_type(result.trial_uri)
+        if self.trial_observer is not None:
+            trial = EvaluationTrial(
+                rollout.scenario,
+                rollout.evaluation_id,
+                rollout.task_index,
+                rollout.task_name,
+                rollout.repeat,
+                attempt,
+                directory,
+                result.error,
+                deferred=exception_type in SANDBOX_CAPACITY_ERRORS,
+            )
+            try:
+                self.trial_observer.observe(trial)
+            except Exception:
+                logger.exception("the trial observer failed on rollout %s", rollout.item_id())
+        return exception_type
 
     def keep_verifier_output(self, rollout: EvaluationRollout, attempt: int, trial: Path | None) -> None:
         """Keep the calls and trajectories that the verifier of attempt ``attempt`` of ``rollout`` wrote to the trial
@@ -91,6 +119,35 @@ class RolloutRecords:
                 logger.exception(
                     "could not keep verifier trajectory %s of rollout %s", trajectory.name, rollout.item_id()
                 )
+
+
+def attempt_metadata(
+    item: WorkItem,
+    outcome: RolloutAttemptOutcome,
+    detail: str,
+    ended_at: float,
+    metadata: Mapping[str, JsonValue] | None = None,
+) -> dict[str, JsonValue]:
+    """Include the attempt history in the same queue update that failed or returned this claim.
+
+    Only the current attempt's failure can supply its cause. Preserve the other fields of the queue update,
+    including any sandbox handoff record.
+    """
+    updated = dict(metadata or {})
+    cause = None
+    if outcome == "failed":
+        record = updated.get(FAILURE_CAUSE_METADATA)
+        cause = OTHER_FAILURE_CAUSE
+        if (
+            isinstance(record, Mapping)
+            and record.get("attempt") == item.attempt_count
+            and isinstance(record.get("cause"), str)
+            and record["cause"] in ROLLOUT_FAILURE_CAUSES
+        ):
+            cause = record["cause"]
+    attempt = RolloutAttempt(outcome, error=detail, cause=cause, started_at=item.attempt_started_at, ended_at=ended_at)
+    updated[ATTEMPTS_METADATA] = recorded_attempt_metadata(item, item.attempt_count, attempt)
+    return updated
 
 
 def failed_attempt(message: str, attempt: int, cause: str, *, retry: bool | None = None) -> ItemAttemptFailedError:

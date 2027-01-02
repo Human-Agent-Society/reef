@@ -24,6 +24,7 @@ from reef.control.api.routes.records import register_record_routes
 from reef.control.data_access import maintain_training_data
 from reef.control.dispatcher import Dispatcher
 from reef.control.dispatcher_lifecycle import DispatcherLifecycle
+from reef.control.evaluations.accepted import AcceptedEvaluations
 from reef.control.evaluations.admission import EvaluationAdmission
 from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
 from reef.control.evaluations.automatic import NewArtifacts
@@ -444,7 +445,7 @@ def assemble_evaluations(
     )
     admission = EvaluationAdmission(
         dispatcher.lifecycle.candidates,
-        results,
+        AcceptedEvaluations(results),
         dispatcher.data,
         task_sandbox_provider=task_sandbox_provider,
         sources=ArtifactSources.from_setting(()) if sources is None else sources,
@@ -454,7 +455,9 @@ def assemble_evaluations(
         pin_task_files=pin_task_files,
         require_pinned_inputs=require_pinned_inputs,
     )
-    return ArtifactEvaluations(admission, dispatcher.settings, new_artifacts, reads=dispatcher.evaluation_reads)
+    return ArtifactEvaluations(
+        admission, dispatcher.settings, new_artifacts, reads=dispatcher.evaluation_reads, results=results
+    )
 
 
 class PreloadPriorityListener(StartingScenarioListener):

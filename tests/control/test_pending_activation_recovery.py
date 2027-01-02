@@ -520,7 +520,7 @@ def test_fail_stopped_skips_idle_scenarios_without_loading_and_clear_wait_marks_
     results.reads.queue.append(NewWork(EVALUATIONS_QUEUE, item_id, "active", EVALUATION_ROLLOUT_KIND, {}))
     results.reads.queue.write_metadata(EVALUATIONS_QUEUE, item_id, RETRY_WAIT_METADATA, True)
     results.reads.queue.cancel_items(EVALUATIONS_QUEUE, [item_id], "cancelled")
-    updated = results.clear_wait_marks("active", "e-wait", "cancelled")
+    updated = results.cleanup.clear_wait_marks("active", "e-wait", "cancelled")
     assert len(updated) == 1
     assert updated[0].metadata[RETRY_WAIT_METADATA] is False
 
@@ -546,13 +546,13 @@ def test_startup_reconciliation_retries_a_failed_scenario_list(dispatcher_stack,
         return names()
 
     monkeypatch.setattr(results.access.registry.directory, "names", interrupted)
-    monkeypatch.setattr("reef.control.evaluations.results.DUE_SETTLE_RETRY_SECONDS", 0.02)
+    monkeypatch.setattr("reef.control.evaluations.polling.DUE_SETTLE_RETRY_SECONDS", 0.02)
     results.open()
     try:
         assert listed.wait(timeout=4)
         wait_until(lambda: store.read("lost").state == "failed", timeout_seconds=4)
         assert store.read("lost").stop_reason == "service_stopped"
-        assert results.thread.is_alive()
+        assert results.reader.thread.is_alive()
     finally:
         results.close()
 
@@ -591,13 +591,13 @@ def test_exhausted_activation_rechecks_the_durable_marker_once_per_deadline(extr
             for attempt in range(extra_waits + 1):
                 assert not activations.due_activations
                 assert set(activations.reconcile_at) == {"s"}
-                activations.reconcile_due(results.stopped)
+                activations.reconcile_due(results.reader.stopped)
                 assert len(calls) == ACTIVATION_ATTEMPTS + attempt
                 if reopen and attempt == extra_waits:
                     with dispatcher.lifecycle.access.locked("s") as current:
                         current.store.evaluations.reopen("e")
                 activations.reconcile_at["s"] = 0.0
-                activations.reconcile_due(results.stopped)
+                activations.reconcile_due(results.reader.stopped)
             assert calls == ["candidate"] * (ACTIVATION_ATTEMPTS + extra_waits + int(not reopen))
             assert not activations.reconcile_at and not activations.due_activations
             with dispatcher.lifecycle.access.locked("s") as current:
@@ -635,7 +635,7 @@ def test_a_failed_marker_scan_and_temporary_activation_error_retry_on_the_live_r
     monkeypatch.setattr(evaluations, "pending_activations", marker_read)
     monkeypatch.setattr(dispatcher.serving, "activate", activate)
     monkeypatch.setattr("reef.control.evaluations.activations.ACTIVATION_RECONCILE_SECONDS", 0.01)
-    monkeypatch.setattr("reef.control.evaluations.results.RESULT_POLL_SECONDS", 0.005)
+    monkeypatch.setattr("reef.control.evaluations.polling.RESULT_POLL_SECONDS", 0.005)
     results.open()
     try:
         assert activated.wait(5)
@@ -673,7 +673,7 @@ def test_a_lost_evaluation_finish_reply_reconciles_unless_control_stopped(dispat
                 results.end(current, evaluation_id, request, _result())
             if stopped:
                 results.close()
-            results.activations.reconcile_due(results.stopped)
+            results.activations.reconcile_due(results.reader.stopped)
             assert bool(evaluations.pending_activations()) == stopped
             assert calls == ["candidate"]
 
@@ -703,7 +703,7 @@ def test_scheduled_check_keeps_a_shared_hot_retry_when_one_evaluation_reopens(di
     activations.remember_pending_activation("s", request, "1", 1.0)
     activations.activate("s", request)
     activations.reconcile_at["s"] = 0.0
-    activations.reconcile_due(results.stopped)
+    activations.reconcile_due(results.reader.stopped)
     assert calls == ["candidate"]
     evaluations.reopen("1")
     key, retry = activations.due_activations.popitem()

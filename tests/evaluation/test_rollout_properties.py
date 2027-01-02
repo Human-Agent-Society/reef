@@ -12,10 +12,20 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-from reef.core.work.evaluation import FAILURE_CAUSE_METADATA, EvaluationRollout, RolloutResult
+from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE
+from reef.core.work.evaluation import (
+    ATTEMPTS_METADATA,
+    EVALUATION_ROLLOUT_KIND,
+    EVALUATIONS_QUEUE,
+    FAILURE_CAUSE_METADATA,
+    EvaluationRollout,
+    RolloutResult,
+    parse_rollout_attempts,
+)
+from reef.core.work.queue import WorkItem
 from reef.evaluation.service.calls import PendingCalls, RolloutCalls, verifier_output
 from reef.evaluation.service.endpoints import LocalCandidateEndpoints
-from reef.evaluation.service.rollout_results import trial_result
+from reef.evaluation.service.rollout_results import attempt_metadata, trial_result
 from reef.execution.workers import ItemAttemptFailedError, ItemDeferredError, ItemFailedError
 from reef.harness.harbor.rollouts import TaskRolloutRunner, missing_reward_error, rollout_reward
 from reef.protocol.samples.generator import TaskRollout
@@ -286,3 +296,41 @@ def test_each_worker_holds_its_local_copy_of_the_task_until_the_trial_exits(name
         with endpoints.held_task_version(value) as recovered:
             assert recovered == (directory, digest) and held == [directory]
         assert not held
+
+
+@pytest.mark.property
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["deferred", "failed", "handed_back", "stopped"]),
+            st.integers(-1, 1),
+            st.sampled_from(["provider_credit", "sandbox_start_failed", "unknown"]),
+        ),
+        min_size=1,
+        max_size=8,
+    )
+)
+@example(
+    [("failed", 0, "provider_credit"), ("failed", -1, "provider_credit"), ("handed_back", 0, "sandbox_start_failed")]
+)
+def test_only_a_current_failure_gives_the_attempt_a_cause(history):
+    item = WorkItem(EVALUATIONS_QUEUE, "rollout", "s", EVALUATION_ROLLOUT_KIND, {})
+    for number, (outcome, offset, cause) in enumerate(history, 1):
+        item = replace(item, attempt_count=number)
+        change = {FAILURE_CAUSE_METADATA: {"attempt": number + offset, "cause": cause}}
+        updated = attempt_metadata(item, outcome, "reason", float(number), change)
+        assert ATTEMPTS_METADATA not in change
+        assert updated[FAILURE_CAUSE_METADATA] == change[FAILURE_CAUSE_METADATA]
+        item = replace(item, metadata=updated)
+
+    records = parse_rollout_attempts(item.metadata[ATTEMPTS_METADATA])
+    assert list(records) == list(range(1, len(history) + 1))
+    for number, (outcome, offset, cause) in enumerate(history, 1):
+        expected = None
+        if outcome == "failed":
+            expected = cause if offset == 0 and cause != "unknown" else OTHER_FAILURE_CAUSE
+        assert (records[number].outcome, records[number].cause, records[number].ended_at) == (
+            outcome,
+            expected,
+            number,
+        )

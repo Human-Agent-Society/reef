@@ -43,6 +43,7 @@ from reef.control.evaluation_reads import EvaluationReads
 from reef.control.evaluations.admission import EvaluationAdmission
 from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifacts
 from reef.control.evaluations.reruns import COMPLETED_RERUNS, PENDING_RERUNS, RerunPlan, operation_key
+from reef.control.evaluations.results import EvaluationResults
 from reef.control.evaluations.retries import RolloutAdmission, plan_rerun
 from reef.control.scenario.scenario import Scenario
 from reef.core.evaluation.requests import (
@@ -71,7 +72,7 @@ logger = logging.getLogger(__name__)
 class ArtifactEvaluations:
     """Accepts and queues the artifact evaluations of a service's scenarios, and changes them.
 
-    Admission supplies scenario access, result processing and the work queue for one deployment.
+    Admission, result processing and the reader share one deployment and work queue.
     Settings applies evaluation changes to the same deployment.
     ``new_artifacts`` reports the new artifacts that Reef evaluates with each
     scenario's settings, or is None for no automatic evaluation.
@@ -93,16 +94,17 @@ class ArtifactEvaluations:
         new_artifacts: NewArtifacts | None,
         *,
         reads: EvaluationReads,
+        results: EvaluationResults,
     ) -> None:
         self.admission = admission
         self.settings = settings
         self.new_artifacts = new_artifacts
-        self.results = admission.results
+        self.results = results
         self.reads = reads
         self.access = admission.access
-        self.queue = admission.queue
+        self.queue = reads.queue
         self.reader: threading.Thread | None = None
-        self.automatic = AutomaticEvaluations(admission, self.results.automatic)
+        self.automatic = AutomaticEvaluations(admission, results)
 
     def open(self) -> None:
         """Start ``results`` and the reader of ``new_artifacts``."""
@@ -251,7 +253,7 @@ class ArtifactEvaluations:
             journal = current.store.states.open(PENDING_RERUNS)
             pending = RerunPlan.read(journal, evaluation_id)
             if pending is None:
-                return self.results.cancel_stored(scenario, current.store.evaluations, stored)
+                return self.results.cleanup.cancel_stored(scenario, current.store.evaluations, stored)
             # Supersede the rerun before cancelling any item. Recovery must finish cancellation,
             # even if control stops before the first queue write or halfway through cleanup.
             plan = replace(pending, cancelled=True)
