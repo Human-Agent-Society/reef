@@ -61,9 +61,9 @@ def update_scenario(
             raise ValueError("served must map artifact IDs to weights that sum to 100, or be empty")
         served = TrafficWeights.from_json(changes["served"]).by_artifact
     with dispatcher.lifecycle.access.locked(scenario) as current:
-        # A training commit can activate an artifact without the scenario's lock. It waits for the operation lock, so
-        # what the scenario serves stays as the checks read it. An update that touches no artifact takes no such
-        # lock: a training step can hold it for long.
+        # Every training commit, activation and settings change holds the scenario's lock too, so nothing changes between
+        # the checks and the writes. Selecting an artifact also waits for the operation lock, which the preparation of a
+        # training step can hold for long: take it before the checks, so that this wait is not between the two writes.
         selects = bool(served) or (served is not None and bool(current.artifact_catalog.served_beside()))
         with current.commits.lock if selects else nullcontext():
             if expected_digest is not None:
