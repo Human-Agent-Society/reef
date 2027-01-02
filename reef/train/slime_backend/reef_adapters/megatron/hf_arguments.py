@@ -9,7 +9,8 @@ flags (the MLP, the norm, the position embeddings and the biases) only from the
 config of a model type whose layout Reef knows (``LAYOUT_MODEL_TYPES``), so a
 scenario of such a model needs no flag of its own (RFC #1972). The padded
 vocabulary size is the config's vocabulary size, unless the arguments write
-either vocabulary flag.
+either vocabulary flag. A config whose rotary frequencies Megatron cannot
+compute is refused (``rope_scaling_arguments``).
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ DERIVED_FLAGS = frozenset(
         "--moe-shared-expert-intermediate-size",
         "--group-query-attention",
         "--rotary-base",
+        "--use-rope-scaling",
+        "--rope-scaling-factor",
         "--untie-embeddings-and-output-weights",
         "--attention-dropout",
         "--hidden-dropout",
@@ -60,6 +63,8 @@ DERIVED_FLAGS = frozenset(
         "--qk-layernorm",
     }
 )
+#: The values of a ``llama3`` rotary scaling that Megatron's ``RotaryEmbedding`` fixes; only ``factor`` has a flag.
+MEGATRON_LLAMA3_ROPE = {"low_freq_factor": 1, "high_freq_factor": 4, "original_max_position_embeddings": 8192}
 
 
 def explicit_flag_names(arguments: Sequence[str]) -> set[str]:
@@ -101,8 +106,40 @@ def _has_dense_moe_layers(arguments: Sequence[str]) -> bool:
     return any(int(frequency) == 0 for frequency in frequencies)
 
 
+def rope_scaling_arguments(language: object, *, has_model_provider: bool) -> list[str]:
+    """The Megatron flags for the rotary scaling of the config ``language``: none without a scaling.
+
+    Megatron computes the ``llama3`` scaling with the values of ``MEGATRON_LLAMA3_ROPE``. ``ValueError``: the config
+    has other ``llama3`` values, or is of a type in ``LAYOUT_MODEL_TYPES`` and names another scaling, so the trainer's
+    model would not be the served one. With ``has_model_provider`` the launch builds its own model, which may support
+    them: the function then returns no flag.
+    """
+    rope = getattr(language, "rope_parameters", None) or getattr(language, "rope_scaling", None)
+    if not isinstance(rope, dict):
+        return []
+    rope_type = rope.get("rope_type") or rope.get("type") or "default"
+    if rope_type == "llama3":
+        fixed = {name: rope.get(name) for name in MEGATRON_LLAMA3_ROPE}
+        if fixed == MEGATRON_LLAMA3_ROPE:
+            return ["--use-rope-scaling", f"--rope-scaling-factor={rope['factor']}"]
+        reason = f"llama3 rotary scaling with {fixed}; Megatron supports only {MEGATRON_LLAMA3_ROPE}"
+    elif rope_type != "default" and getattr(language, "model_type", None) in LAYOUT_MODEL_TYPES:
+        reason = f"rotary scaling of the type {rope_type!r}; Megatron supports only 'llama3'"
+    else:
+        return []
+    if has_model_provider:
+        return []
+    raise ValueError(
+        f"the model's config has {reason}. Training would compute other log-probabilities than serving; set "
+        "custom-model-provider-path to a provider that builds this model"
+    )
+
+
 def hf_architecture_arguments(arguments: Sequence[str], config: Any) -> list[str]:
-    """Return ``arguments`` plus architecture flags missing from the CLI."""
+    """Return ``arguments`` plus architecture flags missing from the CLI.
+
+    ``ValueError``: Megatron cannot compute the config's rotary frequencies (``rope_scaling_arguments``).
+    """
     result = list(arguments)
     explicit = explicit_flag_names(result)
     language = _language_config(config)
@@ -139,6 +176,9 @@ def hf_architecture_arguments(arguments: Sequence[str], config: Any) -> list[str
     rope_theta = rope.get("rope_theta") if isinstance(rope, dict) else getattr(language, "rope_theta", None)
     if "--rotary-base" not in explicit and rope_theta is not None:
         result.append(f"--rotary-base={int(rope_theta)}")
+    has_model_provider = "--custom-model-provider-path" in explicit
+    scaling = rope_scaling_arguments(language, has_model_provider=has_model_provider)
+    result.extend(argument for argument in scaling if argument.split("=", 1)[0] not in explicit)
 
     if (
         "--untie-embeddings-and-output-weights" not in explicit
