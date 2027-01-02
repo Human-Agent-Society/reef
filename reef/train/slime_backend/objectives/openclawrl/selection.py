@@ -93,8 +93,9 @@ def select_teacher_topk(
     """Return selected indices, log probabilities, overlaps, and candidate IDs.
 
     The loss validates the subset and hint modes before calling this function.
-    Student indices have shape [R, Kq]. Teacher tensors have shape [K, R, Kp]
-    for student/overlap subsets, or [R, Kp] after actor-side teacher selection.
+    Student indices have shape [R, Kq]. Teacher tensors have shape [K, R, Kp]: the log probabilities of each
+    candidate at ``teacher_indices``, which are the student's ids for the student subset and the candidate's own
+    top-K for the overlap and teacher subsets.
     Teacher log probabilities and subset indices share the student indices'
     device. Their dtypes are float32 and long, respectively.
     Native teacher indices may be on another device. Student optimal selection
@@ -103,84 +104,65 @@ def select_teacher_topk(
     Shortest selects candidate zero. Token optimal maximizes overlap per token.
     Sequence optimal maximizes summed overlap per step span, or per response
     without spans. Ties choose the first candidate. Returned overlap and
-    candidate tensors have shape [response_length]; both are zero for the teacher subset,
-    whose selection already ran in the actor. Shortest also reports zero overlap.
+    candidate tensors have shape [response_length]. Shortest reports zero overlap.
     """
     response_length = student_indices.size(0)
     device = student_indices.device
-    if subset_mode != "teacher":
-        # Multi-candidate path (subset in {student, overlap}):
-        # tensors are [K, R, K_p].
-        if teacher_indices.dim() != 3 or teacher_indices.size(1) != response_length:
-            raise ValueError(
-                "teacher topk_cand shape mismatch: "
-                f"t_idx_cand={tuple(teacher_indices.shape)} vs R={response_length}; expected [K, R, K_p]"
-            )
-        if teacher_log_probs.shape != teacher_indices.shape:
-            raise ValueError(
-                "teacher logp/idx cand shape mismatch: "
-                f"lp={tuple(teacher_log_probs.shape)} idx={tuple(teacher_indices.shape)}"
-            )
-
-        # Selection signal (only computed when needed).
-        if hint_selection == "shortest":
-            candidate_overlap = None
-        else:
-            if subset_mode == "student":
-                # Cand log-probs are at S^q (constant across k);
-                # use each candidate's NATIVE top-K for the
-                # overlap signal instead.
-                if native_teacher_indices is None:
-                    raise RuntimeError("student subset selection has no native teacher indices")
-                selection_indices = native_teacher_indices.to(device=device, dtype=torch.long)
-                if selection_indices.shape[1] != response_length:
-                    raise ValueError(
-                        "native_topk shape mismatch: "
-                        f"native={tuple(selection_indices.shape)} vs R={response_length}; expected [K, R, K_p]"
-                    )
-            else:  # overlap
-                selection_indices = teacher_indices
-            candidate_overlap = overlap_count_per_token(student_indices, selection_indices)
-
-        selected_candidates = select_candidate_per_token(
-            candidate_overlap,
-            hint_selection=hint_selection,
-            step_token_spans=step_token_spans,
-            response_length=response_length,
-            device=device,
+    if teacher_indices.dim() != 3 or teacher_indices.size(1) != response_length:
+        raise ValueError(
+            "teacher topk_cand shape mismatch: "
+            f"t_idx_cand={tuple(teacher_indices.shape)} vs R={response_length}; expected [K, R, K_p]"
+        )
+    if teacher_log_probs.shape != teacher_indices.shape:
+        raise ValueError(
+            "teacher logp/idx cand shape mismatch: "
+            f"lp={tuple(teacher_log_probs.shape)} idx={tuple(teacher_indices.shape)}"
         )
 
-        # Slice cand tensors at k*(t).
-        selected_log_probs = gather_candidates(teacher_log_probs, selected_candidates)
-        if subset_mode == "student":
-            # Force kernel's S^p to S^q (cand indices are already
-            # constant across k under student subset; this keeps
-            # the contract explicit).
-            selected_indices = student_indices
-        else:  # overlap
-            selected_indices = gather_candidates(teacher_indices, selected_candidates)
-
-        if candidate_overlap is None:
-            # ``shortest``: report selected-overlap as 0 so the
-            # wandb panel is well-defined and visibly distinct
-            # from the optimal modes (where it ≈ K_q for student).
-            selected_overlap = torch.zeros(response_length, device=device, dtype=torch.float32)
-        else:
-            response_indices = torch.arange(response_length, device=candidate_overlap.device)
-            selected_overlap = candidate_overlap[selected_candidates, response_indices].float()
+    # Selection signal (only computed when needed).
+    if hint_selection == "shortest":
+        candidate_overlap = None
     else:
-        # Legacy single-cand path (subset == teacher): the actor
-        # has already done k*-selection AND re-gathered
-        # student-old log-probs at the chosen S^p. We consume
-        # the collapsed [R, K_p] tensors directly.
-        if teacher_indices.dim() != 2 or teacher_indices.size(0) != response_length:
-            raise ValueError(
-                f"teacher topk shape mismatch: t_idx={tuple(teacher_indices.shape)} vs R={response_length}; expected [R, K_p]"
-            )
-        if teacher_log_probs.shape != teacher_indices.shape:
-            raise ValueError("teacher log-prob and index shapes must match")
-        selected_indices = teacher_indices
-        selected_log_probs = teacher_log_probs
+        if subset_mode == "student":
+            # Cand log-probs are at S^q (constant across k);
+            # use each candidate's NATIVE top-K for the
+            # overlap signal instead.
+            if native_teacher_indices is None:
+                raise RuntimeError("student subset selection has no native teacher indices")
+            selection_indices = native_teacher_indices.to(device=device, dtype=torch.long)
+            if selection_indices.shape[1] != response_length:
+                raise ValueError(
+                    "native_topk shape mismatch: "
+                    f"native={tuple(selection_indices.shape)} vs R={response_length}; expected [K, R, K_p]"
+                )
+        else:
+            selection_indices = teacher_indices
+        candidate_overlap = overlap_count_per_token(student_indices, selection_indices)
+
+    selected_candidates = select_candidate_per_token(
+        candidate_overlap,
+        hint_selection=hint_selection,
+        step_token_spans=step_token_spans,
+        response_length=response_length,
+        device=device,
+    )
+
+    # Slice cand tensors at k*(t).
+    selected_log_probs = gather_candidates(teacher_log_probs, selected_candidates)
+    if subset_mode == "student":
+        # Force kernel's S^p to S^q (cand indices are already
+        # constant across k under student subset; this keeps
+        # the contract explicit).
+        selected_indices = student_indices
+    else:
+        selected_indices = gather_candidates(teacher_indices, selected_candidates)
+
+    if candidate_overlap is None:
+        # ``shortest``: report selected-overlap as 0 so the
+        # wandb panel is well-defined and visibly distinct
+        # from the optimal modes (where it ≈ K_q for student).
         selected_overlap = torch.zeros(response_length, device=device, dtype=torch.float32)
-        selected_candidates = torch.zeros(response_length, device=device, dtype=torch.long)
+    else:
+        response_indices = torch.arange(response_length, device=candidate_overlap.device)
+        selected_overlap = candidate_overlap[selected_candidates, response_indices].float()
     return selected_indices, selected_log_probs, selected_overlap, selected_candidates

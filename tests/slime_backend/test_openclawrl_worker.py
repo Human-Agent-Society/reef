@@ -11,12 +11,15 @@ from __future__ import annotations
 import importlib
 import sys
 from argparse import Namespace
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import product
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from hypothesis import HealthCheck, example, given
+from hypothesis import settings as hypothesis_settings
+from hypothesis import strategies as st
 
 pytest.importorskip("torch")
 
@@ -30,7 +33,7 @@ from reef.train.slime_backend.objectives.openclawrl.algorithm import (
     OpenclawrlAlgorithm,
     OpenclawrlSettings,
 )
-from tests.support.distill_cpu import install_cpu_batch_adapters
+from tests.support.distill_cpu import FakeActor, install_cpu_batch_adapters
 
 pytestmark = pytest.mark.usefixtures("without_torch_compile")
 
@@ -73,6 +76,22 @@ def student_logits(seed: int) -> torch.Tensor:
     return torch.randn(sum(RESPONSE_LENGTHS), VOCAB_SIZE, generator=generator) * 2.0
 
 
+def teacher_logits(seed: int) -> list[torch.Tensor]:
+    """The teacher's logits for each sample, ``[candidates, R, VOCAB_SIZE]``."""
+    generator = torch.Generator().manual_seed(seed + 2000)
+    return [
+        torch.randn(candidates, length, VOCAB_SIZE, generator=generator) * 2.0
+        for candidates, length in zip(CANDIDATE_COUNTS, RESPONSE_LENGTHS, strict=True)
+    ]
+
+
+def mean_of(batch: dict) -> Callable[[torch.Tensor], torch.Tensor]:
+    """Slime's reduction of the values of ``batch``: the sum over the samples of each one's masked mean."""
+    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
+
+    return get_sum_of_sample_mean(batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], None, False)
+
+
 def loss_inputs(
     settings: OpenclawrlSettings,
     *,
@@ -113,27 +132,20 @@ def loss_inputs(
         "ref_log_probs": list((old_rows.gather(-1, sampled[:, None])[:, 0] - 0.1).split(RESPONSE_LENGTHS)),
     }
     teacher_log_probs, teacher_indices, native_indices = [], [], []
-    for student_indices, candidate_count in zip(batch["topk_indices"], CANDIDATE_COUNTS, strict=True):
-        response_length = student_indices.size(0)
-        teacher_rows = torch.log_softmax(
-            torch.randn(candidate_count, response_length, VOCAB_SIZE, generator=generator) * 2.0, dim=-1
-        )
+    for student_indices, teacher_sample in zip(batch["topk_indices"], teacher_logits(seed), strict=True):
+        teacher_rows = torch.log_softmax(teacher_sample, dim=-1)
         native = teacher_rows.topk(TOP_K, dim=-1).indices
-        if settings.subset_mode == "overlap":
+        if settings.subset_mode == "student":
+            indices = student_indices.unsqueeze(0).expand(len(teacher_rows), -1, -1).contiguous()
+        else:
             # The teacher's own ids: only some are ids of the student.
             indices = native
-        else:
-            indices = student_indices.unsqueeze(0).expand(candidate_count, -1, -1).contiguous()
         teacher_indices.append(indices)
         teacher_log_probs.append(teacher_rows.gather(-1, indices))
         native_indices.append(native)
-    if settings.subset_mode == "teacher":
-        batch["prm_teacher_topk_log_probs"] = [rows[0] for rows in teacher_log_probs]
-        batch["prm_teacher_topk_indices"] = [indices[0] for indices in teacher_indices]
-    else:
-        batch["prm_teacher_topk_log_probs_cand"] = teacher_log_probs
-        batch["prm_teacher_topk_indices_cand"] = teacher_indices
-        batch["prm_teacher_native_topk_indices_cand"] = native_indices
+    batch["prm_teacher_topk_log_probs_cand"] = teacher_log_probs
+    batch["prm_teacher_topk_indices_cand"] = teacher_indices
+    batch["prm_teacher_native_topk_indices_cand"] = native_indices
     if step_spans:
         batch["step_wise_step_token_spans"] = [[[0, 1], [1, 3]], [[0, 2]], [[0, 2], [2, 4]]]
     if rollout_log_probs:
@@ -148,7 +160,7 @@ def chosen_candidates(settings: OpenclawrlSettings, batch: dict, sample: int) ->
     each token, or summed over each step of the reply (the whole reply without steps).
     """
     length = batch["response_lengths"][sample]
-    if settings.subset_mode == "teacher" or settings.hint_selection == "shortest":
+    if settings.hint_selection == "shortest":
         return [0] * length, [0] * length
     own_ids = batch["prm_teacher_native_topk_indices_cand"][sample].tolist()
     student_ids = batch["topk_indices"][sample].tolist()
@@ -178,9 +190,8 @@ def expected_loss(
         mask = batch["loss_masks"][sample]
         sampled = batch["unconcat_tokens"][sample][1:]
         chosen, shared_counts = chosen_candidates(settings, batch, sample)
-        suffix = "" if settings.subset_mode == "teacher" else "_cand"
-        teacher_ids = batch[f"prm_teacher_topk_indices{suffix}"][sample]
-        teacher_log_probs = batch[f"prm_teacher_topk_log_probs{suffix}"][sample]
+        teacher_ids = batch["prm_teacher_topk_indices_cand"][sample]
+        teacher_log_probs = batch["prm_teacher_topk_log_probs_cand"][sample]
         for token, row in enumerate(rows):
             log_prob = row[sampled[token]]
             old, advantage = batch["log_probs"][sample][token], batch["advantages"][sample][token]
@@ -196,10 +207,12 @@ def expected_loss(
             }
             if "rollout_log_probs" in batch:
                 values["train_rollout_logprob_abs_diff"] = (log_prob - batch["rollout_log_probs"][sample][token]).abs()
-            position = (token,) if settings.subset_mode == "teacher" else (chosen[token], token)
+            position = (chosen[token], token)
             teacher = dict(zip(teacher_ids[position].tolist(), teacher_log_probs[position].tolist(), strict=True))
             student_ids = batch["topk_indices"][sample][token].tolist()
+            # The teacher subset keeps the ids that the student ranks below its top-K.
             ids = [index for index in student_ids if index in teacher]
+            ids = list(teacher) if settings.subset_mode == "teacher" else ids
             if ids:
                 current = row[ids]
                 weights = torch.softmax(current.detach(), dim=-1)
@@ -207,7 +220,10 @@ def expected_loss(
                 if settings.adv_diff_clip > 0:
                     gap = gap.clamp(-settings.adv_diff_clip, settings.adv_diff_clip)
                 recorded = dict(zip(student_ids, batch["topk_log_probs"][sample][token].tolist(), strict=True))
-                drift = torch.tensor([recorded[index] for index in ids]) - current.detach()
+                # The start of the step scored the student's own top-K only, so the teacher subset has no drift.
+                drift = torch.zeros(len(ids))
+                if settings.subset_mode != "teacher":
+                    drift = torch.tensor([recorded[index] for index in ids]) - current.detach()
                 values |= {
                     "opd_loss": -(gap * weights * (current - current.detach()).exp()).sum(),
                     "opd_teacher_student_logp_topk_abs_mean": (gap.abs() * weights).sum(),
@@ -227,17 +243,12 @@ def assert_expected_loss(
     worker: ModuleType, settings: OpenclawrlSettings, args: Namespace, batch: dict, seed: int
 ) -> dict[str, torch.Tensor]:
     """Compare ``openclawrl_loss`` with ``expected_loss``; return the metrics of the worker's loss."""
-    from slime.backends.megatron_utils.cp_utils import get_sum_of_sample_mean
-
     expected_logits = student_logits(seed).requires_grad_(True)
     expected, expected_metrics = expected_loss(settings, args, batch, expected_logits)
     expected.backward()
     assert expected_logits.grad is not None
     logits = student_logits(seed).requires_grad_(True)
-    reduce = get_sum_of_sample_mean(
-        batch["total_lengths"], batch["response_lengths"], batch["loss_masks"], None, False
-    )
-    loss, metrics = worker.openclawrl_loss(args, batch, logits, reduce)
+    loss, metrics = worker.openclawrl_loss(args, batch, logits, mean_of(batch))
     torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-5)
     if loss.requires_grad:
         loss.backward()
@@ -281,6 +292,7 @@ DISTILLATION_METRICS = {
         *((mode, selection, False) for mode in SUBSET_MODES for selection in HINT_SELECTIONS),
         ("student", "sequence_optimal", True),
         ("overlap", "sequence_optimal", True),
+        ("teacher", "sequence_optimal", True),
     ],
 )
 @pytest.mark.parametrize("adv_diff_clip", [1.0, 0.0])
@@ -343,7 +355,7 @@ def test_openclaw_loss_and_gradients_match_full_vocab_for_every_active_term_comb
     [
         ("student", "sequence_optimal", "topk_indices", "requires both student top-K"),
         ("overlap", "shortest", "prm_teacher_topk_log_probs_cand", r"prm_teacher_topk_indices_cand\)"),
-        ("teacher", "shortest", "prm_teacher_topk_indices", r"prm_teacher_topk_indices\)"),
+        ("teacher", "shortest", "prm_teacher_topk_indices_cand", r"prm_teacher_topk_indices_cand\)"),
         ("student", "token_optimal", "prm_teacher_native_topk_indices_cand", "per-candidate selection signal"),
     ],
 )
@@ -396,37 +408,20 @@ def test_select_candidate_per_token_avoids_item_syncs(monkeypatch: pytest.Monkey
         assert gather_candidates(overlap, selected).tolist() == expected
 
 
-@pytest.mark.integration
-def test_teacher_candidates_score_once_and_restore_student_weights_after_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from types import SimpleNamespace
+def forward_with(logits_of: Callable[[torch.Tensor], torch.Tensor], calls: list[int]) -> Callable:
+    """Slime's ``forward_only`` for a model whose logits at packed tokens are ``logits_of``.
 
-    from tests.support.distill_cpu import FakeActor
+    ``calls`` receives the number of sequences of each pass.
+    """
 
-    mpu = SimpleNamespace(
-        get_context_parallel_world_size=lambda: 1,
-        get_tensor_model_parallel_group=lambda: None,
-        get_virtual_pipeline_model_parallel_world_size=lambda: 1,
-    )
-    calls: list[int] = []
-
-    class FakeIterator:
-        def __init__(self, data, indices):
-            self.data = data
-            self.indices = indices
-
-    def fake_forward(callback, args, model, iterators, num_microbatches):
-        assert actor.active == "openclaw_teacher" and (actor.model["w"] == 1).all()
+    def forward(callback, args, model, iterators, num_microbatches):
         data = iterators[0].data
         calls.append(len(data["tokens"]))
         collected: dict[str, list[torch.Tensor]] = {}
         for sample_indices in iterators[0].indices:
             unconcat = [data["tokens"][i] for i in sample_indices]
-            packed = torch.cat(unconcat).float()
-            logits = torch.outer(packed, torch.arange(1, VOCAB_SIZE + 1).float()).sin()
             _, output = callback(
-                logits[None],
+                logits_of(torch.cat(unconcat))[None],
                 args=args,
                 unconcat_tokens=unconcat,
                 total_lengths=[len(t) for t in unconcat],
@@ -434,58 +429,147 @@ def test_teacher_candidates_score_once_and_restore_student_weights_after_failure
             )
             for key, rows in output.items():
                 collected.setdefault(key, []).extend(rows)
-        return collected
+        # Slime returns the rows in the order of the samples, whatever the micro-batches are.
+        order = [index for indices in iterators[0].indices for index in indices]
+        return {key: [rows[order.index(i)] for i in range(len(order))] for key, rows in collected.items()}
+
+    return forward
+
+
+@pytest.fixture
+def teacher(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
+    """The module of the teacher pass, imported without Megatron."""
+    mpu = SimpleNamespace(
+        get_context_parallel_world_size=lambda: 1,
+        get_tensor_model_parallel_group=lambda: None,
+        get_virtual_pipeline_model_parallel_world_size=lambda: 1,
+    )
+
+    class FakeIterator:
+        def __init__(self, data, indices):
+            self.data = data
+            self.indices = indices
 
     monkeypatch.setitem(sys.modules, "megatron.core", SimpleNamespace(mpu=mpu))
     monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.data", SimpleNamespace(DataIterator=FakeIterator))
-    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", SimpleNamespace(forward_only=fake_forward))
+    monkeypatch.setitem(sys.modules, "slime.backends.megatron_utils.model", SimpleNamespace(forward_only=None))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
-
     module_name = "reef.train.slime_backend.objectives.openclawrl.teacher"
     monkeypatch.delitem(sys.modules, module_name, raising=False)
-    teacher_mod = importlib.import_module(module_name)
     try:
-        actor = FakeActor()
-        actor.args = Namespace(seq_length=32, max_tokens_per_gpu=64, rollout_temperature=1.0)
-        actor.weights_backuper.backup("openclaw_teacher")
-        actor.train_step(4.0)
-        rollout_data: dict[str, list] = {
-            "tokens": [torch.tensor([1, 2, 3]), torch.tensor([1, 2]), torch.tensor([1, 2, 3, 4])],
-            "response_lengths": [1, 1, 2],
-            "loss_masks": [torch.ones(1), torch.ones(1), torch.ones(2)],
-            "topk_indices": [
-                torch.tensor([[0, 1]]),
-                torch.tensor([[1, 2]]),
-                torch.tensor([[0, 2], [2, 3]]),
-            ],
-            "teacher_tokens_cand": [
-                [[5, 1, 2, 3], [6, 7, 1, 2, 3]],
-                [[8, 1, 2]],
-                [[9, 1, 2, 3, 4], [10, 1, 2, 3, 4], [11, 1, 2, 3, 4]],
-            ],
-        }
-
-        def unavailable(*args):
-            assert actor.active == "openclaw_teacher"
-            raise OSError("forward failed")
-
-        with monkeypatch.context() as failure:
-            failure.setattr(teacher_mod, "forward_only", unavailable)
-            with pytest.raises(OSError, match="forward failed"):
-                teacher_mod.compute_openclaw_teacher_cands(actor, dict(rollout_data))
-        assert actor.active == "actor" and (actor.model["w"] == 5).all()
-        teacher_mod.compute_openclaw_teacher_cands(actor, rollout_data)
-        assert actor.active == "actor" and (actor.model["w"] == 5).all()
-        assert "teacher_tokens_cand" not in rollout_data
-        assert calls == [6]
-        assert [t.shape for t in rollout_data["prm_teacher_topk_log_probs_cand"]] == [(2, 1, 2), (1, 1, 2), (3, 2, 2)]
-        assert [t.shape for t in rollout_data["prm_teacher_native_topk_indices_cand"]] == [
-            (2, 1, 2),
-            (1, 1, 2),
-            (3, 2, 2),
-        ]
+        yield importlib.import_module(module_name)
     finally:
         sys.modules.pop(module_name, None)
+
+
+@pytest.mark.integration
+def test_teacher_candidates_score_once_and_restore_student_weights_after_failure(
+    monkeypatch: pytest.MonkeyPatch, teacher: ModuleType
+) -> None:
+    actor = FakeActor()
+    actor.args = Namespace(
+        seq_length=32, max_tokens_per_gpu=64, rollout_temperature=1.0, openclawrl_subset_mode="student"
+    )
+    actor.weights_backuper.backup("openclaw_teacher")
+    actor.train_step(4.0)
+    calls: list[int] = []
+
+    def logits_of(packed: torch.Tensor) -> torch.Tensor:
+        assert actor.active == "openclaw_teacher" and (actor.model["w"] == 1).all()
+        return torch.outer(packed.float(), torch.arange(1, VOCAB_SIZE + 1).float()).sin()
+
+    monkeypatch.setattr(teacher, "forward_only", forward_with(logits_of, calls))
+    rollout_data: dict[str, list] = {
+        "tokens": [torch.tensor([1, 2, 3]), torch.tensor([1, 2]), torch.tensor([1, 2, 3, 4])],
+        "response_lengths": [1, 1, 2],
+        "loss_masks": [torch.ones(1), torch.ones(1), torch.ones(2)],
+        "topk_indices": [
+            torch.tensor([[0, 1]]),
+            torch.tensor([[1, 2]]),
+            torch.tensor([[0, 2], [2, 3]]),
+        ],
+        "teacher_tokens_cand": [
+            [[5, 1, 2, 3], [6, 7, 1, 2, 3]],
+            [[8, 1, 2]],
+            [[9, 1, 2, 3, 4], [10, 1, 2, 3, 4], [11, 1, 2, 3, 4]],
+        ],
+    }
+
+    def unavailable(*args):
+        assert actor.active == "openclaw_teacher"
+        raise OSError("forward failed")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(teacher, "forward_only", unavailable)
+        with pytest.raises(OSError, match="forward failed"):
+            teacher.compute_openclaw_teacher_cands(actor, dict(rollout_data))
+    assert actor.active == "actor" and (actor.model["w"] == 5).all()
+    teacher.compute_openclaw_teacher_cands(actor, rollout_data)
+    assert actor.active == "actor" and (actor.model["w"] == 5).all()
+    assert "teacher_tokens_cand" not in rollout_data
+    assert calls == [6]
+    assert [t.shape for t in rollout_data["prm_teacher_topk_log_probs_cand"]] == [(2, 1, 2), (1, 1, 2), (3, 2, 2)]
+    assert [t.shape for t in rollout_data["prm_teacher_native_topk_indices_cand"]] == [
+        (2, 1, 2),
+        (1, 1, 2),
+        (3, 2, 2),
+    ]
+
+
+@pytest.mark.property
+@given(
+    subset_mode=st.sampled_from(SUBSET_MODES),
+    hint_selection=st.sampled_from(HINT_SELECTIONS),
+    seed=st.integers(0, 2**20),
+    budget=st.integers(8, 64),
+    step_spans=st.booleans(),
+)
+@example(subset_mode="overlap", hint_selection="token_optimal", seed=0, budget=64, step_spans=False)
+@example(subset_mode="teacher", hint_selection="sequence_optimal", seed=0, budget=8, step_spans=True)
+@hypothesis_settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_the_teacher_pass_fills_the_batch_that_each_subset_mode_distils(
+    worker: ModuleType,
+    teacher: ModuleType,
+    subset_mode: str,
+    hint_selection: str,
+    seed: int,
+    budget: int,
+    step_spans: bool,
+) -> None:
+    """The loss of the batch that the real teacher pass fills is the loss of the whole-vocabulary teacher."""
+    options = OpenclawrlSettings(subset_mode=subset_mode, hint_selection=hint_selection, topk=TOP_K)
+    args, expected = loss_inputs(options, seed=seed, step_spans=step_spans)
+    vars(args).update(seq_length=32, max_tokens_per_gpu=budget, rollout_temperature=1.0)
+    teacher_keys = [key for key in expected if key.startswith("prm_teacher_")]
+    produced = {key: rows for key, rows in expected.items() if key not in teacher_keys}
+    # Each token of each candidate has its own id, which names the row of logits that the teacher gives there.
+    produced["tokens"] = [torch.zeros(length, dtype=torch.long) for length in expected["total_lengths"]]
+    rows, candidates = [], []
+    for length, logits in zip(RESPONSE_LENGTHS, teacher_logits(seed), strict=True):
+        candidates.append([])
+        for candidate in logits:
+            start = sum(len(row) for row in rows)
+            rows.append(torch.cat([candidate, torch.zeros(1, VOCAB_SIZE)]))
+            candidates[-1].append(list(range(start, start + length + 1)))
+    produced["teacher_tokens_cand"] = candidates
+    actor = SimpleNamespace(
+        args=args,
+        model=None,
+        weights_backuper=SimpleNamespace(backup=lambda _tag: None),
+        _switch_model=lambda _tag: None,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(teacher, "forward_only", forward_with(torch.cat(rows).__getitem__, []))
+        teacher.compute_openclaw_teacher_cands(actor, produced)
+
+    for key in teacher_keys:
+        for got, wanted in zip(produced[key], expected[key], strict=True):
+            torch.testing.assert_close(got, wanted)
+    loss, metrics = worker.openclawrl_loss(args, produced, student_logits(seed), mean_of(produced))
+    wanted_loss, wanted_metrics = expected_loss(options, args, expected, student_logits(seed))
+    assert loss.item() == pytest.approx(wanted_loss.item(), rel=1e-4, abs=1e-5)
+    for name in DISTILLATION_METRICS:
+        assert metrics[name].item() == pytest.approx(wanted_metrics[name].item(), rel=1e-4, abs=1e-5), name
 
 
 @pytest.mark.property
