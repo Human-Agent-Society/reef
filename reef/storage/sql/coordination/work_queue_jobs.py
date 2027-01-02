@@ -84,7 +84,7 @@ class SQLJobLocks(JobLocks):
                 read = self.rows.row(connection, JOBS_QUEUE, job_id)
             with database.connection(write=True) as connection:
                 item = self.rows.row(connection, JOBS_QUEUE, job_id, lock=True)
-                if (item and item.changed_sequence) == (read and read.changed_sequence):
+                if item == read:
                     yield item
                     return
 

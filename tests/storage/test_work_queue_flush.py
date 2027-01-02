@@ -119,33 +119,53 @@ def test_each_answer_waits_until_what_it_read_or_wrote_is_on_disk(queue, operati
     event.remove(queue.database.engine, "checkout", note)
 
 
-def test_a_refusal_waits_for_the_change_that_caused_it(queue) -> None:
+@pytest.mark.parametrize("refusal", [ReefError, ValueError])
+def test_a_refusal_waits_for_the_change_that_caused_it(queue, refusal) -> None:
     statements: list[str] = []
     queue.append(NewWork("q", "a", "s", "k", {}))
     event.listen(queue.database.engine, "before_cursor_execute", lambda *call: statements.append(call[2]))
-    with pytest.raises(ReefError), queue.database.connection(write=True) as connection:
+    with pytest.raises(refusal), queue.database.connection(write=True) as connection:
         queue.rows.row(connection, "q", "a", lock=True)
-        raise ReefError("refused")
+        raise refusal("refused")
     assert len(statements) == 2
 
 
-def test_a_held_job_is_on_disk_when_its_holder_gets_it(queue, monkeypatch) -> None:
+def test_a_refusal_of_another_engine_waits_for_the_disk(queue) -> None:
+    messages: list[object] = []
+    event.listen(
+        queue.database.engine, "before_cursor_execute", lambda *call: messages.append(call[4].execution_options)
+    )
+    with queue.database.refusals_on_disk():
+        pass
+    assert not messages
+    with pytest.raises(ReefError), queue.database.refusals_on_disk():
+        raise ReefError("refused")
+    assert [options.get("flush") for options in messages] == ["with"]
+
+
+@pytest.mark.parametrize("change", ["number", "lease"])
+def test_a_held_job_is_on_disk_when_its_holder_gets_it(queue, monkeypatch, change) -> None:
     """A change between the read that waits for the disk and the lock makes ``hold`` read again."""
     queue.append(NewWork(JOBS_QUEUE, "job", "s", "k", {}))
-    row, reads = queue.rows.row, []
+    queue.take(JOBS_QUEUE, "w", ["k"])
+    row, unlocked = queue.rows.row, []
+
+    def write() -> None:
+        if change == "number":
+            queue.write_metadata(JOBS_QUEUE, "job", "note", 1)
+        else:
+            queue.extend_lease(JOBS_QUEUE, "job", "w")
 
     def change_after_the_first_read(connection, name, item_id, *, lock=False):
         item = row(connection, name, item_id, lock=lock)
-        reads.append(lock)
-        if len(reads) == 1:
-            with ThreadPoolExecutor(1) as pool:
-                pool.submit(queue.append_note).result()
+        if not lock:
+            unlocked.append(item)
+            if len(unlocked) == 1:
+                with ThreadPoolExecutor(1) as pool:
+                    pool.submit(write).result()
         return item
 
-    monkeypatch.setattr(
-        queue, "append_note", lambda: queue.write_metadata(JOBS_QUEUE, "job", "note", 1), raising=False
-    )
     monkeypatch.setattr(queue.job_locks.rows, "row", change_after_the_first_read)
     with queue.job_locks.hold("job") as held:
-        assert held.metadata == {"note": 1}
-    assert reads.count(True) >= 2
+        assert held == unlocked[1]
+    assert unlocked[0] != unlocked[1]

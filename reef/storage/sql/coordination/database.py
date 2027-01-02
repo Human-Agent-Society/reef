@@ -638,7 +638,7 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
             try:
                 with connection.begin():
                     yield connection
-            except ReefError:
+            except (ReefError, ValueError):
                 # A refusal is an answer too, and can come from a change that is not on disk yet.
                 self.wait_for_disk(connection)
                 raise
@@ -648,6 +648,17 @@ class PostgresCoordinationDatabase(CoordinationDatabase):
     def read(self) -> Iterator[Connection]:
         with self.connection() as connection:
             yield connection.execution_options(flush="with")
+
+    @contextmanager
+    def refusals_on_disk(self) -> Iterator[None]:
+        """For a transaction of another engine that reads the tables of this database: what a refusal was decided from is
+        on disk when it leaves the context. A commit that writes waits for the disk itself."""
+        try:
+            yield
+        except (ReefError, ValueError):
+            with self.read() as connection:
+                connection.exec_driver_sql("SELECT 1")
+            raise
 
     def forgo_disk(self, connection: Connection) -> None:
         cast(FlushingConnection, connection.connection.driver_connection).reads_unflushed = False
