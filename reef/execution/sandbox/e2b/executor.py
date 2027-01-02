@@ -48,6 +48,7 @@ from reef.execution.sandbox.relay import ANSWER_SECONDS
 from reef.execution.sandbox.remote import (
     PROVIDER_CALL_THREADS,
     SANDBOX_MARGIN_S,
+    TREE_COPY_S,
     RemoteExecutor,
     RemoteSession,
     check_options,
@@ -494,10 +495,11 @@ class E2BSession(RemoteSession, RecordedCommandIO):
             yield from reader
 
     def run(self, command: str, *, as_root: bool = False) -> None:
+        # It copies whole trees, for which the 60 s that the SDK allows by default can be too short.
         if as_root:
-            self.sandbox.commands.run(command, user="root")
+            self.sandbox.commands.run(command, user="root", timeout=TREE_COPY_S)
         else:
-            self.sandbox.commands.run(command)
+            self.sandbox.commands.run(command, timeout=TREE_COPY_S)
 
     def start(self, command: str, *, as_root: bool = False) -> None:
         if as_root:

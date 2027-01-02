@@ -685,8 +685,9 @@ class RemoteSession(ProgramExecutor):
             # An archive over the limit comes back empty, so the host never holds more than the limit of it.
             # As root for the whole run, which can take the access to a file away from the sandbox's user. The run
             # cannot replace its root, but any directory in it, also with a link to what only root can read.
+            # GNU tar answers 1 when a file changed while it read it, as one of an agent that still runs does.
             self.run(
-                f"tar czf {archive} -C {shlex.quote(remote)} . &&"
+                f"tar czf {archive} -C {shlex.quote(remote)} .; [ $? -le 1 ] || exit 2;"
                 f' if [ "$(wc -c < {archive})" -gt {MAX_RUN_BYTES} ]; then : > {archive}; fi',
                 as_root=not relative,
             )
