@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, closing
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import cycle
 
 import httpx
 import pytest
@@ -339,7 +340,7 @@ def test_prefix_changes_read_the_changes_of_the_queue_and_the_whole_set_only_whe
         del routes[:]
         fourth = queue.prefix_changes("jobs", third.sequence, **asked)
         assert (fourth.count, [entry.id for entry in fourth.items], fourth.sequence) == (6, ["job-10"], 21)
-        assert routes == ["changes", "changes", "prefix-state-counts"]
+        assert routes == ["changes", "prefix-state-counts"]
 
 
 def test_prefix_changes_never_go_past_a_change_that_a_search_page_missed():
@@ -380,7 +381,7 @@ def test_prefix_changes_never_go_past_a_change_that_a_search_page_missed():
 
 def test_prefix_changes_ask_for_a_bounded_number_of_pages_when_the_same_items_keep_changing(monkeypatch):
     """The server halves each page for its size, and two items change before each page, so the queue always has
-    more changes. The read asks for one page of the server for each call: it ends, and the next read goes on."""
+    more changes. The read stops after a bounded number of pages, and reads the whole set after them."""
     monkeypatch.setattr(client_reads, "READ_PAGE_SIZE", 2)
     monkeypatch.setattr(client_reads, "PREFIX_FEED_LIMIT", 6)
     changed = [replace(queued_item(index), id=f"job-{index}", changed_sequence=10 + index) for index in (1, 2)]
@@ -393,6 +394,8 @@ def test_prefix_changes_ask_for_a_bounded_number_of_pages_when_the_same_items_ke
         assert len(routes) < 20, "the read of the changes does not end"
         if route == "prefix-state-counts":
             return httpx.Response(200, json={"counts": {"queued": [len(changed), "job-2", False]}})
+        if route == "search":
+            return httpx.Response(200, json={"items": [task_response(entry) for entry in changed], "has_more": False})
         if body["limit"] > 1:
             return httpx.Response(413, content=b"response too large")
         # The two items change again before each page, so the queue always has more changes.
@@ -403,9 +406,49 @@ def test_prefix_changes_ask_for_a_bounded_number_of_pages_when_the_same_items_ke
     asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
     with remote_queue(respond) as queue:
         later = queue.prefix_changes("jobs", 11, **asked)
-    assert routes == ["changes:2", "changes:1", "prefix-state-counts:None"]
-    assert (later.count, [entry.id for entry in later.items]) == (2, ["job-1"])
-    assert later.sequence == later.items[0].changed_sequence
+    assert routes == ["changes:2", "changes:1"] * 3 + ["search:2"]
+    assert later == PrefixChanges(2, tuple(changed), changed[0].changed_sequence, complete=True)
+
+
+@pytest.mark.property
+@settings(deadline=None)
+@given(
+    st.lists(st.integers(0, 3), max_size=12),
+    st.lists(st.tuples(st.integers(1, 9), st.booleans()), min_size=1, max_size=12),
+    st.sampled_from([0, *range(9, 22)]),
+)
+def test_prefix_changes_hide_no_change_when_the_server_shortens_its_pages(changes, pages, after):
+    """Each change of a job comes back, whatever size the server cuts each page to and whatever it refuses first."""
+    stored: dict[str, WorkItem] = {}
+    for sequence, index in enumerate(changes, 10):
+        stored[f"job-{index}"] = replace(queued_item(index + 1), id=f"job-{index}", changed_sequence=sequence)
+    answers = cycle(pages)
+
+    def respond(request):
+        route = request.url.path.rsplit("/", 1)[1]
+        body = json.loads(request.content)
+        if route == "prefix-state-counts":
+            return httpx.Response(200, json={"counts": {"queued": [len(stored), "job-3", False]} if stored else {}})
+        key = "created_sequence" if route == "search" else "changed_sequence"
+        found = sorted(
+            (item for item in stored.values() if getattr(item, key) > body["after_sequence"]),
+            key=lambda item: getattr(item, key),
+        )
+        size, refuses = next(answers)
+        if refuses and min(body["limit"], len(found)) > size:
+            return httpx.Response(413, content=b"response too large")
+        page = found[: min(body["limit"], size)]
+        return httpx.Response(
+            200, json={"items": [task_response(item) for item in page], "has_more": len(found) > len(page)}
+        )
+
+    with remote_queue(respond) as queue:
+        asked = {"scenario": "scenario", "kind": "training_job:tinker", "id_prefix": "job-"}
+        read = queue.prefix_changes("jobs", after, **asked)
+    assert read.count == len(stored)
+    assert {item.id: item.changed_sequence for item in read.items if item.changed_sequence > after} == {
+        item.id: item.changed_sequence for item in stored.values() if item.changed_sequence > after
+    }
 
 
 def test_prefix_changes_read_the_whole_set_when_a_change_of_the_queue_cannot_be_read():
@@ -1000,11 +1043,11 @@ def test_read_pages_recovers_page_size_and_read_changes_forwards_payload_flag():
         return httpx.Response(200, json={"items": [task_response(queued_item(3))], "has_more": False})
 
     with remote_queue(respond) as queue:
-        found = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0)
+        found, more = queue.read_pages("jobs", "search", {"scenario": "scenario"}, after_sequence=0)
         queue.read_changes("jobs", 0, payload=True)
         queue.read_changes("jobs", 0, payload=False)
 
-    assert [item.id for item in found] == ["job-1", "job-2", "job-3"]
+    assert [item.id for item in found] == ["job-1", "job-2", "job-3"] and not more
     assert limits == [200, 100, 100, 200]
     assert change_bodies == [
         {"after_sequence": 0, "limit": 200},

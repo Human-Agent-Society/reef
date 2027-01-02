@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import combinations
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar
 
 from reef.core.messages import Message
 from reef.protocol.base import JsonValue, MessageError, finite_float, require_integer, require_text
@@ -67,15 +67,6 @@ class WorkOutcome:
         return self.state in FINAL_STATES
 
 
-class ResultMessage:
-    """The message of a work item's result, once a reader decoded it."""
-
-    __slots__ = ("message",)
-
-    def __init__(self) -> None:
-        self.message: Message | None = None
-
-
 @dataclass(frozen=True)
 class WorkItem:
     """One item of work in a queue.
@@ -110,8 +101,7 @@ class WorkItem:
       change except lease-only extensions (``WorkQueue.extend_lease``).
 
     Purpose: a ``WorkQueue`` makes it; workers read the payload and progress, and readers read the result, the
-    times and the metadata. ``WorkKind.result_of`` keeps the message of ``result`` in ``result_message``, because a
-    reader that holds the items of an evaluation reads each result again whenever another item changes.
+    times and the metadata.
     """
 
     queue: str
@@ -137,7 +127,6 @@ class WorkItem:
     changed_sequence: int = 1
     submission_mode: Literal["append", "coalesce"] = "append"
     cancelled: bool = False
-    result_message: ResultMessage = field(default_factory=ResultMessage, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for value, name in ((self.queue, "queue"), (self.id, "id"), (self.scenario, "scenario"), (self.kind, "kind")):
@@ -392,13 +381,7 @@ class WorkKind(Generic[PayloadT, ResultT, ProgressT]):
     def result_of(self, item: WorkItem | WorkOutcome) -> ResultT | None:
         """The result message of ``item``; None while it has no result."""
         self.check(item)
-        if item.result is None:
-            return None
-        if not isinstance(item, WorkItem):
-            return self.result.from_json(item.result)
-        if not isinstance(item.result_message.message, self.result):
-            item.result_message.message = self.result.from_json(item.result)
-        return cast(ResultT, item.result_message.message)
+        return None if item.result is None else self.result.from_json(item.result)
 
     def progress_of(self, item: WorkItem) -> tuple[ProgressT, ...]:
         """The progress messages of ``item``, in the order that its worker added them."""
