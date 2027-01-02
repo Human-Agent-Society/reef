@@ -9,7 +9,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.trajectory.payloads import (
     ANTHROPIC,
     OPENAI_CHAT,
@@ -28,6 +27,7 @@ from reef.core.trajectory.payloads import (
     system_value,
     without_patch,
 )
+from reef.core.trajectory.spelling import SplitValue, joined_spelling, split_spelling
 
 #: The finish reasons of a reply that the token limit cut short: of a chat completion, a response and a message.
 #: A chat completion's ``length`` does not tell a stop at the context window from one at ``max_tokens``, and counts
@@ -220,8 +220,9 @@ class AtifCall:
     order, after an entry of the system field when ``shape.system_field`` names one (``message_entry``,
     ``system_entry``). ``agent`` is the ATIF agent fragment of ``tools`` (``atif_agent``), or ``None`` without
     tools. ``reply`` holds the ATIF elements of the response's reply messages, one entry per message, without
-    patches. ``call`` holds the other request fields (``request``) and, when the payload has a response, the patch
-    that turns the reply's skeleton into it (``response_patch``); the reply's ATIF ``metrics`` are a view of the
+    patches. ``call`` holds the other request fields (``request``), what only this call wrote into the entries
+    (``marks``, each with the position of its entry, and ``headers``, both of ``split_spelling``, when there are any)
+    and, when the payload has a response, the patch that turns the reply's skeleton into it (``response_patch``); the reply's ATIF ``metrics`` are a view of the
     response (``response_metrics``).
 
     Purpose: ``atif_call`` makes it from a payload; a SQL record store keeps it in its trajectory nodes, and
@@ -272,21 +273,20 @@ def call_shape(payload: Mapping[str, Any]) -> CallShape | None:
 
 def atif_entries(payload: Mapping[str, Any], shape: CallShape, start: int = 0) -> list[list[dict[str, Any]]]:
     """The entries of ``payload``'s request values from position ``start`` on: the system field's value first, when
-    ``shape`` names one, then each request message (``system_entry``, ``message_entry``)."""
+    ``shape`` names one, then each request message (``system_entry``, ``message_entry``), each without what belongs
+    to this call alone (``split_spelling``)."""
     # Storing a child should not copy the shared prefix just to index its suffix.
     messages = payload[shape.message_field]
     entries: list[list[dict[str, Any]]] = []
     if shape.system_field is not None:
         if start == 0:
-            # Only the stable prompt belongs to the prefix shared by descendants. A changing billing
-            # header belongs to its own call, even when the next call has no header.
-            system = payload[shape.system_field]
-            if shape.provider == ANTHROPIC and isinstance(system, list):
-                system = strip_billing_header_blocks(system)
-            entries.append(system_entry(system))
+            entries.append(system_entry(split_spelling(payload[shape.system_field], is_system=True).value))
         else:
             start -= 1
-    entries.extend(message_entry(messages[i], shape.provider, copied=True) for i in range(start, len(messages)))
+    entries.extend(
+        message_entry(split_spelling(messages[i], is_system=False).value, shape.provider, copied=True)
+        for i in range(start, len(messages))
+    )
     return entries
 
 
@@ -302,10 +302,12 @@ def atif_reply(
             if key not in (shape.message_field, shape.system_field, "tools", "response")
         }
     }
-    # The prefix index treats "ab" and separate "a", "b" blocks as equal. Either
-    # spelling can follow a billing header, and the engine renders them differently.
-    if shape.provider == ANTHROPIC and shape.system_field is not None:
-        call["request"][shape.system_field] = payload[shape.system_field]
+    values = [] if shape.system_field is None else [split_spelling(payload[shape.system_field], is_system=True)]
+    values += [split_spelling(message, is_system=False) for message in payload[shape.message_field]]
+    if marks := [[position, *mark] for position, split in enumerate(values) for mark in split.marks]:
+        call["marks"] = marks
+    if values and values[0].headers:
+        call["headers"] = [[*header] for header in values[0].headers]
     if "response" in payload:
         response = payload["response"]
         messages = reply_messages(response) or []
@@ -339,11 +341,22 @@ def provider_payload(call: AtifCall) -> dict[str, Any]:
     shape = call.shape
     entries = list(call.entries)
     payload: dict[str, Any] = dict(call.call.get("request", {}))
+    marks: dict[int, list[tuple[list[str | int], Any]]] = {}
+    for position, path, mark in call.call.get("marks", ()):
+        marks.setdefault(position, []).append((path, mark))
+    first_message = 0
     if shape.system_field is not None:
         first = entries.pop(0)
+        first_message = 1
+        # An earlier Reef kept the whole field of each Anthropic call.
         if shape.system_field not in payload:
-            payload[shape.system_field] = patched(system_value(without_patch(first[0])), element_patch(first[0]))
-    payload[shape.message_field] = [provider_message(entry, shape.provider) for entry in entries]
+            system = patched(system_value(without_patch(first[0])), element_patch(first[0]))
+            headers = [(index, block) for index, block in call.call.get("headers", ())]
+            payload[shape.system_field] = joined_spelling(SplitValue(system, marks.get(0, []), headers))
+    payload[shape.message_field] = [
+        joined_spelling(SplitValue(provider_message(entry, shape.provider), marks.get(position, [])))
+        for position, entry in enumerate(entries, first_message)
+    ]
     if shape.has_tools:
         payload["tools"] = provider_tools(call.agent or {}, shape.provider)
     if "response_patch" in call.call:
