@@ -14,7 +14,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.core import prompt_encoding
-from reef.core.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, pipeline_encoder
+from reef.core.prompt_encoding import DICTIONARY_ENTRY_BYTES, PromptEncoder, matches_by_flags, pipeline_encoder
 from reef.core.trajectory.rendering import TemplateEncoder, TokenizerChatTemplate, render_trajectory
 from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 
@@ -513,7 +513,8 @@ def test_a_trajectory_renders_the_same_segments_with_and_without_the_prompt_enco
     tokenizer = fast_tokenizer(PIPELINES[pipeline]())
     template = TokenizerChatTemplate(tokenizer)
     encoder = template.shared_encoder.encoder
-    assert encoder is not None
+    # An older ``tokenizers`` has no copied encoder, and then the template takes the full encode.
+    assert (encoder is not None) == matches_by_flags()
     draw = random.Random(0)
     rendered = 0
     for _ in range(40):
@@ -529,7 +530,32 @@ def test_a_trajectory_renders_the_same_segments_with_and_without_the_prompt_enco
         assert result == segments_or_refusal(full_encode(tokenizer), document), steps
         rendered += isinstance(result, tuple)
     assert rendered
-    assert encoder.cached_ids
+    assert encoder is None or encoder.cached_ids
+
+
+@pytest.mark.property
+@pytest.mark.parametrize("pipeline", sorted(PIPELINES))
+@settings(deadline=None)
+@given(
+    content=st.lists(
+        st.sampled_from([*CHAT_TOKENS, *FRAGMENTS, "\ud800"]) | st.text(max_size=4), max_size=6
+    ).map("".join)
+)
+@example(content="a\ud800b")
+def test_any_text_renders_or_is_refused_the_same_with_and_without_the_prompt_encoder(
+    pipeline: str, content: str
+) -> None:
+    def ids_or_refusal(template: TokenizerChatTemplate) -> object:
+        try:
+            return template.render([{"role": "user", "content": content}], None, prompt=True)
+        except ValueError:
+            return ValueError
+
+    tokenizer = fast_tokenizer(PIPELINES[pipeline]())
+    template = TokenizerChatTemplate(tokenizer)
+    # The second render reads the texts that the first one encoded.
+    for _ in range(2):
+        assert ids_or_refusal(template) == ids_or_refusal(full_encode(tokenizer))
 
 
 def test_templates_with_other_arguments_share_one_encoder_and_leave_the_tokenizer_as_it_was() -> None:

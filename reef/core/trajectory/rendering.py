@@ -209,8 +209,9 @@ class TokenizerChatTemplate(ChatTemplate):
         encoder = self.shared_encoder.encoder
         if encoder is not None and not shapes_only_text(self.tokenizer.apply_chat_template, self.template_kwargs):
             encoder = None
-        # return_dict=False returns a flat list of token IDs, or the text without tokenize. A template raises what its Jinja code
-        # raises, so every failure becomes the ValueError of a conversation that cannot render.
+        # return_dict=False returns a flat list of token IDs, or the text without tokenize. A template raises what its
+        # Jinja code raises, and an encode refuses text with a lone surrogate, so every failure becomes the ValueError
+        # of a conversation that cannot render.
         try:
             rendered = self.tokenizer.apply_chat_template(
                 list(messages),
@@ -220,9 +221,9 @@ class TokenizerChatTemplate(ChatTemplate):
                 return_dict=False,
                 **self.template_kwargs,
             )
+            return [int(token) for token in rendered] if encoder is None else encoder.encode(rendered)
         except Exception as exc:
             raise ValueError(f"the chat template cannot render the conversation: {exc}") from exc
-        return [int(token) for token in rendered] if encoder is None else encoder.encode(rendered)
 
 
 @dataclass(frozen=True)
