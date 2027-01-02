@@ -345,6 +345,7 @@ LABEL_POLICIES: dict[str, dict[str, Any] | None] = {
 @pytest.mark.integration
 @settings(deadline=None, max_examples=25)
 @example(steps=["policy a", "publish", "policy b", "interrupt", "no policy", "restart", "deliver", "rerun", "repeat"])
+@example(steps=["policy a", "publish", "interrupt", "rerun", "interrupt"])
 @example(steps=["policy a", "publish", "policy b", "publish", "no labels", "publish", "no policy", "publish"])
 @given(
     steps=st.lists(
@@ -385,12 +386,17 @@ def test_an_automatic_evaluation_keeps_the_labels_of_the_policy_that_its_publica
                 if document is not None and policy is not None:
                     pending.append((new, document, policy.get("labels", {})))
             elif step == "interrupt" and pending:
-                # Control stores the evaluation and stops before it queues the first work.
-                new, _, labels = pending[0]
+                # Control stores the evaluation and stops before it queues the first work. Work that a resume queued
+                # needs no second append, so its publication is acknowledged.
+                new, document, labels = pending[0]
                 with pytest.MonkeyPatch.context() as patch:
                     patch.setattr(service.queue, "append", Mock(side_effect=OSError("queue interrupted")))
-                    with pytest.raises(OSError, match="queue interrupted"):
+                    try:
                         service.automatic.deliver(new)
+                    except OSError:
+                        assert journal.state_document(new.key) == document
+                    else:
+                        assert journal.state_document(new.key) is None
                 expected[new.commit_number] = labels
             elif step == "deliver" and pending:
                 new, _, labels = pending[0]
