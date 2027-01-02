@@ -39,6 +39,7 @@ from reef_client.serve import (
 from reef_client.upstream import UpstreamPool
 
 from reef.core.errors import InternalError, inference_aborted
+from reef.execution.sandbox.relay import read_request_body
 from reef.protocol.headers import ROLLOUT_HEADER, SCENARIO_HEADER, TAG_HEADER_PREFIX
 
 #: URL prefix used by ``SharedCaptureProxy`` to isolate concurrent trials on one listening socket.
@@ -549,8 +550,11 @@ class SharedCaptureProxy(BaseCaptureProxy):
                 forward_path = request_route_path
                 if split.query:
                     forward_path += f"?{split.query}"
-                length = int(self.headers.get("Content-Length", 0))
-                raw = self.rfile.read(length) if length else None
+                try:
+                    raw = read_request_body(self.headers, self.rfile) or None
+                except ValueError as exc:
+                    refuse(self, 400, str(exc))
+                    return
                 body_json: dict[str, Any] | None = None
                 if raw:
                     try:
