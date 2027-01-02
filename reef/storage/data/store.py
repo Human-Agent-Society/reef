@@ -131,8 +131,8 @@ class DataStore(ABC):
       source key. With ``scenario``, a set has only the items that the scenario uses, and a set without one is left
       out, also a stored set.
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
-    * ``trajectory_writes`` changes trajectories and their sets in one transaction (``TrajectoryWrites``, RFC #1519).
-      It is None in a store without that capability. SQLite and PostgreSQL have it.
+    * ``trajectory_writes`` changes trajectories and their sets in one transaction (``TrajectoryWrites``, RFC #1519), and
+      replaces content under a condition (RFC #3386). It is None in a store without that capability. SQLite and PostgreSQL have it.
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``update_lists(owner, item_ids, changes)`` applies each ``ListChange`` of ``changes`` to the list under its key

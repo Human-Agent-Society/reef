@@ -5,13 +5,27 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.engine import Connection
+
+from reef.storage.data.item_writes import replaced_trajectory_digest
 from reef.storage.data.items import ItemNotFoundError, NewItem, StoredItem
 from reef.storage.data.metadata import ListChange, changed_lists
-from reef.storage.data.trajectory_writes import TRAJECTORY_SETS_KEY, TrajectoryWrites, check_publication
+from reef.storage.data.trajectory_writes import (
+    TRAJECTORY_SETS_KEY,
+    ContentReplacement,
+    TrajectoryWrites,
+    check_publication,
+    check_replacement_condition,
+)
 from reef.storage.sql.data.database import SQLDataDatabase
+from reef.storage.sql.data.deletes import stored_item
 from reef.storage.sql.data.sets import HOLDS_LOCK
+from reef.storage.sql.data.uses import scenarios_of
 from reef.storage.sql.data.writes import ItemWrites
+from reef.storage.sql.tables import batches
 
 
 class SQLTrajectoryWrites(TrajectoryWrites):
@@ -89,3 +103,62 @@ class SQLTrajectoryWrites(TrajectoryWrites):
             if last:
                 writes.item_deletes.delete_rows(connection, owner, last)
             return tuple(joined.get(item.item_id, item) for item in stored)
+
+    def replace_content(
+        self,
+        owner: str,
+        item_id: str,
+        content: Mapping[str, Any],
+        *,
+        expected_digest: str,
+        unused_by: Sequence[str],
+    ) -> ContentReplacement:
+        protected = check_replacement_condition(expected_digest, unused_by)
+        with self.database.transaction(read_only=True) as connection:
+            found = self.stored(connection, owner, item_id)
+        digest = replaced_trajectory_digest(found, content, self.database.task_files)
+        if found.digest == digest:
+            return "unchanged"
+        if found.digest != expected_digest:
+            return "conflict"
+        text, place = self.item_writes.staged_content(owner, content)
+        while True:
+            with self.database.transaction(segment_access="read" if place is not None else None) as connection:
+                # Under this lock no hold begins, and the sets of the item stay those of the next read.
+                self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
+                metadata = self.stored(connection, owner, item_id).metadata
+                self.item_writes.item_uses.lock_uses(connection, owner, [metadata])
+                current = self.stored(connection, owner, item_id, lock=True)
+                if not scenarios_of([current.metadata]) <= scenarios_of([metadata]):
+                    # A scenario began to use the item directly before its row was locked. A use gets its sequence
+                    # under the lock of its scenario, and locks are taken in one order, so start again.
+                    continue
+                if current.digest == digest:
+                    return "unchanged"
+                if current.digest != expected_digest:
+                    return "conflict"
+                if self.used_by(connection, owner, item_id, protected):
+                    return "protected"
+                self.item_writes.write_content(connection, owner, current, digest, text, place)
+                return "replaced"
+
+    def stored(self, connection: Connection, owner: str, item_id: str, *, lock: bool = False) -> StoredItem:
+        """The item ``item_id`` of ``owner`` without content, or ``ItemNotFoundError``. With ``lock``, the transaction
+        holds its row until it ends."""
+        row = self.database.rows(connection, owner, [item_id], lock=lock, content=False).get(item_id)
+        if row is None:
+            raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
+        return stored_item(row)
+
+    def used_by(self, connection: Connection, owner: str, item_id: str, scenarios: Sequence[str]) -> bool:
+        """Whether a scenario of ``scenarios`` uses the item, directly or through a set that it holds."""
+        uses = self.database.uses_table
+        return any(
+            connection.execute(
+                select(uses.c.scenario)
+                .where(uses.c.owner == owner, uses.c.item_id == item_id, uses.c.scenario.in_(names))
+                .limit(1)
+            ).first()
+            is not None
+            for names in batches(scenarios)
+        )

@@ -1,9 +1,10 @@
-"""The optional writes of trajectories and their sets in one transaction (``TrajectoryWrites``, RFC #1519)."""
+"""The optional writes of trajectories and their sets in one transaction (``TrajectoryWrites``, RFCs #1519 and #3386)."""
 
 from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import closing
 
 import pytest
@@ -271,3 +272,144 @@ def test_a_reader_sees_the_set_before_or_after_a_publication(open_store, monkeyp
         writer.trajectory_writes.publish("acme", ["s"], [trajectory("b")], [], ["a"])
         assert seen == [{"a"}]
         assert members(reader) == {"b"}
+
+
+def digest_of(store: DataStore, item_id: str = "t") -> str:
+    return store.read("acme", item_id).digest
+
+
+def replace_content(store: DataStore, text: str, expected_digest: str, unused_by=("trainer",)) -> str:
+    content = trajectory("t", text).content
+    return store.trajectory_writes.replace_content(
+        "acme", "t", content, expected_digest=expected_digest, unused_by=unused_by
+    )
+
+
+def begin_use(store: DataStore, use: str) -> None:
+    """Make the scenario ``trainer`` use the trajectory ``t`` in one of the ways that a use can begin."""
+    if use == "first hold":
+        store.holds.hold("acme", "trainer", "trajectory_set", "s", "train")
+    elif use == "join":
+        store.join_set("acme", "trajectory_set", "held", ["t"])
+    else:
+        store.update("acme", ["t"], {"scenarios": {"trainer": "train"}})
+
+
+USES = ["first hold", "join", "mark"]
+
+
+@pytest.mark.parametrize("use", USES)
+def test_a_use_that_begins_before_the_replacement_protects_the_content_and_the_cursor(open_store, monkeypatch, use):
+    """The use commits after ``replace_content`` read the item, and before its transaction."""
+    with closing(open_store()) as store, closing(open_store()) as trainer:
+        store.create("acme", [trajectory("t", "long", trajectory_sets=["s"])])
+        store.holds.hold("acme", "trainer", "trajectory_set", "held", "train")
+        source = digest_of(store)
+        staged_content = store.item_writes.staged_content
+        cursor = []
+
+        def use_after_read(owner, content):
+            begin_use(trainer, use)
+            cursor.extend(each.sequence for each in trainer.uses.page("acme", "trainer", kinds=("trajectory",)))
+            return staged_content(owner, content)
+
+        monkeypatch.setattr(store.item_writes, "staged_content", use_after_read)
+        assert replace_content(store, "short", source) == "protected"
+        assert len(cursor) == 1
+        assert trainer.uses.page("acme", "trainer", kinds=("trajectory",), after=cursor[0]) == ()
+        assert digest_of(store) == source
+
+
+@pytest.mark.parametrize("use", USES)
+def test_a_use_that_begins_during_the_replacement_waits_and_reads_the_new_content(open_store, monkeypatch, use):
+    with closing(open_store()) as store, closing(open_store()) as trainer, ThreadPoolExecutor(1) as pool:
+        store.create("acme", [trajectory("t", "long", trajectory_sets=["s"])])
+        store.holds.hold("acme", "trainer", "trajectory_set", "held", "train")
+        used_by = store.trajectory_writes.used_by
+        jobs = []
+
+        def use_after_check(*args):
+            result = used_by(*args)
+            jobs.append(pool.submit(begin_use, trainer, use))
+            # The use waits for the replacement: no lock or a wrong one would let it finish here.
+            with pytest.raises(FutureTimeoutError):
+                jobs[0].result(timeout=0.3)
+            return result
+
+        monkeypatch.setattr(store.trajectory_writes, "used_by", use_after_check)
+        assert replace_content(store, "short", digest_of(store)) == "replaced"
+        jobs[0].result(timeout=60)
+        (read,) = trainer.uses.page("acme", "trainer", kinds=("trajectory",))
+        assert read.item.content["steps"][0]["message"] == "short"
+
+
+def test_a_mark_that_commits_while_the_replacement_takes_its_locks_is_seen(open_store, monkeypatch):
+    """The transaction read the item before the mark, so it has no lock of the new scenario and starts again."""
+    with closing(open_store()) as store, closing(open_store()) as other:
+        if isinstance(store, SQLiteDataStore):
+            pytest.skip("SQLite runs one write transaction at a time")
+        store.create("acme", [trajectory("t", "long")])
+        lock_uses = store.uses.lock_uses
+        marked = []
+
+        def mark_before_locks(*args):
+            if not marked:
+                marked.append(other.update("acme", ["t"], {"scenarios": {"user": "train"}}))
+            return lock_uses(*args)
+
+        monkeypatch.setattr(store.uses, "lock_uses", mark_before_locks)
+        assert replace_content(store, "short", digest_of(store), ["user"]) == "protected"
+        assert replace_content(store, "short", digest_of(store)) == "replaced"
+
+
+def test_a_replacement_reports_a_changed_source_and_a_replay(store):
+    store.create("acme", [trajectory("t", "long", scenarios={"coding": "train"})])
+    store.create("other", [trajectory("t", "long", scenarios={"trainer": "train"})])
+    source = digest_of(store)
+    assert replace_content(store, "short", source) == "replaced"
+    (use,) = store.uses.page("acme", "coding", kinds=("trajectory",))
+    assert use.item.content["steps"][0]["message"] == "short"
+    after = state(store)
+    assert replace_content(store, "short", source) == "unchanged"
+    # A replay stays a replay when a protected scenario uses the item by now.
+    assert replace_content(store, "short", source, ["coding"]) == "unchanged"
+    assert replace_content(store, "other", source) == "conflict"
+    assert replace_content(store, "other", digest_of(store), ["trainer", "coding"]) == "protected"
+    assert state(store) == after
+    # The digest names the source, also of an item that was deleted and created again.
+    short = digest_of(store)
+    store.delete("acme", "t")
+    with pytest.raises(ItemNotFoundError):
+        replace_content(store, "other", short)
+    store.create("acme", [trajectory("t", "short")])
+    assert replace_content(store, "other", short, []) == "replaced"
+
+
+@pytest.mark.parametrize("edit", ["edited", "short"])
+def test_an_edit_between_the_read_and_the_transaction_decides_the_result(open_store, monkeypatch, edit):
+    with closing(open_store()) as store, closing(open_store()) as other:
+        store.create("acme", [trajectory("t", "long", scenarios={"coding": "train"})])
+        staged_content = store.item_writes.staged_content
+        edited = []
+
+        def edit_after_read(owner, content):
+            monkeypatch.undo()
+            other.replace_trajectory("acme", "t", trajectory("t", edit).content)
+            edited.extend(state(other))
+            return staged_content(owner, content)
+
+        source = digest_of(store)
+        monkeypatch.setattr(store.item_writes, "staged_content", edit_after_read)
+        assert replace_content(store, "short", source) == ("unchanged" if edit == "short" else "conflict")
+        assert state(other) == edited
+
+
+def test_replacement_arguments_are_checked(store):
+    store.create("acme", [trajectory("t")])
+    before = state(store)
+    for unused_by in ("trainer", ["a", "a"], [""]):
+        with pytest.raises(ValueError, match="unused_by"):
+            replace_content(store, "short", digest_of(store), unused_by)
+    with pytest.raises(ValueError, match="expected_digest"):
+        replace_content(store, "short", "")
+    assert state(store) == before

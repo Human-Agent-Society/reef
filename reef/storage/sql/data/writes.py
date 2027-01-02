@@ -696,13 +696,7 @@ class ItemWrites:
         digest = replaced_trajectory_digest(found, content, self.database.task_files)
         if digest == found.digest:
             return found
-        text = trajectory_json(content)
-        # Large content goes to a new segment before the transaction, as a create's does; ``maintain`` deletes the
-        # segment when no row comes to use it, and the old segment line when no row uses its segment any more.
-        partition = self.database.partition(owner)
-        place = None
-        if partition is not None and len(text.encode("utf-8")) >= CREATE_SEGMENT_BYTES:
-            (place,) = self.database.write_segment(partition, [text])
+        text, place = self.staged_content(owner, content)
         with self.database.transaction(segment_access="read" if place is not None else None) as connection:
             # The locks order this write with the other writes of the item's scenarios, as an update does.
             self.item_uses.lock_uses(connection, owner, [found.metadata])
@@ -719,19 +713,43 @@ class ItemWrites:
             )
             if digest == stored.digest:
                 return stored
-            if place is not None:
-                self.database.check_segments(connection, owner, [place.segment_id])
-            items = self.database.items_table
-            connection.execute(
-                update(items)
-                .where(items.c.owner == owner, items.c.item_id == item_id)
-                .values(
-                    digest=digest,
-                    content_json=text if place is None else None,
-                    segment_id=None if place is None else place.segment_id,
-                    segment_offset=None if place is None else place.offset,
-                    segment_length=None if place is None else place.length,
-                )
-            )
-            self.item_uses.begin_uses_again(connection, owner, stored)
+            self.write_content(connection, owner, stored, digest, text, place)
             return replace(stored, digest=digest)
+
+    def staged_content(self, owner: str, content: Mapping[str, Any]) -> tuple[str, SegmentLine | None]:
+        """The JSON of a trajectory's new ``content``, and its place in a new segment when it is large. The segment is
+        written before the transaction, as a create's is; ``maintain`` deletes it when no row comes to use it."""
+        text = trajectory_json(content)
+        partition = self.database.partition(owner)
+        if partition is None or len(text.encode("utf-8")) < CREATE_SEGMENT_BYTES:
+            return text, None
+        (place,) = self.database.write_segment(partition, [text])
+        return text, place
+
+    def write_content(
+        self,
+        connection: Connection,
+        owner: str,
+        stored: StoredItem,
+        digest: str,
+        text: str,
+        place: SegmentLine | None,
+    ) -> None:
+        """Give the trajectory ``stored`` the content of ``staged_content`` and its ``digest``, and begin its uses
+        again. The caller holds the item's row and the locks of its uses (``SQLItemUses.lock_uses``). ``maintain``
+        deletes the old segment when no row uses it any more."""
+        if place is not None:
+            self.database.check_segments(connection, owner, [place.segment_id])
+        items = self.database.items_table
+        connection.execute(
+            update(items)
+            .where(items.c.owner == owner, items.c.item_id == stored.item_id)
+            .values(
+                digest=digest,
+                content_json=text if place is None else None,
+                segment_id=None if place is None else place.segment_id,
+                segment_offset=None if place is None else place.offset,
+                segment_length=None if place is None else place.length,
+            )
+        )
+        self.item_uses.begin_uses_again(connection, owner, stored)
