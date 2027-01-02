@@ -1520,7 +1520,8 @@ Reads where a training of the run stands. Python: `training <recipe-script-api.r
   ended may report no ``rollout_rewards``.
 - ``trained_steps``, for a job of a built-in weight backend that finished or failed on its own: the training steps that
   it completed. 0 means that the job trained nothing, for example because every rollout failed. Tinker and Spindle
-  count up to the last saved checkpoint. A job that was cancelled may report no ``trained_steps``.
+  count up to the last saved checkpoint, so their 0 can also mean that no checkpoint could be saved. A job that was
+  cancelled may report no ``trained_steps``.
 - Each metric that is one number, text or boolean, or null, such as ``scored_share`` or ``optimizer_steps``. The names
   depend on the backend and the objective.
 
