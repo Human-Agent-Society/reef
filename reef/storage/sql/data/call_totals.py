@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from sqlalchemy import delete, func, insert, select, tuple_, update
+from sqlalchemy import ColumnElement, Table, and_, delete, func, insert, select, true, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
@@ -23,6 +23,26 @@ from reef.storage.sql.tables import IN_LIST_SIZE, batches
 
 #: The item sequences that one transaction of ``fill_call_totals`` reads.
 CALL_TOTAL_FILL_SEQUENCES = 20_000
+
+
+def rollout_filters(table: Table, rollouts: Sequence[tuple[int, int]] | None) -> Iterable[ColumnElement[bool]]:
+    """Restrict the call total key by exact positions, or all positions for an unpaged read."""
+    if rollouts is None:
+        yield true()
+        return
+    # A larger coordinate cannot be stored in an integer column or bound as a SQLite parameter.
+    positions = sorted(
+        {(task, repeat) for task, repeat in rollouts if -(2**63) <= task < 2**63 and -(2**63) <= repeat < 2**63}
+    )
+    if not positions:
+        return
+    (first, low), (last, high) = positions[0], positions[-1]
+    if first == last and high - low + 1 == len(positions):
+        # One run of repeats fits in one index range regardless of the size of the page.
+        yield and_(table.c.task_index == first, table.c.repeat.between(low, high))
+        return
+    for batch in batches(positions, IN_LIST_SIZE // 2):
+        yield tuple_(table.c.task_index, table.c.repeat).in_(batch)
 
 
 class CallTotals(EvaluationCallTotalStore):
@@ -147,29 +167,21 @@ class CallTotals(EvaluationCallTotalStore):
     ) -> dict[tuple[int, int], RolloutCallTotals] | None:
         check_owner(owner)
         table = self.database.call_totals_table
-        statement = select(table).where(
-            table.c.owner == owner, table.c.scenario == scenario, table.c.evaluation_id == evaluation_id
-        )
-        wanted = None if rollouts is None else set(rollouts)
+        c = table.c
+        statement = select(
+            c.task_index, c.repeat, c.attempt, c.caller, *(c[name] for name, _ in CALL_TOTAL_COLUMNS)
+        ).where(c.owner == owner, c.scenario == scenario, c.evaluation_id == evaluation_id)
+        found: dict[tuple[int, int], RolloutCallTotals] = {}
         with self.database.transaction(read_only=True) as connection:
             end, through = self.call_fill_state(connection)
             if through < end:
                 return None
-            if wanted is None:
-                rows = connection.execute(statement).mappings().all()
-            else:
-                rows = []
-                for task_indices in batches(sorted({task_index for task_index, _ in wanted})):
-                    rows.extend(
-                        connection.execute(statement.where(table.c.task_index.in_(task_indices))).mappings().all()
-                    )
-        found: dict[tuple[int, int], RolloutCallTotals] = {}
-        for row in rows:
-            rollout = (int(row["task_index"]), int(row["repeat"]))
-            if wanted is None or rollout in wanted:
-                found.setdefault(rollout, {})[(int(row["attempt"]), row["caller"])] = EvaluationCallTotals(
-                    *(int(row[name]) for name, _ in CALL_TOTAL_COLUMNS)
-                )
+            for condition in rollout_filters(table, rollouts):
+                with connection.execute(statement.where(condition)) as rows:
+                    for task, repeat, attempt, caller, *counts in rows:
+                        found.setdefault((task, repeat), {})[(attempt, caller)] = EvaluationCallTotals(
+                            *map(int, counts)
+                        )
         return found
 
     def write(
