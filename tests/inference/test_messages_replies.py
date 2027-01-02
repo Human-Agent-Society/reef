@@ -284,6 +284,22 @@ def test_calls_without_ids_that_share_an_index_are_told_apart_by_whole_arguments
     assert [block["input"] for block in content] == [{"a": 1}, {"a": 2}]
 
 
+@given(ids=st.sampled_from([(None, None), (None, "b"), ("a", None)]), pieces=st.lists(st.just(""), max_size=2))
+@example((None, "b"), [""])
+def test_calls_that_share_an_index_are_told_apart_by_their_names(ids, pieces):
+    """Also when the second call begins with empty arguments, which say nothing about the first."""
+    events = MessagesEvents("msg", model="m")
+    frames = events.start()
+    for name, call_id in zip(("f", "g"), ids, strict=True):
+        known = {"id": call_id} if call_id else {}
+        frames += add_call(events, index=0, **known, function={"name": name, "arguments": "" if pieces else "{}"})
+        for piece in [*pieces[1:], "{}"] if pieces else []:
+            frames += add_call(events, index=0, function={"arguments": piece})
+    frames += events.finish({})
+    content = folded([json.loads(frame_data(frame)) for frame in frames])["content"]
+    assert [(block["name"], block["input"]) for block in content] == [("f", {}), ("g", {})]
+
+
 def test_a_nameless_call_before_another_block_waits_for_its_name():
     for name in ("f", ""):
         events = MessagesEvents("msg", model="m")

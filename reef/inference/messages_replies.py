@@ -129,12 +129,14 @@ class ReplyPart:
         return has_whole_arguments({"function": {"arguments": "".join(self.arrived)}})
 
 
-def begins_another(call: ReplyPart, call_id: str, arguments: str) -> bool:
-    """Whether a named fragment with the index of ``call`` begins a new call. Backends that give every call index 0 do
-    that with another ID or, without IDs, with arguments after whole ones. Other backends repeat the name of one call
-    in each fragment."""
+def begins_another(call: ReplyPart, call_id: str, name: str, arguments: str) -> bool:
+    """Whether a fragment with ``name`` and the index of ``call`` begins a new call. Backends that give every call index
+    0 do that with another ID or, without both IDs, with another name or with arguments after whole ones. Other backends
+    repeat the name of one call in each fragment."""
     if call_id and call.call_id:
         return call_id != call.call_id
+    if call.name and name != call.name:
+        return True
     return bool(arguments.strip()) and call.is_whole()
 
 
@@ -204,7 +206,7 @@ class MessagesEvents:
                 text_of(function, "arguments"),
             )
             call = self.calls.get(index)
-            if call is None or (name and begins_another(call, call_id, arguments)):
+            if call is None or (name and begins_another(call, call_id, name, arguments)):
                 call = self.calls[index] = ReplyPart("tool", position=self.call_count)
                 self.call_count += 1
                 self.parts.append(call)
