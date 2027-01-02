@@ -238,7 +238,7 @@ class SlimeTrainingComponent(SlimeJobs, DriverJobs):
         prepare_checkpoint_storage(args, retention, check_capacity=args.hf_checkpoint is not None)
         #: The arguments of each loss family, options and algorithm options that a checked job named, by the family's
         #: name or reference (``loss_family_reference``) and the two options as canonical JSON.
-        self.family_args: dict[tuple[str, str], SlimeArguments] = {}
+        self.family_args: dict[tuple[str, str, bool], SlimeArguments] = {}
         # Imported here: the LoRA module loads Megatron's LoRA stack.
         from reef.train.slime_backend.reef_adapters.megatron.lora import megatron_lora_enabled
 
@@ -480,10 +480,10 @@ class SlimeTrainingComponent(SlimeJobs, DriverJobs):
         deployment names a reference model (``--ref-load``), the save root as a stand-in reference model.
 
         ``ValueError``: the family or the options cannot run with the deployment's arguments. The result is kept for
-        each family and options.
+        each family, options and whether the job runs tasks.
         """
         options = json.dumps([parameters.options, parameters.algorithm_options], sort_keys=True)
-        key = (loss_family_reference(family), options)
+        key = (loss_family_reference(family), options, parameters.harbor is not None)
         family_args = self.family_args.get(key)
         if family_args is None:
             settings = self.settings
