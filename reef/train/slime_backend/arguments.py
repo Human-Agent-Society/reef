@@ -234,16 +234,31 @@ def job_slime_arguments(
     # Harbor and prompt datasets share the same Slime data source. Only Harbor discounts across active actions.
     family_args.reef_harbor_task = parameters.harbor is not None
     if job_options.get("use-tis") is not False and needs_importance_sampling(family_args):
+        if family_args.use_score_centering and family_args.custom_tis_function_path not in CENTERED_TIS_FUNCTIONS:
+            raise ValueError(
+                "overlapping rollouts turn on use-tis, and score centering cannot use the function of "
+                f"--custom-tis-function-path ({family_args.custom_tis_function_path}): remove that flag, or set "
+                "use-tis: false to train without a correction for older weights"
+            )
         family_args.use_tis = True
     return family_args, family_config, retention
+
+
+#: The functions that Slime's score centering accepts with ``--use-tis`` (``get_score_centering_is_config``). Slime checks
+#: this while it parses, before a task job gets its default.
+CENTERED_TIS_FUNCTIONS = (
+    None,
+    "slime.backends.megatron_utils.loss.vanilla_tis_function",
+    "slime.backends.megatron_utils.loss.icepop_function",
+)
 
 
 def needs_importance_sampling(args: SlimeArguments) -> bool:
     """Whether the loss of ``args`` would train tokens of older weights as if the current weights had sampled them.
 
-    The rollouts of a task job give such tokens when they overlap training (``overlaps_training``). Slime's clipped losses compare the weights
-    with those that sampled the tokens under ``--use-rollout-logprobs``, which excludes ``--use-tis``; its
-    ``reinforce`` loss, the one of score centering, compares nothing.
+    The rollouts of a task job give such tokens when they overlap training (``overlaps_training``). Slime's clipped
+    losses compare the weights with those that sampled the tokens under ``--use-rollout-logprobs``, which excludes
+    ``--use-tis``; its ``reinforce`` loss, the one of score centering, compares nothing.
     """
     if not args.reef_harbor_task or not overlaps_training(args):
         return False

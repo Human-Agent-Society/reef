@@ -123,6 +123,8 @@ class SlimeArguments(Namespace):
     fully_async_group_prefetch_factor: int = 1
     # Slime's --use-tis: the loss of each token is weighted by its probability now over the one that sampled it.
     use_tis: bool = False
+    # Slime's --custom-tis-function-path: computes the weights of --use-tis, or None for Slime's own.
+    custom_tis_function_path: str | None = None
     # Slime's --use-rollout-logprobs: the loss compares the weights with those that sampled the tokens.
     use_rollout_logprobs: bool = False
     pg_loss_type: str | None = None

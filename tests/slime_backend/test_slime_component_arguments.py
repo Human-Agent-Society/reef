@@ -173,6 +173,24 @@ def test_overlapping_rollouts_correct_for_old_weights_unless_the_job_or_its_loss
             assert parsed.use_tis is (option is True or (option is None and overlaps and needed))
 
 
+def test_overlapping_rollouts_refuse_a_correction_that_score_centering_cannot_use() -> None:
+    family = resolve_loss_family(SLIME_ALGORITHMS["sft"])
+    with worker_launch() as (_, build_calls, patch):
+        patch.setattr(argument_module, "loss_family_arguments", lambda args, family, arguments: (args, None))
+        args = build_calls["args"]
+        args.rollout_function_path, args.use_score_centering = TASK_ASYNC_ROLLOUT_PATH, True
+        args.use_tis, args.custom_tis_function_path = False, "mine.weights"
+        job = SlimeJobParameters.from_parameters({"objective": "sft", "harbor": {}})
+        with pytest.raises(ValueError, match="use-tis: false"):
+            argument_module.job_slime_arguments(settings(), family, job)
+        declined = SlimeJobParameters.from_parameters(
+            {"objective": "sft", "harbor": {}, "options": {"use-tis": False}}
+        )
+        assert argument_module.job_slime_arguments(settings(), family, declined)[0].use_tis is False
+        args.custom_tis_function_path = argument_module.CENTERED_TIS_FUNCTIONS[-1]
+        assert argument_module.job_slime_arguments(settings(), family, job)[0].use_tis is True
+
+
 def checked_component(tmp_path: Path, deployment: SlimeSettings) -> slime_component.SlimeTrainingComponent:
     """The component of ``deployment``, whose options name the model of ``worker_args``."""
     model = f"--hf-checkpoint={tmp_path / 'model'}"
