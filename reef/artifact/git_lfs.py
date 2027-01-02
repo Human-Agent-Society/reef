@@ -186,9 +186,8 @@ class GitLFSRepositoryBackend(RepositoryBackend):
         manifest = snapshot.components
         prefix = "" if component is None or manifest is None or manifest.single else f"{component}/"
         files: dict[str, str] = {}
-        for entry in self._workspace.client.git("ls-tree", "-r", "-z", commit).split("\0"):
-            if not entry:
-                continue
+        client = self._workspace.client
+        for entry in client.records(("git", "ls-tree", "-r", "-z", commit), cwd=client.clone_dir):
             descriptor, path = entry.split("\t", 1)
             if path in (MANIFEST_FILE, ".gitattributes") or not path.startswith(prefix):
                 continue

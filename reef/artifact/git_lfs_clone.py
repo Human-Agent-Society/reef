@@ -106,11 +106,8 @@ def read_local_git_config_map(git: GitClient, *, cwd: Path) -> dict[str, str]:
 
     ``git config --list`` already emits section and variable names in lowercase while keeping subsection casing intact.
     """
-    output = git.run(("git", "config", "--local", "-z", "--list"), cwd=cwd)
     values: dict[str, str] = {}
-    for entry in output.split("\0"):
-        if not entry:
-            continue
+    for entry in git.records(("git", "config", "--local", "-z", "--list"), cwd=cwd):
         key, sep, value = entry.partition("\n")
         values[key] = value if sep else ""
     return values
