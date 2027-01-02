@@ -16,11 +16,13 @@ from sqlalchemy import (
     CTE,
     ColumnElement,
     Executable,
+    Float,
     Select,
     Table,
     Update,
     bindparam,
     delete,
+    func,
     insert,
     literal,
     select,
@@ -28,6 +30,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.sql.dml import ReturningUpdate
 
 from reef.core.work.queue import HELD_STATES, NewWork, WorkItem
 from reef.core.work.training import JOBS_QUEUE
@@ -37,6 +40,7 @@ from reef.storage.sql.coordination.database import (
     CoordinationDatabase,
     QueueCounters,
     TransactionCoordinationDatabase,
+    UndecidedChangeError,
 )
 from reef.storage.sql.postgres_engine import FLUSH_AFTER, NO_ANSWER
 
@@ -266,6 +270,47 @@ class SQLWorkRows(SQLWorkPart):
         item = self.row(connection, queue, item_id, lock=True)
         return self.check_holder(item, queue, item_id, worker_id, now, attempt, claim)
 
+    def extend_held(
+        self,
+        connection: Connection,
+        queue: str,
+        item_id: str,
+        worker_id: str,
+        now: float,
+        lease_seconds: float,
+        claim: WorkItem | None,
+    ) -> WorkItem | None:
+        """Extend the lease of an item in one statement and return the item, or None when ``check_holder`` refuses it."""
+        table = self.table
+
+        def build() -> ReturningUpdate[tuple[object, ...]]:
+            held = [
+                table.c.state.in_(sorted(HELD_STATES)),
+                table.c.worker_id == bindparam("held_worker"),
+                func.coalesce(table.c.lease_expires_at, bindparam("held_now")) >= bindparam("held_now"),
+            ]
+            if claim is not None:
+                held += [
+                    table.c.created_sequence == bindparam("claim_created"),
+                    table.c.attempt_count == bindparam("claim_attempt"),
+                ]
+            # A clock that was set back must not take time from the lease that the worker counts on.
+            later = func.greatest(bindparam("held_until", type_=Float), func.coalesce(table.c.lease_expires_at, 0.0))
+            return update(table).where(*self.bound_key, *held).values(lease_expires_at=later).returning(table)
+
+        statement = self.database.statement(("extend held", claim is None), build)
+        bound: dict[str, object] = {
+            "key_queue": queue,
+            "key_item": item_id,
+            "held_worker": worker_id,
+            "held_now": now,
+            "held_until": now + lease_seconds,
+        }
+        if claim is not None:
+            bound |= {"claim_created": claim.created_sequence, "claim_attempt": claim.attempt_count}
+        row = connection.execute(statement, bound, execution_options=FLUSH_AFTER).mappings().first()
+        return None if row is None else item_from_row(row)
+
     @staticmethod
     def check_holder(
         item: WorkItem | None,
@@ -427,9 +472,41 @@ class SQLWorkRows(SQLWorkPart):
         return self.write_item(connection, counters, item, moment, **finish_changes(moment, result))
 
 
+class UnlockedWorkRows(SQLWorkRows):
+    """The rows of one transaction without a counter, in which each item is read once.
+
+    Several operations of a request decide from the same read of an item, ``items``, and the write checks that no other
+    change came since. ``UndecidedChangeError`` when one came: then an earlier decision of the request can be wrong too.
+    """
+
+    def __init__(self, database: CoordinationDatabase) -> None:
+        super().__init__(database)
+        self.items: dict[tuple[str, str], WorkItem] = {}
+
+    def row(self, connection: Connection, queue: str, item_id: str, *, lock: bool = False) -> WorkItem | None:
+        if lock:
+            return super().row(connection, queue, item_id, lock=True)
+        item = self.items.get((queue, item_id))
+        if item is None:
+            item = super().row(connection, queue, item_id)
+            if item is not None:
+                self.items[queue, item_id] = item
+        return item
+
+    def write_unchanged_item(
+        self, connection: Connection, item: WorkItem, moment: float, changes: Mapping[str, object]
+    ) -> WorkItem:
+        saved = super().write_unchanged_item(connection, item, moment, changes)
+        if saved is None:
+            raise UndecidedChangeError(f"{item.queue}/{item.id} changed during the request")
+        self.items[item.queue, item.id] = saved
+        return saved
+
+
 __all__ = [
     "SQLWorkPart",
     "SQLWorkRows",
+    "UnlockedWorkRows",
     "changed_values",
     "finish_changes",
     "item_columns",

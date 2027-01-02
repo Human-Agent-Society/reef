@@ -50,6 +50,7 @@ from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintena
 from reef.storage.sql.coordination.work_queue_reads import SQLWorkReads
 from reef.storage.sql.coordination.work_queue_rows import (
     SQLWorkRows,
+    UnlockedWorkRows,
     finish_changes,
     item_from_row,
     new_item,
@@ -104,11 +105,12 @@ class SQLWorkQueue(SQLWorkReads):
         lease_seconds: float = 60.0,
         max_attempts: Mapping[str, int] | None = None,
         default_attempts: int = 3,
+        rows: SQLWorkRows | None = None,
     ) -> None:
         super().__init__(lease_seconds=lease_seconds, max_attempts=max_attempts, default_attempts=default_attempts)
         self.database = database
         self.table = database.tables.work_item
-        self.rows = SQLWorkRows(database)
+        self.rows = SQLWorkRows(database) if rows is None else rows
         self.claims = SQLWorkClaims(self, self.rows)
         self.training_stops = SQLTrainingStops(self.rows)
         self.job_records: SQLJobRecords = SQLJobRecords(database)
@@ -126,21 +128,43 @@ class SQLWorkQueue(SQLWorkReads):
         """
         with self.database.write_queues(queues) as (connection, counters):
             database = TransactionCoordinationDatabase(self.database, connection, counters)
-            bound = SQLWorkQueue(
-                database,
-                lease_seconds=self.lease_seconds,
-                max_attempts=self.max_attempts,
-                default_attempts=self.default_attempts,
-            )
-            try:
-                yield bound
-                if database.failed:
-                    raise ReefError("a failed queue operation cannot commit its request transaction")
-            finally:
-                database.close()
+            bound = self.bound_to(database)
+            yield from self.operations(database, bound)
         # The operations of the transaction are stored now: wake the workers that wait for their queues.
         for queue in bound.arrivals.announced:
             self.announce(queue)
+
+    @contextmanager
+    def unlocked_transaction(self) -> Iterator[SQLWorkQueue]:
+        """``transaction`` without a counter, for a database that ``commits_statements``. Each change is one statement,
+        which takes the counter of its queue until the end of the transaction and checks what the change was decided
+        from. ``UndecidedChangeError`` from an operation that needs more: run all of them in ``transaction`` then."""
+        with self.database.connection(write=True) as connection:
+            database = TransactionCoordinationDatabase(self.database, connection, None)
+            bound = self.bound_to(database, UnlockedWorkRows(database))
+            yield from self.operations(database, bound)
+        for queue in bound.arrivals.announced:
+            self.announce(queue)
+
+    def bound_to(self, database: CoordinationDatabase, rows: SQLWorkRows | None = None) -> SQLWorkQueue:
+        """A queue with the settings of this one on ``database``, a view of one transaction."""
+        return SQLWorkQueue(
+            database,
+            lease_seconds=self.lease_seconds,
+            max_attempts=self.max_attempts,
+            default_attempts=self.default_attempts,
+            rows=rows,
+        )
+
+    @staticmethod
+    def operations(database: TransactionCoordinationDatabase, bound: SQLWorkQueue) -> Iterator[SQLWorkQueue]:
+        """Give ``bound`` to the caller of a transaction, and refuse to commit after a failed operation."""
+        try:
+            yield bound
+            if database.failed:
+                raise ReefError("a failed queue operation cannot commit its request transaction")
+        finally:
+            database.close()
 
     @contextmanager
     def changes(self, *queues: str, announce: bool = True) -> Iterator[tuple[Connection, QueueCounters]]:
@@ -158,12 +182,7 @@ class SQLWorkQueue(SQLWorkReads):
         """Run queue reads on one consistent read-only snapshot connection without taking a counter."""
         with self.database.connection(write=False, repeatable_read=True) as connection:
             database = ReadTransactionCoordinationDatabase(self.database, connection)
-            bound = SQLWorkQueue(
-                database,
-                lease_seconds=self.lease_seconds,
-                max_attempts=self.max_attempts,
-                default_attempts=self.default_attempts,
-            )
+            bound = self.bound_to(database)
             try:
                 yield bound
             finally:
@@ -404,6 +423,13 @@ class SQLWorkQueue(SQLWorkReads):
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
         moment = self.database.moment(now)
+        if self.database.commits_statements:
+            with self.database.connection() as connection:
+                extended = self.rows.extend_held(
+                    connection, queue, item_id, worker_id, moment, self.lease_seconds, claim
+                )
+            if extended is not None:
+                return extended
         # A lease extension numbers no change, so it takes no counter. ``held`` locks the item's row (PostgreSQL) or
         # the database (SQLite), so no other write changes the item between the check and the update.
         with self.database.connection(write=True) as connection:
