@@ -31,6 +31,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -77,21 +78,31 @@ class TaskResult:
     residue: tuple[str, ...]
 
 
+def repair_modes(root: Path) -> None:
+    """Give the owner of the directory ``root`` access to each entry in it again, where a run took it away.
+
+    Links stay as they are, and so does an entry of another owner.
+    """
+    if root.is_symlink():
+        return
+    with suppress(OSError):
+        root.chmod(stat.S_IMODE(root.stat().st_mode) | stat.S_IRWXU)
+    # The walk opens a directory only after the loop below has repaired it.
+    for directory, directories, files in os.walk(root):
+        for names, access in ((directories, stat.S_IRWXU), (files, stat.S_IRUSR | stat.S_IWUSR)):
+            for name in names:
+                path = os.path.join(directory, name)
+                with suppress(OSError):
+                    mode = os.lstat(path).st_mode
+                    if not stat.S_ISLNK(mode) and mode & access != access:
+                        os.chmod(path, stat.S_IMODE(mode) | access)
+
+
 def remove_run_root(root: Path) -> None:
     """Remove a root, repairing ordinary permission damage once."""
 
     if not root.exists() and not root.is_symlink():
         return
-
-    def repair(path: Path) -> None:
-        if path.is_symlink():
-            return
-        if path.is_dir():
-            path.chmod(path.stat().st_mode | stat.S_IRWXU)
-            for child in path.iterdir():
-                repair(child)
-        else:
-            path.chmod(path.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR)
 
     try:
         shutil.rmtree(root)
@@ -99,7 +110,7 @@ def remove_run_root(root: Path) -> None:
         if not root.exists() and not root.is_symlink():
             return
         try:
-            repair(root)
+            repair_modes(root)
             shutil.rmtree(root)
         except OSError as exc:
             raise TaskRunError(f"cannot remove run root {root}: {exc}") from exc
@@ -302,6 +313,8 @@ def run_task(
             raise TaskOutputError(str(exc)) from exc
         except ProgramLaunchError as exc:
             raise TaskRunError(str(exc)) from exc
+        # A run that could hide its log from Reef would have no score, and the evaluation would drop its pair.
+        repair_modes(root)
         with session_copy(root / descriptor.trajectory_path) as sessions:
             try:
                 trajectory = reader(sessions)

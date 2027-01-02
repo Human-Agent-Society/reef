@@ -1,6 +1,7 @@
 """The counters, logs and model limits read by a harness evaluation."""
 
 import json
+import stat
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -27,7 +28,7 @@ from reef.execution.sandbox.process import (
 )
 from reef.harness.adapters import get_adapter
 from reef.harness.runs.model_binding import ModelBinding
-from reef.harness.runs.run import TaskResult
+from reef.harness.runs.run import TaskResult, run_task
 from reef.harness.runs.trajectory import (
     TRAJECTORY_READERS,
     TrajectoryError,
@@ -489,10 +490,14 @@ class ZeroScorer(TaskScorer):
 
 
 class LoggingExecutor(ProgramExecutor):
-    """Ends each run with ``log`` as its session log, and refuses the copy of its files when ``log`` is None."""
+    """Ends each run with ``log`` as its session log, and refuses the copy of its files when ``log`` is None.
 
-    def __init__(self, log: bytes | None) -> None:
+    The log has the permissions ``file_mode``, and its directory has ``directory_mode``."""
+
+    def __init__(self, log: bytes | None, file_mode: int = 0o644, directory_mode: int = 0o755) -> None:
         self.log = log
+        self.file_mode = file_mode
+        self.directory_mode = directory_mode
 
     def preflight(self) -> None:
         return None
@@ -503,6 +508,8 @@ class LoggingExecutor(ProgramExecutor):
         sessions = root / get_adapter("pi").trajectory_path
         sessions.mkdir(parents=True, exist_ok=True)
         (sessions / "session.jsonl").write_bytes(self.log)
+        (sessions / "session.jsonl").chmod(self.file_mode)
+        sessions.chmod(self.directory_mode)
         return ProcessOutcome(0, "", "")
 
 
@@ -528,3 +535,18 @@ def test_nothing_that_an_agent_leaves_voids_its_zero(log):
     descriptor = replace(get_adapter("pi"), task_on_stdin=False, takes_task_directory=True)
     worker = TaskEvaluationWorker(descriptor, ZeroScorer(), None, 30.0, LoggingExecutor(VOIDING_ROW), False)
     assert worker.run_and_score({}, "task", None, None).score.is_failed
+
+
+@pytest.mark.property
+@settings(max_examples=30, deadline=None)
+@given(st.integers(0, 0o777), st.integers(0, 0o777))
+@example(0, 0o755)
+@example(0o644, 0)
+def test_a_run_cannot_take_its_log_away_from_reef(file_mode, directory_mode):
+    """Root reads a file whatever its permissions are, so the kept copy shows what another user could have read."""
+    with TemporaryDirectory() as directory:
+        kept = Path(directory) / "kept"
+        executor = LoggingExecutor(b'{"type": "session"}\n', file_mode, directory_mode)
+        result = run_task(get_adapter("pi"), {}, "task", executor=executor, keep_dir=kept)
+        assert list(result.trajectory) == [{"type": "session"}]
+        assert (kept / "session.jsonl").stat().st_mode & stat.S_IRUSR and kept.stat().st_mode & stat.S_IRWXU == 0o700
