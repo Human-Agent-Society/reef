@@ -36,7 +36,7 @@ from reef.core.work.evaluation import (
     rollout_attempts,
     template_item_id,
 )
-from reef.core.work.queue import NewWork, WorkItem
+from reef.core.work.queue import NewWork, WorkItem, WorkOutcome
 from reef.protocol.base import JsonValue, MessageError
 from reef.protocol.evaluation.scores import mean_benchmark_score, mean_score
 from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR
@@ -63,7 +63,7 @@ AGENT_TIMEOUT_EXCEPTION = "AgentTimeoutError"
 ETA_WINDOW_SECONDS = 1200.0
 
 
-def rollout_result(item: WorkItem) -> RolloutResult:
+def rollout_result(item: WorkItem | WorkOutcome) -> RolloutResult:
     """The result of ``item``, a finished rollout. Raise ``MessageError`` for an item without a valid result."""
     result = EVALUATION_ROLLOUT_KIND_CONTRACT.result_of(item)
     if result is None:
@@ -71,7 +71,7 @@ def rollout_result(item: WorkItem) -> RolloutResult:
     return result
 
 
-def rollout_failed(item: WorkItem) -> bool:
+def rollout_failed(item: WorkItem | WorkOutcome) -> bool:
     """Whether ``item``, a final rollout, failed: its work item failed, or it finished with no score."""
     if item.state != "finished":
         return True
@@ -150,7 +150,7 @@ def evaluation_stop_reason(stored: StoredEvaluation) -> str | None:
     return None
 
 
-def rollout_cancelled(item: WorkItem) -> bool:
+def rollout_cancelled(item: WorkItem | WorkOutcome) -> bool:
     """Whether a cancel or a stop of its evaluation ended ``item``, and not the rollout's own work. A rollout that the
     cancel or the stop found parked for want of capacity gets its error too (``clear_wait_marks``)."""
     return (
@@ -172,7 +172,7 @@ def check_rollout_order(items: Sequence[WorkItem]) -> None:
         previous = position
 
 
-def rollout_waits(item: WorkItem) -> bool:
+def rollout_waits(item: WorkItem | WorkOutcome) -> bool:
     """Whether ``item`` is a final rollout that runs again once fewer than ``max_concurrent_rollouts`` rollouts of its
     evaluation are not final, and not before its ``available_at`` (``RETRY_WAIT_METADATA``): a retry or a resume chose
     it, or its worker parked it for want of capacity. Its evaluation runs, and the rollout counts as not ended."""
@@ -193,7 +193,7 @@ def settled_state(item: WorkItem) -> tuple[str, int, bool]:
     return item.state, item.attempt_count, rollout_waits(item)
 
 
-def rollout_ended(item: WorkItem) -> bool:
+def rollout_ended(item: WorkItem | WorkOutcome) -> bool:
     """Whether ``item`` is a final rollout that does not wait for a retry (``rollout_waits``)."""
     return item.final and not rollout_waits(item)
 

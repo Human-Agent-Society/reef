@@ -15,8 +15,9 @@ from reef.control.evaluation_progress import (
 )
 from reef.control.evaluation_work import EvaluationWork
 from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, item_position, rollout_item_id
-from reef.core.work.queue import FINAL_STATES, WorkItem
+from reef.core.work.queue import FINAL_STATES, WorkItem, WorkOutcome
 from reef.protocol.evaluation.scores import RolloutScore, mean_score
+from reef.storage.coordination.work_queue import QueueOutcomes
 from reef.storage.scenario.evaluations import StoredEvaluation
 
 
@@ -51,7 +52,7 @@ def score_order(tasks: Sequence[int], means: dict[int, float | None]) -> list[in
     return sorted(tasks, key=lambda index: (means.get(index) is None, means.get(index) or 0))
 
 
-def matches(item: WorkItem, state: str) -> bool:
+def matches(item: WorkItem | WorkOutcome, state: str) -> bool:
     if state == "running":
         return item.state in ("assigned", "running")
     return state == "failed" and rollout_ended(item) and not rollout_cancelled(item) and rollout_failed(item)
@@ -59,7 +60,7 @@ def matches(item: WorkItem, state: str) -> bool:
 
 def rollout_page(
     work: EvaluationWork,
-    cache: EndedRollouts,
+    cache: RolloutOrders,
     scenario: str,
     stored: StoredEvaluation,
     *,
@@ -95,7 +96,7 @@ def rollout_page(
         return selected_page(scenario, evaluation_id, positions, items, len(task_indexes) * per_task, means)
 
     if (
-        stored.finished_at is not None
+        (stored.finished_at is not None or isinstance(work.queue, QueueOutcomes))
         and benchmark is None
         and ((state == "failed" and not lowest_first) or (state == "all" and lowest_first))
     ):
@@ -166,7 +167,7 @@ def selected_page(
 
 
 @dataclass(frozen=True)
-class EndedOrder:
+class RolloutOrder:
     """Only derived values. Each read still fetches the evaluation, page items and requested call totals."""
 
     key: tuple[str, str, float | None, int, int]
@@ -177,8 +178,42 @@ class EndedOrder:
     failed: list[tuple[int, int]]
 
 
-class EndedRollouts:
-    """Keep one bounded order per reader. Queue retention can change an ended evaluation's page.
+def build_order(
+    key: tuple[str, str, float | None, int, int], rows: Sequence[WorkOutcome | WorkItem], sequence: int
+) -> RolloutOrder | None:
+    """Use the same decoder and numeric repeat order for a complete prefix and a narrow SQL read."""
+    _, evaluation_id, _, n, width = key
+    if len(rows) > n * width:
+        return None
+    # A prefix can also match a longer historical evaluation ID. Defer
+    # unusual ID shapes to the original query rather than saving an ambiguous order.
+    indexed: list[tuple[int, int, WorkOutcome | WorkItem]] = []
+    for item in rows:
+        owner, index, repeat = item_position(item.id)
+        if (
+            owner != evaluation_id
+            or not (0 <= index < n and 0 <= repeat < width)
+            or item.id != rollout_item_id(evaluation_id, index, repeat)
+        ):
+            return None
+        indexed.append((index, repeat, item))
+    indexed.sort(key=lambda row: row[:2])
+    scores: dict[int, list[RolloutScore]] = {}
+    failed: list[tuple[int, int]] = []
+    for index, repeat, item in indexed:
+        if item.state == "finished" and not rollout_waits(item):
+            score = rollout_result(item).score
+            scores.setdefault(index, []).append(score)
+            if score.is_failed:
+                failed.append((index, repeat))
+        elif matches(item, "failed"):
+            failed.append((index, repeat))
+    means = {index: mean_score(values) for index, values in scores.items()}
+    return RolloutOrder(key, sequence, len(rows), means, score_order(range(n), means), failed)
+
+
+class RolloutOrders:
+    """Keep one bounded order per reader. Queue retention can change an evaluation's page.
 
     The queue's change cursor detects replacements, its count detects removals. A hit must
     survive both checks around the ID lookup. Never hold the lock over store or queue I/O.
@@ -186,7 +221,7 @@ class EndedRollouts:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.last: EndedOrder | None = None
+        self.last: RolloutOrder | None = None
 
     def page(
         self,
@@ -201,80 +236,68 @@ class EndedRollouts:
         n = len(stored.request.task_names)
         width = stored.request.rollouts_per_task
         # Small evaluations need no cache. Bound both the task order and the retained failure positions.
-        if not 1_000 <= n * width <= 50_000:
+        cacheable = n * width <= 50_000
+        if n * width < 100 or (not cacheable and not isinstance(work.queue, QueueOutcomes)):
             return None
         key = (scenario, evaluation_id, stored.finished_at, n, width)
         with self.lock:
             previous = self.last if self.last is not None and self.last.key == key else None
         prefix = rollout_item_id(evaluation_id, 0, 0).rsplit(":", 2)[0] + ":"
-        changes = work.queue.prefix_changes(
-            EVALUATIONS_QUEUE,
-            previous.sequence if previous else 0,
-            scenario=scenario,
-            kind=EVALUATION_ROLLOUT_KIND,
-            id_prefix=prefix,
-        )
-        if previous is not None and (changes.items or changes.count != previous.count):
-            # Busy remote queues can return the complete prefix instead of a delta.
-            # Rebuild directly from that response when complete, avoiding another full read.
-            self.forget(previous)
-            previous = None
-        if previous is None:
-            if changes.count != len(changes.items) or changes.count > n * width:
+        queue = work.queue
+        items: tuple[WorkItem, ...] | None = None
+        entry = previous
+        sequence = previous.sequence if previous is not None else 0
+        if previous is not None or not isinstance(queue, QueueOutcomes):
+            changes = queue.prefix_changes(
+                EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+            )
+            sequence = changes.sequence
+            if previous is None or changes.items or changes.count != previous.count:
+                # A busy remote feed can supply every row. Reuse it instead of querying twice.
+                if changes.count == len(changes.items):
+                    items = changes.items
+                entry = None
+        if entry is None:
+            if items is not None:
+                entry = build_order(key, items, sequence)
+            elif isinstance(queue, QueueOutcomes):
+                outcomes = queue.prefix_outcomes(
+                    EVALUATIONS_QUEUE, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+                )
+                sequence = max((row.changed_sequence for row in outcomes), default=0)
+                entry = build_order(key, outcomes, sequence)
+            if entry is None:
+                if previous is not None:
+                    self.forget(previous)
                 return None
-            # A prefix can also match a longer historical evaluation ID. Defer
-            # unusual ID shapes to the original query rather than saving an ambiguous order.
-            indexed: list[tuple[int, int, WorkItem]] = []
-            for item in changes.items:
-                owner, index, repeat = item_position(item.id)
-                if (
-                    owner != evaluation_id
-                    or not (0 <= index < n and 0 <= repeat < width)
-                    or item.id != rollout_item_id(evaluation_id, index, repeat)
-                ):
-                    return None
-                indexed.append((index, repeat, item))
-            indexed.sort(key=lambda row: row[:2])
-            items = tuple(item for _, _, item in indexed)
-            scores: dict[int, list[RolloutScore]] = {}
-            failed: list[tuple[int, int]] = []
-            for index, repeat, item in indexed:
-                if item.state == "finished" and not rollout_waits(item):
-                    score = rollout_result(item).score
-                    scores.setdefault(index, []).append(score)
-                    if score.is_failed:
-                        failed.append((index, repeat))
-                elif matches(item, "failed"):
-                    failed.append((index, repeat))
-            means = {index: mean_score(values) for index, values in scores.items()}
-            entry = EndedOrder(key, changes.sequence, changes.count, means, score_order(range(n), means), failed)
-            with self.lock:
-                self.last = entry
-        else:
-            entry = previous
         if lowest_first:
             positions = page_positions(entry.order, width, offset, limit)
             total = n * width
         else:
             positions = entry.failed[offset : offset + limit]
             total = len(entry.failed)
-        if previous is not None:
-            items = work.rollout_items_by_id([rollout_item_id(evaluation_id, i, j) for i, j in positions])
-            after = work.queue.prefix_changes(
-                EVALUATIONS_QUEUE, changes.sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
+        if items is None:
+            items = (
+                work.rollout_items_by_id([rollout_item_id(evaluation_id, i, j) for i, j in positions])
+                if entry.count
+                else ()
+            )
+            # The initial SQL read and the lookup can see different snapshots. Check both
+            # replacements and retention before using or saving any derived ordering.
+            after = queue.prefix_changes(
+                EVALUATIONS_QUEUE, sequence, scenario=scenario, kind=EVALUATION_ROLLOUT_KIND, id_prefix=prefix
             )
             if after.items or after.count != entry.count:
-                self.forget(entry)
+                if previous is not None:
+                    self.forget(previous)
                 return None
-            # The feed includes other evaluations. Retain the cursor only after both
-            # checks pass, without overwriting a newer entry from a concurrent request.
-            if after.sequence > entry.sequence:
-                with self.lock:
-                    if self.last is entry:
-                        self.last = replace(entry, sequence=after.sequence)
+            sequence = after.sequence
+        with self.lock:
+            if cacheable and (self.last is previous or self.last is None or self.last.key != key):
+                self.last = replace(entry, sequence=sequence) if sequence != entry.sequence else entry
         return selected_page(scenario, evaluation_id, positions, items, total, entry.means)
 
-    def forget(self, entry: EndedOrder) -> None:
+    def forget(self, entry: RolloutOrder) -> None:
         with self.lock:
             if self.last is entry:
                 self.last = None
