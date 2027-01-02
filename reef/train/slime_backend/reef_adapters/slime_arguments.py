@@ -23,6 +23,11 @@ def add_reef_slime_arguments(parser: argparse.ArgumentParser) -> argparse.Argume
         help="Training worker executor: auto (currently ray), ray, or a Slime-compatible Executor as package.module:ClassName.",
     )
     parser.add_argument(
+        "--reef-optional-host-cache",
+        action="store_true",
+        help="Keep the KV cache of the rollout engines in host memory too, where the job and SGLang allow it.",
+    )
+    parser.add_argument(
         "--megatron-to-hf-mode",
         choices=["raw", "bridge"],
         default="raw",

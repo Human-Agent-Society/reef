@@ -24,6 +24,7 @@ import yaml
 
 from reef.core.config import interpolate_config
 from reef.execution import owner_guard
+from reef.execution.group_guard import GroupGuard
 from reef.execution.listener import LISTENER_FD_ENV
 from reef.execution.process_key import PROCESS_KEY_ENV
 from reef.execution.standby import STANDBY_FILE_ENV, seconds_since_standby
@@ -65,6 +66,8 @@ class ProcessWorker:
     ``listeners`` maps a process name to the listening socket that the process serves on (``reef.execution.
     listener``). The process inherits the socket under ``LISTENER_FD_ENV``; this worker closes its own copy once
     it has tried to start the process, so only the child holds the port afterwards.
+
+    ``guard`` stops the process groups when this worker's process ends without ``shutdown``, such as by SIGKILL.
     """
 
     def __init__(
@@ -90,6 +93,7 @@ class ProcessWorker:
         # launchers such as Ray and SGLang can leave workers alive after their
         # direct child has gone, and shutdown must still reach those workers.
         self._process_groups: dict[str, int] = {}
+        self.guard = GroupGuard()
         self._log_fps: dict[str, TextIO] = {}
         self.log_starts: dict[str, int] = {}
         self._names = [process["name"] for process in processes]
@@ -167,7 +171,6 @@ class ProcessWorker:
                 cwd=interpolate_config(self.config, process["cwd"]) if process.get("cwd") else None,
                 stdout=log_fp,
                 stderr=subprocess.STDOUT,
-                start_new_session=os.name == "posix",
                 **({"pass_fds": inherited} if inherited else {}),
             )
         except OSError as exc:
@@ -187,7 +190,7 @@ class ProcessWorker:
         self._pid_file(name).write_text(str(proc.pid))
 
     def _spawn(self, command: Sequence[str], **options: Any) -> subprocess.Popen[bytes]:
-        return subprocess.Popen(command, **options)
+        return self.guard.spawn(command, **options)
 
     def start(self) -> None:
         for process in self.processes:
@@ -292,8 +295,13 @@ class ProcessWorker:
                     proc.wait(timeout=max(0, reap_deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     log_status(f"{name}: leader pid {proc.pid} could not be reaped after SIGKILL")
+            group = self._process_groups.get(name)
+            if group is not None and not self._process_tree_alive(name, proc):
+                self.guard.remove(group)
             self._pid_file(name).unlink(missing_ok=True)
             self.standby_file(name).unlink(missing_ok=True)
+        # The guard has a last try at a group that is left.
+        self.guard.close()
         for descriptor in self.routing_owner_descriptors:
             os.close(descriptor)
         self.routing_owner_descriptors.clear()
@@ -432,6 +440,7 @@ class RayProcessWorker(ProcessWorker):
                     *command,
                 ],
                 pass_fds=(read_fd,),
+                start_new_session=True,
                 **options,
             )
         except BaseException:

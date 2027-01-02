@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import boto3
@@ -32,6 +33,8 @@ from reef.artifact.sources import (
     REFERENCE_FILE,
     ArtifactSourceReader,
     ArtifactSources,
+    Checkpoint,
+    DirectorySource,
     DownloadedSnapshot,
     FileReader,
     HuggingFaceRevision,
@@ -42,6 +45,7 @@ from reef.artifact.sources import (
     model_directory,
     read_reference,
 )
+from reef.execution.workers import WorkerStoppedError
 from tests.support.hugging_face_hub import COMMIT, MemoryHub
 
 
@@ -458,6 +462,21 @@ def test_multipart_and_single_part_retries_restore_the_original_tree(tmp_path: P
     assert directory_checksum(recovered) == directory_checksum(copy)
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("operation", ["copy_into", "stage_files"])
+def test_an_import_that_has_to_stop_ends_within_a_large_s3_object(
+    tmp_path: Path, s3_server: S3Server, operation: str
+) -> None:
+    # boto3 downloads an object of this size in parts, and stage_files reads it in one stream.
+    s3_server.objects = {"set/weights.bin": bytes(64 << 20)}
+    files = S3Reader(f"http://127.0.0.1:{s3_server.server_port}").open("s3://bucket/set")
+    files.checkpoint = Mock(check=Mock(side_effect=[None] * 3 + [WorkerStoppedError("the worker stops")] * 100))
+    with pytest.raises(WorkerStoppedError):
+        files.copy_into(tmp_path) if operation == "copy_into" else files.stage_files(tmp_path, ["weights.bin"])
+    written = sum(path.stat().st_size for path in tmp_path.iterdir())
+    assert written < 64 << 20
+
+
 # Fixes: a4518b4ce
 @pytest.mark.property
 @settings(max_examples=30, deadline=None)
@@ -648,3 +667,36 @@ def test_a_model_is_a_directory_of_this_host_or_a_hugging_face_repository(tmp_pa
         with pytest.raises(ArtifactSourceError, match="is no directory on this host and no Hugging Face repository"):
             model_directory(model)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("reads", range(1, 5))
+def test_a_directory_import_stops_while_it_copies_and_while_it_checks_its_copy(tmp_path: Path, reads: int) -> None:
+    """Two files of one chunk: two reads copy them, and two read them again."""
+
+    class Stop(Checkpoint):
+        left = 2 * reads
+
+        def check(self) -> None:
+            self.left -= 1
+            if not self.left:
+                raise InterruptedError
+
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("a", "b"):
+        (source / name).write_bytes(b"data")
+    (tmp_path / "copy").mkdir()
+    files = DirectorySource(source, source_version="v", link=False)
+    # One check comes before each read, also the read that finds the end of the file.
+    files.checkpoint = Stop()
+    with pytest.raises(InterruptedError):
+        files.stage_files(tmp_path / "copy", ["a", "b"])
+
+
+def test_a_stopped_hub_import_starts_no_download(tmp_path: Path) -> None:
+    hub = MemoryHub(tmp_path / "cache", "org/model", {"weights.bin": b"data"})
+    files = HuggingFaceRevisionFiles("org/model", COMMIT, hub)
+    files.checkpoint = Mock(check=Mock(side_effect=WorkerStoppedError("the worker stops")))
+    with pytest.raises(WorkerStoppedError):
+        files.stage_files(tmp_path, ["weights.bin"])
+    assert hub.downloads == []

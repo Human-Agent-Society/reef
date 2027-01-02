@@ -18,6 +18,8 @@ from hypothesis import strategies as st
 
 from reef.protocol.samples import TaskSample
 from reef.protocol.training.job_data import JobData
+from reef.storage import durable_files
+from reef.storage.data import segments
 from reef.storage.data import store as data_module
 from reef.storage.data.item_kinds import (
     TaskFilesReference,
@@ -94,6 +96,36 @@ def test_a_private_job_directory_ends_with_its_store_and_a_shared_one_survives(s
                 saved = writer.job_directories.write(job).to_dict()
             with closing(SQLiteDataStore(tmp_path / "data", files)) as reader:
                 assert reader.job_directories.open(saved).read() == job
+
+
+@settings(max_examples=10, deadline=None)
+@given(size=st.integers(0, 3), writes=st.integers(1, 3))
+@example(size=1, writes=2)
+def test_a_private_job_directory_is_flushed_without_the_directory_of_the_system(size, writes) -> None:
+    """The temporary directory of the system can allow new names and no listing, and then it cannot be opened."""
+    sample = policy_trajectory("a", (1, 2), (1,), (-0.1,), 1.0)
+    flush = durable_files.fsync_dir
+    flushed: list[Path] = []
+
+    def fsync_dir(path: Path) -> None:
+        flushed.append(path)
+        flush(path)
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(durable_files, "fsync_dir", fsync_dir)
+        patch.setattr(segments, "fsync_dir", fsync_dir)
+        with (
+            closing(LocalTaskFileStore(Path(directory) / "tasks")) as files,
+            closing(SQLiteDataStore(None, files)) as store,
+        ):
+            private = store.private_job_directory
+            assert private is not None
+            flushed.clear()
+            for _ in range(writes):
+                store.job_directories.write(JobData("data", (sample,) * size))
+            outside = [path for path in flushed if not path.is_relative_to(private.resolve())]
+    assert flushed
+    assert outside == []
 
 
 def test_simultaneous_first_uses_of_one_job_directory_keep_the_latest_time(open_durable_store):

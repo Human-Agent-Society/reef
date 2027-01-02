@@ -20,8 +20,8 @@ from collections.abc import Sequence
 from typing import Any
 
 #: The model types whose layout Reef derives: a gated SiLU MLP, RMSNorm, rotary position embeddings, and linear
-#: layers without bias, with the attention biases and norms of each family.
-LAYOUT_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe"})
+#: layers without bias, with the attention biases and norms of each family. Slime loads and exports each of them.
+LAYOUT_MODEL_TYPES = frozenset({"llama", "qwen2", "qwen2_moe", "qwen3", "qwen3_moe"})
 #: The flags that write the layout that Reef derives for ``LAYOUT_MODEL_TYPES``: deployment options that write them
 #: describe the layout of a model of another type.
 LAYOUT_FLAGS = frozenset({"--swiglu", "--normalization"})

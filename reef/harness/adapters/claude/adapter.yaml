@@ -10,9 +10,11 @@
 # Claude Code's own update and install commands refuse, so a run's shell
 # commands cannot replace the pinned version either. `-p --output-format json`
 # is Claude Code's headless mode, which skips the folder trust prompt;
-# `--permission-mode auto` matches opencode's `--auto` and pi's json
-# mode — auto-approve without dropping every safety check, which is the
-# right level for a hermetic run root.
+# `--permission-mode auto` approves each action without a person: Claude
+# Code asks the served model about each action that is not plainly safe. In
+# a task's container those calls would cost tokens, count as turns of the
+# rollout, and refuse harmless actions when the model misses the format of
+# the answer: there the container is the boundary (container_argv).
 name: claude
 binary: claude
 # The vendor's install channel at the pinned version. Harness evolution startup
@@ -67,6 +69,9 @@ run:
   task:
     # "--" ends the options: an instruction that starts with "-" is the prompt, not an option.
     argv: ["-p", "--output-format", "json", "--permission-mode", "auto", "--plugin-dir", "{root}/plugin", "--", "{task}"]
+    # argv without the permission classifier: the container is the boundary.
+    container_argv:
+      ["-p", "--output-format", "json", "--permission-mode", "bypassPermissions", "--plugin-dir", "{root}/plugin", "--", "{task}"]
     # claude --continue goes on with the last conversation of its working directory.
     resume_argv:
       [
@@ -86,6 +91,9 @@ run:
       DISABLE_UPDATES: "1"
       DISABLE_TELEMETRY: "1"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+    # Claude Code refuses bypassPermissions for root, the user of most task containers, without this.
+    container_env:
+      IS_SANDBOX: "1"
     # Where the skills of a Harbor task go (environment.skills_dir): the agent's own skills directory.
     skills: claude/skills
     # How the agent reads the MCP servers of a Harbor task (environment.mcp_servers): the config key, and the

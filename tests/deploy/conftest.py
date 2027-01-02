@@ -11,6 +11,7 @@ import pytest
 
 from reef.config.loading import load_config
 from reef.deploy import orchestrator
+from reef.deploy.process import ProcessWorker
 
 
 @pytest.fixture
@@ -41,15 +42,17 @@ def captured_stack(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         exit_code = 0
 
         def __init__(self, config, processes, run_dir, ready_timeout_default, config_path, source_root=None):
+            worker = ProcessWorker(config, processes, run_dir / "reef", ready_timeout_default, config_path)
+            worker.prepare(config)
             captured.update(
                 parent=config,
-                config=load_config(config_path),
-                path=config_path,
+                config=load_config(worker.config_path),
+                path=worker.config_path,
                 processes=processes,
                 run_dir=run_dir.resolve(),
             )
             # The file can hold keys and tokens.
-            assert config_path.stat().st_mode & 0o077 == 0
+            assert worker.config_path.stat().st_mode & 0o077 == 0
 
         def start(self):
             captured["started"] = True
