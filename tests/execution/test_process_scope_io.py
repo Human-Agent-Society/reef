@@ -559,6 +559,15 @@ def test_live_pipes_preserve_deferred_bytes_before_new_writes_under_a_shared_bud
 linux_only = pytest.mark.skipif(sys.platform != "linux", reason="needs a pidfd")
 
 
+def require_exit_events() -> None:
+    """Skip on a host that refuses the descriptors, where a scope checks at intervals."""
+    try:
+        for descriptor in (os.pidfd_open(os.getpid()), os.eventfd(0)):
+            os.close(descriptor)
+    except (AttributeError, OSError) as exc:
+        pytest.skip(f"this host gives no event for an exit: {exc}")
+
+
 def counted_checks(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """Record the result of each look at a child."""
     checks: list[bool] = []
@@ -576,6 +585,7 @@ def counted_checks(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
 @linux_only
 @pytest.mark.parametrize("open_pipes", [True, False])
 def test_a_running_child_costs_its_scope_no_checks(tmp_path: Path, monkeypatch, open_pipes: bool) -> None:
+    require_exit_events()
     checks = counted_checks(monkeypatch)
     source = "import os, time; " + ("" if open_pipes else "os.close(1); os.close(2); ") + "time.sleep(0.5)"
     assert ProcessScope().run(request(tmp_path, source)).exit_code == 0
