@@ -31,7 +31,7 @@ def rollout_queries(
     scenario: str,
     evaluation_id: str,
     rollouts: Sequence[tuple[int, int]] | None,
-) -> Iterable[Select[Any]]:
+) -> Iterable[Select]:
     """Read exact rollout positions, or all positions for an unpaged read."""
     table = database.call_totals_table
     c = table.c
