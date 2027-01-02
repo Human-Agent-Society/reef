@@ -127,7 +127,13 @@ def test_a_call_gets_back_the_token_ids_that_were_taken_out_of_it(call):
         return
     without, found = detached
     assert json.dumps(attach_token_ids(json.loads(json.dumps(without)), found)) == before
-    assert detach_token_ids(without) is None or found.prompt_at or found.completion_at
+    paths = [*found.prompt_at, *found.completion_at]
+    assert paths
+    for path in paths:
+        taken = without
+        for step in path:
+            taken = taken[step]
+        assert taken is None
 
 
 def test_every_short_history_of_token_ids_is_rebuilt_from_what_its_nodes_store():

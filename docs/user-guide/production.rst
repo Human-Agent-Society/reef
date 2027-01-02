@@ -437,14 +437,18 @@ until you convert them:
 
 1. Stop every Reef service of the deployment. An earlier version that still runs can damage the calls.
 2. Back up the database of the data store and its segment store together.
-3. Run ``reef migrate`` with the configuration and the flags of ``reef serve``, once for the deployment.
+3. Run ``reef migrate`` with the configuration and the setting overrides of ``reef serve``, once for the deployment.
+   Leave out ``--service``: the command starts no service.
 4. Start the services of the new version.
 
 The command converts the calls in small transactions and compares each call with the stored one before it commits. When it
 stops early, run it again: it goes on from there, and no service starts before it is done. To roll back, restore both
 backups. Training reads the same token IDs before and after.
 
-The file or the tables keep their size, and Reef fills the free space. To give the space back, run ``VACUUM`` in SQLite or
+Check the free disk space first. A converted call that was in a segment moves back into the database until Reef packs it
+again, so the database can grow by the text of those calls. The segments on disk stay until the services run.
+
+Afterwards the file or the tables keep their size, and Reef fills the free space. To give the space back, run ``VACUUM`` in SQLite or
 ``VACUUM FULL data_record_node`` in the schema of the data store in PostgreSQL before you start the services. Reef deletes
 the old segments after it starts.
 

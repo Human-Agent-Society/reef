@@ -14,7 +14,7 @@ from contextlib import closing
 from reef.config.parsing import service_config_from_mapping
 from reef.core.errors import DeployConfigError
 from reef.deploy.cli import InvalidOverrideError, _parse_overrides
-from reef.deploy.orchestrator import load_deployment, with_provider
+from reef.deploy.orchestrator import _resolve_config, load_deployment, with_provider
 from reef.deploy.server.startup import build_data_store, build_task_files
 from reef.protocol.base import ReefError
 
@@ -38,7 +38,7 @@ def main(argv: Sequence[str]) -> None:
     except InvalidOverrideError as exc:
         parser.error(str(exc))
     logging.basicConfig(level=logging.INFO, format="[reef] %(message)s")
-    loaded = load_deployment(arguments.config, overrides)
+    loaded = load_deployment(_resolve_config(arguments.config), overrides)
     if loaded.listener is not None:
         loaded.listener.close()
     settings = service_config_from_mapping(loaded.resolved)

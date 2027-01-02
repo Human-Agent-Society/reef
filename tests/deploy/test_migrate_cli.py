@@ -36,3 +36,10 @@ def test_an_unknown_setting_is_an_error(capsys) -> None:
     with pytest.raises(SystemExit):
         cli_main(["migrate", "positional"])
     assert "positional" in capsys.readouterr().err
+
+
+def test_an_empty_configuration_path_does_not_stand_for_the_default_store(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit):
+        cli_main(["migrate", "-c", "", "--provider", "ollama"])
+    assert "--config" in capsys.readouterr().err and list(tmp_path.iterdir()) == []

@@ -602,7 +602,8 @@ first (`Move to one copy of each token ID <../user-guide/production.rst#move-to-
 
    reef migrate [-c CONFIG] [--provider NAME] [--SETTING VALUE ...]
 
-The options are those of `reef serve <#reef-serve>`__, so that the command finds the same data store. It starts no service.
+The configuration and the setting overrides are those of `reef serve <#reef-serve>`__, so that the command finds the same
+data store. Leave out ``--service``. It starts no service.
 A run that stopped goes on when you start it again. A store that is converted already stays as it is.
 
 **Result.** The number of calls done on standard error, and a last line on standard output:
