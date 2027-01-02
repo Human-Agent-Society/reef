@@ -165,7 +165,7 @@ class TrajectoryPublisher:
             if not replay:
                 self.database.check_segments(connection, owner, held_segments)
             # The work row precedes shared data writes. Never take a queue counter here.
-            current = self.queue.row(connection, claim.queue, claim.id, lock=True)
+            current = self.queue.rows.row(connection, claim.queue, claim.id, lock=True)
             if current is None or current.created_sequence != claim.created_sequence:
                 raise WorkLeaseLostError("the claimed work item no longer exists")
             if current.payload.get("owner") != owner:
@@ -182,7 +182,7 @@ class TrajectoryPublisher:
             if replay:
                 raise WorkLeaseLostError("the publication receipt was removed during replay")
 
-            self.queue.check_holder(current, claim.queue, claim.id, worker, server_time(connection), claim=claim)
+            self.queue.rows.check_holder(current, claim.queue, claim.id, worker, server_time(connection), claim=claim)
             stored = writes.write_creates_within(
                 connection, owner, pending, lock_existing=True, held_segments=held_segments
             )
@@ -199,5 +199,5 @@ class TrajectoryPublisher:
                 )
             )
             # A data lock may have outlasted the lease. Renewal and takeover also require our locked work row.
-            self.queue.check_holder(current, claim.queue, claim.id, worker, server_time(connection), claim=claim)
+            self.queue.rows.check_holder(current, claim.queue, claim.id, worker, server_time(connection), claim=claim)
             return TrajectoryReceipt(group_number, worker, current.attempt_count, versions)

@@ -230,7 +230,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                 )
             ).mappings()
             for row in waiting.all():
-                self.work.write_item(
+                self.work.rows.write_item(
                     connection,
                     counters,
                     item_from_row(row),
@@ -240,7 +240,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                     ended_at=moment,
                 )
             sequence = counters.next(SERVING_QUEUE)
-            item = self.work.append_item(
+            item = self.work.rows.append_item(
                 connection,
                 SERVE_KIND_CONTRACT.new_work(
                     SERVING_QUEUE,
@@ -255,14 +255,14 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
             )
             if retried and automatic_retries:
                 metadata = canonical_json({AUTOMATIC_RETRIES: automatic_retries})
-                item = self.work.write_item(connection, counters, item, moment, metadata_json=metadata)
+                item = self.work.rows.write_item(connection, counters, item, moment, metadata_json=metadata)
             if payload.request is not None:
                 return item
             self.write_routes(connection, served_counter, scenario, {}, moment + stop_delay_seconds)
             self.write_serving_config(connection, served_counter, scenario, {})
             traffic = self.tables.traffic_weights
             connection.execute(delete(traffic).where(traffic.c.scenario == scenario))
-            return self.work.finish_item(connection, counters, item, moment, ServeResult({}).to_json())
+            return self.work.rows.finish_item(connection, counters, item, moment, ServeResult({}).to_json())
 
     def replaces_route(self, connection: Connection, newest: WorkItem, models: Mapping[str, ServedArtifact]) -> bool:
         """Whether superseded work that serves ``models`` must publish: ``models`` lacks a published route of the
@@ -351,7 +351,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         moment = self.database.moment(now)
         with self.work.changes(SERVING_QUEUE) as (connection, counters):
             self.checked_owner(connection, owner, worker_id, moment)
-            held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
+            held = self.work.rows.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             current = self.request_in(connection, item.scenario)
             result = ServeResult({})
             with self.database.served_counter(connection) as served_counter:
@@ -363,7 +363,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                     self.schedule_unreferenced(
                         connection, served_counter, set(models.values()), moment + stop_delay_seconds
                     )
-            return self.work.finish_item(connection, counters, held, moment, result.to_json())
+            return self.work.rows.finish_item(connection, counters, held, moment, result.to_json())
 
     def complete_stop(
         self,
@@ -379,7 +379,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
         moment = self.database.moment(now)
         with self.work.changes(SERVING_QUEUE) as (connection, counters):
             self.checked_owner(connection, owner, worker_id, moment)
-            held = self.work.held(connection, item.queue, item.id, worker_id, moment, claim=item)
+            held = self.work.rows.held(connection, item.queue, item.id, worker_id, moment, claim=item)
             with self.database.served_counter(connection) as served_counter:
                 deleted = connection.execute(
                     delete(self.tables.scheduled_stop).where(
@@ -401,13 +401,13 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                             ~exists().where(stops.c.url == calls.c.url, stops.c.model_name == calls.c.model_name),
                         )
                     )
-                return self.work.finish_item(connection, counters, held, moment, EmptyMessage().to_json())
+                return self.work.rows.finish_item(connection, counters, held, moment, EmptyMessage().to_json())
 
     def checked_owner(self, connection: Connection, owner: WorkItem, worker_id: str, now: float) -> None:
         """Check the inference owner's lease and attempt inside the serving transaction."""
         if owner.queue != INFERENCE_OWNER_QUEUE or owner.kind != INFERENCE_OWNER_QUEUE:
             raise ValueError("the inference owner must hold an inference-owner item")
-        self.work.held(connection, owner.queue, owner.id, worker_id, now, claim=owner)
+        self.work.rows.held(connection, owner.queue, owner.id, worker_id, now, claim=owner)
 
     def recover_completed(
         self,
@@ -454,7 +454,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                 if selected.request is None:
                     continue
                 sequence = counters.next(SERVING_QUEUE)
-                recovery = self.work.append_item(
+                recovery = self.work.rows.append_item(
                     connection,
                     SERVE_KIND_CONTRACT.new_work(
                         SERVING_QUEUE,
@@ -467,7 +467,7 @@ class SQLServedModels(ServedModelsWriter, ServingRequests):
                     sequence,
                     moment,
                 )
-                self.work.write_item(
+                self.work.rows.write_item(
                     connection, counters, recovery, moment, metadata_json=canonical_json({RECOVERY: True})
                 )
 

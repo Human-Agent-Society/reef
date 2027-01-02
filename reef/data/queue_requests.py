@@ -334,7 +334,7 @@ def queue_request(
             _, claim_kinds, _, _, fair_group, item_ids = parse_claim_request(queue, CONTRACTS[name], body)
             # Look for work first and for a receipt after it: a request of the same key that commits between the two
             # looks has its receipt seen, so this one replays it instead of answering that nothing came.
-            next_ids = queue.next_ids(
+            next_ids = queue.claims.next_ids(
                 name, claim_kinds, exclude_item_ids=excluded_item_ids, fair_group=fair_group, item_ids=item_ids
             )
             if not next_ids and not has_active_receipt(queue, request_id):

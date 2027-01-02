@@ -33,9 +33,9 @@ from sqlalchemy.engine import Connection, RowMapping
 
 from reef.core.work.queue import ATTEMPT_STARTED_AT, HELD_STATES, OPEN_STATES, RUN_SCOPE, WorkItem
 from reef.protocol.base import canonical_json, require_text
-from reef.storage.coordination.work_queue import FairGroup, WorkBacklog, check_kinds
+from reef.storage.coordination.work_queue import FairGroup, WorkBacklog, WorkQueue, check_kinds
 from reef.storage.sql.coordination.schema import ready_item
-from reef.storage.sql.coordination.work_queue_rows import SQLWorkQueueBase, item_from_row, queue_operation
+from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkRows, item_from_row, queue_operation
 
 #: How many items a claim reads before it takes the first one that is still free. Workers that look at the same time
 #: read the same items, so more workers than this can find all of them taken, and look again.
@@ -77,16 +77,23 @@ def assignment(row: RowMapping, moment: float, run_scope: str | None) -> dict[st
     return {"metadata_json": canonical_json(metadata), "started_at": started_at}
 
 
-class SQLWorkClaims(SQLWorkQueueBase):
+class SQLWorkClaims(SQLWorkPart):
     """The part of a SQL work queue that gives items to workers.
 
-    Values: as ``SQLWorkQueueBase``. ``ready`` is the SQL condition of an item that waits for no more than a worker,
+    Values: ``work_queue`` is the queue that holds this part, and gives the length of a lease. ``rows`` are its rows, and
+    ``database`` and ``table`` are its database and its item table. ``ready`` is the SQL condition of an item that waits for no more than a worker,
     and ``takeable`` adds the queue and the kinds of one look. ``take`` claims the oldest such item under the
     counter of its queue, with a fair order between groups when the caller asks for one. ``next_ids`` and ``backlog`` read
     without the counter.
 
-    Purpose: ``SQLWorkQueue`` inherits it, and adds the changes of an item after its claim.
+    Purpose: ``SQLWorkQueue.claims``.
     """
+
+    def __init__(self, work_queue: WorkQueue, rows: SQLWorkRows) -> None:
+        self.work_queue = work_queue
+        self.rows = rows
+        self.database = rows.database
+        self.table = rows.table
 
     @staticmethod
     def _group_key(col: ColumnElement[str], dialect: str) -> ColumnElement[str]:
@@ -301,7 +308,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
         waited for the counter longer than ``MAX_CLAIM_WAIT``: a deadline of the attempt counts from ``moment``.
         """
         item = self.table
-        step = self.next_number(claim.queue)
+        step = self.rows.next_number(claim.queue)
         assigned = [assignment(row, moment, claim.run_scope) for row in rows]
         offered = (
             func.unnest(
@@ -352,7 +359,7 @@ class SQLWorkClaims(SQLWorkQueueBase):
                 changed_at=moment,
                 state="assigned",
                 worker_id=claim.worker_id,
-                lease_expires_at=moment + self.lease_seconds,
+                lease_expires_at=moment + self.work_queue.lease_seconds,
                 attempt_count=item.c.attempt_count + 1,
                 metadata_json=pick.c.metadata_json,
                 started_at=pick.c.started_at,
@@ -392,14 +399,14 @@ class SQLWorkClaims(SQLWorkQueueBase):
             found = connection.execute(query, self.look(claim, moment)).mappings().first()
             if found is None:
                 return None
-            return self.write_item(
+            return self.rows.write_item(
                 connection,
                 counters,
                 item_from_row(found),
                 moment,
                 state="assigned",
                 worker_id=claim.worker_id,
-                lease_expires_at=moment + self.lease_seconds,
+                lease_expires_at=moment + self.work_queue.lease_seconds,
                 attempt_count=found["attempt_count"] + 1,
                 error=None,
                 **assignment(found, moment, claim.run_scope),

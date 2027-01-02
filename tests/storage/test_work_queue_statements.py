@@ -74,7 +74,7 @@ def test_no_change_between_the_read_and_the_write_is_lost(queue, monkeypatch, ti
         if call <= times:
             queue.write_metadata("q", "a", f"other{call}", call)
 
-    calls = before_each(monkeypatch, queue, "write_unchanged_item", interfere)
+    calls = before_each(monkeypatch, queue.rows, "write_unchanged_item", interfere)
     saved = queue.write_metadata("q", "a", "mine", 0)
     # After its last try the change holds the counter, so nothing comes between.
     tries = min(times + 1, UNLOCKED_TRIES)
@@ -86,7 +86,7 @@ def test_no_change_between_the_read_and_the_write_is_lost(queue, monkeypatch, ti
 def test_a_worker_that_loses_its_item_after_the_read_cannot_finish_it(queue, monkeypatch):
     queue.append(work("a"))
     taken = queue.take("q", "w", ["task"])
-    before_each(monkeypatch, queue, "write_unchanged_item", lambda _: queue.cancel("q", "a", "stop"))
+    before_each(monkeypatch, queue.rows, "write_unchanged_item", lambda _: queue.cancel("q", "a", "stop"))
     with pytest.raises(WorkLeaseLostError):
         queue.finish("q", "a", "w", {}, claim=taken)
     assert (queue.read("q", "a").state, queue.read("q", "a").result) == ("failed", None)
@@ -96,7 +96,10 @@ def test_a_worker_that_loses_its_item_after_the_read_cannot_finish_it(queue, mon
 def test_a_claim_takes_the_next_item_when_another_worker_took_the_first(queue, monkeypatch, fair_group):
     queue.append_many([work(name) for name in "abc"])
     before_each(
-        monkeypatch, queue, "claim_candidate", lambda _: queue.take("q", "other", ["task"], fair_group=fair_group)
+        monkeypatch,
+        queue.claims,
+        "claim_candidate",
+        lambda _: queue.take("q", "other", ["task"], fair_group=fair_group),
     )
     taken = queue.take("q", "w", ["task"], fair_group=fair_group)
     assert (taken.id, taken.worker_id, taken.attempt_count) == ("b", "w", 1)
@@ -110,7 +113,7 @@ def test_a_claim_that_finds_each_item_taken_looks_under_the_lock(queue, monkeypa
         for _ in range(CANDIDATES):
             queue.take("q", "other", ["task"])
 
-    calls = before_each(monkeypatch, queue, "claim_candidate", take_all_read)
+    calls = before_each(monkeypatch, queue.claims, "claim_candidate", take_all_read)
     taken = queue.take("q", "w", ["task"])
     assert len(calls) == UNLOCKED_CLAIMS
     assert taken.id == f"{UNLOCKED_CLAIMS * CANDIDATES:04}"
@@ -119,7 +122,7 @@ def test_a_claim_that_finds_each_item_taken_looks_under_the_lock(queue, monkeypa
 def test_a_claim_sees_an_earlier_item_of_the_serial_key_that_was_queued_again(queue, monkeypatch):
     queue.append_many([work("first", serial_key="k"), work("second", serial_key="k")])
     queue.cancel("q", "first", "stop")
-    before_each(monkeypatch, queue, "take_locked", lambda _: queue.retry("q", "first"))
+    before_each(monkeypatch, queue.claims, "take_locked", lambda _: queue.retry("q", "first"))
     assert queue.take("q", "w", ["task"]).id == "first"
     assert queue.take("q", "w", ["task"]) is None
 
@@ -136,12 +139,12 @@ def test_the_candidates_are_in_the_order_of_successive_claims(queue, fair_group,
         if rnd.random() < 0.4:
             queue.fail("q", taken.id, "w", "again", retryable=True, requeue_at_back=rnd.random() < 0.5)
     claim = ClaimRequest("q", "w", ["task"], None, None, (), fair_group, None)
-    look = queue.look(claim, queue.current_time())
+    look = queue.claims.look(claim, queue.current_time())
     with queue.database.connection() as connection:
-        expected = [row.item_id for row in connection.execute(queue.candidates(claim), look)]
+        expected = [row.item_id for row in connection.execute(queue.claims.candidates(claim), look)]
     # Under the lock, each claim reads the items again.
     taken_ids = []
-    while (taken := queue.take_locked(claim)) is not None:
+    while (taken := queue.claims.take_locked(claim)) is not None:
         taken_ids.append(taken.id)
     assert expected == taken_ids
 
