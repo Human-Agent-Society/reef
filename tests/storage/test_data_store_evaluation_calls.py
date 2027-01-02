@@ -16,7 +16,6 @@ from sqlalchemy import func, select
 
 from reef.core.evaluation.calls import (
     EvaluationCall,
-    EvaluationCallSummary,
     EvaluationCallTotals,
     EvaluationTrajectory,
 )
@@ -158,28 +157,26 @@ def test_a_call_listing_advances_by_indexed_sequence_only_as_each_page_is_consum
 
 
 def test_the_calls_of_one_rollout_leave_out_the_other_rollouts_of_the_evaluation(store):
-    def call_item(task_index: int, repeat: int, caller: str = "agent") -> NewItem:
-        summary = EvaluationCallSummary(
-            task_index, repeat, 1, 0, "/v1/chat/completions", 200, 10.0, 0.5, None, None, None, 0, caller
-        )
-        return evaluation_call_item("coding", "a1", "e1", EvaluationCall(summary, None, None))
-
     store.create(
         "acme",
         [
-            call_item(1, 1, "verifier"),
-            call_item(1, 10),
-            call_item(11, 1),
-            call_item(1, 1),
+            rollout_call(1, 1, 0, repeat=1, caller="verifier"),
+            rollout_call(1, 1, 0, repeat=10),
+            rollout_call(11, 1, 0, repeat=1),
+            rollout_call(1, 1, 0, repeat=1),
             trajectory("coding/e1:1:1:not-a-call"),
             evaluation_call_item("other", "a1", "e1", evaluation_call(1, 1, 8)[0]),
         ],
     )
-    store.create("another-owner", [call_item(1, 1)])
+    store.create("another-owner", [rollout_call(1, 1, 0, repeat=1)])
     kept = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(1, 1))
     assert [item.item_id for item in kept] == ["coding/e1:1:1:1:verifier:0", "coding/e1:1:1:1:0"]
     assert not list(evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(1, 0)))
     assert len(list(evaluation_call_items(store, "acme", "coding", "e1", content=False))) == 4
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 2), (1, 1)]) == {
+        (1, 1): totals((1, "agent", 1, 0, 3, 2), (1, "verifier", 1, 0, 3, 2))
+    }
+    assert store.call_totals.read("acme", "coding", "e1", [(1, 0), (1, 2)]) == {}
 
 
 def totals(*values: tuple[int, str, int, int, int, int]) -> dict:
@@ -199,7 +196,9 @@ def test_the_store_adds_up_the_calls_of_each_rollout_as_they_are_written(store):
         (1, 0): rollout_one,
         (2, 0): totals((1, "agent", 1, 0, 3, 2)),
     }, "a call that the owner stores already counts once"
-    assert store.call_totals.read("acme", "coding", "e1", [(1, 0), (1, 1), (3, 0)]) == {(1, 0): rollout_one}
+    selected = [(1, 0), (1, 1), (2, 1), (3, 0), (1, 0), (1, 2**64)]
+    assert store.call_totals.read("acme", "coding", "e1", selected) == {(1, 0): rollout_one}
+    assert store.call_totals.read("acme", "coding", "e1", []) == {}
     assert store.call_totals.read("acme", "coding", "e2", None) == {}
     assert store.delete("acme", first[2].item_id)
     assert store.call_totals.read("acme", "coding", "e1", [(1, 0)]) == {
@@ -294,19 +293,13 @@ def test_a_prefix_read_reads_the_index_range_of_the_prefix(postgres_config, tmp_
         assert statements and all("ORDER BY reef" in text and ".sequence + " in text for text in statements)
 
 
-def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_path):
-    def call_item(task_index: int, index: int = 0) -> NewItem:
-        summary = EvaluationCallSummary(
-            task_index, 0, 1, index, "/v1/chat/completions", 200, 10.0, 0.5, None, None, None, 0
-        )
-        return evaluation_call_item("coding", "a1", "e1", EvaluationCall(summary, None, None))
-
+def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_sqlite(tmp_path):
     with closing(SQLiteDataStore(None, LocalTaskFileStore(tmp_path))) as store:
         with store.transaction(read_only=True) as connection:
             sqlite = connection.connection.driver_connection
-        store.create("acme", [call_item(0), call_item(11)])
+        store.create("acme", [rollout_call(0, 1, 0), rollout_call(11, 1, 0)])
 
-        def read_sparse_rollouts() -> int:
+        def read_sparse_rollouts() -> tuple[int, int]:
             progress = 0
 
             def count() -> int:
@@ -322,17 +315,28 @@ def test_sparse_rollout_reads_do_not_scan_the_other_calls_on_fresh_sqlite(tmp_pa
                     for item in evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(index, 0))
                 ]
                 assert found == ["coding/e1:0:0:1:0", "coding/e1:11:0:1:0"]
-                return progress
+                item_steps, progress = progress, 0
+                kept = store.call_totals.read("acme", "coding", "e1", [(0, 0), (11, 0), (11, 1)])
+                assert set(kept) == {(0, 0), (11, 0)}
+                return item_steps, progress
             finally:
                 sqlite.set_progress_handler(None, 0)
 
-        sparse = read_sparse_rollouts()
-        store.create("acme", [call_item(index) for index in range(12, 512)])
-        crowded = read_sparse_rollouts()
-        assert crowded <= 2 * sparse + 10
+        item_steps, total_steps = read_sparse_rollouts()
+        store.create("acme", [rollout_call(index, 1, 0) for index in range(12, 512)])
+        # A page with calls needs neither the other tasks nor the other repeats of a selected task.
+        store.create("acme", [rollout_call(0, 1, 0, repeat=i) for i in range(1, 501)])
+        crowded_items, crowded_totals = read_sparse_rollouts()
+        assert crowded_items <= 2 * item_steps + 10
+        assert crowded_totals <= 2 * total_steps + 10
+        # Statistics can change the plan for a multi-task page from an index seek to a table scan.
+        with store.transaction() as connection:
+            connection.exec_driver_sql("ANALYZE data_evaluation_call_total")
+        _, analyzed_totals = read_sparse_rollouts()
+        assert analyzed_totals <= 2 * total_steps + 10
 
         # One rollout can span several storage pages. The cursor follows insertion order, not ID sort order.
-        new_calls = [call_item(0, index) for index in range(MAX_QUERY_LIMIT + 1, 0, -1)]
+        new_calls = [rollout_call(0, 1, index) for index in range(MAX_QUERY_LIMIT + 1, 0, -1)]
         store.create("acme", new_calls)
         kept = evaluation_call_items(store, "acme", "coding", "e1", content=False, rollout=(0, 0))
         assert [item.item_id for item in kept] == ["coding/e1:0:0:1:0", *(call.item_id for call in new_calls)]

@@ -31,8 +31,8 @@ from reef.storage.data.sets import (
 from reef.storage.scenario.record_items import (
     record_item,
 )
-from reef.storage.sql.data.schema import USES_TABLE
 from reef.storage.sql.data.store import SQLiteDataStore
+from reef.storage.sql.data.tables import USES_TABLE
 from tests.support.conversations import calls, conversation
 from tests.support.data_store import ORIGIN, benchmark_task, record_content, trajectory, uses_of
 

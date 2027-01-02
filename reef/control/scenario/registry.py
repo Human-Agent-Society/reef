@@ -37,7 +37,7 @@ from reef.evaluation.activation import check_rule_can_activate, scenario_activat
 from reef.protocol.base import ReefError
 from reef.protocol.samples import SAMPLE_KINDS
 from reef.storage.coordination.work_queue import WorkQueue
-from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.store import OwnerReads, ScenarioSettings
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +139,23 @@ class ScenarioDirectory:
                 row["adapter"] = adapter
             rows.append(row)
         return tuple(rows)
+
+    def owned(self, owner: str) -> tuple[str, ...]:
+        """The sorted names of the scenarios whose owner is ``owner``, without loading one.
+
+        A scenario without stored state has the owner with its own name only while it is registered: a delete archives
+        the registration first and the state after it, so a deleted scenario never goes to that owner.
+        ``NotImplementedError`` for a storage without ``OwnerReads``.
+        """
+        check_owner(owner)
+        storage = self.registry.factory.storage
+        if not isinstance(storage, OwnerReads):
+            raise NotImplementedError("this scenario storage cannot list the scenarios of an owner")
+        names = self.names()
+        owners = storage.stored_owners(names)
+        if owner in names and owner not in owners and self.registry.factory.backend_factory.has_registration(owner):
+            owners[owner] = owner
+        return tuple(sorted(name for name, found in owners.items() if found == owner))
 
 
 class ScenarioRegistry:

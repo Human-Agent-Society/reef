@@ -7,8 +7,10 @@ from argparse import Namespace
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
+
+from reef.train.slime_backend.rollout_state import RolloutFields, SampleFields, apply_rollout
 
 torch = pytest.importorskip("torch")
 
@@ -147,6 +149,41 @@ def policy_step(dispatch, utility, gap, gamma, *, harbor):
     loss[active].sum().backward()
     assert not logits.grad[~active].any()
     return torch.cat(batch["returns"])[active], advantages[active], logits.grad[active]
+
+
+@pytest.mark.property
+@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    masks=st.lists(st.lists(st.integers(0, 1), min_size=1, max_size=6).filter(any), min_size=1, max_size=4),
+    gamma=st.sampled_from([0.0, 0.5, 0.99, 1.0]),
+)
+@example(masks=[[1, 1], [0, 1], [1, 1, 0]], gamma=0.5)
+def test_a_split_rollout_has_the_returns_of_one_row(dispatch_returns, without_torch_compile, masks, gamma):
+    types = pytest.importorskip("slime.utils.types", reason="requires the Slime runtime")
+    compute, defaults = dispatch_returns
+    args = Namespace(**{**vars(defaults), "gamma": gamma, "reef_harbor_task": True, "normalize_advantages": False})
+
+    def returns(rows):
+        fields = RolloutFields(
+            tuple(
+                SampleFields((1, *row), len(row), tuple(row), (0.0,) * len(row), 2.0, "completed", False)
+                for row in rows
+            )
+        )
+        samples = apply_rollout(types.Sample(index=0, metadata={}), fields, action_discount=gamma)
+        assert all(sample.metadata.get("raw_reward", sample.reward) == 2.0 for sample in samples)
+        batch = {
+            "rewards": [sample.reward for sample in samples],
+            "response_lengths": [sample.response_length for sample in samples],
+            "total_lengths": [len(sample.tokens) for sample in samples],
+            "log_probs": [torch.zeros(sample.response_length) for sample in samples],
+            "loss_masks": [torch.tensor(sample.loss_mask) for sample in samples],
+        }
+        compute(args, batch)
+        active = torch.cat(batch["loss_masks"]).bool()
+        return torch.cat(batch["returns"])[active]
+
+    torch.testing.assert_close(returns(masks), returns([[value for mask in masks for value in mask]]))
 
 
 @pytest.mark.property

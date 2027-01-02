@@ -8,7 +8,7 @@ implementations may use a database transaction or a recoverable journal.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -290,7 +290,21 @@ class ScenarioStorage(ABC):
         """Release shared storage resources; repeated closes are harmless."""
 
 
+class OwnerReads(ABC):
+    """Optional capability of a ``ScenarioStorage``: reads across its scenarios, for the listings of an owner.
+
+    A storage that has it also extends this class; a caller checks with ``isinstance``. No read opens a session, creates
+    the storage of a scenario, or loads one.
+    """
+
+    @abstractmethod
+    def stored_owners(self, scenarios: Collection[str]) -> dict[str, str]:
+        """The owner of each of ``scenarios`` that has stored state: the owner in its settings, or its own name when
+        they give none. A scenario that is archived, or that has no stored state yet, is left out."""
+
+
 __all__ = [
+    "OwnerReads",
     "ScenarioSettings",
     "ScenarioStorage",
     "ScenarioStore",

@@ -19,20 +19,24 @@ from itertools import batched
 from typing import Literal
 
 from reef.core.trajectory.atif import source_record_id
-from reef.protocol.training.job_data import JobData, trajectories
+from reef.protocol.training.job_data import JobData, group_attempts, trajectories
 
-#: The rows one optimizer step keeps together: each sample alone, or the samples of one comparison set.
-RolloutUnit = Literal["sample", "comparison_set"]
+#: The rows one optimizer step keeps together: each sample alone, the segments of one attempt (``group_attempts``), or
+#: the samples of one comparison set.
+RolloutUnit = Literal["sample", "attempt", "comparison_set"]
 
 
 def rollout_ids(data: JobData, unit: RolloutUnit) -> list[int]:
-    """One rollout id per trajectory of ``data``: its own index, or its comparison set's.
+    """One rollout id per trajectory of ``data``: its own index, its attempt's, or its comparison set's.
 
-    A trajectory without a comparison set is its own rollout under either unit.
+    A trajectory without a comparison set is its own rollout under ``comparison_set``. ``ValueError``: under
+    ``attempt``, a segment mark is malformed (``group_attempts``).
     """
     samples = trajectories(data)
     if unit == "sample":
         return list(range(len(samples)))
+    if unit == "attempt":
+        return [index for index, attempt in enumerate(group_attempts(samples)) for _ in attempt]
     groups: dict[tuple[str, str | int], int] = {}
     return [
         groups.setdefault(("group", item.group_id) if item.group_id is not None else ("sample", index), len(groups))

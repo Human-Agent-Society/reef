@@ -663,7 +663,7 @@ def test_purge_rows_compiles_for_postgresql():
     from sqlalchemy import MetaData, delete, tuple_
     from sqlalchemy.dialects import postgresql
 
-    from reef.storage.sql.data.schema import data_tables
+    from reef.storage.sql.data.tables import data_tables
 
     deleted = data_tables(MetaData(), sqlite=False)[10]
     statement = (

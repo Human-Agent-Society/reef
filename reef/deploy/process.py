@@ -31,8 +31,8 @@ _PROCESS_REAP_TIMEOUT = 5
 
 def log_status(message: str) -> None:
     """Print one status line of the deployment to stderr."""
-    # A terminal that hung up fails every write. The stack still has to stop, and the logs stay in the run directory.
-    with contextlib.suppress(OSError):
+    # A hung-up terminal raises OSError, a closed stream ValueError. Neither should interrupt cleanup.
+    with contextlib.suppress(OSError, ValueError):
         print(f"[reef] {message}", file=sys.stderr)
 
 

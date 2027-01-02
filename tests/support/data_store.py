@@ -105,15 +105,16 @@ def rollout_call(
     attempt: int,
     index: int,
     *,
+    repeat: int = 0,
     caller: str = "agent",
     status: int = 200,
     tokens: tuple[int | None, int | None] = (3, 2),
     scenario: str = "coding",
 ) -> NewItem:
-    """The record item of call ``index`` of ``caller`` of attempt ``attempt`` of rollout ``(task_index, 0)`` of
+    """The record item of call ``index`` of ``caller`` of attempt ``attempt`` of rollout ``(task_index, repeat)`` of
     evaluation ``e1`` of ``scenario``, without bodies."""
     summary = EvaluationCallSummary(
-        task_index, 0, attempt, index, "/v1/chat/completions", status, 10.0, 0.5, *tokens,
+        task_index, repeat, attempt, index, "/v1/chat/completions", status, 10.0, 0.5, *tokens,
         "stop" if status == 200 else None, 0, caller,
     )  # fmt: skip
     return evaluation_call_item(scenario, "a1", "e1", EvaluationCall(summary, None, None))

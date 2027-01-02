@@ -12,7 +12,7 @@ import shutil
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
@@ -35,7 +35,7 @@ from reef.storage.scenario.item_storage import ItemScenarioStorage
 from reef.storage.scenario.observer import CommitObserver
 from reef.storage.scenario.record_items import ItemRecordStore
 from reef.storage.scenario.state_documents import StateStorageReads
-from reef.storage.scenario.store import ScenarioSettings
+from reef.storage.scenario.store import OwnerReads, ScenarioSettings
 from reef.storage.scenario.task_import import TaskImport
 from reef.storage.sql.data.store import SQLiteDataStore
 from reef.storage.sql.scenario.commits import SQLCommitHistory, commit_table
@@ -370,7 +370,7 @@ class SQLiteScenarioDatabase(SQLScenarioDatabase):
 MAX_CACHED_SETTINGS_DATABASES = 64
 
 
-class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
+class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins, OwnerReads):
     """Open hashed SQLite database paths and manage their lifecycle.
 
     Each scenario has one database file for its commits, settings, state documents, training state and evaluations.
@@ -483,6 +483,10 @@ class SQLiteScenarioStorage(ItemScenarioStorage, EvaluationTaskPins):
                     self.evict_settings_database(key)
                     return None
                 raise
+
+    def stored_owners(self, scenarios: Collection[str]) -> dict[str, str]:
+        found = ((scenario, self.stored_settings(scenario)) for scenario in scenarios)
+        return {scenario: settings.owner or scenario for scenario, settings in found if settings is not None}
 
     def holds_scenario(self, scenario: str) -> bool:
         # The lock makes an archive of this storage end first.
