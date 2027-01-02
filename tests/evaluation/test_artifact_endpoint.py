@@ -25,12 +25,11 @@ from reef.evaluation.service import artifact_endpoint
 from reef.evaluation.service.artifact_endpoint import ArtifactEndpoint, ProviderCooldowns, refusal_limit
 from reef.evaluation.service.artifact_endpoint_server import CLOSED_ERROR
 from reef.harness.capture import CaptureProxy
-from reef.inference.chat import TokenNativeChatHandler
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
-from reef.inference.engines.sglang.chat import SGLangGenerateClient
+from reef.inference.engines.sglang.chat import SGLangInferenceHandler
 from reef.inference.types import REQUEST_SESSION_KEY, InferenceArtifact, InferenceStream, RequestRefusedError
 from tests.support.polling import wait_until
-from tests.support.tokenizers import FakeTokenizer
+from tests.support.tokenizers import FakeTokenizer, NoTemplateTokenizer, SizedTokenizer
 
 
 class RefusingHandler(InferenceHandler):
@@ -302,30 +301,50 @@ def test_only_a_failure_of_the_engine_is_a_server_error(calls) -> None:
     assert len(handler.payloads) == len(calls) and runtime.inference_admission_status == IDLE
 
 
+FUNCTION = {"type": "function", "function": {"name": "f"}}
+
+
 class BatchTokenizer(FakeTokenizer):
     def apply_chat_template(self, messages, **kwargs):
         return [[10], [11]]
 
 
 @pytest.mark.parametrize(
-    "tokenizer, defaults, changes, status",
+    "tokenizer, defaults, changes, status, reason",
     [
-        (FakeTokenizer(), {}, {"messages": [{"role": 1}]}, 400),
-        (FakeTokenizer(), {}, {"tools": "all"}, 400),
-        (FakeTokenizer(), {}, {"tools": [{"type": "function", "function": {"name": "f"}}]}, 502),
-        (BatchTokenizer(), {}, {}, 502),
-        (None, {}, {}, 502),
-        (FakeTokenizer(), {"min_new_tokens": 9}, {"max_tokens": 8}, 502),
-        (FakeTokenizer(), {"max_new_tokens": 8}, {"max_tokens": -1}, 400),
+        (FakeTokenizer(), {}, {"messages": [{"role": 1}]}, 400, "role"),
+        (FakeTokenizer(), {}, {"tools": "all"}, 400, "tools"),
+        (FakeTokenizer(), {}, {"tools": [FUNCTION]}, 502, "tool"),
+        (BatchTokenizer(), {}, {}, 502, "batched token"),
+        (None, {}, {}, 502, "needs a model_path or a tokenizer"),
+        (NoTemplateTokenizer(), {}, {}, 502, "no chat template"),
+        (NoTemplateTokenizer(), {}, {"chat_template_kwargs": {"documents": [1]}}, 502, "no chat template"),
+        (NoTemplateTokenizer(), {}, {"chat_template_kwargs": {"chat_template": "x", "documents": [1]}}, 400, "text"),
+        (SizedTokenizer(), {"stop_token_ids": [100]}, {}, 502, "sampling defaults are not valid"),
+        (SizedTokenizer(), {"stop_token_ids": [100]}, {"stop_token_ids": [101]}, 400, "outside the vocabulary"),
+        (FakeTokenizer(), {"max_new_tokens": 8}, {"max_tokens": -1}, 400, "max_"),
     ],
-    ids=["message", "tools", "no tool parser", "token batch", "no tokenizer", "default", "sampling"],
+    ids=[
+        "message",
+        "tools",
+        "no tool parser",
+        "token batch",
+        "no tokenizer",
+        "no template",
+        "no template for documents",
+        "documents",
+        "default",
+        "own value",
+        "sampling",
+    ],
 )
-def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(tokenizer, defaults, changes, status) -> None:
+def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(
+    tokenizer, defaults, changes, status, reason
+) -> None:
     """An evaluation blames the agent for a 400, so a 400 must come from the body of the call."""
-    handler = TokenNativeChatHandler(
+    handler = SGLangInferenceHandler(
         "http://engine.invalid",
-        client=SGLangGenerateClient(),
-        model_path=None,
+        model_path="",
         tokenizer=tokenizer,
         sampling_defaults=defaults,
     )
@@ -333,7 +352,10 @@ def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(tokenizer, de
     runtime, _ = scripted()
     runtime.handler = handler
     with ArtifactEndpoint(runtime, ARTIFACT) as endpoint:
-        assert asyncio.run(endpoint.answer(PATH, body))[0] == status
+        answered_status, answer = asyncio.run(endpoint.answer(PATH, body))
+        assert answered_status == status
+        # The reason is that of the preparation, so no case passes because the engine cannot be reached.
+        assert reason in answer["error"]["message"]
 
 
 def refused(status: int, **fields: Any) -> UpstreamStatusError:

@@ -12,7 +12,7 @@ from hypothesis import strategies as st
 from reef.inference.engines.sglang.chat import SGLangGenerateClient, SGLangInferenceHandler
 from reef.inference.engines.sglang.sampling import SAMPLING_FIELDS
 from reef.inference.types import HandlerFaultError
-from tests.support.tokenizers import FakeTokenizer
+from tests.support.tokenizers import SizedTokenizer
 
 pytestmark = pytest.mark.property
 
@@ -125,11 +125,6 @@ def test_the_number_of_alternatives_keeps_to_the_chat_api_limit(count):
     else:
         with pytest.raises(ValueError, match="top_logprobs must be an integer from 0 to 20"):
             client.sampling_params(request, {})
-
-
-class SizedTokenizer(FakeTokenizer):
-    def __len__(self) -> int:
-        return 100
 
 
 @given(st.lists(st.integers(0, 2**31 - 1), max_size=4))

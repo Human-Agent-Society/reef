@@ -224,6 +224,20 @@ def template_kwargs_of(value: Any, label: str) -> dict[str, Any]:
 SERVING_SAMPLING_FIELDS = ("temperature", "top_p", "top_k")
 
 
+def lacks_chat_template(tokenizer: Any, render_kwargs: Mapping[str, Any], error: ValueError) -> bool:
+    """Whether ``error``, from ``tokenizer.apply_chat_template``, says that the tokenizer has no template to render
+    with. The lookup of ``transformers`` then fails with the same text. A tokenizer that renders without a template
+    may fail in this lookup too, but with another text than its own errors."""
+    lookup = getattr(tokenizer, "get_chat_template", None)
+    if lookup is None:
+        return False
+    try:
+        lookup(render_kwargs.get("chat_template"), render_kwargs.get("tools"))
+    except ValueError as missing:
+        return str(missing) == str(error)
+    return False
+
+
 @contextmanager
 def preparing_request() -> Iterator[None]:
     """Code that reads the body of a call: a ``ValueError`` in it is a ``RequestRefusedError``, except a
@@ -713,6 +727,10 @@ class TokenNativeChatHandler(HttpInferenceHandler):
                 # A template that refuses the messages raises, as the transformers one does: the caller's messages are
                 # the fault, so the reason of the template goes to the caller as a 400.
                 raise ValueError(f"the model's chat template refuses these messages: {exc}") from exc
+            except ValueError as exc:
+                if lacks_chat_template(tokenizer, render_kwargs, exc):
+                    raise HandlerFaultError(f"the model has no chat template for a request: {exc}") from exc
+                raise
         if encoder is not None:
             # The encoder gives a list of ints, so the checks below, which read each ID of a long prompt, are not needed.
             prompt_ids = encoder.encode(rendered)
