@@ -46,8 +46,13 @@ def test_a_deep_value_is_written(depth: int) -> None:
     assert json.loads(json_body(value)) == value
 
 
-def test_a_number_that_is_not_finite_becomes_null() -> None:
-    assert json_body([math.nan, math.inf, -math.inf]) == b"[null,null,null]"
+@given(number=st.sampled_from([math.nan, math.inf, -math.inf]), beside=VALUES)
+@example(number=math.inf, beside=2**64)
+@example(number=math.nan, beside="\ud800")
+@example(number=-math.inf, beside="NaN")
+def test_a_number_that_is_not_finite_becomes_null_beside_any_value(number: float, beside: object) -> None:
+    received = json.loads(json_body({"score": [number], "beside": beside}))
+    assert repr(received) == repr({"score": [None], "beside": json.loads(json.dumps(beside))})
 
 
 def test_a_value_that_json_refuses_is_refused() -> None:

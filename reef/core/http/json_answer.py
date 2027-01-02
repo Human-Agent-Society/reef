@@ -23,7 +23,12 @@ def json_body(value: object) -> bytes:
             value, option=orjson.OPT_NON_STR_KEYS | orjson.OPT_PASSTHROUGH_DATACLASS | orjson.OPT_PASSTHROUGH_DATETIME
         )
     except orjson.JSONEncodeError:
-        return json.dumps(value).encode("ascii")
+        pass
+    try:
+        return json.dumps(value, allow_nan=False).encode("ascii")
+    except ValueError:
+        # Reading the text back turns each NaN and infinity into None, at any depth.
+        return json.dumps(json.loads(json.dumps(value), parse_constant=lambda _: None)).encode("ascii")
 
 
 def json_response(value: object, *, status: int = 200, headers: Mapping[str, str] | None = None) -> web.Response:
