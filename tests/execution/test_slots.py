@@ -70,7 +70,9 @@ class Provider:
             return
         # A process that holds nothing keeps one slot, so only the wait of each refused item limits its tries.
         self.refusals += self.running[process] > 0
-        self.limits[process].refused()
+        limit = self.limits[process]
+        others = min(limit.limit, limit.taken) - 1
+        assert limit.refused() == max(others, 1), "the other work in the slots keeps its place"
         self.leaving[process] += 1
 
     def leave(self, process: int) -> None:
@@ -89,7 +91,6 @@ class Provider:
         for limit, asking, running, leaving, looking in counts:
             assert limit.taken == asking + running + leaving + looking
             assert 1 <= limit.limit <= limit.maximum
-            assert limit.limit >= running, "the limit counts every sandbox that the provider gave"
             assert FIRST_RAISE_WAIT_S <= limit.raise_wait_s <= LONGEST_RAISE_WAIT_S
 
 
