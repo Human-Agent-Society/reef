@@ -1,5 +1,9 @@
 tests/artifact/test_reef_artifacts.py
 tests/artifact/test_reef_git_lfs.py
+tests/artifact/test_reef_git_lfs_content.py
+tests/artifact/test_reef_git_lfs_durability.py
+tests/artifact/test_reef_git_lfs_reclamation.py
+tests/artifact/test_reef_git_lfs_workspaces.py
 tests/artifact/test_snapshot_components.py
 tests/artifact/test_custom_repository_backend.py
 tests/artifact/test_scenario_components.py
@@ -44,12 +48,15 @@ tests/harness/test_harness_tree.py
 tests/harness/test_model_binding.py
 tests/harness/test_native_enforce.py
 tests/harness/test_native_harness.py
+tests/harness/test_native_graph.py
+tests/harness/test_native_surrogates.py
 tests/harness/test_native_loop.py
 tests/harness/test_native_serve.py
 tests/harness/test_task_rollout_runner.py
 tests/harness/test_tree_checks.py
 tests/inference/engines/sglang/test_inference_control.py
 tests/inference/engines/sglang/test_sglang_chat_capture.py
+tests/inference/engines/sglang/test_sglang_tool_calls.py
 tests/inference/test_adapter_names.py
 tests/inference/test_adapter_residency.py
 tests/inference/test_chat_stream.py

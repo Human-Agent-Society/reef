@@ -39,6 +39,7 @@ from reef.storage.data.record_retention import RecordRetentionStore
 from reef.storage.data.sets import HOLD_ITEM_KINDS, ListedSet, ScenarioHolds, StoredSet, StoredSets, held_sets
 from reef.storage.data.task_collections import TaskCollectionStore
 from reef.storage.data.tasks import TaskFileStore
+from reef.storage.data.trajectory_writes import TrajectoryWrites
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +145,8 @@ class DataStore(ABC):
       source key. With ``scenario``, a set has only the items that the scenario uses, and a set without one is left
       out, also a stored set.
     * ``stored_sets`` keeps the stored sets of items (``StoredSets``, RFC #2047).
+    * ``trajectory_writes`` changes trajectories and their sets in one transaction (``TrajectoryWrites``, RFC #1519), and
+      replaces content under a condition (RFC #3386). It is None in a store without that capability. SQLite and PostgreSQL have it.
     * ``update(owner, item_ids, patch)`` applies one JSON merge patch to the metadata of each item, all or none
       (``patched_metadata``). An unknown ID is an ``ItemNotFoundError``. It returns the updated items, without content.
     * ``update_lists(owner, item_ids, changes)`` applies each ``ListChange`` of ``changes`` to the list under its key
@@ -617,6 +620,8 @@ class DataStore(ABC):
     holds: ScenarioHolds
     #: The stored sets of items.
     stored_sets: StoredSets
+    #: The writes that change trajectories and their sets in one transaction, or None when the store has none.
+    trajectory_writes: TrajectoryWrites | None = None
     #: The retention of record items.
     record_retention: RecordRetentionStore
     #: The call totals of evaluation rollouts.
