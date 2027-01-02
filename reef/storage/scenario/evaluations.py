@@ -15,11 +15,11 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, get_args
 
 from reef.core.errors import ResourceConflictError
 from reef.core.evaluation.policy import PolicyEvaluation
@@ -32,7 +32,8 @@ EVALUATION_STATES: tuple[EvaluationState, ...] = ("queued", "running", "finished
 #: Why Reef stopped an evaluation: a client cancelled it, too many of its rollouts failed, the service that held it
 #: stopped, or the queue no longer keeps its rollouts. The reason decides what a retry or a resume does; the error
 #: text is for people.
-EVALUATION_STOP_REASONS = ("cancelled", "failure_stop", "decided_stop", "service_stopped", "rollouts_lost")
+EvaluationStopReason = Literal["cancelled", "failure_stop", "decided_stop", "service_stopped", "rollouts_lost"]
+EVALUATION_STOP_REASONS: tuple[EvaluationStopReason, ...] = get_args(EvaluationStopReason)
 
 
 #: The start of the ``trainer`` of an evaluation that a script of a recipe round started.
@@ -81,6 +82,22 @@ class EvaluationStart:
             raise ValueError("the request fingerprint must be a SHA-256 hex string")
         if not isinstance(self.first_work_json, str) or not self.first_work_json:
             raise ValueError("the saved admission data must be a non-empty string")
+
+
+@dataclass(frozen=True)
+class AcceptedStart:
+    """The evaluation that a start ID names, and whether ``complete_start`` has yet to settle its first work item.
+
+    ``pending`` does not say what the queue holds. Control can stop between the append and ``complete_start``, and it
+    also completes an expired start without an append. The state of the evaluation gives the outcome.
+    """
+
+    start_id: str
+    evaluation_id: str
+    pending: bool
+
+    def to_json(self) -> dict[str, JsonValue]:
+        return {"start_id": self.start_id, "evaluation_id": self.evaluation_id, "pending": self.pending}
 
 
 def check_evaluation_start_id(start_id: object) -> str:
@@ -241,7 +258,7 @@ class StoredEvaluation:
 
         ``mean_score`` and ``benchmark_scores`` follow the request's collection (``EvaluationCollection``). Without
         a collection, ``mean_score`` is the mean of every rollout and ``benchmark_scores`` is empty. The answer has
-        no ``stop_reason`` and no ``served_artifact_id``.
+        no ``served_artifact_id``.
 
         By default, ``request`` has no ``task_digests``. When ``include_task_digests`` is true and the evaluation
         pinned its task files, ``request.task_digests`` is the list of accepted task-file digests: entry ``i`` is the
@@ -260,9 +277,43 @@ class StoredEvaluation:
                 [] if self.result is None or collection is None else collection.benchmark_scores(self.result.scores)
             ),
             "error": self.error,
+            "stop_reason": self.stop_reason,
             "recipe_call": None if self.recipe_call is None else self.recipe_call.to_json(),
             "labels": dict(self.labels),
         }
+
+
+@dataclass(frozen=True)
+class EvaluationPosition:
+    """The place of an evaluation in the lists, which are newest first: by ``created_at``, then by ``evaluation_id`` in
+    code point order. Both never change, and Reef makes each ID as a random UUID, so no two evaluations share a place.
+
+    Values: ``created_at`` is a finite time in seconds, and ``evaluation_id`` a non-empty string.
+    Purpose: a list reads the next page with the position of its last evaluation.
+    """
+
+    created_at: float
+    evaluation_id: str
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.created_at) or not self.evaluation_id:
+            raise ValueError("the position of an evaluation is a finite time and a non-empty ID")
+
+
+@dataclass(frozen=True)
+class EvaluationKey:
+    """What a list reads of an evaluation before it reads the request and the result, which can be large.
+
+    Values: ``position`` is its place in the lists, and ``finished_at`` as in ``StoredEvaluation``.
+    Purpose: ``EvaluationStore.newest_keys`` gives it. A reader that kept the summary of this end reads no more.
+    """
+
+    position: EvaluationPosition
+    finished_at: float | None
+
+    @property
+    def evaluation_id(self) -> str:
+        return self.position.evaluation_id
 
 
 class EvaluationStore(ABC):
@@ -349,10 +400,32 @@ class EvaluationStore(ABC):
         """At most ``limit`` evaluations for a list. Stores may leave task digests out of these requests."""
         return self.newest(limit=limit)
 
-    def newest_ends(self, *, limit: int = 50) -> tuple[tuple[str, float | None], ...]:
-        """The ``(evaluation_id, finished_at)`` of at most ``limit`` evaluations, newest ``created_at`` first. A
-        store may read them without the requests and the results, which can be large."""
-        return tuple((stored.evaluation_id, stored.finished_at) for stored in self.newest_for_list(limit=limit))
+    def newest_keys(
+        self, *, limit: int = 50, state: EvaluationState | None = None, before: EvaluationPosition | None = None
+    ) -> tuple[EvaluationKey, ...]:
+        """The keys of at most ``limit`` evaluations in the order of ``EvaluationPosition``, newest first: those in
+        ``state`` and after ``before`` in the list, when they are given. ``ValueError`` unless ``limit`` is positive.
+
+        SQL stores override this to read the keys alone; the default reads the evaluations, more of them until the page
+        is complete.
+        """
+        if limit < 1:
+            raise ValueError("limit must be a positive integer")
+        window = limit
+        while True:
+            read = self.newest_for_list(limit=window)
+            keys = newest_first(
+                EvaluationKey(EvaluationPosition(stored.created_at, stored.evaluation_id), stored.finished_at)
+                for stored in read
+                if state is None or stored.state == state
+            )
+            keys = tuple(key for key in keys if before is None or list_order(key.position) < list_order(before))[
+                :limit
+            ]
+            # An evaluation as old as the last one that was read can be missing: ``newest_for_list`` orders by time alone.
+            if len(read) < window or (len(keys) == limit and keys[-1].position.created_at > read[-1].created_at):
+                return keys
+            window *= 2
 
     def ended_progress(self, evaluation_ids: Sequence[str]) -> dict[str, tuple[float, dict[str, JsonValue] | None]]:
         """Map each requested ID with saved progress to its current finish time and progress.
@@ -439,6 +512,10 @@ class KeyedEvaluationStore(EvaluationStore):
         """
 
     @abstractmethod
+    def find_start(self, start_id: str) -> AcceptedStart | None:
+        """Find what ``start_id`` started, or return None for an unused start ID. Compare no fingerprint."""
+
+    @abstractmethod
     def start_ids(self, evaluation_ids: Sequence[str]) -> dict[str, str]:
         """Return the start ID of each of ``evaluation_ids`` that a start with an ID made, by evaluation ID."""
 
@@ -453,6 +530,16 @@ class KeyedEvaluationStore(EvaluationStore):
     @abstractmethod
     def complete_start(self, evaluation_id: str) -> None:
         """Clear the pending first work item after the work queue stores it."""
+
+
+def list_order(position: EvaluationPosition) -> tuple[float, str]:
+    """The sort key of ``position``: a later place in a list has a lower one."""
+    return position.created_at, position.evaluation_id
+
+
+def newest_first(keys: Iterable[EvaluationKey]) -> tuple[EvaluationKey, ...]:
+    """``keys`` in the order of the lists."""
+    return tuple(sorted(keys, key=lambda key: list_order(key.position), reverse=True))
 
 
 class EvaluationSource(ABC):
@@ -475,9 +562,13 @@ class EvaluationSource(ABC):
 __all__ = [
     "EVALUATION_STATES",
     "EVALUATION_STOP_REASONS",
+    "AcceptedStart",
+    "EvaluationKey",
+    "EvaluationPosition",
     "EvaluationSource",
     "EvaluationState",
     "EvaluationStateConflictError",
+    "EvaluationStopReason",
     "EvaluationStore",
     "KeyedEvaluationStore",
     "StoredEvaluation",

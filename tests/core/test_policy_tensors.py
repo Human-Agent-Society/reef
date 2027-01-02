@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 
 import pytest
@@ -8,8 +9,9 @@ from hypothesis import strategies as st
 
 from reef.core.trajectory.atif import source_record_id, trajectory_reward
 from reef.protocol.records import AgentRecord, RequestType
+from reef.protocol.training.job_data import group_attempts
 from reef.samples import recorded
-from reef.samples.recorded import make_multi_turn_policy_trajectory, make_policy_trajectory
+from reef.samples.recorded import make_policy_rows, make_policy_trajectory
 
 
 def _inference(payload) -> AgentRecord:
@@ -55,14 +57,14 @@ def test_only_recorded_tensors_train_and_numeric_coercion_never_aliases_the_inpu
     item = _inference({"messages": [{"role": "user", "content": "hi"}], "response": {"choices": [choice]}})
     sample = make_policy_trajectory(item, 1.0)
     assert all(not sample.training.get(key) for key in ("tokens", "loss_mask", "rollout_log_probs"))
-    assert make_multi_turn_policy_trajectory([item], 1.0, source_agent_record_id="r1") is None
+    with pytest.raises(ValueError, match="must name one artifact"):
+        make_policy_rows([item], 1.0, source_agent_record_id="r1")
 
     # The backend can spell a token as a float or a boolean. The next prompt repeats it as an int.
     first = _turn("i1", [True, 2.0, token], [True], [-1])
     second = _turn("i2", [1, 2, token, 4, 5.0], [1.0], [-0.5])
     saved = deepcopy([first.payload, second.payload])
-    result = make_multi_turn_policy_trajectory([first, second], 1.0, source_agent_record_id="r1")
-    assert result is not None
+    (result,) = make_policy_rows([first, second], 1.0, source_agent_record_id="r1")
     for name, expected in (
         ("tokens", [1, 2, token, 4, 5]),
         ("loss_mask", [1, 0, 1]),
@@ -79,12 +81,6 @@ def test_only_recorded_tensors_train_and_numeric_coercion_never_aliases_the_inpu
 
 # Qwen3.5's empty think block with thinking off: <think> \n\n </think> \n\n. The next prompt's history drops it.
 EMPTY_THINK = [248068, 271, 248069, 271]
-SCAFFOLD_DROPPING_ROLLOUT = [
-    _turn("i1", [10, 11, *EMPTY_THINK, 20, 21], [1, 1], [-0.1, -0.2]),
-    _turn("i2", [10, 11, 20, 21, 30, *EMPTY_THINK, 40], [1], [-0.3]),
-    _turn("i3", [10, 11, 20, 21, 30, 40, 50, *EMPTY_THINK, 60, 61], [1, 1], [-0.4, -0.5]),
-]
-
 
 IDS = st.integers(1, 90)
 PROBS = st.integers(-100, 0).map(lambda p: p / 10)
@@ -141,10 +137,7 @@ def test_the_sampler_can_drop_each_scaffold_but_the_training_transcript_keeps_ev
         if topk == "all":
             rows.extend([([], [])] * gap + candidates)
     saved = deepcopy([turn.payload for turn in turns])
-    sample = make_multi_turn_policy_trajectory(
-        turns, 0.75, source_agent_record_id="report-1", scaffold_tolerance=len(scaffold)
-    )
-    assert sample is not None
+    (sample,) = make_policy_rows(turns, 0.75, source_agent_record_id="report-1", scaffold_tolerance=len(scaffold))
     assert source_record_id(sample) == "report-1" and trajectory_reward(sample) == 0.75
     assert sample.training == {
         "tokens": tokens,
@@ -156,12 +149,10 @@ def test_the_sampler_can_drop_each_scaffold_but_the_training_transcript_keeps_ev
         "topk_log_probs": [values for _, values in rows],
     }
     if scaffold:
-        assert (
-            make_multi_turn_policy_trajectory(
-                turns, 0.75, source_agent_record_id="report-1", scaffold_tolerance=len(scaffold) - 1
-            )
-            is None
-        )
+        split = make_policy_rows(turns, 0.75, source_agent_record_id="report-1", scaffold_tolerance=len(scaffold) - 1)
+        assert [row.training["tokens"] for row in split] == [
+            turn.payload["response"]["training"]["tokens"] for turn in turns
+        ]
     if rows:
         sample.training["topk_indices"][0].clear()
         sample.training["topk_log_probs"][0].clear()
@@ -169,89 +160,98 @@ def test_the_sampler_can_drop_each_scaffold_but_the_training_transcript_keeps_ev
 
 
 @pytest.mark.property
-@given(st.lists(st.integers(6, 90), min_size=1, max_size=8), st.lists(st.integers(100, 999), min_size=1, max_size=8))
-@example([30], EMPTY_THINK)
-def test_realignment_masks_every_replacement_and_keeps_subsequent_rows_at_their_new_positions(replacement, scaffold):
-    first = _turn("i1", [1, 2, 3], [1], [-0.3], topk=[([3, 5], [-0.3, -1])])
-    tokens = [1, 2, *replacement, 4, 5]
-    second = _turn("i2", tokens, [1, 0], [-0.4, -0.5], topk=[([4, 6], [-0.4, -1]), ([5], [-0.5])])
-    result = make_multi_turn_policy_trajectory(
-        [first, second], 0.75, source_agent_record_id="report-1", realign_threshold=1
-    )
-    width = len(replacement)
-    assert result is not None and source_record_id(result) == "report-1" and trajectory_reward(result) == 0.75
-    assert result.training == {
-        "tokens": tokens,
-        "loss_mask": [0] * width + [1, 0],
-        "rollout_log_probs": [0.0] * width + [-0.4, -0.5],
-        "artifact_id": "artifact-1",
-        "turn_count": 2,
-        "topk_indices": [[]] * width + [[4, 6], [5]],
-        "topk_log_probs": [[]] * width + [[-0.4, -1], [-0.5]],
-    }
+@given(
+    st.lists(st.tuples(st.booleans(), st.lists(IDS, min_size=1, max_size=4)), min_size=1, max_size=7),
+    st.booleans(),
+)
+@example([(True, [20, 21])], False)
+@example([(False, [20]), (True, [21]), (False, [22]), (True, [23, 24])], True)
+def test_every_sampled_token_trains_once_behind_the_prompt_that_its_sampler_read(calls, topk):
+    """Each call either extends the conversation or rewrites it from the first token, as a compacted history does."""
+    turns, prompts, history, starts = [], [], [1000], []
+    for index, (rewrites, output) in enumerate(calls):
+        history = [2000 + index] if rewrites else [*history, 3000 + index]
+        if rewrites or not index:
+            starts.append(index)
+        prompts.append(history)
+        scores = [-(index + 1) / 10] * len(output)
+        heads = [([token], [score]) for token, score in zip(output, scores, strict=True)] if topk else None
+        history = [*history, *output]
+        turns.append(_turn(f"i{index}", history, [1] * len(output), scores, topk=heads))
 
-    # The next prompt trims the first output's newline too. Its whole response becomes context.
-    turns = [
-        _turn("i1", [10, *scaffold, 20, 198], [1, 1], [-0.1, -0.2]),
-        _turn("i2", [10, 20, 30, *scaffold, 40], [1], [-0.3]),
-        _turn("i3", [10, 20, 30, 40, 50, *scaffold, 60], [1], [-0.4]),
+    rows = make_policy_rows(turns, 0.5, source_agent_record_id="r1")
+
+    trained = []
+    for row in rows:
+        training = row.training
+        prompt_length = len(training["tokens"]) - len(training["loss_mask"])
+        heads = training["topk_indices"] or [None] * len(training["loss_mask"])
+        columns = zip(training["loss_mask"], training["rollout_log_probs"], heads, strict=True)
+        for position, (mask, log_prob, head) in enumerate(columns, start=prompt_length):
+            if mask:
+                trained.append((training["tokens"][:position], training["tokens"][position], log_prob))
+                assert head == ([training["tokens"][position]] if topk else None)
+            else:
+                assert log_prob == 0.0 and not head
+    assert trained == [
+        ([*prompt, *output[:offset]], token, -(index + 1) / 10)
+        for index, (prompt, (_, output)) in enumerate(zip(prompts, calls, strict=True))
+        for offset, token in enumerate(output)
     ]
-    sample = make_multi_turn_policy_trajectory(turns, 0.75, source_agent_record_id="report-1", scaffold_tolerance=8)
-    gap = len(scaffold) + 1
-    assert sample is not None and source_record_id(sample) == "report-1" and trajectory_reward(sample) == 0.75
-    assert sample.training == {
-        "tokens": [10, 20, 30, *scaffold, 40, 50, *scaffold, 60],
-        "loss_mask": [0, 0, 1] + [0] * gap + [1],
-        "rollout_log_probs": [0.0, 0.0, -0.3] + [0.0] * gap + [-0.4],
-        "artifact_id": "artifact-1",
-        "turn_count": 3,
-        "topk_indices": [],
-        "topk_log_probs": [],
-    }
+    # The rows are one attempt with one reward, and each holds its own calls.
+    assert group_attempts(rows) == (rows,)
+    assert {(source_record_id(row), trajectory_reward(row)) for row in rows} == {("r1", 0.5)}
+    assert [row.training["turn_count"] for row in rows] == [
+        end - start for start, end in zip(starts, [*starts[1:], len(calls)], strict=True)
+    ]
+    assert ("segment" in rows[0].training) == (len(rows) > 1)
 
 
-@pytest.mark.property
 @pytest.mark.parametrize(
-    ("turns", "limits"),
+    ("turns", "tolerance", "rows"),
     [
         pytest.param(
-            [_turn("i1", [1, 2, 3], [1], [-0.3]), _turn("i2", [1, 9, 3, 4], [1], [-0.4])], {}, id="another prompt"
+            [_turn("i1", [1, 2, 3, 4], [1, 1], [-0.3, -0.4]), _turn("i2", [1, 2, 4, 5, 6], [1], [-0.5])],
+            8,
+            [([1, 2, 3, 4], [1, 1]), ([1, 2, 4, 5, 6], [1])],
+            id="the template drops earlier thinking",
         ),
         pytest.param(
-            [
-                _turn("i1", [1, 2, 3], [1], [-0.3]),
-                _turn("i2", [1, 2, 3, 4], [1], [-0.4], artifact_id="artifact-2"),
-            ],
-            {},
-            id="two artifacts",
+            [_turn("i1", [1, 2, 99, 3], [1], [-0.3]), _turn("i2", [1, 2, 4], [1], [-0.4])],
+            8,
+            [([1, 2, 99, 3], [1]), ([1, 2, 4], [1])],
+            id="a shorter prompt",
         ),
         pytest.param(
-            [
-                _turn("i1", [1, 2, 3, 4, 5], [1, 1, 1], [-0.1, -0.2, -0.3]),
-                _turn("i2", [1, 2, 30, 40, 50, 6], [1], [-0.4]),
-            ],
-            {"realign_threshold": 2},
-            id="more replaced tokens than the threshold",
-        ),
-        pytest.param([_turn("i1", [1, 2], [0], [-0.1])], {}, id="no trained token"),
-        pytest.param(SCAFFOLD_DROPPING_ROLLOUT, {"scaffold_tolerance": 3}, id="a scaffold over the tolerance"),
-        pytest.param(SCAFFOLD_DROPPING_ROLLOUT, {}, id="a dropped scaffold with the default tolerance"),
-        pytest.param(
-            # Turn 2's prompt dropped scaffold 99, which the transcript keeps. Turn 3's prompt then rewrites the
-            # history before it, which the transcript cannot realign.
+            # Turn 2 dropped scaffold 99, which the row keeps. Turn 3 then rewrites the history before it.
             [
                 _turn("i1", [1, 2, 99, 3], [1], [-0.1]),
                 _turn("i2", [1, 2, 3, 4, 99, 5], [1], [-0.2]),
                 _turn("i3", [1, 7, 3, 4, 5, 6, 99, 8], [1], [-0.3]),
             ],
-            {"scaffold_tolerance": 4},
-            id="drift into a dropped scaffold",
+            4,
+            [([1, 2, 99, 3, 4, 99, 5], [1, 0, 0, 1]), ([1, 7, 3, 4, 5, 6, 99, 8], [1])],
+            id="a rewrite after a dropped scaffold",
+        ),
+        pytest.param(
+            [
+                _turn("i1", [10, *EMPTY_THINK, 20, 198], [1, 1], [-0.1, -0.2]),
+                _turn("i2", [10, 20, 30, *EMPTY_THINK, 40], [1], [-0.3]),
+                _turn("i3", [10, 20, 30, 40, 50, *EMPTY_THINK, 60], [1], [-0.4]),
+            ],
+            8,
+            [
+                ([10, *EMPTY_THINK, 20, 198], [1, 1]),
+                ([10, 20, 30, *EMPTY_THINK, 40, 50, *EMPTY_THINK, 60], [1, 0, 0, 0, 0, 0, 1]),
+            ],
+            id="a history that trims the reply",
         ),
     ],
 )
-def test_a_rollout_that_forks_or_trains_nothing_gives_no_sample(turns, limits) -> None:
-    for reward in (-1.0, 0.0, 1.0):
-        assert make_multi_turn_policy_trajectory(turns, reward, source_agent_record_id="report-1", **limits) is None
+def test_a_call_that_does_not_continue_the_row_starts_one_with_its_full_prompt(turns, tolerance, rows) -> None:
+    made = make_policy_rows(turns, 1.0, source_agent_record_id="r1", scaffold_tolerance=tolerance)
+    assert [(row.training["tokens"], row.training["loss_mask"]) for row in made] == rows
+    assert [row.training["segment"] for row in made] == [{"index": i, "count": len(rows)} for i in range(len(rows))]
 
 
 @pytest.mark.property
@@ -273,38 +273,27 @@ def check_encoding(monkeypatch: pytest.MonkeyPatch, prompt: list[int]) -> None:
     monkeypatch.setattr(recorded, "make_trajectory", _counted_trajectory)
     first = _turn("i1", [*prompt, 3], [1], [-0.3])
     second = _turn("i2", [*prompt, 3, 4, 5], [1], [-0.4])
-    assert make_multi_turn_policy_trajectory([first, second], 1.0, source_agent_record_id="r1") is not None
+    assert len(make_policy_rows([first, second], 1.0, source_agent_record_id="r1")) == 1
     assert encoded == [["i1", "i2"]]
 
     encoded.clear()
-    for last in (
-        _turn("fork", [99, *prompt[1:], 3, 4, 5], [1], [-0.4]),
-        _turn("no-prompt", [5], [1], [-0.4]),
-        _turn("not-finite", [*prompt, 3, 4, 5], [1], [float("nan")]),
-        _turn("no-log-probs", [*prompt, 3, 4, 5], [1], []),
-        _turn("other-artifact", [*prompt, 3, 4, 5], [1], [-0.4], artifact_id="artifact-2"),
+    for last, message in (
+        (_turn("no-prompt", [5], [1], [-0.4]), "call 1 of the rollout has no tensors"),
+        (_turn("not-finite", [*prompt, 3, 4, 5], [1], [float("nan")]), "call 1 of the rollout has no tensors"),
+        (_turn("no-log-probs", [*prompt, 3, 4, 5], [1], []), "only some model calls"),
+        (_turn("other-artifact", [*prompt, 3, 4, 5], [1], [-0.4], artifact_id="artifact-2"), "one artifact"),
     ):
-        assert make_multi_turn_policy_trajectory([first, last], 1.0, source_agent_record_id="r1") is None
+        with pytest.raises(ValueError, match=message):
+            make_policy_rows([first, last], 1.0, source_agent_record_id="r1")
+    for turns, reward, message in (
+        ([], 1.0, "at least one model call"),
+        ([first], float("inf"), "a finite reward"),
+        ([_turn("masked", [1, 2], [0], [-0.1])], 1.0, "no token of the rollout trains"),
+    ):
+        with pytest.raises(ValueError, match=re.escape(message)):
+            make_policy_rows(turns, reward, source_agent_record_id="r1")
     assert encoded == []
-    assert make_multi_turn_policy_trajectory([first, second], 1.0, source_agent_record_id="r1") is not None
-    assert encoded == [["i1", "i2"]]
-
-
-@pytest.mark.property
-def test_realignment_depends_on_the_first_difference_even_if_later_tokens_change() -> None:
-    for length in range(4, 13):
-        history = list(range(100, 100 + length))
-        previous = _turn("i1", history, [1] * (length - 2), [-0.1] * (length - 2))
-        for drift in range(3, length):
-            for width in {1, length - drift}:
-                rewritten = [*history[:drift], *([7] * width), *history[drift + width :], 5]
-                turns = [previous, _turn("i2", rewritten, [1], [-0.4])]
-                required = length - drift
-                for threshold in (required - 1, required, required + 1):
-                    sample = make_multi_turn_policy_trajectory(
-                        turns, 1.0, source_agent_record_id="r1", realign_threshold=threshold
-                    )
-                    if threshold < required:
-                        assert sample is None, (length, drift, width)
-                    else:
-                        assert sample is not None and sample.training["tokens"] == rewritten
+    # Each row encodes its own calls.
+    fork = _turn("fork", [99, *prompt[1:], 3, 4, 5], [1], [-0.4])
+    assert len(make_policy_rows([first, second, fork], 1.0, source_agent_record_id="r1")) == 2
+    assert encoded == [["i1", "i2"], ["fork"]]

@@ -42,7 +42,7 @@ from reef.core.work.inference import (
 )
 from reef.core.work.queue import WorkItem
 from reef.execution.workers import ItemDeferredError, ItemFailedError, QueueWorker, WorkerStoppedError
-from reef.inference.contracts import InferenceRuntime
+from reef.inference.contracts import InferenceRuntime, apply_startup_config
 from reef.inference.lifecycle import RuntimeLifecycle
 from reef.inference.startup import (
     STARTUP_FAILED_PREFIX,
@@ -728,8 +728,11 @@ class ServingWorker(QueueWorker):
         self, item: WorkItem, request: ServeRequest, runtime: InferenceRuntime, check_stop: Callable[[], None]
     ) -> ServeResult:
         """Activate the artifact of ``request``, the payload of the serving work ``item``, and serve each artifact
-        beside it, all at once when the runtime has more than one slot; return the routes. ``check_stop`` raises when
-        the work must stop."""
+        beside it; return the routes. ``check_stop`` raises when the work must stop.
+
+        The activation can replace the weights that a published route of the scenario names, and nothing can undo
+        that. So it comes last, after every other start that can fail. Without a published route, a runtime with more
+        than one slot starts everything at once."""
         artifact_id = request.artifact_id
         repository = self.repository(item.scenario)
         artifact = repository.select(request.selection)
@@ -737,16 +740,21 @@ class ServingWorker(QueueWorker):
         # The runtime reports each artifact's startup phases to the item's progress (RFC #1283).
         reporter = QueueStartupReporter(self.queue, item, self.worker_id)
         # Before the activation, so that an engine that starts for the artifact starts with the override and with the
-        # scenario's model.
+        # scenario's model. The model comes first: it can decide which engine the artifact loads into.
         serving_config = dict(request.serving_config)
-        runtime.apply_serving_config(item.scenario, serving_config)
         runtime.set_scenario_model(item.scenario, request.model)
         has_weight_component = components.loaded_component is not None
+        if components.loaded_component is None:
+            runtime.apply_serving_config(item.scenario, serving_config)
+        else:
+            active_artifact = components.component_artifact(artifact, components.loaded_component)
+            apply_startup_config(runtime, item.scenario, active_artifact, serving_config)
         # The artifacts are resolved here, so that the threads only call the runtime.
         beside_artifacts: dict[str, Artifact] = {
             name: components.component_artifact(repository.select(served.selection), served.component)
             for name, served in request.beside.items()
-            if served.component == components.loaded_component
+            # The activation serves the selected artifact, and a start of its own would need another engine.
+            if served.component == components.loaded_component and name != artifact_id
         }
 
         def activate() -> None:
@@ -780,22 +788,33 @@ class ServingWorker(QueueWorker):
                 raise ValueError("the inference runtime provides no route for a beside artifact")
             return served
 
+        beside_models: dict[str, ServedArtifact] = {}
         if runtime.serving_slots > 1 and beside_artifacts:
             # Each call runs in a copy of this context, which binds the item's stop event and redeploy flag.
             with ThreadPoolExecutor(min(runtime.serving_slots, 1 + len(beside_artifacts))) as pool:
-                active_start = pool.submit(copy_context().run, activate)
+                replaces_route = bool(self.routes.read_scenario(item.scenario))
+                active_start = None if replaces_route else pool.submit(copy_context().run, activate)
                 served_beside = {
                     name: pool.submit(copy_context().run, serve_beside, name) for name in beside_artifacts
                 }
-                active_start.result()
+                if active_start is not None:
+                    active_start.result()
                 beside_models = {name: future.result() for name, future in served_beside.items()}
-        else:
-            activate()
-            beside_models = {}
-            for name in beside_artifacts:
+            if active_start is None:
                 check_stop()
+                activate()
+        else:
+            for name in beside_artifacts:
                 beside_models[name] = serve_beside(name)
-        check_stop()
+                check_stop()
+            activate()
+        try:
+            check_stop()
+        except ItemFailedError:
+            # The published route names replaced weights, and the newer request can still fail. So the routes of what
+            # serves now publish first (``ServingRequests.complete_request``).
+            if not self.published_route_ended(item.scenario, runtime):
+                raise
         if has_weight_component:
             active = runtime.served_artifact(artifact_id, item.scenario)
         else:
@@ -815,6 +834,14 @@ class ServingWorker(QueueWorker):
                 # The endpoint model answers this artifact too. Its route keeps the artifact's own ID.
                 models[beside_name] = ServedArtifact(beside_name, active.url, active.model_name)
         return ServeResult(models)
+
+    def published_route_ended(self, scenario: str, runtime: InferenceRuntime) -> bool:
+        """Whether a published route of ``scenario`` names weights that ``runtime`` no longer serves. False for a
+        scenario without a weight component, whose routes name no weights."""
+        return scenario_components(self.live).loaded_component is not None and any(
+            runtime.served_artifact(route.artifact_id, scenario) != route
+            for route in self.routes.read_scenario(scenario).values()
+        )
 
     def repository(self, scenario: str) -> Repository:
         """The repository of ``scenario``, which this worker keeps while its backend stays. Slots share it: calls for

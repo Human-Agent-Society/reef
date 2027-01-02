@@ -11,7 +11,7 @@ import asyncio
 import re
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +65,13 @@ from reef.control.operations.data_tasks import (
     replace_task_item,
     replace_task_reference,
 )
-from reef.control.operations.data_transfer import item_archive, start_transfer, transfer_status
+from reef.control.operations.data_transfer import (
+    ItemArchive,
+    item_archive,
+    referenced_item,
+    start_transfer,
+    transfer_status,
+)
 from reef.control.operations.tasks import DEFAULT_MAX_TASK_ARCHIVE_BYTES
 from reef.core.errors import RequestStatusError
 from reef.core.http.auth import signed_download_url
@@ -73,6 +79,7 @@ from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.public import HOLD_ROUTES
 from reef.core.http.web import add_public_route
 from reef.core.work.data import INSTANCE_ID_PATTERN, MAX_QUERY_LIMIT
+from reef.protocol.samples import FILES_DIGEST_PATTERN
 
 #: The content types of a task archive.
 TASK_ARCHIVE_TYPES = frozenset({"application/gzip", "application/x-gzip"})
@@ -86,8 +93,10 @@ CHUNK_BYTES = 1024 * 1024
 MAX_CREATE_BYTES = 10 * 1024 * 1024
 #: A strong quoted validator binding a stored set incarnation ID and positive integer revision.
 VALIDATOR_ETAG_PATTERN = re.compile(r'"([^":]+):([1-9][0-9]*)"')
-#: A strong quoted validator holding a single hold generation token.
+#: A strong quoted validator holding one token: a hold generation or an item's digest.
 GENERATION_ETAG_PATTERN = re.compile(r'"([^"]+)"')
+#: An idempotency key: 1 to 256 printable ASCII characters.
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"[ -~]{1,256}")
 
 
 def parse_if_match_validator(header: str | None) -> tuple[str, int] | None:
@@ -118,19 +127,60 @@ def parse_if_match_generation(header: str | None) -> str | None:
     return match.group(1)
 
 
+def checked_digest(value: str, name: str) -> str:
+    """``value`` when it is an item's digest, 64 lowercase hexadecimal digits; else a ``ValueError`` that names
+    ``name``."""
+    if not FILES_DIGEST_PATTERN.fullmatch(value):
+        raise ValueError(f"{name} must be the digest of an item, 64 lowercase hexadecimal digits")
+    return value
+
+
+def parse_if_match_digest(headers: Sequence[str]) -> str | None:
+    """The digest of the ``If-Match`` headers ``headers`` of a request: one strong quoted ``"<digest>"`` validator, or
+    None without a header. Raise ``ValueError`` for several headers or tokens, a wildcard, a weak tag or another
+    value."""
+    if not headers:
+        return None
+    match = GENERATION_ETAG_PATTERN.fullmatch(headers[0].strip())
+    if len(headers) > 1 or match is None:
+        raise ValueError('If-Match must be a single strong quoted "<digest>" validator')
+    return checked_digest(match.group(1), "If-Match")
+
+
+def digest_etag(digest: str) -> dict[str, str]:
+    """The ``ETag`` header of an item or a download with the content ``digest``."""
+    return {"ETag": f'"{digest}"'}
+
+
+def idempotency_key(request: web.Request) -> str | None:
+    """The ``Idempotency-Key`` header of ``request``, or None without one. Raise ``ValueError`` for more than one
+    header or a key that ``IDEMPOTENCY_KEY_PATTERN`` refuses."""
+    keys = request.headers.getall("Idempotency-Key", [])
+    if not keys:
+        return None
+    if len(keys) > 1 or not IDEMPOTENCY_KEY_PATTERN.fullmatch(keys[0]):
+        raise ValueError("Idempotency-Key must be one header of 1 to 256 printable ASCII characters")
+    return keys[0]
+
+
 def download_seconds(request: web.Request) -> int:
     """The life of a signed download URL that ``request`` asks for: ``expires_in`` seconds, one hour by default."""
     return query_int(request, "expires_in", 3600)
 
 
-async def archive_response(request: web.Request, archive: Callable[[Path], tuple[Path, str]]) -> web.StreamResponse:
+async def archive_response(request: web.Request, archive: Callable[[Path], ItemArchive]) -> web.StreamResponse:
     """The file that ``archive`` writes into the new temporary directory that it gets, as a download in chunks.
-    ``archive`` runs in a worker thread and returns the file and its media type (``item_archive``). The directory is
-    removed after the last chunk."""
+    ``archive`` runs in a worker thread (``item_archive``). The ``ETag`` is the item's digest. The directory is removed
+    after the last chunk."""
     with tempfile.TemporaryDirectory(prefix="reef-item-archive-") as work:
-        file, media_type = await asyncio.to_thread(archive, Path(work))
+        made = await asyncio.to_thread(archive, Path(work))
+        file = made.file
         response = web.StreamResponse(
-            headers={"Content-Type": media_type, "Content-Disposition": f'attachment; filename="{file.name}"'}
+            headers={
+                "Content-Type": made.media_type,
+                "Content-Disposition": f'attachment; filename="{file.name}"',
+                **digest_etag(made.digest),
+            }
         )
         response.content_length = file.stat().st_size
         if request.method == "HEAD":
@@ -247,6 +297,7 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
             limit=query_int(request, "limit", MAX_QUERY_LIMIT),
             content=content == 1,
             before=query_int(request, "before", 0) or None,
+            max_bytes=query_int(request, "max_bytes", 0) if "max_bytes" in request.query else None,
         )
         return web.json_response(listing)
 
@@ -305,11 +356,15 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
 
     async def replace_task(request: web.Request) -> web.Response:
         """Replace a task item's files with the task directory of a tar.gz body (RFC #1359), or by reference to the
-        files in the task file store."""
+        files in the task file store; with ``If-Match``, only while the item has that digest (RFC #1557)."""
         owner, item_id = request.match_info["owner"], request.match_info["item_id"]
+        expected = parse_if_match_digest(request.headers.getall("If-Match", ()))
         if request.content_type == TASK_REFERENCE_TYPE:
             body = await read_object(request)
-            return web.json_response(await asyncio.to_thread(replace_task_reference, data, owner, item_id, body))
+            receipt = await asyncio.to_thread(
+                replace_task_reference, data, owner, item_id, body, expected_digest=expected
+            )
+            return web.json_response(receipt, headers=digest_etag(receipt["item"]["digest"]))
         if request.content_type not in TASK_ARCHIVE_TYPES:
             raise web.HTTPUnsupportedMediaType(
                 text="a task's files come as a tar.gz archive with Content-Type application/gzip, or as a reference"
@@ -319,9 +374,9 @@ def register_item_routes(app: web.Application, data: DataAccess, max_task_archiv
             request,
             "task.tar.gz",
             max_task_archive_bytes,
-            lambda archive: replace_task_item(data, owner, item_id, archive),
+            lambda archive: replace_task_item(data, owner, item_id, archive, expected_digest=expected),
         )
-        return web.json_response(receipt)
+        return web.json_response(receipt, headers=digest_etag(receipt["item"]["digest"]))
 
     async def sync(request: web.Request) -> web.Response:
         body = await read_object(request)
@@ -361,7 +416,9 @@ def register_transfer_routes(app: web.Application, data: DataAccess) -> None:
     async def start(request: web.Request) -> web.Response:
         body = await read_object(request)
         segment = request.match_info["transfer"]
-        status = await asyncio.to_thread(start_transfer, data, request.match_info["owner"], segment, body)
+        status = await asyncio.to_thread(
+            start_transfer, data, request.match_info["owner"], segment, body, key=idempotency_key(request)
+        )
         return web.json_response(status, status=202)
 
     async def transfer(request: web.Request) -> web.Response:
@@ -460,12 +517,22 @@ def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
     """The routes of one item, by its ID: download its content, read it, and delete it."""
 
     async def archive(request: web.Request) -> web.StreamResponse:
-        """A task's files as tar.gz, or another item's content as JSON; with ``signed=1``, a signed URL of it."""
+        """A task's files as tar.gz, or another item's content as JSON; with ``signed=1``, a signed URL of it. With
+        ``digest``, only while the item has that digest: the signature covers it, so the URL checks it again."""
+        owner, item_id = request.match_info["owner"], request.match_info["item_id"]
+        # An empty digest is refused too: the signature does not cover it, and it would check nothing.
+        expected = checked_digest(request.query["digest"], "digest") if "digest" in request.query else None
         if request.query.get("signed") == "1":
             url, expires_at = signed_download_url(request, download_seconds(request))
+            if expected is not None:
+                await asyncio.to_thread(
+                    referenced_item, data, owner, item_id, reference=True, expected_digest=expected
+                )
             return web.json_response({"url": url, "expires_at": expires_at})
-        owner, item_id = request.match_info["owner"], request.match_info["item_id"]
-        return await archive_response(request, lambda work: item_archive(data, owner, item_id, work, reference=True))
+        return await archive_response(
+            request,
+            lambda work: item_archive(data, owner, item_id, work, reference=True, expected_digest=expected),
+        )
 
     async def read(request: web.Request) -> web.Response:
         item = await asyncio.to_thread(
@@ -475,7 +542,7 @@ def register_one_item_routes(app: web.Application, data: DataAccess) -> None:
             request.match_info["item_id"],
             reference=request.query.get("reference") == "1",
         )
-        return web.json_response(item)
+        return web.json_response(item, headers=digest_etag(item["digest"]))
 
     async def delete(request: web.Request) -> web.Response:
         receipt = await asyncio.to_thread(

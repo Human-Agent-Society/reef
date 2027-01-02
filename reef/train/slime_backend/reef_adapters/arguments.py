@@ -102,6 +102,9 @@ class SlimeArguments(Namespace):
     # Slime's --train-env-vars: environment variables of the training workers, over the Ray cluster's.
     train_env_vars: dict[str, str]
     advantage_estimator: str
+    # Slime's discount of the reward, which its reinforce_plus_plus returns read, unless a function of the job's own does.
+    gamma: float = 1.0
+    custom_advantage_function_path: str | None = None
     reef_harbor_task: bool = False
     # Slime's native options that a task job reads (reef.train.slime_backend.rollouts).
     rewards_normalization: bool
@@ -114,8 +117,18 @@ class SlimeArguments(Namespace):
     data_source_path: str | None
     rollout_function_path: str
     partial_rollout: bool
+    # Slime's --flush-cache-interval: 1 aborts the running model calls at each weight update, and another value pauses them.
+    flush_cache_interval: int = 1
+    # Slime's --fully-async-group-prefetch-factor: the batches of task groups that overlapping rollouts run ahead.
+    fully_async_group_prefetch_factor: int = 1
+    # Slime's --use-tis: the loss of each token is weighted by its probability now over the one that sampled it.
+    use_tis: bool = False
+    # Slime's --use-rollout-logprobs: the loss compares the weights with those that sampled the tokens.
+    use_rollout_logprobs: bool = False
+    pg_loss_type: str | None = None
     dynamic_sampling_filter_path: str | None
     use_rollout_routing_replay: bool
+    log_passrate: bool
     use_score_centering: bool
     rollout_temperature: float
     rollout_top_p: float

@@ -3,6 +3,9 @@
 import json
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+from reef_client.provider_protocol import frame_data
 
 from reef.inference.key_redaction import KeyRedaction
 from tests.support.json_reads import count_json_reads
@@ -21,6 +24,17 @@ def test_a_key_of_digits_that_comes_back_as_a_number_is_hidden() -> None:
         assert "123456789" not in redaction.message(json.dumps(error))
         assert "123456789" not in json.dumps(shown)
         error = {f"level-{depth}": [error, 7]}
+
+
+@pytest.mark.property
+@given(st.sampled_from(["\u2028", "\u2029", "\x85"]), st.text(st.characters(codec="utf-8", exclude_categories=["C"])))
+@example("\u2028", "forged")
+def test_the_message_of_an_error_event_never_names_the_event(separator: str, name: str) -> None:
+    message = f"failed{separator}event: {name}"
+    data = json.dumps({"error": {"message": message}}, ensure_ascii=False)
+    shown = KeyRedaction("sk-secret").event(f"event: error\ndata: {data}\n\n".encode())
+    assert shown.split(b"\n")[0] == b"event: error"
+    assert json.loads(frame_data(shown)) == {"error": {"message": message}}
 
 
 @pytest.mark.property

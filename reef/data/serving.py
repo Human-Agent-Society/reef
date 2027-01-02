@@ -18,7 +18,6 @@ from reef.protocol.base import JsonValue
 from reef.storage.coordination.served_models import ControlLeaseConflictError
 from reef.storage.coordination.work_queue import WorkLeaseLostError
 from reef.storage.sql.coordination.control_lease import SQLControlLease
-from reef.storage.sql.coordination.database import SERVED_SEQUENCE
 from reef.storage.sql.coordination.served_models import SQLServedModels
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
@@ -66,9 +65,9 @@ def serving_operation(
         if payload.to_json() != payload_json:
             raise ValueError("serving configuration must use its canonical format")
         number = read_int(body, "control_lease_number", minimum=1)
-        # Existing serving writes lock WORK, then SERVED, then the Control lease.
-        # Lock SERVED before checking expiry to keep that ordering on PostgreSQL.
-        with queue.database.write(SERVED_SEQUENCE) as (connection, _counter):
+        # Serving writes lock the counter of the serving queue, the served counter, then the Control lease.
+        # Lock the served counter before checking expiry to keep that ordering on PostgreSQL.
+        with queue.database.write_served() as (connection, _counter):
             current = lease.held(connection)
             if current is None or current.number != number or current.expires_at <= time.time():
                 raise ControlLeaseConflictError("serving request requires the current live Control lease")

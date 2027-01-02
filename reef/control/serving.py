@@ -133,17 +133,16 @@ class ScenarioServing(RoundActivation):
         Raise ``ScenarioNotFoundError`` for an unknown scenario, the errors of ``Scenario.resolve_artifact`` for an
         artifact that is not one of the component, and ``ValueError`` when this service does not run control or when
         an empty ``served`` comes with a ``component``. Raise ``ReefError`` when ``served`` names more artifacts than
-        the runtime keeps loaded at once (``require_served_capacity``); that check precedes every change, so the
-        scenario then serves what it served, or still serves nothing, with the same commit history, routes and
-        traffic split.
+        the runtime keeps loaded at once (``require_served_capacity``). These checks (``check_served``) precede every
+        change, so the scenario then serves what it served, or still serves nothing, with the same commit history,
+        routes and traffic split.
         """
         if self.publisher is None:
             raise ValueError("this service does not run control, so it cannot change what a scenario serves")
         if not served:
-            if component is not None:
-                raise ValueError("an empty served mapping stops the whole scenario: leave component out")
             with self.registry.lock_for(scenario):
                 current = self.registry.require(scenario)
+                self.check_served(current, served, component)
                 for artifact_id in sorted(current.artifact_catalog.served_beside()):
                     current.artifact_changes.stop_serving(artifact_id)
                 self.set_serves(current, False)
@@ -151,25 +150,12 @@ class ScenarioServing(RoundActivation):
                 self.publisher.write_traffic_weights(scenario, {})
                 self.registry.lifecycle.scenario_committed(current, publish_served=False)
                 return {"served": {}}
-        active_id = min(served, key=lambda artifact_id: (-served[artifact_id], artifact_id))
+        active_id = self.active_of(served)
         with self.registry.lock_for(scenario):
             current = self.registry.require(scenario)
-            if current.serving_config_refusal is not None:
-                raise ValueError(
-                    f"scenario {scenario!r} cannot change served artifacts: its stored serving config is refused "
-                    f"({current.serving_config_refusal})"
-                )
+            self.check_served(current, served, component)
             name = current.artifact_snapshot(active_id, component)[0]
-            for artifact_id in served:
-                current.artifact_snapshot(artifact_id, name)
-            if name != "weights" and current.missing_weights():
-                raise ReefError("select weights before serving another component")
-            self.require_served_capacity(current, name, sorted(served))
-            beside = {
-                artifact_id
-                for artifact_id, entry in current.artifact_catalog.served_beside().items()
-                if entry.component == name
-            }
+            beside = self.beside_of(current, name)
             others = set(served) - {active_id}
             # The artifact that is active now keeps its route while the new one starts.
             for artifact_id in sorted(others - beside):
@@ -183,6 +169,65 @@ class ScenarioServing(RoundActivation):
             self.publisher.write_traffic_weights(scenario, split)
             self.registry.lifecycle.scenario_committed(current, publish_served=False)
             return {"served": self.served_mapping(current)[name]}
+
+    @staticmethod
+    def active_of(served: Mapping[str, int]) -> str:
+        """The artifact that a non-empty ``served`` makes active: the one with the largest weight, the first in
+        sorted order among equals."""
+        return min(served, key=lambda artifact_id: (-served[artifact_id], artifact_id))
+
+    @staticmethod
+    def beside_of(current: Scenario, component: str) -> set[str]:
+        """The artifacts of ``component`` that ``current`` serves beside its active selection."""
+        return {
+            artifact_id
+            for artifact_id, entry in current.artifact_catalog.served_beside().items()
+            if entry.component == component
+        }
+
+    def check_served(
+        self,
+        current: Scenario,
+        served: Mapping[str, int],
+        component: str | None = None,
+        *,
+        sets_serving_config: bool = False,
+    ) -> None:
+        """Raise the error with which ``set_served`` would refuse ``served`` and ``component``, and change nothing.
+
+        The caller holds the scenario's lock. ``sets_serving_config`` says that the caller stores a checked serving
+        config before it changes what ``current`` serves, so a refused stored one does not count. A training result
+        can still start to wait for its commit after this check, and ``set_served`` then raises
+        ``CommitPendingError``.
+        """
+        if self.publisher is None:
+            raise ValueError("this service does not run control, so it cannot change what a scenario serves")
+        artifacts = current.commit_artifacts
+        if not served:
+            if component is not None:
+                raise ValueError("an empty served mapping stops the whole scenario: leave component out")
+            if current.artifact_catalog.served_beside():
+                artifacts.require_no_pending_commit("stop serving an artifact")
+            return
+        if current.serving_config_refusal is not None and not sets_serving_config:
+            raise ValueError(
+                f"scenario {current.name!r} cannot change served artifacts: its stored serving config is refused "
+                f"({current.serving_config_refusal})"
+            )
+        active_id = self.active_of(served)
+        name = current.artifact_snapshot(active_id, component)[0]
+        for artifact_id in served:
+            current.artifact_snapshot(artifact_id, name)
+        if name != "weights" and current.missing_weights():
+            raise ReefError("select weights before serving another component")
+        self.require_served_capacity(current, name, sorted(served))
+        beside, others = self.beside_of(current, name), set(served) - {active_id}
+        for artifact_id in sorted({active_id} | (others - beside)):
+            selected, _ = current.resolve_artifact(artifact_id, name)
+            if artifact_id != active_id:
+                current.artifact_changes.require_serves_beside(selected)
+        if beside != others or current.artifact_status()[name]["active"] != active_id:
+            artifacts.require_no_pending_commit("change the served artifacts")
 
     def require_served_capacity(self, current: Scenario, component: str, artifact_ids: Sequence[str]) -> None:
         """Raise ``ReefError`` when the runtime of ``current`` cannot keep ``artifact_ids`` loaded at once.

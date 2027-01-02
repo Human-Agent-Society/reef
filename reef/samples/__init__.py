@@ -3,7 +3,7 @@
 A sample is a ``TrajectorySample``, which trains directly (``reef.protocol.samples``).
 
 * ``recorded.py``: readers of recorded inferences, and the builders of policy samples. Its ``SampleAssembly`` makes a
-  report and its inference records, or the calls of a task rollout, into one policy sample, or one multi-turn sample.
+  report and its inference records into one policy sample, and the calls of a task rollout into one or more rows.
 * ``report_context.py``: one report and the calls that it scores (``ReportContext``), and the readers of its score
   and its task.
 * ``student_call.py``: the last call of a trajectory as chat messages, for a request that a teacher reads.

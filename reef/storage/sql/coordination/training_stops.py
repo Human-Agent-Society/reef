@@ -8,7 +8,7 @@ from reef.core.training_jobs import TrainingAttempt
 from reef.core.work.queue import WorkItem
 from reef.core.work.training import JOBS_QUEUE
 from reef.storage.coordination.work_queue import TrainingStops, WorkLeaseLostError
-from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkQueueBase, queue_operation
+from reef.storage.sql.coordination.work_queue_rows import SQLWorkPart, SQLWorkRows, queue_operation
 
 
 class SQLTrainingStops(TrainingStops, SQLWorkPart):
@@ -20,9 +20,9 @@ class SQLTrainingStops(TrainingStops, SQLWorkPart):
     Purpose: serialize dispatch with cancellation, then deliver without holding a lock across a backend call.
     """
 
-    def __init__(self, queue: SQLWorkQueueBase) -> None:
-        self.queue = queue
-        self.database = queue.database
+    def __init__(self, rows: SQLWorkRows) -> None:
+        self.rows = rows
+        self.database = rows.database
         self.table = self.database.tables.training_stop
 
     def key(self, attempt: TrainingAttempt) -> ColumnElement[bool]:
@@ -39,7 +39,7 @@ class SQLTrainingStops(TrainingStops, SQLWorkPart):
         if item.queue != JOBS_QUEUE or item.worker_id is None or not item.run_scope:
             raise WorkLeaseLostError("a recoverable dispatch requires a held job with a run scope")
         with self.database.connection(write=True) as connection:
-            held = self.queue.held(
+            held = self.rows.held(
                 connection, JOBS_QUEUE, item.id, item.worker_id, self.database.current_time(), claim=item
             )
             now = self.database.current_time()
@@ -75,7 +75,7 @@ class SQLTrainingStops(TrainingStops, SQLWorkPart):
         if item.queue != JOBS_QUEUE or item.worker_id is None:
             raise WorkLeaseLostError("a checkpoint refusal requires a held job")
         with self.database.connection(write=True) as connection:
-            held = self.queue.held(
+            held = self.rows.held(
                 connection, JOBS_QUEUE, item.id, item.worker_id, self.database.current_time(), claim=item
             )
             now = self.database.current_time()

@@ -137,6 +137,12 @@ Lists the owner's items in sequence order. All filters together select the items
    ``content`` : 0 or 1 : 0
        1 adds the content of each item.
 
+   ``max_bytes`` : integer : none
+       The page ends before the item that would bring its content above this many bytes. The first item always comes,
+       also when it is larger. It needs ``content=1`` and a ``kind`` other than ``record``. The bytes are those of the
+       stored JSON content in UTF-8, without the metadata. The response can be larger, because it escapes characters
+       outside ASCII. An older service ignores the parameter.
+
 **Response:** 200:
 
 .. container:: config
@@ -148,7 +154,8 @@ Lists the owner's items in sequence order. All filters together select the items
        Each ``{id, sequence, digest, metadata}``, and ``content`` when asked for.
 
    ``next`` : integer or null
-       The ``after`` or ``before`` of the next page; null when the page is not full.
+       The ``after`` or ``before`` of the next page; null when the page is not full. With ``max_bytes``, a page that
+       is not full also has it when more items follow, so read until it is null.
 
 **Errors:**
 
@@ -156,7 +163,7 @@ Lists the owner's items in sequence order. All filters together select the items
 
    400
        ``group_value`` without ``group_key``, ``split`` without ``scenario``, ``request_type`` without ``kind=record``,
-       or a value out of range.
+       ``max_bytes`` without ``content=1`` or without a ``kind`` other than ``record``, or a value out of range.
 
 **Example:**
 
@@ -271,7 +278,8 @@ Reads one item with its content.
 or ``groups/<x>``, or starts with ``sets/<x>`` reaches another route. Read such an item with `Read many items`_.
 
 **Response:** 200 with ``owner`` and the item: ``id``, ``sequence``, ``digest``, ``metadata`` and ``content``. The
-content of a task is null: `Download an item`_ gives its files.
+content of a task is null: `Download an item`_ gives its files. The response sets ``ETag`` to ``"<digest>"``. It changes
+with the content, not with the metadata. For a record, it leaves out ``created_at``.
 
 **Errors:**
 
@@ -608,18 +616,29 @@ content. ``<name>`` is the last segment of the ID.
    ``expires_in`` : integer : 3600
        With ``signed=1``: the life of the URL, 1 to 86400 seconds.
 
+   ``digest`` : string : none
+       The ``digest`` that you read. Reef sends the file, or makes the URL, only while the item has it. The URL checks
+       it again when it is opened, so it never gives a later version.
+
 **Response:** 200 with the file, or with ``{"url": string, "expires_at": number}`` (Unix seconds). A ``GET`` of ``url``
-without ``Authorization`` opens the download until ``expires_at``. Reef does not check that the item exists when it
-makes the URL.
+without ``Authorization`` opens the download until ``expires_at``. Without ``digest``, Reef does not check that the
+item exists when it makes the URL.
+
+A file comes with ``ETag: "<digest>"``, the digest of the item that it holds. Two archives of the same task can differ
+in their bytes.
 
 **Errors:**
 
 .. container:: errors
 
+   400
+       ``digest`` is not 64 lowercase hexadecimal digits, or ``expires_in`` is outside its range.
    401
        A signed URL that expired or changed, or whose token was removed. Ask for a new one.
    404
-       An unknown item. With ``signed=1``, only the returned URL gives this error.
+       An unknown item. With ``signed=1`` and no ``digest``, only the returned URL gives this error.
+   412
+       The item has another digest than ``digest`` (``precondition_failed``). Read the item again.
 
 **Example:**
 
@@ -630,8 +649,11 @@ makes the URL.
       curl -sS http://127.0.0.1:8900/reef/namespaces/my-agent/data/sum-391/archive \
         -H "Authorization: Bearer $REEF_TOKEN" -o sum-391.tar.gz
 
-The signature covers the path, the ``path`` and ``component`` queries and the expiry. Without service tokens, the URL
-has no signature.
+The signature covers the path, the ``path``, ``component`` and ``digest`` queries and the expiry. Without service
+tokens, the URL has no signature.
+
+An older service ignores ``digest`` and sends no ``ETag``, so compare the ``ETag`` of a file with the digest that you
+asked for. It refuses a signed URL with ``digest`` with 401.
 
 Group items by a metadata key
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1480,7 +1502,8 @@ Lists the benchmarks that the scenario holds directly. The benchmarks of a held 
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count, via}``; ``via`` is null for a hold that the scenario has itself.
+``{scenario, kind, name, split, item_count, via, generation}``; ``via`` is null for a hold that the scenario has itself.
+``generation`` is the value that a conditional release sends (`End a benchmark hold`_).
 
 **Example:**
 
@@ -1495,7 +1518,7 @@ Lists the benchmarks that the scenario holds directly. The benchmarks of a held 
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark",
        "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
-                  "item_count": 1, "via": null}]}
+                  "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75"}]}
 
 Hold a benchmark
 ~~~~~~~~~~~~~~~~
@@ -1565,7 +1588,7 @@ Makes a scenario use the tasks of a benchmark in one split.
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "train",
-       "item_count": 1, "via": null, "synced": true}
+       "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75", "synced": true}
 
 A scenario can hold any benchmark in ``train`` or ``eval``. The ``src`` script of a `recipe run
 <http-api-recipe-runs.rst>`__ trains on the ``train`` tasks.
@@ -1588,6 +1611,14 @@ Ends the hold of a benchmark in one split.
 
    ``split`` : string : required
        ``train`` or ``eval``.
+
+Read the hold before you send ``If-Match``, with `List held benchmarks`_. A service that does not support the header here
+ignores it and releases the hold anyway. Such a service returns holds without ``generation``, so send the header only
+when the hold has a ``generation``. During a rolling upgrade, rely on the header only after you upgrade every process
+that serves the data routes: an upgraded process can answer the read, and an older one the ``DELETE``.
+
+An older process that still writes to a shared database makes holds whose ``generation`` is null. Hold the set again to
+give such a hold a ``generation``; its uses stay as they are.
 
 **Response:** 200:
 
@@ -1640,7 +1671,8 @@ Lists the trajectory sets that a scenario holds.
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count, via}``; ``via`` is null.
+``{scenario, kind, name, split, item_count, via, generation}``; ``via`` is null. ``generation`` is the value that a
+conditional release sends (`End a trajectory set hold`_).
 
 **Example:**
 
@@ -1655,7 +1687,7 @@ Lists the trajectory sets that a scenario holds.
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "trajectory_set",
        "holds": [{"scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train",
-                  "item_count": 1, "via": null}]}
+                  "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75"}]}
 
 Hold a trajectory set
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1720,7 +1752,7 @@ Makes a scenario train on the trajectories of a set. The deployment must train w
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "trajectory_set", "name": "tickets", "split": "train",
-       "item_count": 1, "via": null, "synced": true}
+       "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75", "synced": true}
 
 End a trajectory set hold
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1740,6 +1772,10 @@ parameter:
 
    ``split`` : string : train
        Only ``train``.
+
+An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first
+(`List held trajectory sets`_), and during a rolling upgrade wait until every process that serves the data routes is
+upgraded. `End a benchmark hold`_ explains both and what to do when ``generation`` is null.
 
 **Response:** 200:
 
@@ -1792,7 +1828,8 @@ Lists the collections that a scenario holds. ``item_count`` counts each task of 
 **Request:** no body.
 
 **Response:** 200 with ``owner``, ``scenario``, ``kind`` and ``holds``. A hold is
-``{scenario, kind, name, split, item_count, via}``; ``via`` is null.
+``{scenario, kind, name, split, item_count, via, generation}``; ``via`` is null. ``generation`` is the value that a
+conditional release sends (`End a collection hold`_).
 
 **Example:**
 
@@ -1807,7 +1844,7 @@ Lists the collections that a scenario holds. ``item_count`` counts each task of 
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "collection",
        "holds": [{"scenario": "my-agent", "kind": "collection", "name": "nightly", "split": "eval",
-                  "item_count": 1, "via": null}]}
+                  "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75"}]}
 
 Hold a collection
 ~~~~~~~~~~~~~~~~~
@@ -1870,7 +1907,7 @@ to the collection or to a collection that it contains.
    .. code:: json
 
       {"owner": "my-agent", "scenario": "my-agent", "kind": "collection", "name": "nightly", "split": "eval",
-       "item_count": 1, "via": null, "synced": true}
+       "item_count": 1, "via": null, "generation": "8c1f0a6e2b7d4953a0e4c6d8f2b19e75", "synced": true}
 
 End a collection hold
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1891,6 +1928,10 @@ parameter:
 
    ``split`` : string : required
        ``train`` or ``eval``.
+
+An older service ignores ``If-Match`` here and releases the hold anyway. Look for ``generation`` in the hold first
+(`List held collections`_), and during a rolling upgrade wait until every process that serves the data routes is
+upgraded. `End a benchmark hold`_ explains both and what to do when ``generation`` is null.
 
 **Response:** 200:
 
@@ -1968,7 +2009,8 @@ scenarios a change to the set reaches, or whether a scenario still uses it.
        in two ways has two holds. A collection lists only its own holds, not holds of a collection that contains it.
 
    ``generation`` : string or null
-       Opaque incarnation token for a direct hold (``via`` is null), or null for a collection-derived hold.
+       Opaque incarnation token for a direct hold (``via`` is null). Null for a collection-derived hold, and for a
+       direct hold that an older process made (`End a benchmark hold`_).
 
 **Errors:**
 
@@ -1990,4 +2032,4 @@ scenarios a change to the set reaches, or whether a scenario still uses it.
 
       {"owner": "my-agent", "kind": "benchmark", "name": "math-hard",
        "holds": [{"scenario": "my-agent", "kind": "benchmark", "name": "math-hard", "split": "eval",
-                  "item_count": 1, "via": "nightly"}]}
+                  "item_count": 1, "via": "nightly", "generation": null}]}

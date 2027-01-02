@@ -430,6 +430,8 @@ Training requests, jobs, the training start and samples.
      - Request training
    * - `GET /reef/scenarios/{scenario}/jobs <http-api-training.rst#get-reef-scenarios-scenario-jobs>`__
      - List jobs
+   * - `GET /reef/namespaces/{owner}/jobs <http-api-training.rst#get-reef-namespaces-owner-jobs>`__
+     - List the jobs of an owner
    * - `GET /reef/scenarios/{scenario}/jobs/{job_id} <http-api-training.rst#get-reef-scenarios-scenario-jobs-job-id>`__
      - Read a job
    * - `GET /reef/scenarios/{scenario}/requests <http-api-training.rst#get-reef-scenarios-scenario-requests>`__
@@ -458,8 +460,12 @@ Start, read, cancel, retry and resume evaluations; read their rollouts, calls an
      - Start an evaluation
    * - `GET /reef/scenarios/{scenario}/evaluation-capabilities <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluation-capabilities>`__
      - Read evaluation capabilities
+   * - `GET /reef/scenarios/{scenario}/evaluation-starts/{start_id} <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluation-starts-start-id>`__
+     - Find an evaluation by its start ID
    * - `GET /reef/scenarios/{scenario}/evaluations <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations>`__
      - List evaluations
+   * - `GET /reef/namespaces/{owner}/evaluations <http-api-evaluation.rst#get-reef-namespaces-owner-evaluations>`__
+     - List the evaluations of an owner
    * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id} <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id>`__
      - Read an evaluation
    * - `GET /reef/scenarios/{scenario}/evaluations/{evaluation_id}/rollouts <http-api-evaluation.rst#get-reef-scenarios-scenario-evaluations-evaluation-id-rollouts>`__

@@ -402,7 +402,7 @@ def test_trajectory_query_cost_stays_constant_as_repeated_retention_changes_both
         assert not any("content_json" in sql for sql in statements)
         return len(statements)
 
-    engine = item_records.data.engine
+    engine = item_records.data.database.engine
     sqlalchemy.event.listen(engine, "before_cursor_execute", capture)
     try:
         links = item_records.links("math", ["call-6"])

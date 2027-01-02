@@ -302,8 +302,9 @@ def test_an_export_refuses_an_invalid_set(raw_set: object) -> None:
     with pytest.raises(MessageError, match="an export's set is an object"):
         DataExportRequest.from_json({"owner": "acme", "uri": URI, "set": raw_set})
     if isinstance(raw_set, dict) and raw_set.keys() == {"kind", "name"}:
-        with pytest.raises(MessageError, match="an export's set is an object"):
+        with pytest.raises(MessageError) as refused:
             ExportSet(raw_set["kind"], raw_set["name"])
+        assert refused.value.key == ("kind" if raw_set["kind"] != "benchmark" else "name")
 
 
 @pytest.mark.property

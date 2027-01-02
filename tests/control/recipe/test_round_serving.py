@@ -15,7 +15,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from reef.artifact.backend import DefaultStart
-from reef.control.evaluations.results import EvaluationResults
+from reef.control.evaluations.settlement.results import EvaluationResults
 from reef.control.operations import recipe_actions, recipe_sets
 from reef.control.operations.recipe_rounds import stop_recipe_run
 from reef.control.recipe.rounds.loop import RoundLoop
@@ -419,7 +419,7 @@ def test_an_evaluation_activates_no_artifact_of_a_round(tmp_path: Path) -> None:
         run.dispatcher.records.accept_request("s", body, request_id="ordinary")
         ordinary = run.ended_job("ordinary")
         results = EvaluationResults(
-            run.dispatcher.lifecycle.access, run.dispatcher.evaluation_reads, run.dispatcher.serving, 3600
+            run.dispatcher.lifecycle.access, run.dispatcher.evaluation_reads.work, run.dispatcher.serving, 3600
         )
         passed = PolicyEvaluation(
             harness=PolicyHarness("terminus-2"),

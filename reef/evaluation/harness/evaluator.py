@@ -181,7 +181,6 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         self.task_repeats = task_repeats
         self.forbid_residue = forbid_residue
         self.history = history
-        self.task_keys: dict[str, str] = {}
         # Resolving the binding here refuses an adapter without a matching model_binding before any task runs.
         models.served.config_overlays(descriptor)
         #: The served binding renders into each tree, and scorers receive all of them.
@@ -305,15 +304,11 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         return task_run.score
 
     def task_key(self, task: str) -> str:
-        """What identifies a task's content: the digest of a task directory's files, or of a prompt's text."""
-        key = self.task_keys.get(task)
-        if key is None:
-            if self.descriptor.takes_task_directory:
-                key = files_digest(Path(task))
-            else:
-                key = hashlib.sha256(task.encode("utf-8")).hexdigest()
-            self.task_keys[task] = key
-        return key
+        """What identifies a task's content: the digest of a task directory's files as they are now, or of a prompt's
+        text."""
+        if self.descriptor.takes_task_directory:
+            return files_digest(Path(task))
+        return hashlib.sha256(task.encode("utf-8")).hexdigest()
 
     def run(self, requests: Sequence[tuple[HarnessTree, str, int]], *, step: int) -> list[RunRecord]:
         """One run record per ``(tree, task, repeat)`` request, in request order.
@@ -327,7 +322,9 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         """
         context = self.context().key()
         checksums = [tree.checksum() for tree, _, _ in requests]
-        keys = [self.task_key(task) for _, task, _ in requests]
+        # The evaluator outlives a job, and a task directory can change between two calls: no key is kept after this one.
+        task_keys = {task: self.task_key(task) for task in dict.fromkeys(task for _, task, _ in requests)}
+        keys = [task_keys[task] for _, task, _ in requests]
         records: dict[int, RunRecord] = {}
         for index, (checksum, key, (_, _, repeat)) in enumerate(zip(checksums, keys, requests, strict=True)):
             if checksum not in self.history.candidates:

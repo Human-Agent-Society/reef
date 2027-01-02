@@ -17,6 +17,7 @@ from aiohttp.test_utils import TestClient
 
 from reef.control.workers.serving import QueueStartupReporter
 from reef.core.http.data import task_incarnation, task_response, utc_time
+from reef.core.work.evaluation import EVALUATION_ROLLOUT_KIND, EVALUATIONS_QUEUE, STOP_REASON_METADATA
 from reef.core.work.inference import StartupReport
 from reef.core.work.jobs import JobPayload, JobResult, StoredCheckpoint
 from reef.core.work.queue import NewWork, WorkItem, WorkLogLine
@@ -32,6 +33,7 @@ from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.data.sync import data_sync_key
+from reef.storage.sql.coordination.work_queue_claims import SQLWorkClaims
 from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 KIND = "training_job:tinker"
@@ -410,14 +412,14 @@ def test_training_record_selection_survives_remote_retention_and_restart(tmp_pat
             with closing(remote(server, "control")) as control, closing(remote(server, "training")) as training:
                 assert await asyncio.to_thread(control.read, "jobs", queued.id) is None
                 with pytest.raises(PermissionError):
-                    await asyncio.to_thread(training.retained_job_records, queued.scenario, queued.id)
+                    await asyncio.to_thread(training.job_records.retained, queued.scenario, queued.id)
                 with pytest.raises(PermissionError):
-                    await asyncio.to_thread(training.forget_job_records, queued.scenario)
-                selected = await asyncio.to_thread(control.retained_job_records, queued.scenario, queued.id)
+                    await asyncio.to_thread(training.job_records.forget, queued.scenario)
+                selected = await asyncio.to_thread(control.job_records.retained, queued.scenario, queued.id)
                 assert selected == job_records_content(queued.id, created_sequence=queued.created_sequence, attempt=1)
-                await asyncio.to_thread(control.forget_job_records, queued.scenario)
+                await asyncio.to_thread(control.job_records.forget, queued.scenario)
                 assert await asyncio.to_thread(
-                    control.retained_job_records, queued.scenario, queued.id
+                    control.job_records.retained, queued.scenario, queued.id
                 ) == job_records_content(queued.id)
 
     asyncio.run(run())
@@ -940,6 +942,32 @@ def test_explicit_cancellation_survives_reads_and_retry_clears_it(tmp_path):
     asyncio.run(run())
 
 
+def test_a_batch_cancel_sets_only_the_stop_reason_of_evaluation_items(tmp_path):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            local.append(NewWork(EVALUATIONS_QUEUE, "r1", "demo", EVALUATION_ROLLOUT_KIND, {}))
+            local.write_metadata(EVALUATIONS_QUEUE, "r1", "kept", 1)
+            local.append(job("j1"))
+            stop = {STOP_REASON_METADATA: {"reason": "cancelled", "error": "stop"}}
+            for path, body in (
+                ("evaluations", {"ids": ["r1"], "metadata": {**stop, "other": 1}}),
+                ("evaluations", {"ids": ["r1"], "metadata": {"other": 1}}),
+                ("training/jobs", {"ids": ["j1"], "metadata": stop}),
+            ):
+                response = await client.post(
+                    f"/internal/v1/{path}/cancel-batch", headers=headers(), json={**body, "reason": "stop"}
+                )
+                assert response.status == 422, await response.text()
+            assert local.read(EVALUATIONS_QUEUE, "r1").state == local.read("jobs", "j1").state == "queued"
+            with closing(remote(server, "control")) as control:
+                changed = await asyncio.to_thread(
+                    control.cancel_items, EVALUATIONS_QUEUE, ["r1"], "stop", metadata=stop
+                )
+            assert changed == 1 and local.read(EVALUATIONS_QUEUE, "r1").metadata == {"kept": 1, **stop}
+
+    asyncio.run(run())
+
+
 def test_oversized_sql_item_does_not_block_independent_claims_or_recovery(tmp_path, monkeypatch):
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
@@ -1046,6 +1074,41 @@ def test_a_replayed_claim_gives_no_lease_that_ended_while_the_item_was_read(tmp_
             monkeypatch.setattr(local, "read", slow_read)
             async with claim() as late:
                 assert late.status == 409, await late.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("looks_taken", [1, 3, 5])
+@pytest.mark.parametrize("fair_group", [{}, {"fair_group": "id_prefix"}])
+def test_a_claim_finds_work_when_others_took_the_items_that_it_read(tmp_path, monkeypatch, looks_taken, fair_group):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            local.append_many([replace(job(f"group:{number:03}"), serial_key=None) for number in range(32 * 6)])
+            read = SQLWorkClaims.next_ids
+            looks = []
+
+            def read_then_lose(claims, *args, **kwargs):
+                found = read(claims, *args, **kwargs)
+                looks.append(found)
+                if len(looks) <= looks_taken:
+                    for _ in found:
+                        claims.take("jobs", "other", [KIND])
+                return found
+
+            monkeypatch.setattr(SQLWorkClaims, "next_ids", read_then_lose)
+            reply = await client.post(
+                "/internal/v1/training/jobs/claim",
+                json={"worker_id": "w1", "backends": ["tinker"], "limit": 2, **fair_group},
+                headers=headers("training", "claim"),
+            )
+            assert reply.status == 200, await reply.text()
+            # After three looks the request reads under the lock, where nobody takes an item first.
+            taken = 32 * min(looks_taken, 4)
+            assert [entry["job_id"] for entry in (await reply.json())["assignments"]] == [
+                f"group:{taken:03}",
+                f"group:{taken + 1:03}",
+            ]
+            assert len(looks) == min(looks_taken, 3) + 1
 
     asyncio.run(run())
 
@@ -1214,22 +1277,21 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
     import sqlalchemy
 
     from reef.core.http.data import utc_time
-    from reef.storage.sql.coordination.database import WORK_SEQUENCE
 
     async def run():
         async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
-            seq_table = local.database.tables.sequence
+            seq_table = local.database.tables.queue_sequence
             req_table = local.database.tables.work_request
 
             def snapshot():
                 with local.database.read() as conn:
                     seq = conn.execute(
-                        sqlalchemy.select(seq_table.c.value).where(seq_table.c.id == WORK_SEQUENCE)
-                    ).scalar_one()
+                        sqlalchemy.select(seq_table.c.value).where(seq_table.c.queue == "jobs")
+                    ).scalar()
                     receipts = conn.execute(
                         sqlalchemy.select(sqlalchemy.func.count()).select_from(req_table)
                     ).scalar_one()
-                return int(seq), int(receipts)
+                return seq, int(receipts)
 
             # Invalid body on an empty queue still returns 422 before short-circuiting.
             bad = await client.post(
@@ -1262,9 +1324,9 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
                 json={"worker_id": "w1", "backends": ["tinker"], "limit": 1},
             )
             assert claim_resp.status == 200
+            after_claim = snapshot()
             assignment = (await claim_resp.json())["assignments"][0]
             claim = {name: value for name, value in assignment["lease"].items() if name != "expires_at"}
-            after_claim = snapshot()
             replay = await client.post(
                 "/internal/v1/training/jobs/claim",
                 headers=headers("training", "real-claim"),
@@ -1272,7 +1334,7 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
             )
             assert replay.status == 200
             assert (await replay.json())["assignments"][0]["job_id"] == "hot"
-            # Heartbeat, logs, and read-logs take no WORK_SEQUENCE and write no work_request row.
+            # Heartbeat, logs, and read-logs take no queue counter and write no work_request row.
             hb = await client.post(
                 "/internal/v1/training/jobs/hot/heartbeat",
                 headers=headers("training", "hb-1"),
@@ -1298,6 +1360,35 @@ def test_read_logs_heartbeat_logs_and_idle_polls_skip_work_sequence_and_receipts
             )
             assert log_read.status == 200
             assert snapshot() == after_claim
+
+    asyncio.run(run())
+
+
+def test_a_pending_template_keeps_its_deadline_across_the_data_service(tmp_path):
+    from reef.core.work.evaluation import EVALUATIONS_QUEUE, TASK_TEMPLATE_KIND, template_item_id
+    from reef.evaluation.service.task_templates import TemplatePendingError
+    from reef.evaluation.service.template_worker import TaskTemplateWorker
+    from tests.support.rollout_worker import OpenEndpoints, TemplateBuilds, e2b_rollout
+
+    class Builder(TemplateBuilds):
+        async def build_for_version(self, owner, scenario, task_name, task_directory, *, task_digest):
+            await self(task_directory)
+
+    value = e2b_rollout()
+    item_id = template_item_id(value.evaluation_id, value.task_index)
+    builder = Builder(TemplatePendingError(1), None)
+
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local):
+            local.append(NewWork(EVALUATIONS_QUEUE, item_id, value.scenario, TASK_TEMPLATE_KIND, value.to_json()))
+            with closing(remote(server, "evaluation")) as evaluation:
+                worker = TaskTemplateWorker(evaluation, OpenEndpoints(tmp_path / "tasks"), builder, worker_id="w")
+                assert await asyncio.to_thread(worker.run_once)
+                pending = local.read(EVALUATIONS_QUEUE, item_id)
+                assert pending.state == "queued" and "is pending" in pending.error
+                later = pending.available_at
+                taken = local.take(EVALUATIONS_QUEUE, "other", [TASK_TEMPLATE_KIND], now=later)
+                assert taken.attempt_deadline == pending.metadata["attempt_deadline"]["at"]
 
     asyncio.run(run())
 

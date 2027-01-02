@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Reef source for high-risk anti-patterns: unsafe extractall(), blocking time.sleep(), and asyncio.run() in async def."""
+"""Check Reef source for high-risk anti-patterns. Each message says what to write instead."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = ROOT / "reef"
+#: The module that holds the safe forms of ``asyncio.shield`` and of waiting for a cancelled task.
+CANCELLATION_MODULE = "reef/core/cancellation.py"
 UNSAFE_EXTRACT_FILTERS = (None, "fully_trusted")
 
 
@@ -59,6 +61,37 @@ def _unsafe_extractall(node: ast.Call) -> bool:
     return state in ("missing", "unsafe")
 
 
+def is_splitlines(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "splitlines"
+
+
+def reads_bytes(node: ast.expr) -> bool:
+    """Whether ``node`` is ``data.read_bytes().splitlines()``, whose lines end only at CR and LF."""
+    return isinstance(node, ast.Call) and ".read_bytes()" in ast.unparse(node.func)
+
+
+def reads_json_from(node: ast.AST, target: ast.expr) -> bool:
+    """Whether a ``json.loads()`` call below ``node`` reads a name that the loop ``target`` binds."""
+    names = {name.id for name in ast.walk(target) if isinstance(name, ast.Name)}
+    return any(
+        isinstance(name, ast.Name) and name.id in names
+        for call in ast.walk(node)
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "json.loads"
+        for name in ast.walk(call)
+    )
+
+
+def splits_wire_text(node: ast.AST) -> ast.expr | None:
+    """The ``splitlines()`` call below ``node`` that splits decoded bytes, or whose lines ``node`` reads as JSON."""
+    if isinstance(node, ast.Call) and is_splitlines(node) and ".decode(" in ast.unparse(node.func):
+        return node
+    loops = [node] if isinstance(node, ast.For) else getattr(node, "generators", [])
+    for loop in loops:
+        if is_splitlines(loop.iter) and not reads_bytes(loop.iter) and reads_json_from(node, loop.target):
+            return loop.iter
+    return None
+
+
 def _is_time_sleep(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Call)
@@ -77,6 +110,19 @@ def _is_asyncio_run(node: ast.AST) -> bool:
         and isinstance(node.func.value, ast.Name)
         and node.func.value.id == "asyncio"
     )
+
+
+def is_shield(node: ast.expr) -> bool:
+    return (isinstance(node, ast.Attribute) and node.attr == "shield" and ast.unparse(node.value) == "asyncio") or (
+        isinstance(node, ast.Name) and node.id == "shield"
+    )
+
+
+def suppresses_cancel(node: ast.Call) -> bool:
+    if ast.unparse(node.func) not in ("suppress", "contextlib.suppress"):
+        return False
+    names = {ast.unparse(argument).rpartition(".")[2] for argument in node.args}
+    return bool(names & {"CancelledError", "BaseException"})
 
 
 def _direct_async_calls(func: ast.AsyncFunctionDef, predicate: Callable[[ast.Call], bool]) -> list[ast.Call]:
@@ -109,6 +155,17 @@ def inspect_source(source: str, path: str) -> list[Finding]:
     tree = ast.parse(source, filename=path)
     findings: list[Finding] = []
     for node in ast.walk(tree):
+        split = splits_wire_text(node)
+        if split is not None:
+            findings.append(
+                Finding(
+                    path,
+                    split.lineno,
+                    split.col_offset + 1,
+                    "str.splitlines() also splits at U+2028 and U+0085, which JSON strings can hold; use "
+                    'read_bytes().splitlines(), split(b"\\n") or split("\\n")',
+                )
+            )
         if isinstance(node, ast.Call) and _unsafe_extractall(node):
             findings.append(
                 Finding(
@@ -116,6 +173,26 @@ def inspect_source(source: str, path: str) -> list[Finding]:
                     node.lineno,
                     node.col_offset + 1,
                     "extractall() must pass a safe filter= (not None or 'fully_trusted')",
+                )
+            )
+        elif path != CANCELLATION_MODULE and isinstance(node, ast.Call) and is_shield(node.func):
+            findings.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    "asyncio.shield() lets a cancelled caller leave running work behind; use run_to_end() of "
+                    f"{CANCELLATION_MODULE}, or await_shared() for a task that someone else keeps",
+                )
+            )
+        elif isinstance(node, ast.Call) and suppresses_cancel(node):
+            findings.append(
+                Finding(
+                    path,
+                    node.lineno,
+                    node.col_offset + 1,
+                    "suppressing CancelledError also swallows the cancel of the caller; use cancel_and_wait() of "
+                    f"{CANCELLATION_MODULE}",
                 )
             )
         elif isinstance(node, ast.AsyncFunctionDef):

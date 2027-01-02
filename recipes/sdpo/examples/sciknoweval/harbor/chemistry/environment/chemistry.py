@@ -49,7 +49,7 @@ def load_split(split: str) -> list[dict[str, Any]]:
     path = DATA_DIR / f"{split}.json"
     if not path.exists():
         raise FileNotFoundError(f"{path} is missing; the image clones the reference at its pin")
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return [json.loads(line) for line in path.read_bytes().splitlines() if line.strip()]
 
 
 def messages(row: dict[str, Any]) -> list[dict[str, str]]:

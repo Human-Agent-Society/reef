@@ -171,12 +171,12 @@ def test_job_store_owns_the_materialized_rows_across_retries(tmp_path, kind) -> 
             assert trainer.job_data.write(request) is written
             assert written.directory.reader is store.job_directories
             assert written.directory.kind == kind and written.directory.read().sample_count == 1
-            with store.transaction() as connection:
-                assert list(connection.scalars(select(store.job_directory_table.c.key))) == [
+            with store.database.transaction() as connection:
+                assert list(connection.scalars(select(store.database.job_directory_table.c.key))) == [
                     written.directory.directory_key
                 ]
-            with samples.data.transaction() as connection:
-                assert list(connection.scalars(select(samples.data.job_directory_table.c.key))) == []
+            with samples.data.database.transaction() as connection:
+                assert list(connection.scalars(select(samples.data.database.job_directory_table.c.key))) == []
             trainer.jobs.settle_commit(trainer.jobs.prepare_commit(advance_job(trainer.jobs)))
             finish(trainer)
             assert JobLoopState.from_dict(trainer.state).finished_jobs == 1

@@ -1253,6 +1253,36 @@ def test_an_npm_install_alone_adds_packages_and_commands(tmp_path, adapter: str,
         load_descriptor(write_descriptor(tmp_path, data))
 
 
+@pytest.mark.parametrize("path", ["/usr/bin/pi", "../pi", "bin/../../pi", "./bin/pi", "bin//pi", "bin/", "."])
+def test_an_install_refuses_a_binary_outside_its_prefix(tmp_path, path: str) -> None:
+    data = descriptor_data("pi")
+    data["install"] = {**data["install"], "binary_path": path}
+    with pytest.raises(DescriptorError, match=rf"'pi' install 'binary_path' '{re.escape(path)}' must be a normal"):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+@pytest.mark.parametrize("name", ["latest", "next", "main", "master", "HEAD", "stable"])
+@pytest.mark.parametrize("key", ["version", "ref", "packages"])
+def test_an_install_refuses_a_floating_name(tmp_path, key: str, name: str) -> None:
+    adapter = "pi" if key == "packages" else "hermes"
+    data = descriptor_data(adapter)
+    data["install"] = {**data["install"], key: ["tool@1.0.0", f"@scope/tool2@{name}"] if key == "packages" else name}
+    with pytest.raises(
+        DescriptorError, match=rf"'{adapter}' install '{key}'.* '{name}' must be a pin that has a digit"
+    ):
+        load_descriptor(write_descriptor(tmp_path, data))
+
+
+def test_an_install_takes_a_prerelease_a_tag_and_a_range_for_a_dependency(tmp_path) -> None:
+    data = descriptor_data("hermes")
+    pins = {"version": "1.0.0-rc.1", "ref": "v1.0.0-rc.1", "binary_path": "bin/agent"}
+    data["install"] = {**data["install"], **pins, "overrides": ["pillow>=12.2.0,<13"]}
+    install = load_descriptor(write_descriptor(tmp_path, data)).install
+    assert install is not None
+    assert {key: getattr(install, key) for key in pins} == pins
+    assert install.overrides == ("pillow>=12.2.0,<13",)
+
+
 def test_opencode_requests_rg_separately_from_its_npm_package() -> None:
     descriptor = get_adapter("opencode")
     assert descriptor.deps == ("rg",)

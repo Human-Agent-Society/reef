@@ -86,7 +86,7 @@ def test_a_malformed_sync_request_is_refused_with_the_old_error(body: dict, mess
 @pytest.mark.integration
 def test_a_sync_result_is_an_answer_or_a_refusal_as_the_worker_stored_it() -> None:
     answer = HarnessImportAnswer.from_json(ANSWER)
-    assert answer == HarnessImportAnswer("a2", "a1", True, False, ("rules.md",), ("", "notes.txt"))
+    assert answer == HarnessImportAnswer("a1", False, ("rules.md",), ("", "notes.txt"), "a2", True)
     assert HarnessSyncResult(answer).to_json() == {"answer": ANSWER}
     refused = {"refused": {"kind": "conflict", "message": "both changed rules.md"}}
     assert HarnessSyncResult(ImportRefusal("conflict", "both changed rules.md")).to_json() == refused
@@ -94,7 +94,7 @@ def test_a_sync_result_is_an_answer_or_a_refusal_as_the_worker_stored_it() -> No
         result = HarnessSyncResult.from_json(stored)
         assert result.to_json() == stored
         assert HARNESS_SYNC_CONTRACT.work_kind(HARNESS_SYNC_KIND).result_of(final(stored)) == result
-    with pytest.raises(MessageError, match="kind is one of"):
+    with pytest.raises(MessageError, match="kind must be one of"):
         HarnessSyncResult.from_json({"refused": {"kind": "busy", "message": ""}})
     with pytest.raises(MessageError, match="answer must be a JSON object"):
         HarnessSyncResult.from_json({})
@@ -157,4 +157,4 @@ def test_direct_sync_messages_must_be_readable() -> None:
         with pytest.raises(MessageError, match="answer or a refusal"):
             HarnessSyncResult(non_text)
     with pytest.raises(MessageError, match="artifact_id must be"):
-        HarnessImportAnswer("", "a1", True, False, (), ())
+        HarnessImportAnswer("a1", False, (), (), "", True)

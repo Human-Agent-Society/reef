@@ -178,7 +178,9 @@ def harness_import(
         merged = base_tree != active
         paths = tuple(sorted(tree.files))
         if tree == active:
-            return HarnessImportAnswer(parent_artifact_id, parent_artifact_id, False, merged, paths, imported.ignored)
+            return HarnessImportAnswer(
+                parent_artifact_id, merged, paths, imported.ignored, artifact_id=parent_artifact_id, changed=False
+            )
         validation = validate_tree(tree, descriptor)
         if not validation.passed:
             raise ValueError(f"the synced harness fails validation: {validation.message()}")
@@ -206,7 +208,9 @@ def harness_import(
     finally:
         artifact.discard()
     # Nothing can fail between the commit and the answer: a caller that retries on an error would sync twice.
-    return HarnessImportAnswer(published.artifact_id, parent_artifact_id, True, merged, paths, imported.ignored)
+    return HarnessImportAnswer(
+        parent_artifact_id, merged, paths, imported.ignored, artifact_id=published.artifact_id, changed=True
+    )
 
 
 def harness_artifacts(dispatcher: Dispatcher, scenario_name: str) -> dict[str, Any]:
@@ -229,7 +233,7 @@ def harness_step_records(
         job = metrics.get(TRAINING_JOB_KEY)
         if not metrics.get("step_record") or not isinstance(job, Mapping):
             return {"status": "not_recorded", "files": []}
-        content = dispatcher.coordination.work_queue.retained_job_records(scenario.name, str(job["job_id"]))
+        content = dispatcher.coordination.work_queue.job_records.retained(scenario.name, str(job["job_id"]))
         if content is None:
             return {"status": "missing", "files": []}
         try:

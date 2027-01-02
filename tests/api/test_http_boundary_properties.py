@@ -1,6 +1,7 @@
 """Exercise the public service at its request and response boundaries."""
 
 import asyncio
+from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from reef.control.api.routes.data import archive_response
 from reef.control.api.routes.evaluations import register_rollout_reads
 from reef.control.api.routes.scenarios import register_scenario_changes
 from reef.control.operations.data_sets import restore_items
+from reef.control.operations.data_transfer import ItemArchive
 from reef.core.errors import InternalError
 from reef.core.http.payload import query_int, read_body, read_object
 from reef.core.http.web import service_application
@@ -82,7 +84,7 @@ def test_head_and_download_agree_on_both_routes_across_repeated_reads(payload):
     def archive(root):
         file = root / "item"
         file.write_bytes(payload)
-        return file, "application/octet-stream"
+        return ItemArchive(file, "application/octet-stream", "0" * 64)
 
     async def download(request):
         return await archive_response(request, archive)
@@ -155,7 +157,13 @@ def test_disconnected_update_is_applied_once_and_a_second_request_still_complete
         return {}
 
     async def run():
-        dispatcher = SimpleNamespace(serving=SimpleNamespace(set_served=serve))
+        current = SimpleNamespace(
+            artifact_catalog=SimpleNamespace(served_beside=dict), commits=SimpleNamespace(lock=nullcontext())
+        )
+        dispatcher = SimpleNamespace(
+            serving=SimpleNamespace(set_served=serve, check_served=lambda *args, **options: None),
+            lifecycle=SimpleNamespace(access=SimpleNamespace(locked=lambda name: nullcontext(current))),
+        )
         app = service_application()
         register_scenario_changes(
             app,

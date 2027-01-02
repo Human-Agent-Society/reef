@@ -223,6 +223,10 @@ def test_a_named_benchmark_runs_tasks_outside_the_eval_split_and_activates_nothi
             # An evaluation that names no benchmark runs the eval split alone, and it can activate.
             ordinary = await evaluated({})
             assert ordinary["task_names"] == ["add"] and "benchmark" not in ordinary
+            # The evaluation reads as finished just before it activates the artifact.
+            async with asyncio.timeout(30):
+                while not activated:
+                    await asyncio.sleep(0.01)
             assert activated == [artifact_id]
 
     asyncio.run(run())

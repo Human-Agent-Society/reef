@@ -291,7 +291,8 @@ Slime retention keeps the checkpoint that the next job starts from. A job fails 
 
 - ``training.options.reef-checkpoint-max-storage`` and ``reef-checkpoint-min-free-space`` set absolute limits.
 - Retention plans for about 8 times the HF export per saved rollout, 1.2 times with LoRA.
-- With ``--no-save-optim``, 2 times: each job rebuilds the fp32 master weights from bf16 and restarts Adam.
+- With ``--no-save-optim``, 2 times. A job that continues the last one on the same workers keeps the fp32 master
+  weights and Adam in memory. A new driver, such as after a restart, rebuilds the weights from bf16 and restarts Adam.
 
 Restart and recovery
 --------------------

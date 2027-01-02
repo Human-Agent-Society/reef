@@ -31,6 +31,8 @@ from reef.core.work.evaluation import (
     RETRY_STOP_REASON_METADATA,
     RETRY_WAIT_METADATA,
     SANDBOX_REQUEUE_COUNT_METADATA,
+    STOP_REASON_METADATA,
+    STOP_RUN_ACCEPTED_METADATA,
     parse_rollout_attempts,
 )
 from reef.core.work.inference import AUTOMATIC_RETRIES, RECOVERY, SERVING_KIND, SERVING_QUEUE, STOP_SERVING_KIND
@@ -55,7 +57,12 @@ def checked_metadata(
 ) -> dict[str, JsonValue]:
     """Validate registered metadata annotations. Control-only keys require ``allow_control_keys=True``."""
     updates = object_value(value, "metadata")
-    control_only = {DECIDED_STOP_BYPASS_METADATA, RETRY_STOP_REASON_METADATA}
+    control_only = {
+        DECIDED_STOP_BYPASS_METADATA,
+        RETRY_STOP_REASON_METADATA,
+        STOP_REASON_METADATA,
+        STOP_RUN_ACCEPTED_METADATA,
+    }
     for key, entry in updates.items():
         if (
             key in TAKE_RESERVED_METADATA
@@ -66,7 +73,7 @@ def checked_metadata(
             raise ValueError(f"metadata key {key!r} is not a worker annotation of {contract.name}")
         if key == ASKED_AT_KEY:
             read_number({key: entry}, key)
-        elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA}:
+        elif key in {AUTOMATIC_RETRIES, SANDBOX_REQUEUE_COUNT_METADATA, STOP_RUN_ACCEPTED_METADATA}:
             read_int({key: entry}, key)
         elif key in {ANSWER_READ_KEY, DECIDED_STOP_BYPASS_METADATA, RETRY_WAIT_METADATA}:
             read_bool({key: entry}, key)
@@ -142,6 +149,7 @@ def worker_operation(
     secret: str,
     *,
     exclude_item_ids: Collection[str] = (),
+    next_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Apply one authenticated worker request under the HTTP wrapper's transaction.
 
@@ -150,7 +158,8 @@ def worker_operation(
     every other operation identifies one task. Body values are parsed JSON, and
     ``secret`` signs this authenticated principal's claims. Unsupported fields or
     invalid messages raise ValueError; conflicting revisions raise WorkConflictError;
-    missing, replaced or unheld claims raise WorkLeaseLostError. Completing a route
+    missing, replaced or unheld claims raise WorkLeaseLostError. ``exclude_item_ids`` and
+    ``next_ids`` are for ``claim_work``. Completing a route
     publication or scheduled stop here raises PermissionError: those operations
     also update serving state. No error mutates durable state when the enclosing
     transaction rolls back.
@@ -162,7 +171,7 @@ def worker_operation(
     if action == "claims":
         if item_id is not None:
             raise ValueError("claims does not identify one task")
-        return claim_work(queue, contract, body, exclude_item_ids)
+        return claim_work(queue, contract, body, exclude_item_ids, next_ids)
 
     if item_id is None:
         raise ValueError(f"{action} requires a task ID")
@@ -274,12 +283,17 @@ def parse_claim_request(
 
 
 def claim_work(
-    queue: SQLWorkQueue, contract: QueueContract, body: dict[str, Any], exclude_item_ids: Collection[str]
+    queue: SQLWorkQueue,
+    contract: QueueContract,
+    body: dict[str, Any],
+    exclude_item_ids: Collection[str],
+    next_ids: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Take up to ``limit`` (1 to 16) tasks of ``contract``'s queue for the worker of the claims request ``body``.
 
     The tasks are of the distinct supported operations that the body's filter field names, and none of
-    ``exclude_item_ids``. With the resource's ``ids_field`` in the body, each is one of the tasks that it names. Each taken task's payload is validated by its kind. The response holds the task
+    ``exclude_item_ids``. With the resource's ``ids_field`` in the body, each is one of the tasks that it names. ``next_ids`` is None, or the
+    tasks that the caller read for this request (``SQLWorkClaims.next_ids``): then only they are taken. Each taken task's payload is validated by its kind. The response holds the task
     responses, the server time, and a poll delay of 0.2 s when no task was taken. Raise ``ValueError`` for an
     unsupported field, an unknown operation or fair group, a ``wait_seconds`` above 25, or a ``lease_seconds``
     other than the queue's lease."""
@@ -295,7 +309,7 @@ def claim_work(
             run_scope=run_scope,
             exclude_item_ids=excluded,
             fair_group=fair_group,
-            item_ids=item_ids,
+            item_ids=item_ids if next_ids is None else next_ids,
         )
         if taken is None:
             break

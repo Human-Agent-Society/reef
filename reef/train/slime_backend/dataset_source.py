@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from slime.data.data_source import RolloutDataSourceWithBuffer
@@ -26,7 +27,13 @@ from slime.utils.types import Sample
 
 from reef.storage.durable_files import read_json
 from reef.train.slime_backend.dataset import DATASET_FILE, save_root
-from reef.train.slime_backend.rollout_state import PartialRolloutRecord, RolloutCursorState, TaskJobSource, TaskPrompts
+from reef.train.slime_backend.rollout_state import (
+    PartialRolloutRecord,
+    RolloutCursorState,
+    TaskJobSource,
+    TaskPrompts,
+    task_batch_count,
+)
 from reef.train.slime_backend.rollouts import GENERATE_FUNCTION_PATH
 
 CURSOR_STATE_JOB_ID_KEY = "reef_cursor_job_id"
@@ -59,6 +66,10 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         self.tokenizer: Any = None
         self.processor: Any = None
         self.cursor_state: RolloutCursorState | None = None
+        # The directory of the task job that this source serves, or None for a dataset job.
+        self.job_directory: Path | None = None
+        # The task job's ``max_weights_age``.
+        self.max_weights_age: int | None = None
 
     def load_dataset(self, path: str) -> Dataset:
         """Read the JSONL file at ``path`` with Slime's prompt format and length limit.
@@ -126,9 +137,13 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
                 args.rollout_seed,
             )
             self.cursor_state = source.cursor_state
+            self.job_directory = Path(source.job_directory)
+            self.max_weights_age = source.harbor.max_weights_age
         else:
             self.dataset = self.load_dataset(record["path"])
             self.cursor_state = None
+            self.job_directory = None
+            self.max_weights_age = None
         # The previous job's aborted groups are not this job's prompts.
         self.buffer: list[Any] = []
         if self.cursor_state is not None:
@@ -188,6 +203,21 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
             groups.extend(super().get_samples(size))
             num_samples -= size
         return groups
+
+    def next_groups(self, window: int) -> list[list[Any]]:
+        """Give out the next prompt groups of a task job with ``cursor_state``, until ``window`` groups run.
+
+        A group runs from here until ``finish_prompt``. The job's last batch ends the plan, so no group starts that no
+        batch would train. ``RuntimeError``: the job has no ``cursor_state``.
+        """
+        self.refresh()
+        cursor = self.cursor_state
+        if cursor is None:
+            raise RuntimeError("overlapping rollouts need a task job whose driver recorded a cursor")
+        batch_size = self.args.rollout_batch_size
+        prompts = len(self.dataset)
+        unfinished = task_batch_count(prompts, batch_size) * batch_size - cursor.finished(prompts)
+        return self.get_samples(max(0, min(window, unfinished) - len(cursor.running)))
 
     def finish_prompt(self, prompt_id: str, *, status: str) -> PartialRolloutRecord | None:
         """Mark ``prompt_id`` terminal in ``cursor_state`` when partial-rollout tracking is active."""
@@ -278,6 +308,8 @@ class ReefDatasetSource(RolloutDataSourceWithBuffer):
         if has_cursor_key:
             self.cursor_state = parsed_cursor
         if self.cursor_state is not None:
+            # The groups that ran before the restore do not run any more.
+            self.cursor_state.running.clear()
             self.epoch_id = self.cursor_state.epoch
             self.sample_offset = self.cursor_state.dataset_cursor
         if self.args.rollout_shuffle and self.dataset is not None and self.epoch_id != refreshed_epoch:

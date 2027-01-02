@@ -16,13 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import RLock
 from typing import Any
-
-from reef_client.sse import synthesize_sse_events
 
 from reef.artifact.artifact import Artifact
 from reef.artifact.base_root import read_base_root
@@ -32,6 +30,7 @@ from reef.core.errors import UpstreamStatusError
 from reef.core.evaluation.policy import ArtifactKind, PolicyModel
 from reef.core.reasoning import ClosingTagWarning
 from reef.core.serving import ServedArtifact
+from reef.inference.chat_streaming import chat_stream
 from reef.inference.contracts import InferenceHandler, InferenceRuntime
 from reef.inference.registry import RuntimeFactory, config_secret
 from reef.inference.types import (
@@ -449,25 +448,6 @@ class TinkerInferenceHandler(InferenceHandler):
         self, artifact: InferenceArtifact, path: str, payload: dict[str, Any]
     ) -> InferenceStream:
         return chat_stream(await self.inference(artifact, path, payload), payload)
-
-
-# -- Request and response shaping ---------------------------------------------
-
-
-def chat_stream(response: dict[str, Any], payload: dict[str, Any]) -> InferenceStream:
-    """Emit a completed response as buffered OpenAI SSE, keeping it as the record. The stream carries every field
-    that a client of the whole response gets: all of it but the private ``training`` block, which the service keeps
-    from clients (``provider_response``)."""
-    include_usage = bool((payload.get("stream_options") or {}).get("include_usage"))
-    sent = {field: value for field, value in response.items() if field != "training"}
-
-    async def chunks() -> AsyncIterator[bytes]:
-        for event in synthesize_sse_events(sent, include_usage=include_usage):
-            yield event.encode()
-
-    return InferenceStream(
-        status=200, headers={"Content-Type": "text/event-stream"}, chunks=chunks(), record_response=response
-    )
 
 
 # -- Factory ------------------------------------------------------------------

@@ -125,23 +125,23 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         for scenario in sorted(set(scenarios)):
             self.work.wake_training(scenario)
 
-    def set_evaluation_and_activation(
-        self, scenario: str, changes: Mapping[str, Any]
-    ) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
-        """Store how Reef evaluates and activates each new artifact of an existing scenario, together.
+    def change_settings(self, scenario: str, changes: Mapping[str, Any]) -> dict[str, object]:
+        """Check ``changes`` and store them in one write, so that a refused change stores nothing.
 
-        ``changes`` holds one or both of these keys. The key that it leaves out keeps its stored value, also a stored
+        ``changes`` holds one or more of these keys. A key that it leaves out keeps its stored value, also a stored
         ``activation`` that Reef refuses now.
 
         - ``artifact_evaluation``: the checked ``ArtifactEvaluationSettings`` as JSON, or None to evaluate none.
         - ``activation``: the scenario's own rule, a built-in rule in the mapping form, or None for the default
-          rule, ``always``.
+          rule, ``always``. The loaded instance applies it to the artifacts that training makes from now on.
+        - ``serving_config``: the serving fields to merge into the stored ones (``ServingConfig.updated``). Control
+          queues a serving request, so inference applies them without an activation.
 
-        Return the stored ``artifact_evaluation`` and ``activation``. Raise ``PluginConfigError`` for an ``activation``
-        that names no built-in rule, and for a changed ``activation`` that ``check_rule_can_activate`` refuses.
-        Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
-        ``artifact_evaluation`` is None, because then no new artifact activates. A refused pair stores nothing.
-        The loaded instance applies the rule to the artifacts that training makes from now on.
+        Return each changed setting as stored, and ``effective_serving_config`` with ``serving_config``. Raise
+        ``PluginConfigError`` for an ``activation`` that names no built-in rule, and for a changed ``activation`` that
+        ``check_rule_can_activate`` refuses. Raise ``ValueError`` when the rule that would apply is ``evaluated`` and
+        ``artifact_evaluation`` is None, because then no new artifact activates, and for serving fields that the
+        runtime refuses.
         """
         checked = dict(changes)
         if "activation" in checked:
@@ -150,11 +150,27 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         with registry.lock_for(scenario):
             current = registry.require(scenario)
             stored = registry.storage.read_settings(scenario)
+            if "serving_config" in checked:
+                checked["serving_config"] = stored.serving_config.updated(checked["serving_config"])
             settings = replace(stored, **checked)
-            rule = self.changed_rule(stored, settings)
+            sets_rule = "artifact_evaluation" in checked or "activation" in checked
+            rule = self.changed_rule(stored, settings) if sets_rule else None
+            result: dict[str, object] = {}
+            if "artifact_evaluation" in checked:
+                result["artifact_evaluation"] = settings.artifact_evaluation
+            if "activation" in checked:
+                result["activation"] = settings.activation
+            if "serving_config" in checked:
+                result["serving_config"] = settings.serving_config.to_json()
+                result["effective_serving_config"] = current.effective_serving_config(settings.serving_config)
             registry.storage.write_settings(scenario, settings)
-            current.set_activation_rule(rule)
-        return settings.artifact_evaluation, settings.activation
+            if rule is not None:
+                current.set_activation_rule(rule)
+            if "serving_config" in checked:
+                current.set_serving_config(settings.serving_config)
+                if self.serving.publisher is not None:
+                    self.serving.publisher.publish(current)
+            return result
 
     def changed_rule(self, stored: ScenarioSettings, settings: ScenarioSettings) -> ActivationRule:
         """The activation rule that applies to a scenario with ``settings``, which a client gave in place of
@@ -173,7 +189,7 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
     def creation_activation(self, scenario: str, activation: object) -> Mapping[str, object] | None:
         """``activation``, the rule that a request gives a new ``scenario``, in the form that
         ``ScenarioSettings.activation`` stores. None stays None: the default rule applies. The checks are those of
-        ``set_evaluation_and_activation`` for a scenario without ``artifact_evaluation``, and raise the same errors.
+        ``change_settings`` for a scenario without ``artifact_evaluation``, and raise the same errors.
         A scenario that exists keeps its rule, so ``activation`` is not checked and the result is None. It stores
         nothing."""
         if self.work.access.registry.directory.has(scenario):
@@ -183,26 +199,6 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         if settings.activation is not None:
             self.changed_rule(stored, settings)
         return settings.activation
-
-    def set_serving_config(self, scenario: str, update: Mapping[str, object]) -> dict[str, Any]:
-        """Validate and store the serving configuration under the scenario lock.
-
-        Queue a serving request so inference applies it without an activation. Return the stored
-        ``serving_config`` and the ``effective_serving_config``."""
-        registry = self.work.access.registry
-        with registry.lock_for(scenario):
-            current = registry.require(scenario)
-            settings = registry.storage.read_settings(scenario)
-            config = settings.serving_config.updated(update)
-            effective = current.effective_serving_config(config)
-            registry.storage.write_settings(scenario, replace(settings, serving_config=config))
-            current.set_serving_config(config)
-            if self.serving.publisher is not None:
-                self.serving.publisher.publish(current)
-            return {
-                "serving_config": current.serving_config.to_json(),
-                "effective_serving_config": effective,
-            }
 
     def scenario_settings(self, scenario: str) -> dict[str, Any]:
         """The settings of an existing scenario as JSON, for ``GET /reef/scenarios/{scenario}/settings``.
@@ -214,9 +210,11 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
         ``effective_serving_config`` the serving fields of each component with the values that the scenario serves
         with (``Scenario.effective_serving_config``): those of the stored config, which control may have changed
         after this process loaded the scenario, or the deployment's when the runtime refuses the stored config, as
-        a load does. ``served`` is what the scenario serves, by component (``ScenarioServing.served_mapping``).
+        a load does. ``serves`` is the stored flag (``ScenarioSettings.serves``), and ``served`` is
+        what the scenario serves, by component (``ScenarioServing.served_mapping``).
         ``model`` is the model that the scenario's root names
-        (``Scenario.model``), or None when it names none and the deployment's model answers. ``job_parameters`` are the parameters of a training job by the
+        (``Scenario.model``), or None when it names none and the deployment's model answers. ``start`` is what the
+        scenario was created from (``RootSource.to_dict``). ``job_parameters`` are the parameters of a training job by the
         kind of its samples: the training component's own
         defaults (``TrainingBackendFacts.job_defaults``), which is what a job of the kind trains with and what a
         request's ``parameters`` merge into. Raise
@@ -240,8 +238,10 @@ class DispatcherSettings(ItemSync, ScenarioUses, EvaluationSource):
                 "effective_activation": access.registry.effective_activation(settings),
                 "serving_config": settings.serving_config.to_json(),
                 "effective_serving_config": effective_serving,
+                "serves": settings.serves,
                 "served": self.serving.served_mapping(current),
                 "model": current.model,
+                "start": current.start.to_dict(),
                 "job_parameters": {
                     kind: {} if component is None else dict(component.facts.job_defaults(kind))
                     for kind in SAMPLE_KINDS

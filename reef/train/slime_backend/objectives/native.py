@@ -30,6 +30,11 @@ SLIME_DEFAULT_SOURCE_PATH = "slime.data.data_source.RolloutDataSourceWithBuffer"
 #: Slime's built-in rollout function, which returns ``rollout_batch_size`` groups of ``n_samples_per_prompt`` samples.
 SLIME_SYNC_ROLLOUT_PATH = "slime.rollout.sglang_rollout.generate_rollout"
 
+#: Reef's rollout function for task jobs whose rollouts overlap training (``reef.train.slime_backend.fully_async_tasks``).
+#: It returns as many groups as Slime's built-in function. Slime reports the age of each sample's weights for a
+#: function with ``fully_async`` in its path.
+TASK_ASYNC_ROLLOUT_PATH = "reef.train.slime_backend.fully_async_tasks.generate_task_batch"
+
 
 def check_rollout_fills_steps(args: Namespace) -> None:
     """Raise ``ValueError`` unless ``global_batch_size`` divides the samples of a rollout of Slime's own loop.
@@ -87,8 +92,14 @@ class SlimeNativeAlgorithm(SlimeAlgorithm):
                 "Use an estimator that needs no critic, such as --advantage-estimator grpo."
             )
         # Another rollout function can return any sample count, which Reef cannot know before the rollout.
-        if args.rollout_function_path == SLIME_SYNC_ROLLOUT_PATH:
+        if args.rollout_function_path in (SLIME_SYNC_ROLLOUT_PATH, TASK_ASYNC_ROLLOUT_PATH):
             check_rollout_fills_steps(args)
 
 
-__all__ = ["DATASET_SOURCE_PATH", "SLIME_SYNC_ROLLOUT_PATH", "SlimeNativeAlgorithm", "check_rollout_fills_steps"]
+__all__ = [
+    "DATASET_SOURCE_PATH",
+    "SLIME_SYNC_ROLLOUT_PATH",
+    "TASK_ASYNC_ROLLOUT_PATH",
+    "SlimeNativeAlgorithm",
+    "check_rollout_fills_steps",
+]

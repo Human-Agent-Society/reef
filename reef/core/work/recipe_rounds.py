@@ -11,21 +11,29 @@ evaluation service's other queues.
 from __future__ import annotations
 
 import base64
-import binascii
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Self
 
+from reef.core.message_fields import (
+    INTEGER,
+    POSITIVE_INTEGER,
+    TEXT,
+    FieldCodec,
+    ObjectCodec,
+    PatternCodec,
+    TextCodec,
+    TypeCodec,
+    nullable,
+)
 from reef.core.messages import (
-    Message,
+    DeclarativeMessage,
+    message_field,
     read_bool,
-    read_int,
-    read_object,
     read_optional_object,
-    read_optional_text,
     read_string,
-    read_text,
+    stored_object,
 )
 from reef.core.recipe_rounds.round_values import RoundCheckResult, RoundSummary, RoundValueError
 from reef.protocol.base import JsonValue, MessageError, object_copy
@@ -49,107 +57,119 @@ def round_item_id(run_id: str, round_number: int, attempt: int) -> str:
     return f"{run_id}:{round_number}:{attempt}"
 
 
-def read_carry(value: Mapping[str, JsonValue], key: str) -> str | None:
-    """The base64 text under ``key``, or None; ``MessageError`` for text that is not base64 or longer than
-    ``MAX_CARRY_CHARACTERS``."""
-    text = read_optional_text(value, key)
-    if text is None:
-        return None
-    if len(text) > MAX_CARRY_CHARACTERS:
-        raise MessageError(f"{key} is at most {MAX_CARRY_CHARACTERS} characters of base64")
-    try:
-        base64.b64decode(text, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise MessageError(f"{key} is base64 text") from exc
-    return text
+class CarryCodec(TextCodec):
+    """Base64 text of at most ``MAX_CARRY_CHARACTERS`` characters."""
+
+    def read(self, value: object, key: str) -> str:
+        text = super().read(value, key)
+        if len(text) > MAX_CARRY_CHARACTERS:
+            raise MessageError(f"{key} is at most {MAX_CARRY_CHARACTERS} characters of base64", key=key)
+        try:
+            base64.b64decode(text, validate=True)
+        except ValueError as exc:
+            raise MessageError(f"{key} is base64 text", key=key) from exc
+        return text
 
 
-@dataclass(frozen=True)
-class RoundWork(Message):
+class RecipeConfigCodec(ObjectCodec):
+    """A recipe's config. Its JSON has its keys in one order (``object_copy``), so each replay reads the same text."""
+
+    def write(self, value: dict[str, JsonValue]) -> JsonValue:
+        return object_copy(value)
+
+
+class RoundHistoryCodec(FieldCodec[tuple[RoundSummary, ...]]):
+    """The summaries of earlier rounds, with their metrics and reason."""
+
+    json_type = "list of object"
+
+    def read(self, value: object, key: str) -> tuple[RoundSummary, ...]:
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            raise MessageError(f"{key} is a list of round summaries", key=key)
+        try:
+            return tuple(RoundSummary.from_document(item) for item in value)
+        except RoundValueError as exc:
+            raise MessageError(str(exc), key=key) from exc
+
+    def write(self, value: tuple[RoundSummary, ...]) -> JsonValue:
+        return [summary.document(for_tests=True) for summary in value]
+
+    def check(self, value: object, key: str) -> None:
+        if not isinstance(value, tuple) or not all(isinstance(summary, RoundSummary) for summary in value):
+            raise MessageError(f"{key} is a tuple of round summaries", key=key)
+
+
+class RoundCheckCodec(TypeCodec[RoundCheckResult]):
+    """The checks of a round: the document of a ``RoundCheckResult``, which refuses any other object."""
+
+    def decode(self, value: object) -> RoundCheckResult:
+        try:
+            return RoundCheckResult.from_document(stored_object(value, "it"))
+        except RoundValueError as exc:
+            raise MessageError(str(exc)) from exc
+
+    def write(self, value: RoundCheckResult) -> JsonValue:
+        return value.document()
+
+
+class RoundWork(DeclarativeMessage):
     """The payload of an item of the queue: one attempt of one round of a recipe run of the item's scenario.
-
-    JSON keys:
-
-    - ``run_id`` (string): the ID of the recipe run, 32 lowercase hexadecimal digits.
-    - ``round`` (integer): the round, from 0.
-    - ``attempt`` (integer): the attempt of the round, from 1.
-    - ``source`` (string): the SHA-256 of the recipe source that holds the recipe directory, as 64 lowercase
-      hexadecimal digits.
-    - ``config`` (object): the recipe's config with the run's config merged in.
-    - ``start_artifact`` (string or null): the training start when the attempt opens: the artifact that a
-      training without ``train_from`` continues, also when it does not serve; null while the runtime has none.
-    - ``serving_artifact`` (string or null): the active artifact when the attempt opens, also
-      while its runtime is stopped; null while the scenario has none.
-    - ``history`` (list of object): a summary of each earlier decided round, in increasing order of ``round``
-      (``RoundSummary``, with its metrics and reason).
-    - ``carry`` (string or null): the base64 of the gzip tar of the files that the previous round carried, at most
-      ``MAX_CARRY_CHARACTERS`` characters; null when it carried none.
-    - ``expires_at`` (integer): the Unix time in whole seconds after which the round's tokens open nothing.
 
     Purpose: control's round loop queues it; the evaluation service's round worker writes and runs the round from it.
     """
 
-    run_id: str
-    round: int
-    attempt: int
-    source: str
-    config: dict[str, JsonValue]
-    start_artifact: str | None
-    serving_artifact: str | None
-    history: tuple[RoundSummary, ...]
-    carry: str | None
-    expires_at: int
+    run_id: str = message_field(
+        "run_id",
+        PatternCodec(RUN_ID_PATTERN, "32 lowercase hexadecimal digits"),
+        "the ID of the recipe run, 32 lowercase hexadecimal digits.",
+    )
+    round: int = message_field("round", INTEGER, "the round, from 0.")
+    attempt: int = message_field("attempt", POSITIVE_INTEGER, "the attempt of the round, from 1.")
+    source: str = message_field(
+        "source",
+        PatternCodec(SOURCE_PATTERN, "64 lowercase hexadecimal digits"),
+        "the SHA-256 of the recipe source that holds the recipe directory, as 64 lowercase hexadecimal digits.",
+    )
+    config: dict[str, JsonValue] = message_field(
+        "config", RecipeConfigCodec(), "the recipe's config with the run's config merged in."
+    )
+    start_artifact: str | None = message_field(
+        "start_artifact",
+        nullable(TEXT),
+        "the training start when the attempt opens: the artifact that a training without ``train_from`` continues, "
+        "also when it does not serve; null while the runtime has none.",
+        missing=None,
+    )
+    serving_artifact: str | None = message_field(
+        "serving_artifact",
+        nullable(TEXT),
+        "the active artifact when the attempt opens, also while its runtime is stopped; null while the scenario has "
+        "none.",
+        missing=None,
+    )
+    history: tuple[RoundSummary, ...] = message_field(
+        "history",
+        RoundHistoryCodec(),
+        "a summary of each earlier decided round, in increasing order of ``round`` (``RoundSummary``, with its "
+        "metrics and reason).",
+    )
+    carry: str | None = message_field(
+        "carry",
+        nullable(CarryCodec()),
+        "the base64 of the gzip tar of the files that the previous round carried, at most ``MAX_CARRY_CHARACTERS`` "
+        "characters; null when it carried none.",
+        missing=None,
+    )
+    expires_at: int = message_field(
+        "expires_at",
+        POSITIVE_INTEGER,
+        "the Unix time in whole seconds after which the round's tokens open nothing.",
+    )
 
-    def __post_init__(self) -> None:
-        if not RUN_ID_PATTERN.fullmatch(self.run_id):
-            raise MessageError("run_id is 32 lowercase hexadecimal digits")
-        if not SOURCE_PATTERN.fullmatch(self.source):
-            raise MessageError("source is 64 lowercase hexadecimal digits")
-        if isinstance(self.round, bool) or not isinstance(self.round, int) or self.round < 0:
-            raise MessageError("round is an integer from 0")
-        if isinstance(self.attempt, bool) or not isinstance(self.attempt, int) or self.attempt < 1:
-            raise MessageError("attempt is an integer from 1")
-        if isinstance(self.expires_at, bool) or not isinstance(self.expires_at, int) or self.expires_at < 1:
-            raise MessageError("expires_at is a positive Unix time")
+    def check_values(self) -> None:
         rounds = [summary.round for summary in self.history]
         if rounds != sorted(set(rounds)) or (rounds and rounds[-1] >= self.round):
-            raise MessageError("history holds earlier rounds in increasing order")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        return {
-            "run_id": self.run_id,
-            "round": self.round,
-            "attempt": self.attempt,
-            "source": self.source,
-            "config": object_copy(self.config),
-            "start_artifact": self.start_artifact,
-            "serving_artifact": self.serving_artifact,
-            "history": [summary.document(for_tests=True) for summary in self.history],
-            "carry": self.carry,
-            "expires_at": self.expires_at,
-        }
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        history = value.get("history")
-        if not isinstance(history, list) or not all(isinstance(item, dict) for item in history):
-            raise MessageError("history is a list of round summaries")
-        try:
-            summaries = tuple(RoundSummary.from_document(item) for item in history if isinstance(item, dict))
-        except RoundValueError as exc:
-            raise MessageError(str(exc)) from exc
-        return cls(
-            run_id=read_text(value, "run_id"),
-            round=read_int(value, "round"),
-            attempt=read_int(value, "attempt", minimum=1),
-            source=read_text(value, "source"),
-            config=read_object(value, "config"),
-            start_artifact=read_optional_text(value, "start_artifact"),
-            serving_artifact=read_optional_text(value, "serving_artifact"),
-            history=summaries,
-            carry=read_carry(value, "carry"),
-            expires_at=read_int(value, "expires_at", minimum=1),
-        )
+            raise MessageError("history holds earlier rounds in increasing order", key="history")
 
 
 @dataclass(frozen=True)
@@ -220,66 +240,57 @@ class RoundOutput:
         )
 
 
-@dataclass(frozen=True)
-class RoundTrialResult(Message):
+class RoundOutputCodec(TypeCodec[RoundOutput]):
+    """The output of a round: the document of a ``RoundOutput``, which refuses any other object."""
+
+    def decode(self, value: object) -> RoundOutput:
+        return RoundOutput.from_document(stored_object(value, "it"))
+
+    def write(self, value: RoundOutput) -> JsonValue:
+        return value.document()
+
+
+class RoundTrialResult(DeclarativeMessage):
     """The result of an item of the queue: what the round's Harbor trial left.
-
-    JSON keys:
-
-    - ``error`` (string or null): why the round failed: ``src`` exited with an error, or Harbor ran no trial; null
-      when ``src`` ran to its end.
-    - ``check`` (object or null): the decision of the tests (``RoundCheckResult``), or null for a recipe without
-      tests or a failed round.
-    - ``carry`` (string or null): the base64 of the gzip tar of the files that the round carries to the next, at most
-      ``MAX_CARRY_CHARACTERS`` characters; null when it carries none.
-    - ``output`` (object): the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes
-      for each script, also of a failed round. Left out when Harbor stored none.
 
     Purpose: the evaluation service's round worker stores it; control's round loop decides the round from it. An
     evaluation service of an earlier release gives no ``output``.
     """
 
-    error: str | None
-    check: RoundCheckResult | None = None
-    carry: str | None = None
-    output: RoundOutput | None = None
+    error: str | None = message_field(
+        "error",
+        nullable(TEXT),
+        "why the round failed: ``src`` exited with an error, or Harbor ran no trial; null when ``src`` ran to its "
+        "end.",
+        missing=None,
+    )
+    check: RoundCheckResult | None = message_field(
+        "check",
+        nullable(RoundCheckCodec(RoundCheckResult, "object")),
+        "the decision of the tests (``RoundCheckResult``), or null for a recipe without tests or a failed round.",
+        default=None,
+    )
+    carry: str | None = message_field(
+        "carry",
+        nullable(CarryCodec()),
+        "the base64 of the gzip tar of the files that the round carries to the next, at most "
+        "``MAX_CARRY_CHARACTERS`` characters; null when it carries none.",
+        default=None,
+    )
+    output: RoundOutput | None = message_field(
+        "output",
+        nullable(RoundOutputCodec(RoundOutput, "object")),
+        "the end of what each script printed (``RoundOutput``), at most ``MAX_OUTPUT_BYTES`` bytes for each script, "
+        "also of a failed round. Left out when Harbor stored none.",
+        default=None,
+        omit_default=True,
+    )
 
-    def __post_init__(self) -> None:
-        if self.error is not None and (not isinstance(self.error, str) or not self.error.strip()):
-            raise MessageError("error is a non-empty string or null")
+    def check_values(self) -> None:
+        if self.error is not None and not self.error.strip():
+            raise MessageError("error is a non-empty string or null", key="error")
         if self.error is not None and self.check is not None:
-            raise MessageError("a failed round has no check")
-        if self.check is not None and not isinstance(self.check, RoundCheckResult):
-            raise MessageError("check is a round check result")
-        if self.carry is not None:
-            read_carry({"carry": self.carry}, "carry")
-        if self.output is not None and not isinstance(self.output, RoundOutput):
-            raise MessageError("output is the output of a round's scripts")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        result: dict[str, JsonValue] = {
-            "error": self.error,
-            "check": None if self.check is None else self.check.document(),
-            "carry": self.carry,
-        }
-        if self.output is not None:
-            result["output"] = self.output.document()
-        return result
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        check = read_optional_object(value, "check")
-        try:
-            decided = None if check is None else RoundCheckResult.from_document(check)
-        except RoundValueError as exc:
-            raise MessageError(str(exc)) from exc
-        output = read_optional_object(value, "output")
-        return cls(
-            read_optional_text(value, "error"),
-            decided,
-            read_carry(value, "carry"),
-            None if output is None else RoundOutput.from_document(output),
-        )
+            raise MessageError("a failed round has no check", key="check")
 
 
 __all__ = [

@@ -17,7 +17,7 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.data_access import DataAccess
-from reef.control.evaluation_reads import EvaluationReads
+from reef.control.evaluations.reads.reads import EvaluationReads
 from reef.control.operations import data_transfer
 from reef.control.operations.data_transfer import ArchiveWriters, run_export
 from reef.core.evaluation.calls import EvaluationCall, EvaluationCallSummary

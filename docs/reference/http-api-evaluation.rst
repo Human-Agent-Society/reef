@@ -122,12 +122,15 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
 
    ``stop_when_decided`` : boolean : false
        With the ``evaluated`` activation rule: stop as soon as the rollouts that are left cannot reach
-       ``min_scored_share``. A resume turns this off for the evaluation.
+       ``min_scored_share``, or cannot give a mean score because every rollout of one benchmark of a collection with
+       ``average`` ``benchmark`` ended with no score. A resume turns this off for the evaluation.
 
    ``log_probs`` : boolean : false
        Ask every agent call for token IDs and log probabilities: ``logprobs`` and ``return_token_ids``, also
        ``return_prompt_token_ids`` on Chat Completions, and ``message.output_text.logprobs`` on Responses. The stored
-       calls and the ATIF metrics keep them. The provider must support them; Anthropic refuses these fields.
+       calls and the ATIF metrics keep them. The provider must support them; Anthropic refuses these fields. SGLang's
+       own OpenAI server refuses to stream token IDs, so Reef asks it for whole answers and makes the agent's streams
+       from them.
 
    ``sandbox`` : string or null : ``sandbox.tasks.provider``
        The sandbox provider of the tasks, a Harbor environment such as ``e2b``. The old name ``environment`` gets 400.
@@ -158,7 +161,8 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
 
    ``start_id`` : string
        An idempotency key of at most 256 characters. The same body returns the same evaluation, also after a restart.
-       IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body.
+       IDs that start with ``recipe:`` are reserved for recipes. The ``labels`` are part of the body. After a lost
+       response, `Find an evaluation by its start ID`_ gives the evaluation without starting one.
 
    ``labels`` : object : {}
        Your own names and values, such as ``{"title": "Nightly math", "team": "evals"}``. At most 16. A name has 1 to 64
@@ -168,8 +172,7 @@ Starts an evaluation and returns at once. `Read an evaluation`_ gives its state 
        cannot change after the start.
 
 ``supersede_older`` is a field of automatic evaluations only (``artifact_evaluation`` of `POST .../update
-<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400. An automatic
-evaluation takes no ``labels``.
+<http-api-scenarios.rst#post-reef-scenarios-scenario-update>`__). Here, Reef refuses it with 400.
 
 An evaluation without an artifact takes no ``component``, ``serving_config`` or ``stop_when_decided``. With ``oracle``
 or ``nop``, it takes no ``log_probs`` either.
@@ -202,14 +205,20 @@ or ``nop``, it takes no ``log_probs`` either.
        With a collection, each ``{benchmark, task_count, mean_score}``.
 
    ``error`` : string or null
-       Why it failed.
+       Why it failed. The text is for people and can change.
+
+   ``stop_reason`` : string or null
+       Why Reef stopped it: ``cancelled``, ``failure_stop`` (too many failed rollouts, or a ``stop_run``
+       `failure cause <#failure-causes>`__), ``decided_stop`` (``stop_when_decided``), ``service_stopped`` or
+       ``rollouts_lost``. Null for any other failure, and for an evaluation that did not fail.
 
    ``recipe_call`` : object or null
        ``{trainer, call_id}`` when a script of a recipe round started it; null for a client and for an automatic
        evaluation. ``trainer`` is ``round/<component>``, and ``call_id`` the ID of the call. A client cannot set it.
 
    ``labels`` : object
-       The labels of the request, ``{}`` without any.
+       The labels of the request, or of the ``artifact_evaluation`` settings that started an automatic evaluation.
+       ``{}`` without any.
 
 **Errors:**
 
@@ -250,7 +259,7 @@ or ``nop``, it takes no ``log_probs`` either.
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {}}
+       "benchmark_scores": [], "error": null, "stop_reason": null, "recipe_call": null, "labels": {}}
 
 Harnesses
 ~~~~~~~~~
@@ -572,6 +581,10 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
    ``evaluation_start_id`` : boolean
        Whether `Start an evaluation`_ takes a ``start_id``.
 
+   ``evaluation_start_lookup`` : boolean
+       Whether `Find an evaluation by its start ID`_ works. An older service leaves it out, and answers that route
+       with 404 for every ID.
+
    ``harbor_packages`` : object
        ``source`` is ``disabled``, ``catalog`` or ``workspace``. The booleans ``standalone``, ``services`` and
        ``task_services`` say whether the deployment takes an agent alone, application services, and a task with
@@ -595,11 +608,70 @@ Says what the deployment supports: ``start_id``, and on request the Harbor packa
 
    .. code:: json
 
-      {"evaluation_start_id": true, "expected_inputs_digest": true, "automatic_inputs_digest": true,
+      {"evaluation_start_id": true, "evaluation_start_lookup": true, "expected_inputs_digest": true,
+       "automatic_inputs_digest": true,
        "harbor_packages": {"source": "catalog", "standalone": true, "services": true, "task_services": false}}
 
 This read creates no sandbox, and cannot check the version or the capacity of a worker. Each attempt checks its
 approval, files and verifier again.
+
+Find an evaluation by its start ID
+----------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/scenarios/{scenario}/evaluation-starts/{start_id}``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Finds the evaluation that a ``start_id`` started, also when newer evaluations have pushed it out of the list. Use it
+when the response of `Start an evaluation`_ was lost. It starts, queues and repairs nothing.
+
+**Request:** no body. Percent-encode the ``start_id`` in the path. Many HTTP clients remove a path segment that is only
+``.`` or ``..``, so do not use these two as IDs.
+
+**Response:** 200:
+
+.. container:: config
+
+   ``start_id`` : string
+       The ID of the request.
+
+   ``evaluation_id`` : string
+       The evaluation that it started.
+
+   ``pending`` : boolean
+       True while Reef has not yet settled the delivery of the start to its queue, for example after control stopped
+       during the start. It does not say whether the evaluation runs: a pending one can run already, and one that is
+       not pending can have failed before any work. `Read an evaluation`_ gives the state.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A ``start_id`` that `Start an evaluation`_ refuses, such as one of more than 256 characters.
+   404
+       An unknown scenario, or a ``start_id`` that started nothing so far. This does not prove that a delayed request
+       will never arrive. To be sure of one evaluation, send the start again with the same ``start_id`` and body.
+   501
+       A store without keyed starts (`Read evaluation capabilities`_).
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS http://127.0.0.1:8900/reef/scenarios/my-agent/evaluation-starts/nightly%2F2026-01-05 \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+   .. code:: json
+
+      {"start_id": "nightly/2026-01-05", "evaluation_id": "9f86d081884c4d659a2feaa0c55ad015", "pending": false}
+
+Reef keeps a start ID as long as its scenario. The lookup does not compare the request, so it does not say whether your
+body matches. Sending the start again does: another body gives 409.
 
 List evaluations
 ----------------
@@ -610,20 +682,27 @@ List evaluations
 
    **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
 
-Lists the evaluations of a scenario, newest first.
+Lists the evaluations of a scenario, newest first, in pages.
 
 **Request:** no body. Query parameters:
 
 .. container:: config
 
+   ``state`` : string
+       Only the evaluations in this state: ``queued``, ``running``, ``finished`` or ``failed``.
+
    ``limit`` : integer : 50
-       The most evaluations, from 1.
+       The most evaluations of a page, from 1.
+
+   ``before`` : string
+       The ``next`` of the previous page.
 
    ``summary`` : boolean : false
        ``true`` gives short rows.
 
-**Response:** 200 with ``{"scenario": string, "evaluations": list}``. Each entry has the fields of
-`Read an evaluation`_, without ``task_digests``. With ``summary=true``, an entry has these differences:
+**Response:** 200 with ``{"scenario": string, "evaluations": list, "next": string or null}``. ``next`` is the
+``before`` of the next page, or null after the last evaluation. Each entry has the fields of `Read an evaluation`_,
+without ``task_digests``. With ``summary=true``, an entry has these differences:
 
 .. container:: config
 
@@ -645,7 +724,7 @@ Lists the evaluations of a scenario, newest first.
 .. container:: errors
 
    400
-       A ``limit`` that is no positive integer.
+       A ``limit`` that is no positive integer, an unknown ``state``, or a ``before`` that no page returned.
 
 **Example:**
 
@@ -654,6 +733,53 @@ Lists the evaluations of a scenario, newest first.
    .. code:: bash
 
       curl -sS "http://127.0.0.1:8900/reef/scenarios/my-agent/evaluations?summary=true&limit=10" \
+        -H "Authorization: Bearer $REEF_TOKEN"
+
+List the evaluations of an owner
+--------------------------------
+
+.. container:: endpoint
+
+   ``GET /reef/namespaces/{owner}/evaluations``
+
+   **Served by:** `control <services.rst#control>`__, `data <services.rst#data>`__
+
+Lists the evaluations of every scenario of the owner, newest first, in pages. The evaluations of a deleted scenario are
+not listed.
+
+**Request:** no body. Query parameters:
+
+.. container:: config
+
+   ``state`` : string
+       Only the evaluations in this state, as in `List evaluations`_.
+
+   ``limit`` : integer : 50
+       The most evaluations of a page, from 1 to 200.
+
+   ``before`` : string
+       The ``next`` of the previous page.
+
+**Response:** 200 with ``{"owner": string, "evaluations": list, "next": string or null}``. Each entry is the short row of
+`List evaluations`_ with ``summary=true``, and has ``scenario``. ``next`` is the ``before`` of the next page, or null
+after the last evaluation. A page can have fewer entries than ``limit`` before the last one, when an evaluation leaves
+``state`` or its scenario is deleted during the read, so go on until ``next`` is null. To see the evaluations that
+started since your first page, read that page again.
+
+**Errors:**
+
+.. container:: errors
+
+   400
+       A ``limit`` outside 1 to 200, an unknown ``state``, or a ``before`` that no page returned.
+
+**Example:**
+
+.. container:: example
+
+   .. code:: bash
+
+      curl -sS "http://127.0.0.1:8900/reef/namespaces/acme/evaluations?state=running&limit=20" \
         -H "Authorization: Bearer $REEF_TOKEN"
 
 Read an evaluation
@@ -702,6 +828,9 @@ the new field. Use the same setting on control and all evaluation workers.
 
    ``scored_share`` : number or null
        ``scored`` divided by ``total``: the part of the evaluation that ``mean_score`` covers. Null when ``total`` is 0.
+
+   ``ended_scored_share`` : number or null
+       ``scored`` divided by ``ended``: the health of the work so far. Null when ``ended`` is 0.
 
    ``cancelled``, ``running`` : integer
        The cancelled rollouts, and those that a worker runs.
@@ -756,9 +885,10 @@ In progress that an older Reef kept, ``failed_by_cause`` is null, and ``trial_en
                    "task_names": ["sum-391"], "rollouts_per_task": 2, "sandbox": "docker", "max_concurrent_rollouts": null,
                    "max_failed_fraction": null, "collection": null, "log_probs": false},
        "created_at": 1767000000.0, "finished_at": null, "policy_evaluation": null, "mean_score": null,
-       "benchmark_scores": [], "error": null, "recipe_call": null, "labels": {},
+       "benchmark_scores": [], "error": null, "stop_reason": null, "recipe_call": null, "labels": {},
        "progress": {"total": 2, "ended": 1, "scored": 1, "failed": 0, "failed_by_cause": {}, "scored_share": 0.5,
-                    "cancelled": 0, "running": 1, "trial_end_known": 1, "timed_out": 0, "truncated": 0, "mean_score": 1.0,
+                    "ended_scored_share": 1.0, "cancelled": 0, "running": 1, "trial_end_known": 1, "timed_out": 0,
+                    "truncated": 0, "mean_score": 1.0,
                     "eta_seconds": 340.0, "benchmarks": []}}
 
 List rollouts
@@ -923,7 +1053,8 @@ Waits and failed calls
 
 **No sandbox capacity.** The rollout waits 30 seconds, then twice as long each time, up to 10 minutes. This uses no
 attempt. It shows as ``waiting`` and takes no place of ``max_concurrent_rollouts``, so another ready rollout runs
-meanwhile. A cancel ends it as cancelled.
+meanwhile. The process that met the refusal runs fewer rollouts at once until the provider accepts more. A cancel ends
+the waiting rollout as cancelled.
 
 **A refused call runs again:**
 
@@ -966,10 +1097,14 @@ A rollout that ended with no score has one cause from a closed list. A client ca
 not need to read ``error``. The cause also decides whether the failed attempt runs again:
 
 - ``retry``: the failure is not the candidate's. The rollout runs again while it has attempts left (the setting
-  ``storage.work-max-attempts``, 3 by default).
+  ``storage.work-max-attempts``, 3 by default). The first retry waits 30 seconds, and
+  each later one twice as long, up to 10 minutes. It goes behind the rollouts that wait already. After
+  ``worker_lost``, the rollout keeps its place and does not wait. Evaluations share the rollout slots: a free slot goes
+  to the evaluation with the fewest running rollouts.
 - ``count``: another attempt would fail the same way. The rollout ends with no score.
 - ``stop_run``: the deployment's provider refused it, so each rollout would meet the same refusal. The rollout ends
-  with no score, and does not run again.
+  with no score, and does not run again. The evaluation stops: it fails with an ``error`` that names the cause, and its
+  remaining rollouts do not run. Fix the account or the key, retry the evaluation, and then resume it.
 
 .. list-table::
    :header-rows: 1
@@ -1245,7 +1380,10 @@ calls; a read of one conversation leaves these files out. Each trajectory has th
 
    ``records`` : list
        One entry for each call: ``agent_record_id``, ``created_at``, ``artifact_id`` (null) and ``payload``. The payload
-       is without the conversation, the tools and the response, which the steps hold.
+       is without the conversation, the tools and the response, which the steps hold. When the calls have different
+       tools, the first entry and each entry whose tools differ from those of the entry before it also have
+       ``tool_definitions``, an empty list for a call without tools. Else ``agent.tool_definitions`` are the tools of
+       every call. The last agent step of each reply names its entry in ``extra.reef.agent_record_id``.
 
    ``reward`` : number or null
        The score, on each scored conversation of the last attempt. With several conversations, the call with which a
@@ -1440,7 +1578,8 @@ rows. If retention removed one, check the recovery error, cancel the pending ope
         -H "Authorization: Bearer $REEF_TOKEN" -H "Content-Type: application/json" \
         -d '{"max_concurrent_rollouts": 4, "timed_out": true}'
 
-After ``max_failed_fraction`` stopped an evaluation, retry it and then resume it.
+After ``max_failed_fraction`` or a ``stop_run`` cause stopped an evaluation, retry it and then resume it. A resume alone
+keeps the failed rollouts as they are.
 
 Resume an evaluation
 --------------------

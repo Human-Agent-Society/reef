@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+import json
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import ClassVar, Literal
+from typing import ClassVar
 
 import sqlalchemy
-from sqlalchemy import bindparam, delete, func, insert, select, update
+from sqlalchemy import bindparam, func, insert, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InterfaceError, OperationalError
@@ -18,29 +19,42 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from reef.core.messages import read_text
 from reef.core.work.data import DATA_IMPORT_KIND, DATA_QUEUE, DATA_SYNC_KIND, IMPORT_SNAPSHOT, check_import_snapshot
 from reef.core.work.queue import (
+    ATTEMPT_DEADLINE,
     DEFERRED_ATTEMPTS,
     FINAL_STATES,
-    HELD_STATES,
     TAKE_RESERVED_METADATA,
     NewWork,
     WorkItem,
     is_finite_time,
 )
-from reef.core.work.training import JOBS_QUEUE, RECORD_UPLOADS_KEY, job_records_content, record_uploads
+from reef.core.work.training import JOBS_QUEUE, RECORD_UPLOADS_KEY, record_uploads
 from reef.protocol.base import JsonValue, ReefError, canonical_json, failure_text, require_text
-from reef.storage.coordination.work_queue import WorkConflictError, WorkLeaseLostError, WorkQueue
+from reef.storage.coordination.work_queue import (
+    FairGroup,
+    WorkBacklog,
+    WorkConflictError,
+    WorkLeaseLostError,
+    WorkQueue,
+)
 from reef.storage.sql.coordination.database import (
-    WORK_SEQUENCE,
     CoordinationDatabase,
+    QueueCounters,
     ReadTransactionCoordinationDatabase,
-    SequenceCounter,
     TransactionCoordinationDatabase,
 )
 from reef.storage.sql.coordination.training_stops import SQLTrainingStops
 from reef.storage.sql.coordination.work_queue_claims import SQLWorkClaims
+from reef.storage.sql.coordination.work_queue_jobs import SQLJobLocks, SQLJobRecords
 from reef.storage.sql.coordination.work_queue_logs import SQLWorkLogs
 from reef.storage.sql.coordination.work_queue_maintenance import SQLWorkMaintenance
-from reef.storage.sql.coordination.work_queue_rows import item_from_row, queue_operation, settle_training_stops
+from reef.storage.sql.coordination.work_queue_reads import SQLWorkReads
+from reef.storage.sql.coordination.work_queue_rows import (
+    SQLWorkRows,
+    finish_changes,
+    item_from_row,
+    queue_operation,
+    settle_training_stops,
+)
 from reef.storage.sql.setup import sqlite_filter
 from reef.storage.sql.tables import batches
 
@@ -56,12 +70,21 @@ def check_transition_metadata(queue: str, metadata: Mapping[str, JsonValue] | No
         raise ValueError("record uploads can only be registered under the current claim")
 
 
-class SQLWorkQueue(SQLWorkClaims):
+#: How often a change of one item tries without a lock before it takes the lock first.
+UNLOCKED_TRIES = 3
+
+
+class SQLWorkQueue(SQLWorkReads):
     """Work queues in a coordination database.
 
-    Every numbered change holds the ``WORK_SEQUENCE`` counter row, so those changes across all queues are serialized:
-    two workers that take at once never get the same item. Lease-only extensions (``extend_lease``) lock only the
-    item row and take no counter. ``take`` selects the oldest item that the worker can take.
+    Every numbered change holds the counter row of its queue, so the numbered changes of one queue are serialized:
+    two workers that take at once never get the same item, and work on one queue does not wait for another. Lease-only
+    extensions (``extend_lease``) lock only the item row and take no counter. On PostgreSQL, a claim and a change of
+    one item hold the counter for one statement (``take``, ``change_item``), except in ``transaction``.
+
+    The queue adds and changes items. Its parts do the rest: ``claims`` gives items to workers, ``logs`` keeps the log
+    lines, ``maintenance`` sweeps, ``training_stops``, ``job_records`` and ``job_locks`` serve training jobs, and ``rows``
+    reads and writes single rows in the transaction of a caller.
     """
 
     unavailable_errors: ClassVar[tuple[type[Exception], ...]] = (
@@ -82,19 +105,24 @@ class SQLWorkQueue(SQLWorkClaims):
         super().__init__(lease_seconds=lease_seconds, max_attempts=max_attempts, default_attempts=default_attempts)
         self.database = database
         self.table = database.tables.work_item
-        self.training_stops = SQLTrainingStops(self)
+        self.rows = SQLWorkRows(database)
+        self.claims = SQLWorkClaims(self, self.rows)
+        self.training_stops = SQLTrainingStops(self.rows)
+        self.job_records: SQLJobRecords = SQLJobRecords(database)
+        self.job_locks = SQLJobLocks(self.rows)
         self.logs: SQLWorkLogs = SQLWorkLogs(database)
-        self.maintenance: SQLWorkMaintenance = SQLWorkMaintenance(self)
+        self.maintenance: SQLWorkMaintenance = SQLWorkMaintenance(self, self.rows)
 
     @contextmanager
-    def transaction(self) -> Iterator[SQLWorkQueue]:
-        """Run queue operations and their preconditions on one connection under the work counter lock.
+    def transaction(self, *queues: str) -> Iterator[SQLWorkQueue]:
+        """Run operations on ``queues`` and their preconditions on one connection, under the locks of their counters.
 
-        The yielded queue has this queue's settings and is valid only in the context. Exceptions roll back
+        The yielded queue has this queue's settings and is valid only in the context. An operation that changes
+        another queue raises ``ReefError``, and a sweep of ``maintenance`` leaves the other queues alone. Exceptions roll back
         every operation, including a caught failure inside a nested queue operation. No network work belongs here.
         """
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            database = TransactionCoordinationDatabase(self.database, connection, counter)
+        with self.database.write_queues(queues) as (connection, counters):
+            database = TransactionCoordinationDatabase(self.database, connection, counters)
             bound = SQLWorkQueue(
                 database,
                 lease_seconds=self.lease_seconds,
@@ -112,18 +140,19 @@ class SQLWorkQueue(SQLWorkClaims):
             self.announce(queue)
 
     @contextmanager
-    def changes(self, *queues: str) -> Iterator[tuple[Connection, SequenceCounter]]:
-        """A write transaction under the work counter that can give ``queues`` an item to take. After it is
-        stored, the workers of this process that wait for one of them look again (``WorkQueue.announce``). In a
-        queue of ``transaction``, the outer transaction stores the change and wakes them."""
-        with self.database.write(WORK_SEQUENCE) as opened:
+    def changes(self, *queues: str, announce: bool = True) -> Iterator[tuple[Connection, QueueCounters]]:
+        """A write transaction under the counters of ``queues``. With ``announce``, it can give ``queues`` an item to
+        take: after it is stored, the workers of this process that wait for one of them look again
+        (``WorkQueue.announce``). In a queue of ``transaction``, the outer transaction stores the change and wakes
+        them."""
+        with self.database.write_queues(queues) as opened:
             yield opened
-        for queue in queues:
+        for queue in queues if announce else ():
             self.announce(queue)
 
     @contextmanager
     def read_transaction(self) -> Iterator[SQLWorkQueue]:
-        """Run queue reads on one consistent read-only snapshot connection without taking ``WORK_SEQUENCE``."""
+        """Run queue reads on one consistent read-only snapshot connection without taking a counter."""
         with self.database.connection(write=False, repeatable_read=True) as connection:
             database = ReadTransactionCoordinationDatabase(self.database, connection)
             bound = SQLWorkQueue(
@@ -137,47 +166,83 @@ class SQLWorkQueue(SQLWorkClaims):
             finally:
                 database.close()
 
-    def held(
-        self,
-        connection: Connection,
-        queue: str,
-        item_id: str,
-        worker_id: str,
-        now: float,
-        attempt: int | None = None,
-        claim: WorkItem | None = None,
-    ) -> WorkItem:
-        item = self.row(connection, queue, item_id, lock=True)
-        return self.check_holder(item, queue, item_id, worker_id, now, attempt, claim)
-
-    @staticmethod
-    def check_holder(
-        item: WorkItem | None,
-        queue: str,
-        item_id: str,
-        worker_id: str,
-        now: float,
-        attempt: int | None = None,
-        claim: WorkItem | None = None,
-    ) -> WorkItem:
-        """Check a locked work row against its worker and optional claim at the supplied time."""
-        if (
-            item is None
-            or item.state not in HELD_STATES
-            or item.worker_id != worker_id
-            or (attempt is not None and item.attempt_count != attempt)
-            or (item.lease_expires_at is not None and item.lease_expires_at < now)
-        ):
-            raise WorkLeaseLostError(f"worker {worker_id!r} does not hold {queue}/{item_id}")
-        if claim is not None and (claim.created_sequence, claim.attempt_count) != (
-            item.created_sequence,
-            item.attempt_count,
-        ):
-            raise WorkLeaseLostError(f"a later attempt holds {queue}/{item_id}")
-        return item
-
     def current_time(self) -> float:
         return self.database.current_time()
+
+    def change_item(
+        self,
+        queue: str,
+        item_id: str,
+        moment: float | None,
+        change: Callable[[WorkItem | None], Mapping[str, object] | None],
+        *,
+        announce: bool = False,
+        select_records: bool = False,
+        claim: WorkItem | None = None,
+        locked: bool = False,
+    ) -> WorkItem | None:
+        """Store the change that ``change`` decides for one item at ``moment``, and return the stored item. ``moment``
+        is None for the time at which the change is decided.
+
+        ``change`` gets the item, or None when there is none. It returns the changes (``changed_values``), or None to
+        leave the item as it is. It can run several times, so it must only decide, from its argument alone.
+        ``announce`` wakes the workers that wait for the queue after the change. With ``select_records``, a
+        change that ends the item also selects the records of its job under ``claim`` (``SQLJobRecords.select``).
+
+        On a database that ``commits_statements``, the item is read and decided without a lock, and the write checks
+        that no other change came between. So the counter is held for one statement. A refusal or a write that loses
+        several times is decided again under the lock, and so is each change of ``JOBS_QUEUE``, which can change
+        other tables with the item. ``locked`` asks for the lock from the start, for a ``change`` that compares a
+        lease with the time after the wait for the lock.
+        """
+        if self.database.commits_statements and queue != JOBS_QUEUE and not locked:
+            for _ in range(UNLOCKED_TRIES):
+                with self.database.connection() as connection:
+                    item = self.rows.row(connection, queue, item_id)
+                    try:
+                        changes = change(item)
+                    except WorkLeaseLostError:
+                        break
+                    if item is None or changes is None:
+                        return item
+                    saved = self.rows.write_unchanged_item(connection, item, self.database.moment(moment), changes)
+                if saved is not None:
+                    if announce:
+                        self.announce(queue)
+                    return saved
+        with self.changes(queue, announce=announce) as (connection, counters):
+            item = self.rows.row(connection, queue, item_id, lock=True)
+            changes = change(item)
+            if item is None or changes is None:
+                return item
+            if select_records and changes.get("state") in FINAL_STATES:
+                self.job_records.select(connection, item, claim)
+            return self.rows.write_item(connection, counters, item, self.database.moment(moment), **changes)
+
+    def change_held_item(
+        self,
+        queue: str,
+        item_id: str,
+        worker_id: str,
+        moment: float,
+        change: Callable[[WorkItem], Mapping[str, object] | None],
+        *,
+        attempt: int | None = None,
+        claim: WorkItem | None = None,
+        announce: bool = False,
+        select_records: bool = False,
+    ) -> WorkItem:
+        """``change_item`` for an item that ``worker_id`` holds at ``moment``; ``WorkLeaseLostError`` when it does not."""
+
+        def change_held(item: WorkItem | None) -> Mapping[str, object] | None:
+            return change(self.rows.check_holder(item, queue, item_id, worker_id, moment, attempt, claim))
+
+        changed = self.change_item(
+            queue, item_id, moment, change_held, announce=announce, select_records=select_records, claim=claim
+        )
+        if changed is None:
+            raise ReefError(f"work item {queue}/{item_id} disappeared")
+        return changed
 
     def append(self, work: NewWork, *, now: float | None = None) -> WorkItem:
         return self.append_many((work,), now=now)[0]
@@ -193,7 +258,7 @@ class SQLWorkQueue(SQLWorkClaims):
             by_queue.setdefault(work.queue, []).append(work.id)
         seen: dict[tuple[str, str], tuple[str, WorkItem]] = {}
         results: list[WorkItem] = []
-        with self.changes(*by_queue) as (connection, counter):
+        with self.changes(*by_queue) as (connection, counters):
             for queue_name, ids in by_queue.items():
                 for batch in batches(dict.fromkeys(ids)):
                     rows = (
@@ -215,7 +280,7 @@ class SQLWorkQueue(SQLWorkClaims):
                     item_id = require_text(work.id, "id")
                     scenario = require_text(work.scenario, "scenario")
                     kind = require_text(work.kind, "kind")
-                    sequence = counter.next()
+                    sequence = counters.next(queue_name)
                     available_at = moment if work.available_at is None else work.available_at
                     new_rows.append(
                         {
@@ -305,7 +370,7 @@ class SQLWorkQueue(SQLWorkClaims):
         if not self.database.locks_rows:
             waiting = waiting.where(sqlalchemy.literal_column("state IN ('queued', 'assigned', 'running')"))
         owner = read_text(payload, "owner") if kind == DATA_SYNC_KIND else None
-        # Check for an already-queued matching item without taking the global WORK_SEQUENCE write lock.
+        # Check for an already-queued matching item without taking the lock of the queue's counter.
         with self.database.read() as connection:
             read_waiting = waiting
             if owner is not None:
@@ -320,7 +385,7 @@ class SQLWorkQueue(SQLWorkClaims):
                 queued_read = item_from_row(found_read)
                 if queued_read.available_at <= wanted:
                     return queued_read
-        with self.changes(queue) as (connection, counter):
+        with self.changes(queue) as (connection, counters):
             if owner is not None:
                 if connection.dialect.name == "sqlite":
                     waiting = waiting.where(func.json_extract(self.table.c.payload_json, "$.owner") == owner)
@@ -333,8 +398,8 @@ class SQLWorkQueue(SQLWorkClaims):
                 queued = item_from_row(found)
                 if queued.available_at <= wanted:
                     return queued
-                return self.write_item(connection, counter, queued, moment, available_at=wanted)
-            sequence = counter.next()
+                return self.rows.write_item(connection, counters, queued, moment, available_at=wanted)
+            sequence = counters.next(queue)
             work = NewWork(
                 queue,
                 f"{serial_key}:{sequence}",
@@ -344,42 +409,33 @@ class SQLWorkQueue(SQLWorkClaims):
                 serial_key=serial_key,
                 available_at=available_at,
             )
-            return self.append_item(connection, work, sequence, moment, submission_mode="coalesce")
+            return self.rows.append_item(connection, work, sequence, moment, submission_mode="coalesce")
 
-    def append_item(
+    def take(
         self,
-        connection: Connection,
-        work: NewWork,
-        sequence: int,
-        moment: float,
+        queue: str,
+        worker_id: str,
+        kinds: Sequence[str],
         *,
-        submission_mode: Literal["append", "coalesce"] = "append",
-    ) -> WorkItem:
-        """Insert ``work`` as a queued item created at ``moment`` with the change sequence ``sequence``."""
-        connection.execute(
-            insert(self.table).values(
-                queue=require_text(work.queue, "queue"),
-                item_id=require_text(work.id, "id"),
-                scenario=require_text(work.scenario, "scenario"),
-                kind=require_text(work.kind, "kind"),
-                payload_json=canonical_json(dict(work.payload)),
-                state="queued",
-                submission_mode=submission_mode,
-                serial_key=work.serial_key,
-                available_at=moment if work.available_at is None else work.available_at,
-                created_at=moment,
-                changed_at=moment,
-                attempt_count=0,
-                progress_json="[]",
-                metadata_json="{}",
-                created_sequence=sequence,
-                changed_sequence=sequence,
-            )
+        now: float | None = None,
+        run_scope: str | None = None,
+        exclude_item_ids: Collection[str] = (),
+        fair_group: FairGroup | None = None,
+        item_ids: Collection[str] | None = None,
+    ) -> WorkItem | None:
+        return self.claims.take(
+            queue,
+            worker_id,
+            kinds,
+            now=now,
+            run_scope=run_scope,
+            exclude_item_ids=exclude_item_ids,
+            fair_group=fair_group,
+            item_ids=item_ids,
         )
-        added = self.row(connection, work.queue, work.id)
-        if added is None:
-            raise ReefError(f"work item {work.queue}/{work.id} was not added")
-        return added
+
+    def backlog(self, queue: str, *, kinds: Sequence[str] | None = None, now: float | None = None) -> WorkBacklog:
+        return self.claims.backlog(queue, kinds=kinds, now=now)
 
     @queue_operation
     def extend_lease(
@@ -389,11 +445,11 @@ class SQLWorkQueue(SQLWorkClaims):
         # A lease extension numbers no change, so it takes no counter. ``held`` locks the item's row (PostgreSQL) or
         # the database (SQLite), so no other write changes the item between the check and the update.
         with self.database.connection(write=True) as connection:
-            item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
+            item = self.rows.held(connection, queue, item_id, worker_id, moment, claim=claim)
             # A clock that was set back must not take time from the lease that the worker counts on.
             lease_expires_at = max(moment + self.lease_seconds, item.lease_expires_at or 0.0)
             connection.execute(
-                update(self.table).where(*self.key(item.queue, item.id)).values(lease_expires_at=lease_expires_at)
+                update(self.table).where(*self.rows.key(item.queue, item.id)).values(lease_expires_at=lease_expires_at)
             )
             return replace(item, lease_expires_at=lease_expires_at)
 
@@ -402,13 +458,14 @@ class SQLWorkQueue(SQLWorkClaims):
         self, queue: str, item_id: str, worker_id: str, *, claim: WorkItem | None = None, now: float | None = None
     ) -> WorkItem:
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
-            return (
-                item
-                if item.state == "running"
-                else self.write_item(connection, counter, item, moment, state="running")
-            )
+        return self.change_held_item(
+            queue,
+            item_id,
+            worker_id,
+            moment,
+            lambda item: None if item.state == "running" else {"state": "running"},
+            claim=claim,
+        )
 
     @queue_operation
     def append_progress(
@@ -424,47 +481,15 @@ class SQLWorkQueue(SQLWorkClaims):
         now: float | None = None,
     ) -> WorkItem:
         moment = self.database.moment(now)
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
+
+        def add(item: WorkItem) -> Mapping[str, object] | None:
             if number < len(item.progress):
-                return item
+                return None
             if number != len(item.progress):
                 raise ValueError(f"progress number {number} skips {len(item.progress)}")
-            return self.write_item(connection, counter, item, moment, progress=(*item.progress, dict(progress)))
+            return {"progress": (*item.progress, dict(progress))}
 
-    @queue_operation
-    def retained_job_records(self, scenario: str, job_id: str) -> str | None:
-        table = self.database.tables.job_record_selection
-        with self.database.read() as connection:
-            selected = connection.execute(
-                select(table.c.content).where(table.c.scenario == scenario, table.c.job_id == job_id)
-            ).first()
-        return job_records_content(job_id) if selected is None else selected.content
-
-    @queue_operation
-    def forget_job_records(self, scenario: str) -> None:
-        table = self.database.tables.job_record_selection
-        with self.database.write(WORK_SEQUENCE) as (connection, _):
-            connection.execute(delete(table).where(table.c.scenario == scenario))
-
-    def select_job_records(self, connection: Connection, item: WorkItem, claim: WorkItem | None) -> None:
-        """Select a confirmed upload or explicit absence under the same work lock as the terminal claim.
-
-        An interrupted upload selects absence. Attempts without a registration preserve the legacy lookup.
-        """
-        if item.queue != JOBS_QUEUE:
-            return
-        state = record_uploads(item).get(str(item.attempt_count))
-        if state is None:
-            return
-        if claim is None:
-            raise WorkLeaseLostError("selecting job records requires the current claim")
-        content = None
-        if state == "stored":
-            content = job_records_content(item.id, created_sequence=item.created_sequence, attempt=item.attempt_count)
-        table = self.database.tables.job_record_selection
-        connection.execute(delete(table).where(table.c.scenario == item.scenario, table.c.job_id == item.id))
-        connection.execute(insert(table).values(scenario=item.scenario, job_id=item.id, content=content))
+        return self.change_held_item(queue, item_id, worker_id, moment, add, attempt=attempt, claim=claim)
 
     @queue_operation
     def finish(
@@ -478,30 +503,15 @@ class SQLWorkQueue(SQLWorkClaims):
         now: float | None = None,
     ) -> WorkItem:
         moment = self.database.moment(now)
-        with self.changes(queue) as (connection, counter):
-            item = self.held(connection, queue, item_id, worker_id, moment, claim=claim)
-            self.select_job_records(connection, item, claim)
-            return self.finish_item(connection, counter, item, moment, result)
-
-    def finish_item(
-        self,
-        connection: Connection,
-        counter: SequenceCounter,
-        item: WorkItem,
-        moment: float,
-        result: Mapping[str, JsonValue],
-    ) -> WorkItem:
-        """Finish an item in its caller's transaction after the caller has checked its claim or created it."""
-        return self.write_item(
-            connection,
-            counter,
-            item,
+        return self.change_held_item(
+            queue,
+            item_id,
+            worker_id,
             moment,
-            state="finished",
-            result=dict(result),
-            worker_id=None,
-            lease_expires_at=None,
-            ended_at=moment,
+            lambda _: finish_changes(moment, result),
+            claim=claim,
+            announce=True,
+            select_records=True,
         )
 
     @queue_operation
@@ -525,11 +535,9 @@ class SQLWorkQueue(SQLWorkClaims):
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
-        with self.changes(queue) as (connection, counter):
-            item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
+
+        def end_attempt(item: WorkItem) -> Mapping[str, object]:
             again = retryable and self.has_attempts_left(item)
-            if not again:
-                self.select_job_records(connection, item, claim)
             changes: dict[str, object] = {
                 "state": "queued" if again else "failed",
                 "error": error,
@@ -540,9 +548,20 @@ class SQLWorkQueue(SQLWorkClaims):
             }
             if again and available_at is not None:
                 changes["available_at"] = float(available_at)
-            if again and requeue_at_back:
-                changes["queue_sequence"] = counter.next()
-            return self.write_item(connection, counter, item, moment, **changes)
+            changes["requeue_at_back"] = again and requeue_at_back
+            return changes
+
+        return self.change_held_item(
+            queue,
+            item_id,
+            worker_id,
+            moment,
+            end_attempt,
+            attempt=attempt,
+            claim=claim,
+            announce=True,
+            select_records=True,
+        )
 
     @queue_operation
     def give_back(
@@ -565,8 +584,8 @@ class SQLWorkQueue(SQLWorkClaims):
         if available_at is not None and not is_finite_time(available_at):
             raise ValueError("available_at is a finite time or None")
         moment = self.database.moment(now)
-        with self.changes(queue) as (connection, counter):
-            item = self.held(connection, queue, item_id, worker_id, moment, attempt, claim)
+
+        def end_attempt(item: WorkItem) -> Mapping[str, object]:
             # The count grows from the stored row in the give-back's own change, so a deferral counts once, and an
             # attempt that no longer holds the item counts none.
             written = {**item.metadata, **(metadata or {})}
@@ -576,21 +595,21 @@ class SQLWorkQueue(SQLWorkClaims):
             # Every attempt so far was given back without completing or failing; clear started_at so deferral/stop
             # wait time does not count as execution time.
             reset_started = stopped_count == item.attempt_count
-            return self.write_item(
-                connection,
-                counter,
-                item,
-                moment,
-                state="failed" if final else "queued",
-                error=error,
-                worker_id=None,
-                lease_expires_at=None,
-                started_at=None if reset_started else item.started_at,
-                ended_at=moment if final else None,
-                available_at=moment if available_at is None else available_at,
-                stopped_attempt_count=stopped_count,
-                metadata_json=canonical_json(written),
-            )
+            return {
+                "state": "failed" if final else "queued",
+                "error": error,
+                "worker_id": None,
+                "lease_expires_at": None,
+                "started_at": None if reset_started else item.started_at,
+                "ended_at": moment if final else None,
+                "available_at": moment if available_at is None else available_at,
+                "stopped_attempt_count": stopped_count,
+                "metadata_json": canonical_json(written),
+            }
+
+        return self.change_held_item(
+            queue, item_id, worker_id, moment, end_attempt, attempt=attempt, claim=claim, announce=True
+        )
 
     @queue_operation
     def retry(
@@ -605,32 +624,32 @@ class SQLWorkQueue(SQLWorkClaims):
     ) -> WorkItem | None:
         check_transition_metadata(queue, metadata)
         moment = self.database.moment(now)
-        with self.changes(queue) as (connection, counter):
-            item = self.row(connection, queue, item_id, lock=True)
+
+        def queue_again(item: WorkItem | None) -> Mapping[str, object] | None:
             if (
                 item is None
                 or not item.final
                 or (expected_attempt is not None and item.attempt_count != expected_attempt)
             ):
-                return item
+                return None
             # The retry waits for capacity as a new item does: an item that failed after its last deferral would
-            # otherwise fail again at the first refusal.
+            # otherwise fail again at the first refusal. Its attempt also gets a new deadline.
             written = {
-                name: value for name, value in item.metadata.items() if keep_deferrals or name != DEFERRED_ATTEMPTS
+                name: value
+                for name, value in item.metadata.items()
+                if keep_deferrals or name not in (DEFERRED_ATTEMPTS, ATTEMPT_DEADLINE)
             }
             written.update(metadata or {})
-            return self.write_item(
-                connection,
-                counter,
-                item,
-                moment,
-                state="queued",
-                cancelled=False,
-                result=None,
-                ended_at=None,
-                available_at=moment,
-                metadata_json=canonical_json(written),
-            )
+            return {
+                "state": "queued",
+                "cancelled": False,
+                "result": None,
+                "ended_at": None,
+                "available_at": moment,
+                "metadata_json": canonical_json(written),
+            }
+
+        return self.change_item(queue, item_id, moment, queue_again, announce=True)
 
     @queue_operation
     def relabel_failed(
@@ -639,44 +658,40 @@ class SQLWorkQueue(SQLWorkClaims):
         error = failure_text(error)
         check_transition_metadata(queue, metadata)
         moment = self.database.current_time()
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
-            item = self.row(connection, queue, item_id, lock=True)
+
+        def relabel(item: WorkItem | None) -> Mapping[str, object] | None:
             if item is None or item.state != "failed":
-                return item
-            return self.write_item(
-                connection,
-                counter,
-                item,
-                moment,
-                error=error,
-                metadata_json=canonical_json({**item.metadata, **metadata}),
-            )
+                return None
+            return {"error": error, "metadata_json": canonical_json({**item.metadata, **metadata})}
+
+        return self.change_item(queue, item_id, moment, relabel)
 
     @queue_operation
     def cancel(self, queue: str, item_id: str, error: str) -> WorkItem | None:
         error = failure_text(error)
         moment = self.database.current_time()
-        with self.changes(queue) as (connection, counter):
-            item = self.row(connection, queue, item_id, lock=True)
+
+        def end(item: WorkItem | None) -> Mapping[str, object] | None:
             if item is None or item.final:
-                return item
-            return self.write_item(
-                connection,
-                counter,
-                item,
-                moment,
-                state="failed",
-                cancelled=True,
-                error=error,
-                worker_id=None,
-                lease_expires_at=None,
-                ended_at=moment,
-            )
+                return None
+            return {
+                "state": "failed",
+                "cancelled": True,
+                "error": error,
+                "worker_id": None,
+                "lease_expires_at": None,
+                "ended_at": moment,
+            }
+
+        return self.change_item(queue, item_id, moment, end, announce=True)
 
     @queue_operation
-    def cancel_items(self, queue: str, item_ids: Sequence[str], error: str) -> int:
+    def cancel_items(
+        self, queue: str, item_ids: Sequence[str], error: str, *, metadata: Mapping[str, JsonValue] | None = None
+    ) -> int:
         error = failure_text(error)
-        open_items = select(self.table.c.item_id).where(
+        check_transition_metadata(queue, metadata or {})
+        open_items = select(self.table.c.item_id, self.table.c.metadata_json).where(
             self.table.c.queue == queue, self.table.c.state.not_in(sorted(FINAL_STATES))
         )
         if self.database.locks_rows:
@@ -693,23 +708,36 @@ class SQLWorkQueue(SQLWorkClaims):
                 worker_id=None,
                 lease_expires_at=None,
                 ended_at=bindparam("cancel_time"),
+                metadata_json=bindparam("cancel_metadata"),
             )
         )
         cancelled_count = 0
-        # One transaction for each batch: the counter row, which every numbered change waits for, is held for one
+        # One transaction for each batch: the counter row, which every numbered change of the queue waits for, is held for one
         # batch of items and not for all of them.
         for batch in batches(dict.fromkeys(item_ids)):
             moment = self.database.current_time()
-            with self.changes(queue) as (connection, counter):
-                found = set(connection.execute(open_items.where(self.table.c.item_id.in_(batch))).scalars())
+            with self.changes(queue) as (connection, counters):
+                found = {
+                    row.item_id: row.metadata_json
+                    for row in connection.execute(open_items.where(self.table.c.item_id.in_(batch)))
+                }
                 changes = [
-                    {"cancelled_item_id": item_id, "cancel_sequence": counter.next(), "cancel_time": moment}
+                    {
+                        "cancelled_item_id": item_id,
+                        "cancel_sequence": counters.next(queue),
+                        "cancel_time": moment,
+                        "cancel_metadata": (
+                            canonical_json({**json.loads(found[item_id]), **metadata}) if metadata else found[item_id]
+                        ),
+                    }
                     for item_id in batch
                     if item_id in found
                 ]
                 if changes:
                     connection.execute(cancel_item, changes)
-                    settle_training_stops(connection, self.database.tables.training_stop, queue, found, now=moment)
+                    settle_training_stops(
+                        connection, self.database.tables.training_stop, queue, set(found), now=moment
+                    )
                 cancelled_count += len(changes)
         return cancelled_count
 
@@ -720,17 +748,16 @@ class SQLWorkQueue(SQLWorkClaims):
         require_text(name, "name")
         if name in TAKE_RESERVED_METADATA:
             raise ValueError(f"{name} is reserved for queue assignments")
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+
+        def set_value(item: WorkItem | None) -> Mapping[str, object] | None:
             moment = self.database.current_time()
-            if lease is None:
-                item = self.row(connection, queue, item_id, lock=True)
-            elif isinstance(lease, WorkItem):
+            if isinstance(lease, WorkItem):
                 if lease.worker_id is None:
                     raise WorkLeaseLostError(f"no worker holds the claim for {queue}/{item_id}")
-                item = self.held(connection, queue, item_id, lease.worker_id, moment, claim=lease)
-            else:
+                self.rows.check_holder(item, queue, item_id, lease.worker_id, moment, claim=lease)
+            elif lease is not None:
                 worker_id, attempt = lease
-                item = self.held(connection, queue, item_id, worker_id, moment, attempt)
+                self.rows.check_holder(item, queue, item_id, worker_id, moment, attempt)
             if queue == JOBS_QUEUE and name == RECORD_UPLOADS_KEY and item is not None:
                 if not isinstance(lease, WorkItem):
                     raise WorkLeaseLostError("record uploads require the job's current claim")
@@ -761,17 +788,17 @@ class SQLWorkQueue(SQLWorkClaims):
                 # The first claim marks an unstarted import with {} before any source access. A previous
                 # attempt without this marker could have committed an unreported batch on older software.
                 if name not in item.metadata and (item.attempt_count > 1 or item.progress):
-                    return item
+                    return None
                 # An empty proposal reads the winning selection under the claim. Never overwrite a winner.
                 if name in item.metadata and item.metadata[name] != {}:
-                    return item
+                    return None
             if item is None or (
                 name in item.metadata and canonical_json(item.metadata[name]) == canonical_json(value)
             ):
-                return item
-            return self.write_item(
-                connection, counter, item, moment, metadata_json=canonical_json({**item.metadata, name: value})
-            )
+                return None
+            return {"metadata_json": canonical_json({**item.metadata, name: value})}
+
+        return self.change_item(queue, item_id, None, set_value, locked=lease is not None)
 
 
 __all__ = ["SQLWorkQueue"]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from functools import cached_property
 
@@ -11,11 +11,10 @@ from sqlalchemy import Select, and_, bindparam, delete, exists, not_, select, up
 from reef.core.work.inference import SERVING_KIND, SERVING_QUEUE
 from reef.core.work.queue import FINAL_STATES, HELD_STATES, WorkItem
 from reef.core.work.training import JOBS_QUEUE
-from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance
-from reef.storage.sql.coordination.database import WORK_SEQUENCE
+from reef.storage.coordination.work_queue import LEASE_EXPIRED_ERROR, WorkMaintenance, WorkQueue
 from reef.storage.sql.coordination.work_queue_rows import (
     SQLWorkPart,
-    SQLWorkQueueBase,
+    SQLWorkRows,
     item_from_row,
     queue_operation,
     settle_training_stops,
@@ -26,16 +25,16 @@ from reef.storage.sql.tables import batches
 class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
     """The sweeps over the items of one ``SQLWorkQueue``.
 
-    Values: ``work_queue`` is the queue that holds this part; ``database`` and ``table`` are its database and its item
-    table. Each numbered change holds the ``WORK_SEQUENCE`` counter row, as the changes of ``work_queue`` do.
+    Values: ``work_queue`` is the queue that holds this part, and gives the allowed attempts; ``database`` and ``table`` are its database and its item
+    table. A sweep holds the counter of each queue that it changes, as the changes of ``work_queue`` do.
 
     Purpose: ``SQLWorkQueue.maintenance``.
     """
 
-    def __init__(self, work_queue: SQLWorkQueueBase) -> None:
+    def __init__(self, work_queue: WorkQueue, rows: SQLWorkRows) -> None:
         self.work_queue = work_queue
-        self.database = work_queue.database
-        self.table = work_queue.table
+        self.database = rows.database
+        self.table = rows.table
 
     @cached_property
     def any_expired(self) -> Select[tuple[str]]:
@@ -48,8 +47,18 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
             .limit(1)
         )
 
+    @cached_property
+    def expired_queues(self) -> Select[str]:
+        """The query of the queues that have an item whose lease ended before ``look_moment``."""
+        return self.any_expired.with_only_columns(self.table.c.queue).distinct().limit(None)
+
+    def sweepable(self, queues: Iterable[str]) -> list[str]:
+        """Those of ``queues`` that a sweep can change now: in ``SQLWorkQueue.transaction``, the queues it opened."""
+        opened = self.database.open_queues
+        return sorted({queue for queue in queues if opened is None or queue in opened})
+
     def has_expired(self, *, now: float | None = None) -> bool:
-        """Whether at least one held work item's lease has expired, checked without acquiring ``WORK_SEQUENCE``."""
+        """Whether at least one held work item's lease has expired, checked without acquiring a counter."""
         moment = self.database.moment(now)
         with self.database.read() as connection:
             return connection.execute(self.any_expired, {"look_moment": moment}).first() is not None
@@ -64,11 +73,14 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
         with self.database.read() as connection:
             if connection.execute(self.any_expired, {"look_moment": moment}).first() is None:
                 return ()
-        with self.database.write(WORK_SEQUENCE) as (connection, counter):
+            queues = self.sweepable(connection.execute(self.expired_queues, {"look_moment": moment}).scalars())
+        with self.database.write_queues(queues) as (connection, counters):
             # The estimate of the time can have changed while this call waited for the counter.
             moment = self.database.moment(now)
             query = select(self.table).where(
-                self.table.c.state.in_(sorted(HELD_STATES)), self.table.c.lease_expires_at < moment
+                self.table.c.queue.in_(queues),
+                self.table.c.state.in_(sorted(HELD_STATES)),
+                self.table.c.lease_expires_at < moment,
             )
             if limit is not None:
                 query = query.order_by(self.table.c.lease_expires_at, self.table.c.created_sequence).limit(limit)
@@ -97,7 +109,7 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
                 changed.append(
                     replace(
                         item,
-                        changed_sequence=counter.next(),
+                        changed_sequence=counters.next(item.queue),
                         state="queued" if again else "failed",
                         error=LEASE_EXPIRED_ERROR,
                         worker_id=None,
@@ -153,8 +165,9 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
             candidates = connection.execute(select(self.table.c.queue, self.table.c.item_id).where(*deletable)).all()
         keep_sets = {queue: set(item_ids) for queue, item_ids in (keep or {}).items()}
         to_delete: dict[str, list[str]] = {}
+        queues = set(self.sweepable(queue_name for queue_name, _ in candidates))
         for queue_name, item_id in candidates:
-            if item_id not in keep_sets.get(queue_name, ()):
+            if queue_name in queues and item_id not in keep_sets.get(queue_name, ()):
                 to_delete.setdefault(queue_name, []).append(item_id)
         if not to_delete:
             return 0
@@ -162,7 +175,7 @@ class SQLWorkMaintenance(WorkMaintenance, SQLWorkPart):
         deleted = 0
         # One transaction for all the items: a resume of an evaluation runs its missing rollouts, so it must find all
         # of them or none.
-        with self.database.write(WORK_SEQUENCE) as (connection, _counter):
+        with self.database.write_queues(to_delete) as (connection, _counters):
             for queue_name, item_ids in to_delete.items():
                 for batch in batches(item_ids):
                     # Check the conditions again: a producer can have queued an item again since the read.

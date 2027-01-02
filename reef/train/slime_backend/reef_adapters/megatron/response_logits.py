@@ -543,8 +543,8 @@ def install_forward_only_hook(module: object) -> None:
     set_member(module, "forward_only", forward_only)
 
 
-def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
-    """Wrap Slime's loss helpers so compact zigzag CP logits work with ``recompute_loss_function`` too."""
+def wrap_loss_function(loss: object, model: object) -> None:
+    """Read the loss of a batch with compact counts under those counts."""
     current_loss_function = getattr(loss, "loss_function", None)
     if callable(current_loss_function) and not getattr(current_loss_function, MARKER_ATTR, False):
 
@@ -565,6 +565,9 @@ def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
         set_member(loss, "loss_function", loss_function)
         set_member(model, "loss_function", loss_function)
 
+
+def wrap_checkpoint(loss: object) -> None:
+    """Recompute a checkpointed loss under the compact counts of its batch."""
     current_checkpoint = getattr(loss, "checkpoint", None)
     if callable(current_checkpoint) and not getattr(current_checkpoint, MARKER_ATTR, False):
 
@@ -584,6 +587,9 @@ def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
         set_member(checkpoint, MARKER_ATTR, True)
         set_member(loss, "checkpoint", checkpoint)
 
+
+def wrap_get_responses(loss: object) -> None:
+    """Split compact logits by their counts instead of their position."""
     current_get_responses = getattr(loss, "get_responses", None)
     if callable(current_get_responses) and not getattr(current_get_responses, MARKER_ATTR, False):
 
@@ -637,6 +643,9 @@ def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
         set_member(get_responses, MARKER_ATTR, True)
         set_member(loss, "get_responses", get_responses)
 
+
+def wrap_build_shifted_tokens(loss: object) -> None:
+    """Keep only the response tokens that compact logits predict."""
     current_build_shifted = getattr(loss, "_build_shifted_tokens", None)
     if callable(current_build_shifted) and not getattr(current_build_shifted, MARKER_ATTR, False):
 
@@ -671,6 +680,9 @@ def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
         set_member(build_shifted_tokens, MARKER_ATTR, True)
         set_member(loss, "_build_shifted_tokens", build_shifted_tokens)
 
+
+def wrap_build_topp_keep_mask(loss: object) -> None:
+    """Fill the top-p rows in the order of compact logits."""
     current_build_topp = getattr(loss, "_build_topp_keep_mask", None)
     if callable(current_build_topp) and not getattr(current_build_topp, MARKER_ATTR, False):
 
@@ -741,6 +753,9 @@ def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
         set_member(build_topp_keep_mask, MARKER_ATTR, True)
         set_member(loss, "_build_topp_keep_mask", build_topp_keep_mask)
 
+
+def wrap_extract_per_sample(loss: object) -> None:
+    """Split compact log probabilities and entropies by their counts."""
     current_extract = getattr(loss, "_extract_per_sample", None)
     if callable(current_extract) and not getattr(current_extract, MARKER_ATTR, False):
 
@@ -772,6 +787,16 @@ def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
 
         set_member(extract_per_sample, MARKER_ATTR, True)
         set_member(loss, "_extract_per_sample", extract_per_sample)
+
+
+def install_compact_cp_loss_hooks(loss: object, model: object) -> None:
+    """Wrap Slime's loss helpers so compact zigzag CP logits work with ``recompute_loss_function`` too."""
+    wrap_loss_function(loss, model)
+    wrap_checkpoint(loss)
+    wrap_get_responses(loss)
+    wrap_build_shifted_tokens(loss)
+    wrap_build_topp_keep_mask(loss)
+    wrap_extract_per_sample(loss)
 
 
 def install_response_only_logits_hooks(args: object) -> None:

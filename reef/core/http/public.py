@@ -88,6 +88,7 @@ ROUTES = MappingProxyType(
         "data.delete_hold": PublicRoute("DELETE", HOLDS + "/{name}", access="manage"),
         "data.get_set_holds": PublicRoute("GET", "/reef/namespaces/{owner}/holds", access="read"),
         "evaluations.get_newest": PublicRoute("GET", "/reef/scenarios/{scenario}/evaluations", access="read"),
+        "evaluations.get_owner_evaluations": PublicRoute("GET", "/reef/namespaces/{owner}/evaluations", access="read"),
         "evaluations.get_evaluation": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/evaluations/{evaluation_id}", access="read"
         ),
@@ -111,6 +112,10 @@ ROUTES = MappingProxyType(
         ),
         "evaluations.get_export": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/evaluations/{evaluation_id}/trajectories", access="read"
+        ),
+        # A start ID can have any character but NUL, also a line break, which ``.`` does not match.
+        "evaluations.get_start": PublicRoute(
+            "GET", r"/reef/scenarios/{scenario}/evaluation-starts/{start_id:[\s\S]+}", access="read"
         ),
         "evaluations.get_capabilities": PublicRoute(
             "GET", "/reef/scenarios/{scenario}/evaluation-capabilities", access="read"
@@ -192,6 +197,7 @@ ROUTES = MappingProxyType(
         ),
         "scenario_files.get_jobs": PublicRoute("GET", "/reef/scenarios/{scenario}/jobs", access="read"),
         "scenario_files.get_job": PublicRoute("GET", "/reef/scenarios/{scenario}/jobs/{job_id}", access="read"),
+        "scenario_files.get_owner_jobs": PublicRoute("GET", "/reef/namespaces/{owner}/jobs", access="read"),
         "scenario_files.get_requests": PublicRoute("GET", "/reef/scenarios/{scenario}/requests", access="read"),
         "scenarios.get_scenarios": PublicRoute("GET", "/reef/scenarios", access="read"),
         "scenarios.get_scenario_settings": PublicRoute("GET", "/reef/scenarios/{scenario}/settings", access="read"),

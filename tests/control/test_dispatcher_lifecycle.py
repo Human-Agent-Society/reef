@@ -20,7 +20,7 @@ from reef.artifact.memory import InMemoryRepositoryBackend
 from reef.control import dispatcher as dispatcher_module
 from reef.control.assembly import assemble_dispatcher
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluations.activations import EvaluationActivations
+from reef.control.evaluations.activation.activations import EvaluationActivations
 from reef.control.scenario import registry as registry_module
 from reef.control.scenario.live_objects import LiveObjects
 from reef.control.scenario.registry import QUEUE_RETRY_SECONDS, ScenarioRegistry
@@ -184,10 +184,10 @@ def test_only_owned_databases_close_across_dispatcher_lifetimes(tmp_path: Path) 
                     if start:
                         dispatcher.start()
                 dispatcher.close()
-                assert (data.connection is not None) == external
+                assert (data.database.connection is not None) == external
                 assert isinstance(storage.data, SQLiteDataStore)
-                assert (storage.data.connection is not None) == external
-                assert borrowed.connection is not None
+                assert (storage.data.database.connection is not None) == external
+                assert borrowed.database.connection is not None
     finally:
         borrowed.close()
         task_files.close()

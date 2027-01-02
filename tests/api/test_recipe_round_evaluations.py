@@ -20,8 +20,8 @@ from harbor.utils.import_path import import_class
 
 from reef.control.api.app import assemble_evaluations, create_app
 from reef.control.dispatcher import Dispatcher
-from reef.control.evaluations import artifact_evaluations
-from reef.control.evaluations.artifact_evaluations import ArtifactEvaluations
+from reef.control.evaluations import service as evaluation_service
+from reef.control.evaluations.service import ArtifactEvaluations
 from reef.control.operations import recipe_evaluations
 from reef.control.recipe.rounds.loop import RoundLoop
 from reef.control.recipe.rounds.models import NEVER, RoundResume
@@ -750,7 +750,7 @@ def test_a_client_cannot_take_the_start_id_of_a_round(tmp_path: Path, monkeypatc
         call = EvaluationRecipeCall.of_round("weights", opened.run_id, "src", "old")
         body = {**fields, "start_id": RECIPE_CALL_PREFIX + call.call_id}
         with monkeypatch.context() as patch:
-            patch.setattr(artifact_evaluations, "RECIPE_CALL_PREFIX", "none:")
+            patch.setattr(evaluation_service, "RECIPE_CALL_PREFIX", "none:")
             started = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
         again = await opened.client.post("/reef/scenarios/s/evaluations", headers=AUTH, json=body)
         assert started.status == again.status == 202

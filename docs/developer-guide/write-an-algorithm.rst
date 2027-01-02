@@ -235,7 +235,9 @@ The members of every algorithm
        ``reef.train(parameters={"scheduling": {"epochs": 2}}, ...)``.
    * - ``rollout_unit``
      - No
-     - The rows that one optimizer step keeps together: ``"sample"``, the default, or ``"comparison_set"``.
+     - The rows that one optimizer step keeps together: ``"sample"``, the default, ``"attempt"`` or
+       ``"comparison_set"``. An attempt is one trajectory or task rollout, which trains as several rows when its
+       prompts stop extending each other.
 
 The members do not say how old the runs of a job may be: the recipe's script does. Reef refuses a class that declares
 ``max_artifact_lag``. ``reef.train`` trains every

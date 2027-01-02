@@ -92,7 +92,7 @@ def test_step_record_http_contract(tmp_path: Path) -> None:
             # History outlives queue retention. A missing selected object must never fall back to stale legacy files.
             job_id = catalog(scenario)[0]["metrics"]["training_job"]["job_id"]
             queue = dispatcher.coordination.work_queue
-            selected = queue.retained_job_records(SCENARIO, job_id)
+            selected = queue.job_records.retained(SCENARIO, job_id)
             assert selected and selected != job_records_content(job_id)
             contents = scenario.repository.backend.contents
             contents.store(job_records_content(job_id), contents.materialize(selected))
@@ -100,7 +100,7 @@ def test_step_record_http_contract(tmp_path: Path) -> None:
             response = await client.get(url, headers=headers)
             assert await response.json() == {"status": "missing", "files": []}
             # A pre-upgrade step has only the legacy name.
-            queue.forget_job_records(SCENARIO)
+            queue.job_records.forget(SCENARIO)
             response = await client.get(url, headers=headers)
             assert (await response.json())["status"] == "retained"
         finally:

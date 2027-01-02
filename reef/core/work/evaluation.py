@@ -13,26 +13,35 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, Self, cast
+from typing import Literal, Self
 
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyModel
 from reef.core.evaluation.requests import LEGACY_SANDBOX_KEY, calls_no_model
 from reef.core.evaluation.scores import OTHER_FAILURE_CAUSE, ROLLOUT_FAILURE_CAUSES
+from reef.core.message_fields import (
+    BOOLEAN,
+    INTEGER,
+    NAME,
+    NUMBER,
+    OBJECT,
+    STRING,
+    TEXT,
+    FieldCodec,
+    PatternCodec,
+    TextCodec,
+    TypeCodec,
+    choice,
+    listed,
+    nullable,
+)
 from reef.core.messages import (
+    DeclarativeMessage,
     EmptyMessage,
-    Message,
-    read_bool,
-    read_int,
-    read_object,
-    read_optional_int,
-    read_optional_number,
-    read_optional_object,
-    read_optional_string,
-    read_optional_text,
-    read_string,
+    message_field,
     read_text,
     read_text_map,
+    stored_object,
 )
 from reef.core.serving import ServedArtifact
 from reef.core.work.harness import token_limits
@@ -40,10 +49,11 @@ from reef.core.work.images import PreparedImage, prepared_images_from_json
 from reef.core.work.inference import (
     SERVE_ARTIFACT_KIND,
     SERVE_ARTIFACT_KIND_CONTRACT,
+    SERVED_ARTIFACT,
     SERVING_QUEUE,
     ServeArtifactRequest,
 )
-from reef.core.work.queue import NewWork, QueueContract, WorkItem, WorkKind, is_finite_time
+from reef.core.work.queue import ATTEMPT_DEADLINE, NewWork, QueueContract, WorkItem, WorkKind
 from reef.core.work.recipe_rounds import (
     ISOLATED_RECIPE_ROUND_KIND,
     RECIPE_ROUND_KIND,
@@ -153,8 +163,45 @@ class TreeHarnessSpec:
             raise MessageError(f"tree: {error}") from error
 
 
-@dataclass(frozen=True)
-class EvaluationRollout(Message):
+class TreeCodec(TypeCodec[TreeHarnessSpec]):
+    """A harness tree. A producer can pass a subclass that runs the tree; a message holds only its inputs."""
+
+    def decode(self, value: object) -> TreeHarnessSpec:
+        return TreeHarnessSpec.from_json(stored_object(value, "it"))
+
+    def write(self, value: TreeHarnessSpec) -> JsonValue:
+        return value.to_json()
+
+    def settle(self, value: TreeHarnessSpec) -> TreeHarnessSpec:
+        if type(value) is TreeHarnessSpec:
+            return value
+        return TreeHarnessSpec(value.adapter, value.api, value.files, value.env)
+
+
+class PolicyModelCodec(TypeCodec[PolicyModel]):
+    """The model of a candidate: an object with a non-empty ``name`` and an ``adapter`` that is text or null."""
+
+    def decode(self, value: object) -> PolicyModel:
+        return PolicyModel.from_json(value)
+
+    def write(self, value: PolicyModel) -> JsonValue:
+        return value.to_json()
+
+
+class RolloutScoreCodec(TypeCodec[RolloutScore]):
+    """The score of a rollout, as ``RolloutScore`` stores it: a number, or the text of a score without one."""
+
+    def decode(self, value: object) -> RolloutScore:
+        return RolloutScore.from_json(value)
+
+    def write(self, value: RolloutScore) -> JsonValue:
+        return value.to_json()
+
+
+SCORE = RolloutScoreCodec(RolloutScore, "number or string")
+
+
+class EvaluationRollout(DeclarativeMessage):
     """The payload of an ``evaluation_rollout`` item, and of the ``evaluation_task_template`` item of its task: one
     rollout of an evaluation.
 
@@ -164,117 +211,121 @@ class EvaluationRollout(Message):
     ``model`` and ``served`` are not null. An item that an older Reef
     queued has no ``log_probs``, ``owner``, ``requires_prepared_templates`` or ``task_digest``.
 
-    JSON keys:
-
-    - ``scenario`` (string): the non-empty name of the scenario of the evaluation.
-    - ``evaluation_id`` (string): the non-empty ID of the evaluation.
-    - ``artifact_id`` (string or null): the non-empty ID of the candidate artifact that the rollout evaluates.
-    - ``component`` (string or null): the non-empty name of the component of the scenario's artifacts that the
-      candidate is.
-    - ``task_index`` (integer): the position of the task in the evaluation's task list, from 0.
-    - ``task_name`` (string): the non-empty name of the task.
-    - ``repeat`` (integer): the number of this rollout among the rollouts of its task, from 0; 0 in a template item.
-    - ``model`` (object or null): the model that inference serves for the candidate (``PolicyModel``): ``name``
-      (non-empty string) and ``adapter`` (a non-empty string, the location of a LoRA adapter, or null).
-    - ``agent`` (object or null): the Harbor agent configuration; null when ``tree`` is the harness.
-    - ``sandbox`` (string): the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or
-      ``e2b``. A rollout that an older Reef queued holds it as ``environment``.
-    - ``selection`` (object): the artifact selection that serves the candidate: each component name mapped to an
-      artifact ID (a string).
-    - ``tree`` (object or null): the harness tree (``TreeHarnessSpec``); null when ``agent`` is the harness. Its keys are
-      ``adapter`` and ``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of
-      variable name to text, left out when empty; missing reads as ``{}``).
-    - ``log_probs`` (boolean): whether the model calls ask for log probabilities. Missing reads as false.
-    - ``owner`` (string or null): for task templates and Harbor packages, the owner that the scenario record stored
-      at admission. Null when absent or not needed. Older package work can omit it.
-    - ``requires_prepared_templates`` (boolean): whether the rollout runs a trial only from its task's prepared
-      templates; true only on ``e2b``. Missing reads as false.
-    - ``serving_config`` (object): the serving fields at admission. An empty object selects deployment defaults.
-      Older items omit it and use the current serving request.
-    - ``served`` (object): for a rollout of a harness artifact, or of the model that the scenario serves, the route of
-      the model that the scenario served at
-      admission (``ServedArtifact``): ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The
-      agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.
-    - ``task_digest`` (string): the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work
-      that pins no task files.
-
     Purpose: control makes it in ``ArtifactEvaluations.accept`` when it adds the rollout and template items of an
     evaluation; the evaluation service's workers and control read it from an item (``rollout_of``).
     """
 
-    scenario: str
-    evaluation_id: str
-    artifact_id: str | None
-    component: str | None
-    task_index: int
-    task_name: str
-    repeat: int
-    model: PolicyModel | None
-    agent: Mapping[str, object] | None
-    sandbox: str
-    selection: Mapping[str, JsonValue]
-    tree: TreeHarnessSpec | None = None
-    log_probs: bool = False
-    owner: str | None = None
-    requires_prepared_templates: bool = False
-    task_digest: str | None = None
-    serving_config: Mapping[str, JsonValue] | None = None
-    served: ServedArtifact | None = None
+    scenario: str = message_field("scenario", NAME, "the non-empty name of the scenario of the evaluation.")
+    evaluation_id: str = message_field("evaluation_id", NAME, "the non-empty ID of the evaluation.")
+    artifact_id: str | None = message_field(
+        "artifact_id", nullable(NAME), "the non-empty ID of the candidate artifact that the rollout evaluates."
+    )
+    component: str | None = message_field(
+        "component",
+        nullable(NAME),
+        "the non-empty name of the component of the scenario's artifacts that the candidate is.",
+    )
+    task_index: int = message_field(
+        "task_index", INTEGER, "the position of the task in the evaluation's task list, from 0."
+    )
+    task_name: str = message_field("task_name", NAME, "the non-empty name of the task.")
+    repeat: int = message_field(
+        "repeat",
+        INTEGER,
+        "the number of this rollout among the rollouts of its task, from 0; 0 in a template item.",
+    )
+    model: PolicyModel | None = message_field(
+        "model",
+        nullable(PolicyModelCodec(PolicyModel, "object")),
+        "the model that inference serves for the candidate (``PolicyModel``): ``name`` (non-empty string) and "
+        "``adapter`` (a non-empty string, the location of a LoRA adapter, or null).",
+    )
+    agent: Mapping[str, object] | None = message_field(
+        "agent", nullable(OBJECT), "the Harbor agent configuration; null when ``tree`` is the harness."
+    )
+    sandbox: str = message_field(
+        "sandbox",
+        NAME,
+        "the non-empty Harbor environment type of the task's sandbox, such as ``docker`` or ``e2b``. A rollout that "
+        "an older Reef queued holds it as ``environment``.",
+    )
+    selection: Mapping[str, JsonValue] = message_field(
+        "selection",
+        OBJECT,
+        "the artifact selection that serves the candidate: each component name mapped to an artifact ID (a string).",
+    )
+    tree: TreeHarnessSpec | None = message_field(
+        "tree",
+        nullable(TreeCodec(TreeHarnessSpec, "object")),
+        "the harness tree (``TreeHarnessSpec``); null when ``agent`` is the harness. Its keys are ``adapter`` and "
+        "``api`` (non-empty strings), ``files`` (an object of path to text) and ``env`` (an object of variable name "
+        "to text, left out when empty; missing reads as ``{}``).",
+        default=None,
+        key_required=True,
+    )
+    log_probs: bool = message_field(
+        "log_probs",
+        BOOLEAN,
+        "whether the model calls ask for log probabilities. Missing reads as false.",
+        default=False,
+    )
+    owner: str | None = message_field(
+        "owner",
+        nullable(TEXT),
+        "for task templates and Harbor packages, the owner that the scenario record stored at admission. Null when "
+        "absent or not needed. Older package work can omit it.",
+        default=None,
+    )
+    requires_prepared_templates: bool = message_field(
+        "requires_prepared_templates",
+        BOOLEAN,
+        "whether the rollout runs a trial only from its task's prepared templates; true only on ``e2b``. Missing "
+        "reads as false.",
+        default=False,
+    )
+    serving_config: Mapping[str, JsonValue] | None = message_field(
+        "serving_config",
+        OBJECT,
+        "the serving fields at admission. An empty object selects deployment defaults. Older items omit it and use "
+        "the current serving request.",
+        default=None,
+        omit_default=True,
+    )
+    served: ServedArtifact | None = message_field(
+        "served",
+        SERVED_ARTIFACT,
+        "for a rollout of a harness artifact, or of the model that the scenario serves, the route of the model that "
+        "the scenario served at admission: ``artifact_id``, ``url`` and ``model_name``, three non-empty strings. The "
+        "agent's calls go to it, and no candidate starts. Left out for a rollout of a model artifact.",
+        default=None,
+        omit_default=True,
+    )
+    task_digest: str | None = message_field(
+        "task_digest",
+        nullable(PatternCodec(FILES_DIGEST_PATTERN, "a files digest")),
+        "the lowercase hex SHA-256 of the accepted task's files. Left out when null, for work that pins no task "
+        "files.",
+        default=None,
+        omit_default=True,
+    )
 
-    def __post_init__(self) -> None:
-        if self.serving_config is not None and not isinstance(self.serving_config, Mapping):
-            raise TypeError("serving_config must be an object")
+    def check_values(self) -> None:
         has_candidate = self.artifact_id is not None or self.component is not None or bool(self.selection)
-        if self.served is not None and (
-            not isinstance(self.served, ServedArtifact) or (has_candidate and self.tree is None)
-        ):
-            raise ValueError("served is the ServedArtifact that a rollout of a harness tree or of no candidate calls")
-        for value, name in (
-            (self.scenario, "scenario"),
-            (self.evaluation_id, "evaluation_id"),
-            (self.task_name, "task_name"),
-            (self.sandbox, "sandbox"),
-        ):
-            require_text(value, name)
-        for number, name in ((self.task_index, "task_index"), (self.repeat, "repeat")):
-            if isinstance(number, bool) or not isinstance(number, int) or number < 0:
-                raise ValueError(f"{name} is a non-negative integer")
+        if self.served is not None and has_candidate and self.tree is None:
+            raise MessageError(
+                "served is the ServedArtifact that a rollout of a harness tree or of no candidate calls", key="served"
+            )
         if self.model is None:
             if has_candidate or self.served is not None:
-                raise ValueError("a rollout without a model has no candidate artifact and no served model")
+                raise MessageError("a rollout without a model has no candidate artifact and no served model")
             if not calls_no_model(self.agent):
-                raise ValueError("a rollout without a model runs an agent that calls no model")
-        else:
-            if not isinstance(self.model, PolicyModel):
-                raise TypeError("model is a PolicyModel")
-            if self.served is None or has_candidate:
-                require_text(self.artifact_id, "artifact_id")
-                require_text(self.component, "component")
+                raise MessageError("a rollout without a model runs an agent that calls no model", key="agent")
+        elif (self.served is None or has_candidate) and (self.artifact_id is None or self.component is None):
+            raise MessageError("a rollout of a candidate names its artifact_id and its component")
         if (self.agent is None) == (self.tree is None):
-            raise ValueError("a rollout's harness is exactly one of agent and tree")
-        if self.tree is not None:
-            if not isinstance(self.tree, TreeHarnessSpec):
-                raise TypeError("tree is a TreeHarnessSpec")
-            # A producer can pass a runtime adapter. The stored value only carries its inputs.
-            if type(self.tree) is not TreeHarnessSpec:
-                tree = self.tree
-                object.__setattr__(self, "tree", TreeHarnessSpec(tree.adapter, tree.api, tree.files, tree.env))
-        if not isinstance(self.selection, Mapping):
-            raise TypeError("selection is a JSON object")
-        if self.agent is not None and not isinstance(self.agent, Mapping):
-            raise TypeError("agent is a JSON object")
-        if not isinstance(self.log_probs, bool):
-            raise TypeError("log_probs is a bool")
-        if self.owner is not None and (not isinstance(self.owner, str) or not self.owner):
-            raise ValueError("owner is a non-empty string or None")
-        if not isinstance(self.requires_prepared_templates, bool):
-            raise TypeError("requires_prepared_templates is a bool")
+            raise MessageError("a rollout's harness is exactly one of agent and tree")
         if self.requires_prepared_templates and self.sandbox != "e2b":
-            raise ValueError("only a rollout on e2b requires prepared templates")
-        if self.task_digest is not None and (
-            not isinstance(self.task_digest, str) or FILES_DIGEST_PATTERN.fullmatch(self.task_digest) is None
-        ):
-            raise ValueError("task_digest must be a files digest")
+            raise MessageError("only a rollout on e2b requires prepared templates", key="requires_prepared_templates")
 
     @property
     def dedicated(self) -> bool:
@@ -289,73 +340,11 @@ class EvaluationRollout(Message):
     def item_id(self) -> str:
         return rollout_item_id(self.evaluation_id, self.task_index, self.repeat)
 
-    def to_json(self) -> dict[str, JsonValue]:
-        return cast(
-            dict[str, JsonValue],
-            {
-                "scenario": self.scenario,
-                "evaluation_id": self.evaluation_id,
-                "artifact_id": self.artifact_id,
-                "component": self.component,
-                "task_index": self.task_index,
-                "task_name": self.task_name,
-                "repeat": self.repeat,
-                "model": None if self.model is None else self.model.to_json(),
-                "agent": None if self.agent is None else dict(self.agent),
-                "sandbox": self.sandbox,
-                "selection": dict(self.selection),
-                "tree": None if self.tree is None else self.tree.to_json(),
-                "log_probs": self.log_probs,
-                "owner": self.owner,
-                "requires_prepared_templates": self.requires_prepared_templates,
-                **({"serving_config": dict(self.serving_config)} if self.serving_config is not None else {}),
-                **({"served": self.served.to_json()} if self.served is not None else {}),
-                **({"task_digest": self.task_digest} if self.task_digest is not None else {}),
-            },
-        )
-
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        for key, kind in (
-            ("agent", "a JSON object"),
-            ("tree", "a JSON object"),
-            ("model", "a JSON object"),
-            ("artifact_id", "a string"),
-            ("component", "a string"),
-        ):
-            # These keys are always written, null too.
-            if key not in value:
-                raise MessageError(f"{key} must be {kind} or null")
-        tree = read_optional_object(value, "tree")
-        model = read_optional_object(value, "model")
-        try:
-            return cls(
-                read_text(value, "scenario"),
-                read_text(value, "evaluation_id"),
-                read_optional_text(value, "artifact_id"),
-                read_optional_text(value, "component"),
-                read_int(value, "task_index"),
-                read_text(value, "task_name"),
-                read_int(value, "repeat"),
-                None if model is None else PolicyModel.from_json(model),
-                read_optional_object(value, "agent"),
-                # A rollout that an older Reef queued names its sandbox ``environment``.
-                read_text(value, "sandbox" if "sandbox" in value else LEGACY_SANDBOX_KEY),
-                read_object(value, "selection"),
-                None if tree is None else TreeHarnessSpec.from_json(tree),
-                # A rollout that an older Reef queued asks for no log probabilities, names no owner, does not require
-                # prepared templates, and pins no task files.
-                read_bool(value, "log_probs", default=False),
-                read_optional_text(value, "owner"),
-                read_bool(value, "requires_prepared_templates", default=False),
-                read_optional_text(value, "task_digest"),
-                read_object(value, "serving_config") if "serving_config" in value else None,
-                ServedArtifact.from_json(value["served"]) if "served" in value else None,
-            )
-        except MessageError:
-            raise
-        except (TypeError, ValueError) as error:
-            raise MessageError(str(error)) from error
+        if "sandbox" not in value and LEGACY_SANDBOX_KEY in value:
+            value = {**value, "sandbox": value[LEGACY_SANDBOX_KEY]}
+        return super().from_json(value)
 
 
 def rollout_item_id(evaluation_id: str, task_index: int, repeat: int) -> str:
@@ -384,8 +373,8 @@ def candidate_work(rollout: EvaluationRollout, attempt: int | None = None) -> Ne
         ArtifactSelection.from_dict(rollout.selection),
         rollout.component,
         rollout.serving_config,
-        rollout.evaluation_id,
-        rollout.to_json() if attempt is None else None,
+        rollout_seed=rollout.to_json() if attempt is None else None,
+        evaluation_id=rollout.evaluation_id,
     )
     serial_key = (
         f"serve_evaluation:{rollout.scenario}:{rollout.evaluation_id}"
@@ -431,160 +420,128 @@ def item_position(item_id: str) -> tuple[str, int, int]:
     raise ValueError(f"{item_id!r} is not the ID of an item of the evaluations queue")
 
 
-@dataclass(frozen=True)
-class RolloutResult(Message):
+class RolloutResult(DeclarativeMessage):
     """The result of a finished ``evaluation_rollout`` item: the score of the rollout.
 
     A result that an older Reef stored has no ``rewards``, no ``error``, no ``trial_exception`` and no
-    ``truncated_calls``.
-
-    JSON keys:
-
-    - ``score`` (number or string): the rollout's score, a finite number, or ``"failed"`` when the rollout ran and
-      gave no score (``RolloutScore``).
-    - ``rewards`` (object or null): the rewards of the task's verifier (``verifier_rewards``), reward name to number,
-      at most ``MAX_VERIFIER_REWARDS``; null when the verifier wrote none. A reader checks that it is an object, but
-      not its values: nothing scores with them. Missing reads as null.
-    - ``error`` (string or null): why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as
-      null.
-    - ``trial_exception`` (string or null): the class name of the error that ended the trial, as Harbor recorded it,
-      such as ``AgentTimeoutError`` for a scored rollout whose agent ran out of the task's time; null for a trial with
-      no error and for a trial with no result file. Missing reads as null.
-    - ``truncated_calls`` (integer or null): the agent calls of the attempt whose reply a token limit cut short
-      (``TRUNCATED_FINISH_REASONS``), among the calls of the attempt that the worker gave to the store: those that the
-      attempt's ``agent_calls`` counts. Missing reads as null: the result is older than these two keys, so how its trial
-      ended is unknown, and its null ``trial_exception`` does not mean "no error".
-    - ``extra_instructions`` (list of strings): the texts that the rollout added after the task's instruction, in the
-      order the agent received them (``TaskRollout.extra_instructions``). Present only when the rollout added one.
-      Missing reads as an empty list.
-
-    Values: ``truncated_calls`` is None or an integer from 0. If ``truncated_calls`` is None, ``trial_exception`` is
-    None too. ``extra_instructions`` is a tuple of non-empty strings.
+    ``truncated_calls``. If ``truncated_calls`` is None, ``trial_exception`` is None too.
 
     Purpose: the evaluation service's ``EvaluationRolloutWorker`` stores it; control reads the score to end the
     evaluation and counts ``trial_exception`` and ``truncated_calls`` beside it, the rollout routes show the keys as
     they are stored, and the trajectories of the rollout carry ``extra_instructions``.
     """
 
-    score: RolloutScore
-    rewards: Mapping[str, JsonValue] | None = None
-    error: str | None = None
-    trial_exception: str | None = None
-    truncated_calls: int | None = None
-    extra_instructions: tuple[str, ...] = ()
+    score: RolloutScore = message_field(
+        "score",
+        SCORE,
+        'the rollout\'s score, a finite number, or ``"failed"`` when the rollout ran and gave no score '
+        "(``RolloutScore``).",
+    )
+    rewards: Mapping[str, JsonValue] | None = message_field(
+        "rewards",
+        nullable(OBJECT),
+        "the rewards of the task's verifier (``verifier_rewards``), reward name to number, at most "
+        "``MAX_VERIFIER_REWARDS``; null when the verifier wrote none. A reader checks that it is an object, but not "
+        "its values: nothing scores with them. Missing reads as null.",
+        default=None,
+    )
+    error: str | None = message_field(
+        "error",
+        nullable(STRING),
+        'why a ``"failed"`` score has no value; null for a scored rollout. Missing reads as null.',
+        default=None,
+    )
+    trial_exception: str | None = message_field(
+        "trial_exception",
+        nullable(STRING),
+        "the class name of the error that ended the trial, as Harbor recorded it, such as ``AgentTimeoutError`` for a "
+        "scored rollout whose agent ran out of the task's time; null for a trial with no error and for a trial with "
+        "no result file. Missing reads as null.",
+        default=None,
+    )
+    truncated_calls: int | None = message_field(
+        "truncated_calls",
+        nullable(INTEGER),
+        "the agent calls of the attempt whose reply a token limit cut short (``TRUNCATED_FINISH_REASONS``), among the "
+        "calls of the attempt that the worker gave to the store: those that the attempt's ``agent_calls`` counts. "
+        "Missing reads as null: the result is older than these two keys, so how its trial ended is unknown, and its "
+        'null ``trial_exception`` does not mean "no error".',
+        default=None,
+    )
+    extra_instructions: tuple[str, ...] = message_field(
+        "extra_instructions",
+        listed(TEXT),
+        "the texts that the rollout added after the task's instruction, in the order the agent received them "
+        "(``TaskRollout.extra_instructions``). Present only when the rollout added one. Missing reads as an empty "
+        "list.",
+        default=(),
+        omit_default=True,
+    )
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.score, RolloutScore):
-            raise TypeError("score is a RolloutScore")
-        if not isinstance(self.extra_instructions, tuple) or any(
-            not isinstance(text, str) or not text for text in self.extra_instructions
-        ):
-            raise TypeError("extra_instructions is a tuple of non-empty strings")
-        if self.rewards is not None and not isinstance(self.rewards, Mapping):
-            raise TypeError("rewards is a mapping or None")
-        if self.error is not None and not isinstance(self.error, str):
-            raise TypeError("error is a string or None")
-        if self.trial_exception is not None and not isinstance(self.trial_exception, str):
-            raise TypeError("trial_exception is a string or None")
-        if self.truncated_calls is None:
-            if self.trial_exception is not None:
-                raise ValueError("a result with a trial_exception has truncated_calls")
-        elif isinstance(self.truncated_calls, bool) or not isinstance(self.truncated_calls, int):
-            raise TypeError("truncated_calls is an integer or None")
-        elif self.truncated_calls < 0:
-            raise ValueError("truncated_calls is at least 0")
+    def check_values(self) -> None:
+        if self.truncated_calls is None and self.trial_exception is not None:
+            raise MessageError("a result with a trial_exception has truncated_calls", key="truncated_calls")
 
-    def to_json(self) -> dict[str, JsonValue]:
-        value: dict[str, JsonValue] = {
-            "score": self.score.to_json(),
-            "rewards": None if self.rewards is None else dict(self.rewards),
-            "error": self.error,
-            "trial_exception": self.trial_exception,
-            "truncated_calls": self.truncated_calls,
-        }
-        if self.extra_instructions:
-            value["extra_instructions"] = list(self.extra_instructions)
-        return value
 
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
+class PreparedImagesCodec(FieldCodec[tuple[PreparedImage, ...]]):
+    """The prepared images of one task, of which no two have the same directory and source image."""
+
+    json_type = "list of object"
+
+    def read(self, value: object, key: str) -> tuple[PreparedImage, ...]:
         try:
-            score = RolloutScore.from_json(value.get("score"))
-        except ValueError as refused:
-            raise MessageError(f"score: {refused}") from refused
-        reason = None if value.get("error") is None else read_string(value, "error")
-        trial_exception = read_optional_string(value, "trial_exception")
-        truncated_calls = read_optional_int(value, "truncated_calls")
-        if truncated_calls is None and trial_exception is not None:
-            raise MessageError("truncated_calls: a result with a trial_exception has truncated_calls")
-        stored_instructions = value.get("extra_instructions", [])
-        if not isinstance(stored_instructions, list):
-            raise MessageError("extra_instructions: a list of non-empty strings")
-        extra_instructions = [text for text in stored_instructions if isinstance(text, str) and text]
-        if len(extra_instructions) != len(stored_instructions):
-            raise MessageError("extra_instructions: a list of non-empty strings")
-        return cls(
-            score,
-            read_optional_object(value, "rewards"),
-            reason,
-            trial_exception,
-            truncated_calls,
-            tuple(extra_instructions),
-        )
+            return prepared_images_from_json(value)
+        except ValueError as error:
+            raise MessageError(f"{key}: {error}", key=key) from error
+
+    def write(self, value: tuple[PreparedImage, ...]) -> JsonValue:
+        return [dict[str, JsonValue](image.to_json()) for image in value]
+
+    def check(self, value: object, key: str) -> None:
+        if not isinstance(value, tuple) or not all(isinstance(image, PreparedImage) for image in value):
+            raise MessageError(f"{key} is a tuple of PreparedImage values", key=key)
+        if len({(image.directory, image.source_image) for image in value}) != len(value):
+            raise MessageError("two prepared images of a task have the same directory and source image", key=key)
 
 
-@dataclass(frozen=True)
-class TaskTemplateResult(Message):
+class TaskTemplateResult(DeclarativeMessage):
     """The result of a finished ``evaluation_task_template`` item: the prepared images that its builder gave, if any.
 
     The object is ``{}`` when the builder gave no images, as for an item that an older Reef finished.
     ``task_digest`` is present exactly when ``prepared_images`` is.
 
-    JSON keys:
-
-    - ``prepared_images`` (list of object): the images that the trials of the task can start (``PreparedImage``),
-      each with the keys ``directory``, ``source_image``, ``image``, ``template_id``, ``start`` and ``ready``. No two
-      of them have the same ``directory`` and ``source_image``. Left out when null, when the builder gave none.
-    - ``task_digest`` (string or null): the non-empty task digest that the builder made the images for; null when the
-      task resolver gave no digest. Missing reads as null.
-
     Purpose: the evaluation service's ``TaskTemplateWorker`` stores it; a rollout of the task starts its images
     (``prepared_task_images``). Control reads only the item's state and error.
     """
 
-    prepared_images: tuple[PreparedImage, ...] | None = None
-    task_digest: str | None = None
+    prepared_images: tuple[PreparedImage, ...] | None = message_field(
+        PREPARED_IMAGES_RESULT,
+        PreparedImagesCodec(),
+        "the images that the trials of the task can start (``PreparedImage``), each with the keys ``directory``, "
+        "``source_image``, ``image``, ``template_id``, ``start`` and ``ready``. No two of them have the same "
+        "``directory`` and ``source_image``. Left out when null, when the builder gave none.",
+        default=None,
+        omit_default=True,
+    )
+    task_digest: str | None = message_field(
+        PREPARED_DIGEST_RESULT,
+        nullable(TEXT),
+        "the non-empty task digest that the builder made the images for; null when the task resolver gave no digest. "
+        "Missing reads as null.",
+        default=None,
+    )
 
-    def __post_init__(self) -> None:
-        images = self.prepared_images
-        if images is None:
-            if self.task_digest is not None:
-                raise ValueError("a template result without prepared images has no task digest")
-            return
-        if not isinstance(images, tuple) or not all(isinstance(image, PreparedImage) for image in images):
-            raise TypeError("prepared_images is a tuple of PreparedImage values")
-        if len({(image.directory, image.source_image) for image in images}) != len(images):
-            raise ValueError("two prepared images of a task have the same directory and source image")
-        if self.task_digest is not None and (not isinstance(self.task_digest, str) or not self.task_digest):
-            raise ValueError("task_digest is a non-empty string or None")
+    def check_values(self) -> None:
+        if self.prepared_images is None and self.task_digest is not None:
+            raise MessageError("a template result without prepared images has no task digest", key="task_digest")
 
     def to_json(self) -> dict[str, JsonValue]:
-        if self.prepared_images is None:
-            return {}
-        return {
-            PREPARED_IMAGES_RESULT: cast(list[JsonValue], [image.to_json() for image in self.prepared_images]),
-            PREPARED_DIGEST_RESULT: self.task_digest,
-        }
+        return {} if self.prepared_images is None else super().to_json()
 
     @classmethod
     def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        if PREPARED_IMAGES_RESULT not in value:
-            return cls()
-        try:
-            images = prepared_images_from_json(value[PREPARED_IMAGES_RESULT])
-        except ValueError as error:
-            raise MessageError(f"{PREPARED_IMAGES_RESULT}: {error}") from error
-        return cls(images, read_optional_text(value, PREPARED_DIGEST_RESULT))
+        # Without images, nothing reads the digest.
+        return super().from_json(value) if PREPARED_IMAGES_RESULT in value else cls()
 
 
 #: The metadata of a rollout item that records the ended outcome of each attempt: the 1-based attempt number, as a
@@ -614,128 +571,91 @@ ROLLOUT_ATTEMPT_OUTCOMES: tuple[RolloutAttemptOutcome, ...] = (
 )
 
 
-@dataclass(frozen=True)
-class RolloutAttempt(Message):
+class FailureCauseCodec(TextCodec):
+    """A name of ``ROLLOUT_FAILURE_CAUSES``. It reads a cause that another release named as ``OTHER_FAILURE_CAUSE``."""
+
+    def read(self, value: object, key: str) -> str:
+        cause = super().read(value, key)
+        return cause if cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE
+
+    def check(self, value: object, key: str) -> None:
+        if value not in ROLLOUT_FAILURE_CAUSES:
+            raise MessageError(f"{key} must be one of {ROLLOUT_FAILURE_CAUSES}, not {value!r}", key=key)
+
+
+class RolloutAttempt(DeclarativeMessage):
     """The ended outcome of one attempt of an ``evaluation_rollout`` item.
 
-    Values:
-
-    - ``outcome`` is one of ``ROLLOUT_ATTEMPT_OUTCOMES``.
-    - ``error`` is a non-empty string or None; it is always None when ``outcome`` is ``finished``.
-    - ``cause`` is a name of ``ROLLOUT_FAILURE_CAUSES`` or None; it is None unless ``outcome`` is ``failed``.
-    - ``score`` is a ``RolloutScore`` or None: a scored ``RolloutScore`` exactly when ``outcome`` is ``finished``,
-      ``RolloutScore.failed()`` or None when ``outcome`` is ``failed``, and None for every other outcome.
-    - ``trial_exception`` is a non-empty string or None; it is None unless ``outcome`` is ``finished`` or ``failed``.
-    - ``started_at`` is a finite Unix timestamp in seconds or None.
-    - ``ended_at`` is a finite Unix timestamp in seconds or None.
-
-    JSON keys:
-
-    - ``outcome`` (string): one of ``finished``, ``failed``, ``deferred``, ``handed_back``, ``stopped``,
-      ``lease_expired`` or ``cancelled``.
-    - ``error`` (string): non-empty reason for a non-finished attempt; omitted when null.
-    - ``cause`` (string): failure cause name from ``ROLLOUT_FAILURE_CAUSES`` for a failed attempt; omitted when null.
-    - ``score`` (number or string): finite score for a finished attempt, or ``"failed"`` for a trial that finished
-      with a failed score; omitted when null.
-    - ``trial_exception`` (string): Harbor exception class name when the trial ended with one; omitted when null.
-    - ``started_at`` (number): finite Unix timestamp in seconds when the attempt was taken; omitted when null.
-    - ``ended_at`` (number): finite Unix timestamp in seconds when the attempt ended; omitted when null.
+    A finished attempt has a numeric score and no error. A failed one has no score or a failed score, and only it has
+    a cause. Any other outcome has neither a score nor a ``trial_exception``.
 
     Purpose: the evaluation worker writes it in ``ATTEMPTS_METADATA`` on failure, deferral, stop or hand-back; control
     archives a final attempt into ``ATTEMPTS_METADATA`` before retrying or resuming it; and ``EvaluationReads`` reads
     it to render per-attempt rollout history.
     """
 
-    outcome: RolloutAttemptOutcome
-    error: str | None = None
-    cause: str | None = None
-    score: RolloutScore | None = None
-    trial_exception: str | None = None
-    ended_at: float | None = None
-    started_at: float | None = None
+    outcome: RolloutAttemptOutcome = message_field(
+        "outcome",
+        choice(ROLLOUT_ATTEMPT_OUTCOMES),
+        "one of ``finished``, ``failed``, ``deferred``, ``handed_back``, ``stopped``, ``lease_expired`` or "
+        "``cancelled``.",
+    )
+    error: str | None = message_field(
+        "error",
+        nullable(NAME),
+        "non-empty reason for a non-finished attempt; omitted when null.",
+        default=None,
+        omit_default=True,
+    )
+    cause: str | None = message_field(
+        "cause",
+        nullable(FailureCauseCodec()),
+        "failure cause name from ``ROLLOUT_FAILURE_CAUSES`` for a failed attempt; omitted when null.",
+        default=None,
+        omit_default=True,
+    )
+    score: RolloutScore | None = message_field(
+        "score",
+        nullable(SCORE),
+        'finite score for a finished attempt, or ``"failed"`` for a trial that finished with a failed score; '
+        "omitted when null.",
+        default=None,
+        omit_default=True,
+    )
+    trial_exception: str | None = message_field(
+        "trial_exception",
+        nullable(NAME),
+        "Harbor exception class name when the trial ended with one; omitted when null.",
+        default=None,
+        omit_default=True,
+    )
+    started_at: float | None = message_field(
+        "started_at",
+        nullable(NUMBER),
+        "finite Unix timestamp in seconds when the attempt was taken; omitted when null.",
+        default=None,
+        omit_default=True,
+    )
+    ended_at: float | None = message_field(
+        "ended_at",
+        nullable(NUMBER),
+        "finite Unix timestamp in seconds when the attempt ended; omitted when null.",
+        default=None,
+        omit_default=True,
+    )
 
-    def __post_init__(self) -> None:
-        if self.outcome not in ROLLOUT_ATTEMPT_OUTCOMES:
-            raise ValueError(f"outcome must be one of {ROLLOUT_ATTEMPT_OUTCOMES}, not {self.outcome!r}")
-        if self.error is not None:
-            require_text(self.error, "error")
-            if self.outcome == "finished":
-                raise ValueError("a finished attempt has no error")
-        if self.cause is not None:
-            if self.outcome != "failed":
-                raise ValueError("only a failed attempt has a failure cause")
-            if self.cause not in ROLLOUT_FAILURE_CAUSES:
-                raise ValueError(f"cause must be one of {ROLLOUT_FAILURE_CAUSES}, not {self.cause!r}")
-        if self.score is not None and not isinstance(self.score, RolloutScore):
-            raise TypeError("score is a RolloutScore or None")
+    def check_values(self) -> None:
         if self.outcome == "finished":
+            if self.error is not None:
+                raise MessageError("a finished attempt has no error", key="error")
             if self.score is None or self.score.is_failed:
-                raise ValueError("a finished attempt has a numeric score")
-        elif self.outcome == "failed":
-            if self.score is not None and not self.score.is_failed:
-                raise ValueError("a failed attempt cannot have a numeric score")
-        else:
-            if self.score is not None:
-                raise ValueError(f"a {self.outcome} attempt has no score")
-        if self.trial_exception is not None:
-            require_text(self.trial_exception, "trial_exception")
-            if self.outcome not in ("finished", "failed"):
-                raise ValueError(f"a {self.outcome} attempt has no trial_exception")
-        if self.started_at is not None and not is_finite_time(self.started_at):
-            raise ValueError("started_at is a finite time or None")
-        if self.ended_at is not None and not is_finite_time(self.ended_at):
-            raise ValueError("ended_at is a finite time or None")
-
-    def to_json(self) -> dict[str, JsonValue]:
-        value: dict[str, JsonValue] = {"outcome": self.outcome}
-        if self.error is not None:
-            value["error"] = self.error
-        if self.cause is not None:
-            value["cause"] = self.cause
-        if self.score is not None:
-            value["score"] = self.score.to_json()
-        if self.trial_exception is not None:
-            value["trial_exception"] = self.trial_exception
-        if self.started_at is not None:
-            value["started_at"] = self.started_at
-        if self.ended_at is not None:
-            value["ended_at"] = self.ended_at
-        return value
-
-    @classmethod
-    def from_json(cls, value: Mapping[str, JsonValue]) -> Self:
-        outcome = read_text(value, "outcome")
-        if outcome not in ROLLOUT_ATTEMPT_OUTCOMES:
-            raise MessageError(f"outcome must be one of {', '.join(ROLLOUT_ATTEMPT_OUTCOMES)}", key="outcome")
-        error = read_optional_text(value, "error")
-        raw_cause = read_optional_text(value, "cause")
-        cause = (
-            None if raw_cause is None else (raw_cause if raw_cause in ROLLOUT_FAILURE_CAUSES else OTHER_FAILURE_CAUSE)
-        )
-        raw_score = value.get("score")
-        score: RolloutScore | None
-        if raw_score is None:
-            score = None
-        else:
-            try:
-                score = RolloutScore.from_json(raw_score)
-            except ValueError as refused:
-                raise MessageError(f"score: {refused}", key="score") from refused
-        trial_exception = read_optional_text(value, "trial_exception")
-        started_at = read_optional_number(value, "started_at")
-        ended_at = read_optional_number(value, "ended_at")
-        try:
-            return cls(
-                cast(RolloutAttemptOutcome, outcome),
-                error,
-                cause,
-                score,
-                trial_exception,
-                ended_at,
-                started_at,
-            )
-        except (TypeError, ValueError) as refused:
-            raise MessageError(str(refused)) from refused
+                raise MessageError("a finished attempt has a numeric score", key="score")
+        elif self.score is not None and not (self.outcome == "failed" and self.score.is_failed):
+            raise MessageError(f"a {self.outcome} attempt has no numeric score", key="score")
+        if self.cause is not None and self.outcome != "failed":
+            raise MessageError("only a failed attempt has a failure cause", key="cause")
+        if self.trial_exception is not None and self.outcome not in ("finished", "failed"):
+            raise MessageError(f"a {self.outcome} attempt has no trial_exception", key="trial_exception")
 
 
 #: The metadata of a rollout item that counts the agent calls of each attempt: the attempt, as a decimal string, to the
@@ -759,6 +679,13 @@ CAPACITY_WAIT_ERROR = "waiting for capacity"
 RETRY_STOP_METADATA = "retry_stopped"
 #: True on rollout items of an evaluation after an explicit resume overrode a decided early stop.
 DECIDED_STOP_BYPASS_METADATA = "decided_stop_bypassed"
+#: The attempt of a rollout that failed for a ``stop_run`` cause (``CAUSE_ACTIONS``) and that an explicit retry or resume
+#: left in place. That attempt stops the evaluation no more; a later attempt of the rollout can.
+STOP_RUN_ACCEPTED_METADATA = "stop_run_accepted_attempt"
+#: Why control ended a rollout item that had not ended on its own: ``{reason, error}``. ``reason`` is a name of
+#: ``EVALUATION_STOP_REASONS``, and ``error`` the item error of the same change. A later failure gives the item another
+#: error, so the record counts only while the two errors are equal.
+STOP_REASON_METADATA = "stop_reason"
 #: The stop reason that left unstarted rollouts waiting for a resume after a retry (``RETRY_STOP_METADATA``).
 RETRY_STOP_REASON_METADATA = "retry_stop_reason"
 #: The metadata key of the number of attempts that the worker handed back at the sandbox service's request
@@ -801,6 +728,12 @@ EVALUATIONS_CONTRACT = QueueContract(
         "otherwise. Control writes it, reads it, and sets it to false on a resume.",
         DECIDED_STOP_BYPASS_METADATA: "true on the first rollout item and each resumed rollout item after an "
         "explicit resume overrode a decided early stop, else false or missing. Control writes and reads it.",
+        STOP_REASON_METADATA: "{reason, error}: why control cancelled the item or ended its wait, a stop reason of "
+        "its evaluation, and the item error of that change. The record counts only while the item has that error. "
+        "Control writes and reads it.",
+        STOP_RUN_ACCEPTED_METADATA: "the attempt, from 1, of a rollout whose failure stops the evaluation, when a "
+        "retry or a resume left that failure in place, else missing. That attempt does not stop the evaluation again. "
+        "Control writes and reads it.",
         RETRY_STOP_REASON_METADATA: "on the first rollout item and each rollout item that a retry of a decided "
         "stop ran again, the stop reason that left unstarted rollouts waiting for a resume; false or missing "
         "otherwise (defaults to failure_stop when RETRY_STOP_METADATA is set). Control writes it, reads it, and "
@@ -820,6 +753,10 @@ EVALUATIONS_CONTRACT = QueueContract(
         "provider's request without consuming a retry. Defaults to 0.",
         SANDBOX_STOP_RECORD_METADATA: "provider record used to stop the attempt's sandboxes and confirm "
         "they are gone before the rollout runs again. Null or absent when no stop is pending.",
+        ATTEMPT_DEADLINE: "on a template item, {attempt, at, waits_for}: the Unix time at which its attempt fails when the "
+        "templates are not ready, the number of that attempt among those that count, from 1, and, once its builder "
+        "said that the templates are pending, the builder's reason. The evaluation "
+        "worker writes it at the first check of the attempt and reads it at each later one; a retry removes it.",
     },
 )
 

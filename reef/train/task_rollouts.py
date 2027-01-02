@@ -5,7 +5,8 @@ sandbox, and the task's verifier scores the rollout. Each model call goes throug
 ``ChatEndpoint`` on this host. The endpoint answers each call with the component's ``RolloutChat``, which samples
 the weights that the job trains and returns the training capture. The capture stays in this process
 (``TrainingCaptures``): the agent gets the plain chat completion, and ``TrainingRolloutRunner`` joins the capture to
-the rollout's turn. Each rollout that ran assembles into one sample (``rollout_sample``). Reef's serving takes no part.
+the rollout's turn. Each rollout that ran assembles into one or more training rows (``rollout_rows``): a call whose prompt
+does not extend the calls before it starts another row. Reef's serving takes no part.
 
 Tinker runs ``rollouts_per_task`` rollouts of each task before it trains (``run_train_tasks``), and answers on its
 sampler (``reef.train.tinker_backend.rollouts``). On Slime, each rollout is one generate step of Slime's own training
@@ -40,6 +41,7 @@ from reef.protocol.headers import TAG_HEADER_PREFIX
 from reef.protocol.records import AgentRecord, RequestType
 from reef.protocol.samples import TaskSample, TrajectorySample
 from reef.protocol.samples.generator import TaskRollout
+from reef.protocol.training.job_data import group_attempts
 from reef.samples.recorded import SampleAssembly, SampleAssemblySettings, recorded_training
 from reef.train.component import JobFailedWithMetricsError
 
@@ -49,8 +51,6 @@ logger = logging.getLogger(__name__)
 ROLLOUT_SCENARIO = "task-rollout"
 #: The header that names the rollout of a model call: ``TaskRolloutRunner`` tags each call with its rollout ID.
 ROLLOUT_ID_HEADER = f"{TAG_HEADER_PREFIX}rollout"
-#: Tokens a multi-turn sample may realign where a later prompt rewrote an earlier response.
-REALIGN_THRESHOLD = 32768
 #: The OpenAI chat route that an agent's model calls take; the rollout chats answer it.
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 #: The error recorded when a rollout has no finite primary verifier reward.
@@ -68,7 +68,7 @@ class HarborSettings:
     or None for an agent on that host. ``concurrency`` is a positive int, the rollouts in flight.
     ``verifier_timeout_reward`` is the reward of a rollout whose verifier timed out, or None to leave it unscored.
     ``scaffold_tolerance`` is a non-negative int, the most tokens at the end of a prompt that the next prompt's history
-    may drop (a thinking template's scaffold) while the response after them still trains.
+    may drop (a thinking template's scaffold) while the rollout stays in one training row.
     ``max_failed_fraction`` is the largest fraction of the job's rollouts that may fail, a finite number greater than
     0 and less than 1, or None for no limit. Purpose: a training component makes it from its own job parameters, and
     reads it where it runs the rollouts.
@@ -112,10 +112,10 @@ class RolloutTokens:
 
     Values: ``task`` is the name of the rollout's task. ``response_tokens`` is a non-negative int, the tokens that the
     rollout's calls sampled (the length of each call's loss mask). ``trained_tokens`` is an int from 0 to
-    ``response_tokens``, the tokens of them that the job trains (the sum of the loss mask of the rollout's sample):
-    fewer when the assembly masks a response that a later prompt rewrote, and 0 when the rollout has no sample or its
-    task's group does not train. ``assembled`` holds exactly when the rollout's calls assemble into a sample
-    (``rollout_sample``); ``trained_tokens`` is 0 when it does not. Purpose: ``run_train_tasks`` makes one for each
+    ``response_tokens``, the tokens of them that the job trains (the sum of the loss masks of the rollout's rows):
+    all of them, or 0 when the rollout has no row, a row over the job's ``max_tokens``, or a
+    task's group that does not train. ``assembled`` holds exactly when the rollout's calls assemble into rows
+    (``rollout_rows``); ``trained_tokens`` is 0 when it does not. Purpose: ``run_train_tasks`` makes one for each
     rollout that ran; ``TaskJobRollouts.metrics`` reports them in the job's metrics, and a training component keeps
     them with the job's rollouts.
     """
@@ -195,7 +195,14 @@ class TooManyRolloutsFailedError(JobFailedWithMetricsError):
 
     #: The keys of ``TaskJobRollouts.metrics`` that count what a job trains; a refused job reports none of them.
     TRAINING_METRICS = frozenset(
-        {"rollout_samples", "rollout_tokens", "rollout_trained_tokens", "unrenderable_samples"}
+        {
+            "rollout_samples",
+            "rollout_rows",
+            "multi_row_rollouts",
+            "rollout_tokens",
+            "rollout_trained_tokens",
+            "unrenderable_samples",
+        }
     )
 
 
@@ -203,10 +210,11 @@ class TooManyRolloutsFailedError(JobFailedWithMetricsError):
 class TaskJobRollouts:
     """The rollouts of one task job.
 
-    Values: ``samples`` holds the samples of the groups that train, each group contiguous, every sample with the
-    ``group_id`` of its task. ``scores`` holds the score of each rollout, by task name, in run order; each group names
+    Values: ``samples`` holds the training rows of the groups that train, each group contiguous, every row with the
+    ``group_id`` of its task. The rows of one rollout are the segments of one attempt (``group_attempts``), and a
+    group has at least two rollouts. ``scores`` holds the score of each rollout, by task name, in run order; each group names
     a task of ``scores``. ``tokens`` holds the ``RolloutTokens`` of each rollout that ran, in the order of ``scores``.
-    ``left_out`` is a non-negative int, the samples left out because they are longer than the job's ``max_tokens``.
+    ``left_out`` is a non-negative int, the rows left out because a row of their rollout is longer than the job's ``max_tokens``.
     Purpose: ``run_train_tasks`` makes it; the component trains ``samples`` and reports ``metrics`` in the job's
     metrics.
     """
@@ -229,16 +237,16 @@ class TaskJobRollouts:
         if [item.task for item in self.tokens] != ran:
             raise ValueError("TaskJobRollouts.tokens holds the tokens of each rollout that ran, in run order")
         names = {task for task, _ in self.scores.tasks}
-        counts: dict[str, int] = {}
+        groups: dict[str, list[TrajectorySample]] = {}
         previous = None
         for sample in self.samples:
             group = sample.group_id
-            if group is None or (group != previous and (group in counts or group not in names)):
+            if group is None or (group != previous and (group in groups or group not in names)):
                 raise ValueError("each task's samples form one contiguous group named by a task of the scores")
-            counts[group] = counts.get(group, 0) + 1
+            groups.setdefault(group, []).append(sample)
             previous = group
-        if any(count < 2 for count in counts.values()):
-            raise ValueError("a task's group trains only with two or more samples")
+        if any(len(group_attempts(rows)) < 2 for rows in groups.values()):
+            raise ValueError("a task's group trains only with two or more rollouts")
 
     def rewards(self) -> dict[str, tuple[float, ...]]:
         """Each task's rewards of the rollouts that did not fail, in run order."""
@@ -250,21 +258,25 @@ class TaskJobRollouts:
     def metrics(self) -> dict[str, object]:
         """The job metrics of these rollouts.
 
-        ``rollout_rewards`` maps each task to its rewards (``rewards``), ``rollout_samples`` counts the samples that
-        train, and ``removed_rollouts`` the rollouts that give no sample: those that failed in the infrastructure and
-        those whose calls do not assemble into a sample, as on Slime. ``failed_rollouts`` counts the rollouts with no
+        ``rollout_rewards`` maps each task to its rewards (``rewards``), ``rollout_samples`` counts the rollouts that
+        train, ``rollout_rows`` their training rows, and ``multi_row_rollouts`` those with more than one row.
+        ``removed_rollouts`` counts the rollouts that give no row: those that failed in the infrastructure and
+        those whose calls do not assemble, as on Slime. ``failed_rollouts`` counts the rollouts with no
         score, and ``scored_share`` is the share of the rollouts that have one. ``rollout_tokens`` maps each task to the
         ``response_tokens`` and ``trained_tokens`` of each of its rollouts that ran, in run order, and
         ``rollout_response_tokens`` and ``rollout_trained_tokens`` are their sums over the job.
-        ``unrenderable_samples`` counts the samples left out for their length (``left_out``), when there are any.
+        ``unrenderable_samples`` counts the rows left out for their length (``left_out``), when there are any.
         """
         rollouts = sum(len(scores) for _, scores in self.scores.tasks)
+        attempts = group_attempts(self.samples)
         by_task: dict[str, list[dict[str, int]]] = {name: [] for name, _ in self.scores.tasks}
         for item in self.tokens:
             by_task[item.task].append({"response_tokens": item.response_tokens, "trained_tokens": item.trained_tokens})
         return {
             "rollout_rewards": {name: list(values) for name, values in self.rewards().items()},
-            "rollout_samples": len(self.samples),
+            "rollout_samples": len(attempts),
+            "rollout_rows": len(self.samples),
+            "multi_row_rollouts": sum(len(attempt) > 1 for attempt in attempts),
             "removed_rollouts": rollouts - sum(item.assembled for item in self.tokens),
             "failed_rollouts": self.scores.failed_count(),
             "scored_share": self.scores.scored_share(),
@@ -503,14 +515,17 @@ def training_rollout(rollout: TaskRollout) -> TaskRollout:
     return rollout
 
 
-def rollout_sample(rollout: TaskRollout, group: str, assembly: SampleAssembly, start: str) -> TrajectorySample | None:
-    """The sample of one rollout in ``group``, or None when it has no calls, an aborted call, or does not assemble.
+def rollout_rows(
+    rollout: TaskRollout, group: str, assembly: SampleAssembly, start: str
+) -> tuple[TrajectorySample, ...]:
+    """The training rows of one rollout in ``group``, or none when it has no calls, an aborted call, or calls that do
+    not assemble (``make_policy_rows``).
 
     Each call sampled the weights ``start``, so each turn's record names ``start`` as its ``artifact_id``: the
-    turns of one rollout are one policy. A rollout without a reward produces no sample.
+    turns of one rollout are one policy. A rollout without a reward produces no row.
     """
     if rollout.reward is None or not rollout.turns or rollout.aborted_calls:
-        return None
+        return ()
     inferences = tuple(
         AgentRecord.create(
             scenario=ROLLOUT_SCENARIO,
@@ -521,19 +536,18 @@ def rollout_sample(rollout: TaskRollout, group: str, assembly: SampleAssembly, s
         for turn in rollout.turns
     )
     try:
-        sample = assembly.assemble(inferences, rollout.reward, source_id=rollout.rollout_id)
-    except ValueError:
-        logger.warning("rollout %s of task %s does not assemble into a sample", rollout.rollout_id, group)
-        return None
-    return replace(sample, group_id=group, source_agent_record_ids=())
+        rows = assembly.assemble(inferences, rollout.reward, source_id=rollout.rollout_id)
+    except ValueError as exc:
+        logger.warning("rollout %s of task %s does not assemble: %s", rollout.rollout_id, group, exc)
+        return ()
+    return tuple(replace(row, group_id=group, source_agent_record_ids=()) for row in rows)
 
 
 def rollout_assembly(settings: HarborSettings) -> SampleAssembly:
-    """The assembly of a task rollout's model calls into one sample, as ``rollout_sample`` reads it."""
+    """The assembly of a task rollout's model calls into training rows, as ``rollout_rows`` reads it."""
     return SampleAssembly(
         SampleAssemblySettings(
             accept_multi_turn_policy_samples=True,
-            realign_threshold=REALIGN_THRESHOLD,
             scaffold_tolerance=settings.scaffold_tolerance,
         )
     )
@@ -580,30 +594,30 @@ def task_group(
 ) -> tuple[list[TrajectorySample], list[RolloutTokens], int]:
     """The training group of the task ``name`` from its ``rollouts`` (as ``training_rollout`` reads them).
 
-    Each rollout that is not an infrastructure failure assembles into a sample (``rollout_sample``). A sample whose
-    targets, every token but the first, are more than ``max_tokens`` is left out before the group forms: Tinker
-    refuses a whole optimizer step for one such row. Output: the group's samples when at least two fit, else an empty
-    list, because a group of fewer than two samples has no relative reward; the ``RolloutTokens`` of each rollout that
-    ran, in order; and the count of samples left out. It raises nothing for a rollout that does not assemble.
+    Each rollout that is not an infrastructure failure assembles into training rows (``rollout_rows``). A rollout
+    with a row whose targets, every token but the first, are more than ``max_tokens`` is left out before the group
+    forms: Tinker refuses a whole optimizer step for one such row. Output: the rows of the rollouts that fit when they
+    are at least two, else an empty list, because a group of fewer than two rollouts has no relative reward; the
+    ``RolloutTokens`` of each rollout that ran, in order; and the count of rows left out. It raises nothing for a rollout that does not assemble.
     """
-    rows: list[tuple[TaskRollout, TrajectorySample | None, bool]] = []
+    assembled: list[tuple[TaskRollout, tuple[TrajectorySample, ...], bool]] = []
     for rollout in rollouts:
         if rollout.is_infrastructure_failure:
             continue
-        sample = rollout_sample(rollout, name, assembly, start)
-        is_fitting = sample is not None and (max_tokens is None or len(sample.training["tokens"]) - 1 <= max_tokens)
-        rows.append((rollout, sample, is_fitting))
-    group = [sample for _, sample, is_fitting in rows if sample is not None and is_fitting]
-    left_out = sum(sample is not None and not is_fitting for _, sample, is_fitting in rows)
-    trains = len(group) >= 2
+        rows = rollout_rows(rollout, name, assembly, start)
+        is_fitting = max_tokens is None or all(len(row.training["tokens"]) - 1 <= max_tokens for row in rows)
+        assembled.append((rollout, rows, is_fitting))
+    fitting = [rows for _, rows, is_fitting in assembled if rows and is_fitting]
+    left_out = sum(len(rows) for _, rows, is_fitting in assembled if not is_fitting)
+    trains = len(fitting) >= 2
     tokens: list[RolloutTokens] = []
-    for rollout, sample, is_fitting in rows:
+    for rollout, rows, is_fitting in assembled:
         sampled = sum(
             len(recorded_training({"response": turn.response}).get("loss_mask", ())) for turn in rollout.turns
         )
-        trained = sum(sample.training.get("loss_mask", [])) if sample is not None and is_fitting and trains else 0
-        tokens.append(RolloutTokens(name, sampled, trained, assembled=sample is not None))
-    return (group if trains else []), tokens, left_out
+        trained = sum(sum(row.training.get("loss_mask", [])) for row in rows) if is_fitting and trains else 0
+        tokens.append(RolloutTokens(name, sampled, trained, assembled=bool(rows)))
+    return ([row for rows in fitting for row in rows] if trains else []), tokens, left_out
 
 
 def run_train_tasks(
@@ -623,8 +637,8 @@ def run_train_tasks(
     ``model`` is the model name the agent sends, and ``model_adapter`` the adapter it names, or None. ``start`` is
     the job's ``start``, the weights that ``chat`` samples; each sample names it as its ``artifact_id``.
     ``lab`` runs each rollout; None is reef-eval's Harbor lab under ``work_dir``. ``max_tokens`` is the most tokens a
-    sample's targets, every token but the first, may have, or None for no bound: a longer sample is left out before
-    its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``). When more than
+    row's targets, every token but the first, may have, or None for no bound: a rollout with a longer row is left out
+    before its task's group forms. The result counts the tokens of each rollout that ran (``RolloutTokens``). When more than
     ``settings.max_failed_fraction`` of the rollouts have no score, raise ``TooManyRolloutsFailedError`` with the
     rollout metrics of a job that trains nothing.
     """

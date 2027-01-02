@@ -365,9 +365,9 @@ def test_a_store_takes_its_locks_in_its_namespace(postgres_config, tmp_path):
             }
             with pytest.raises(ValueError, match="advisory_lock_namespace"):
                 PostgresScenarioDatabase(database, name="math", advisory_lock_namespace="worker-2")
-        assert data.engine is not None
-        with data.engine.begin() as connection:
-            data.lock_scenarios(connection, "acme", ["math"])
+        assert data.database.engine is not None
+        with data.database.engine.begin() as connection:
+            data.database.lock_scenarios(connection, "acme", ["math"])
             assert held_advisory_locks(connection) == {
                 advisory_lock_key("reef-data-use", "acme", "math", namespace="worker-1_data")
             }
@@ -411,7 +411,7 @@ def test_postgres_pools_reuse_concurrent_readers_without_changing_the_next_trans
         closing(PostgresRecordDatabase(url, schema=schema)) as records,
     ):
         for read in (
-            lambda: data.transaction(single_read=True),
+            lambda: data.database.transaction(single_read=True),
             coordination.read,
             lambda: records.transaction(single_read=True),
         ):
@@ -423,13 +423,13 @@ def test_postgres_pools_reuse_concurrent_readers_without_changing_the_next_trans
                     samples.append({c.scalar(select(func.pg_backend_pid())) for c in connections})
             assert len(samples[0]) == 7 and samples[0] == samples[1]
         for snapshot in (
-            data.transaction(read_only=True),
+            data.database.transaction(read_only=True),
             coordination.connection(repeatable_read=True),
             records.transaction(read_only=True),
         ):
             with snapshot as connection:
                 assert connection.get_isolation_level() == "REPEATABLE READ"
                 assert not connection.connection.driver_connection.autocommit
-        for write in (data.transaction(), coordination.connection(write=True), records.transaction()):
+        for write in (data.database.transaction(), coordination.connection(write=True), records.transaction()):
             with write as connection:
                 assert not connection.connection.driver_connection.autocommit

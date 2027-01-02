@@ -96,6 +96,7 @@ def test_every_result_attempt_and_restart_retain_the_runs_own_metrics_and_checkp
                 metrics = {"fail": {}, "fail_with_metrics": {"rollout_rewards": {"add": [1.0]}}}.get(
                     outcome, {"job": name}
                 )
+                metrics = {"trained_steps": int(outcome == "success"), **metrics}
                 expected = {"state": "finished" if outcome == "success" else "failed", "metrics": metrics}
                 if outcome in errors:
                     expected["error"] = errors[outcome]
@@ -110,6 +111,86 @@ def test_every_result_attempt_and_restart_retain_the_runs_own_metrics_and_checkp
                 )
             assert not restarted.queue
         assert restarted.runs == []
+
+
+class StepsThenEnd(GatedComponent):
+    """Saves a checkpoint at each of ``steps``, then ends as ``ending`` says."""
+
+    def __init__(self, root, steps, ending):
+        super().__init__(root)
+        self.steps = steps
+        self.ending = ending
+
+    def run(self, job, directory):
+        self.runs.append(job.job_id)
+        for step in self.steps:
+            self.save_checkpoint(directory, SavedCheckpoint(step, str(directory), str(directory)))
+        if self.ending == "raise":
+            raise RuntimeError("the service went away")
+        if self.ending == "raise_with_count":
+            raise JobFailedWithMetricsError("refused", {"trained_steps": 99})
+        return {"trained_steps": 99} if self.ending == "return_count" else {}
+
+
+@pytest.mark.property
+@settings(max_examples=20, deadline=None)
+@given(
+    steps=st.sets(st.integers(1, 50), max_size=4).map(sorted),
+    ending=st.sampled_from(["return", "raise", "return_count", "raise_with_count"]),
+    read_failures=st.integers(0, 2),
+)
+@example(steps=[], ending="raise", read_failures=0)
+@example(steps=[], ending="return", read_failures=0)
+@example(steps=[4, 8], ending="raise", read_failures=2)
+def test_every_ended_job_reports_its_trained_steps_however_it_ends(sample_job, steps, ending, read_failures):
+    """The count of the run wins over the checkpoints', and a failed read of them neither loses nor repeats the run."""
+    with TemporaryDirectory() as temporary, pytest.MonkeyPatch.context() as patch:
+        with closing(StepsThenEnd(Path(temporary), steps, ending)) as worker:
+            failures = [OSError("storage unavailable")] * read_failures
+            progress = worker.progress_metrics
+
+            def unreliable_progress(directory):
+                if failures:
+                    raise failures.pop()
+                return progress(directory)
+
+            patch.setattr(local_jobs, "RETRY_SECONDS", 0.001)
+            patch.setattr(worker, "progress_metrics", unreliable_progress)
+            worker.start_jobs()
+            worker.submit(sample_job)
+            wait_ended(worker, "a")
+            status = worker.status("a")
+        assert status.state == ("failed" if ending.startswith("raise") else "finished")
+        last = steps[-1] if steps else 0
+        assert status.metrics == {"trained_steps": 99 if ending.endswith("count") else last}
+        assert worker.runs == ["a"] and not failures
+
+
+class CorruptsItsList(GatedComponent):
+    """A job with ``{"corrupt": true}`` leaves a checkpoint list that no reader takes, then ends."""
+
+    def run(self, job, directory):
+        if job.parameters.get("corrupt"):
+            (directory / CHECKPOINTS_FILE).write_text(self.content, encoding="utf-8")
+            if job.parameters.get("fail"):
+                raise RuntimeError("boom")
+            return {"loss": 1.0}
+        return super().run(job, directory)
+
+
+@pytest.mark.parametrize("content", ["{", "[]", "{}", '{"checkpoints": [{}]}'])
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_corrupt_checkpoint_list_keeps_the_result_and_the_next_job_still_runs(tmp_path, content, fail):
+    with closing(CorruptsItsList(tmp_path)) as worker:
+        worker.content = content
+        worker.start_jobs()
+        worker.submit(training_job("a", corrupt=True, fail=fail))
+        worker.submit(training_job("b"))
+        wait_ended(worker, "b")
+        result = read_json(tmp_path / "a" / RESULT_FILE)
+        assert result["metrics"] == ({} if fail else {"loss": 1.0})
+        assert result["state"] == ("failed" if fail else "finished")
+        assert worker.status("b").metrics["trained_steps"] == 1
 
 
 @pytest.mark.property
@@ -539,7 +620,9 @@ def test_every_relocated_run_reads_the_prior_weights_and_only_appends_its_own_or
             next_step = len(locations) + 1
             path = str(directory / f"step-{next_step}")
             last = SavedCheckpoint(next_step, path, path, {"step": next_step})
-            assert successor.status("a") == JobStatus("a", "finished", (*expected, last), {"steps": next_step})
+            assert successor.status("a") == JobStatus(
+                "a", "finished", (*expected, last), {"trained_steps": next_step, "steps": next_step}
+            )
             assert successor.payloads == expected_payloads
             entries = read_json(directory / CHECKPOINTS_FILE)["checkpoints"]
             assert entries[:-1] == prior and entries[-1]["directory"] == str(directory)

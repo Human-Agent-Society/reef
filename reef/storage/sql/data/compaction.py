@@ -10,7 +10,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from reef.storage.data.segments import SegmentLine
 from reef.storage.sql.data.database import SQLDataDatabase
-from reef.storage.sql.data.schema import node_of_scenario_call
+from reef.storage.sql.data.tables import node_of_scenario_call
 from reef.storage.sql.data.trajectory_nodes import SEGMENT_COLUMNS, node_line
 from reef.storage.sql.data.writes import CREATE_SEGMENT_BYTES
 

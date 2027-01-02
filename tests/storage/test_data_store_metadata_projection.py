@@ -34,7 +34,7 @@ def test_metadata_only_reads_and_restore_skip_content_columns() -> None:
         def record(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: Any) -> None:
             statements.append(statement)
 
-        event.listen(store.engine, "before_cursor_execute", record)
+        event.listen(store.database.engine, "before_cursor_execute", record)
         try:
             statements.clear()
             meta_many = store.read_many("owner", ["t1", "t2"], content=False)
@@ -91,4 +91,4 @@ def test_metadata_only_reads_and_restore_skip_content_columns() -> None:
             assert selects_on_items
             assert all(column not in stmt for stmt in selects_on_items for column in _SKIPPED_COLUMNS)
         finally:
-            event.remove(store.engine, "before_cursor_execute", record)
+            event.remove(store.database.engine, "before_cursor_execute", record)

@@ -1,7 +1,8 @@
-"""A new optional operation of a data store or an inference runtime gets an interface of its own (RFC #3744).
+"""A new optional operation of a data store, an inference runtime or a work queue gets its own interface (RFC #3744).
 
 A base class with many optional methods tells a caller only at the call that a plugin lacks one. So the public
-methods and properties of ``DataStore`` and ``InferenceRuntime`` are pinned here, with those that they inherit.
+methods and properties of ``DataStore``, ``InferenceRuntime`` and ``WorkQueue`` are pinned here, with those that they
+inherit.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from reef.inference.contracts import InferenceRuntime
+from reef.storage.coordination.work_queue import WorkQueue
 from reef.storage.data.store import DataStore
 
 RULE = (
@@ -31,6 +33,12 @@ INFERENCE_RUNTIME = """
     serves_any_artifact serves_requests serves_scenario_models serving_adapter_runtime_load_id serving_config
     serving_slots set_owner_sequence set_scenario_model shared_by_training_scenarios shutdown stop_serving
 """
+WORK_QUEUE = """
+    announce announcements append append_many append_progress attempts_allowed backlog cancel cancel_items
+    counts current_time extend_lease fail finish give_back has_attempts_left items page prefix_changes
+    prefix_state_counts read read_changes read_items relabel_failed request retry start take wait_for_work
+    write_metadata
+"""
 
 
 def operations(cls: type) -> set[str]:
@@ -40,7 +48,9 @@ def operations(cls: type) -> set[str]:
     return {name for name, member in members.items() if not name.startswith("_") and hasattr(member, "__get__")}
 
 
-@pytest.mark.parametrize(("cls", "pinned"), [(DataStore, DATA_STORE), (InferenceRuntime, INFERENCE_RUNTIME)])
+@pytest.mark.parametrize(
+    ("cls", "pinned"), [(DataStore, DATA_STORE), (InferenceRuntime, INFERENCE_RUNTIME), (WorkQueue, WORK_QUEUE)]
+)
 def test_a_wide_interface_gets_no_new_operation(cls: type, pinned: str) -> None:
     current, listed = operations(cls), set(pinned.split())
     assert not current - listed, f"{cls.__name__} has the new operations {sorted(current - listed)}. {RULE}"

@@ -90,7 +90,6 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
     paths = [
         *(control / name for name in ("artifacts.py", "candidates.py", "serving.py")),
         *control.glob("dispatcher_*.py"),
-        *control.glob("evaluation_*.py"),
         control / "data_access.py",
         REPO_ROOT / "reef/data/worker.py",
         control / "operations/samples.py",
@@ -99,7 +98,7 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         control / "operations/data_sets.py",
         control / "operations/data_tasks.py",
         control / "api/routes/samples.py",
-        *(control / "evaluations").glob("*.py"),
+        *(control / "evaluations").rglob("*.py"),
     ]
     for directory in ("scenario", "trainers", "workers"):
         paths.extend((control / directory).rglob("*.py"))
@@ -118,13 +117,13 @@ def test_control_services_do_not_import_the_dispatcher() -> None:
         ("control.trainers.request_job_data", "control.trainers.trainer"),
         ("evaluation.service.rollout_results", "evaluation.service.worker"),
         ("control.scenario.artifact_changes", "control.scenario.training_commits"),
-        ("control.evaluation_reads", "control.scenario"),
-        ("control.evaluations.artifact_evaluations", "control.dispatcher"),
-        ("control.evaluation_reads_calls", "control.scenario"),
-        ("control.evaluation_reads", "control.evaluations.results"),
-        ("control.evaluation_reads_calls", "control.evaluations.results"),
-        ("control.evaluations.settlement", "control.evaluations.results"),
-        ("control.evaluations.retries", "control.evaluations.artifact_evaluations"),
+        ("control.evaluations.reads.reads", "control.scenario"),
+        ("control.evaluations.service", "control.dispatcher"),
+        ("control.evaluations.reads.calls", "control.scenario"),
+        ("control.evaluations.reads.reads", "control.evaluations.settlement.results"),
+        ("control.evaluations.reads.calls", "control.evaluations.settlement.results"),
+        ("control.evaluations.settlement.settlement", "control.evaluations.settlement.results"),
+        ("control.evaluations.reruns.retries", "control.evaluations.service"),
         ("storage.data.item_writes", "storage.data.store"),
         ("storage.sql.coordination.work_queue", "storage.sql.coordination.request_receipts"),
     ],
@@ -133,6 +132,14 @@ def test_operations_do_not_import_their_orchestrator(operation: str, orchestrato
     path = (REPO_ROOT / "reef").joinpath(*operation.split(".")).with_suffix(".py")
     imports = module_imports(path)
     assert not _imports_of(imports, "reef." + orchestrator)
+
+
+def test_evaluation_reads_do_not_import_the_modules_that_change_evaluations() -> None:
+    package = "reef.control.evaluations"
+    for path in sorted((REPO_ROOT / "reef/control/evaluations/reads").glob("*.py")):
+        imports = module_imports(path)
+        for module in ("service", "admission", "settlement", "reruns", "activation"):
+            assert not _imports_of(imports, f"{package}.{module}"), path
 
 
 def control_import_violations(root: Path) -> list[str]:
@@ -154,6 +161,8 @@ def control_import_violations(root: Path) -> list[str]:
         if control / "operations" not in path.parents:
             forbidden.append("reef.control.operations")
         if control / "operations" not in path.parents and control / "evaluations" not in path.parents:
+            # The dispatcher holds the evaluation reads, but never the modules that change evaluations.
+            imported = [target for target in imported if not _imports_of([target], "reef.control.evaluations.reads")]
             forbidden.append("reef.control.evaluations")
         errors.extend(
             f"{path.relative_to(root)} -> {target}" for prefix in forbidden for target in _imports_of(imported, prefix)
@@ -215,7 +224,13 @@ def test_importing_record_contracts_does_not_load_database_adapters() -> None:
 def test_only_database_adapters_manage_sql_transactions() -> None:
     """Shared operations use the connection and transaction supplied by their database."""
     root = REPO_ROOT / "reef/storage/sql"
-    adapters = {"coordination/database.py", "data/store.py", "scenario/postgres.py", "scenario/sqlite.py"}
+    adapters = {
+        "coordination/database.py",
+        "data/postgres.py",
+        "data/sqlite.py",
+        "scenario/postgres.py",
+        "scenario/sqlite.py",
+    }
     for path in root.rglob("*.py"):
         if path.relative_to(root).as_posix() in adapters:
             continue
@@ -355,7 +370,9 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.protocol.samples",
             "reef.storage.data.tasks",
         ),
+        "reef.storage.data.job_batches": (),
         "reef.storage.data.job_data": (
+            "reef.storage.data.job_batches.ordered_job_reads",
             "reef.core",
             "reef.protocol.samples",
             "reef.protocol.training.job_data",
@@ -393,6 +410,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.tasks",
         ),
         "reef.storage.data.job_directories": (
+            "reef.storage.data.job_batches.ordered_job_reads",
             "reef.core",
             "reef.core.work.jobs",
             "reef.protocol.training.job_data",
@@ -420,6 +438,7 @@ def test_scenario_storage_contract_and_state_have_only_domain_dependencies() -> 
             "reef.storage.data.sets",
             "reef.storage.data.task_collections",
             "reef.storage.data.tasks",
+            "reef.storage.data.trajectory_writes",
         ),
         "reef.storage.data.task_collections": ("reef.core",),
         "reef.storage.scenario.evaluations": ("reef.core", "reef.protocol.base"),
@@ -805,7 +824,9 @@ def test_inference_contracts_import_only_lower_contracts_and_no_backend() -> Non
         "residency.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
         "deployment.py": ("reef.inference.contracts", "reef.inference.engine_contracts", "reef.inference.types"),
         "registry.py": ("reef.inference.contracts", "reef.inference.types"),
+        "engine_session.py": ("reef.inference.engine_contracts",),
         "serving.py": (
+            "reef.inference.engine_session",
             "reef.inference.contracts",
             "reef.inference.engine_contracts",
             "reef.inference.residency",

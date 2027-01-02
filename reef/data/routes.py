@@ -7,7 +7,8 @@ import hashlib
 import hmac
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import cast
 
 from aiohttp import web
@@ -42,6 +43,21 @@ from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 
 logger = logging.getLogger(__name__)
 
+#: The answer for each error of a queue or record request: its types, the HTTP status, the code and the message, where
+#: None is the error's own text. The first entry that holds the error's type applies.
+REQUEST_PROBLEMS: tuple[tuple[tuple[type[Exception], ...], int, str, str | None], ...] = (
+    ((PermissionError,), 403, "forbidden", "the role cannot perform this operation"),
+    ((TaskNotFoundError, ScenarioNotFoundError), 404, "not_found", "unknown resource or scenario"),
+    ((WorkLeaseLostError,), 409, "lease_lost", "the assignment is no longer current"),
+    ((ControlLeaseConflictError,), 409, "control_lease_lost", "the Control lease is no longer current"),
+    ((WorkRequestConflictError,), 409, "idempotency_conflict", "the key already names a different request"),
+    ((RevisionConflictError,), 409, "revision_conflict", None),
+    ((WorkConflictError, RecordConflictError), 409, "conflict", None),
+    ((QueueResponseTooLargeError,), 413, "limit_exceeded", "queue response exceeds the size limit"),
+    ((ValueError, TypeError, OverflowError, RecursionError), 422, "invalid_request", None),
+)
+REQUEST_ERRORS = tuple(error for types, _, _, _ in REQUEST_PROBLEMS for error in types)
+
 
 def problem(status: int, code: str, message: str) -> web.Response:
     """The JSON error answer (``error_response``) of a queue route; only an unavailable store (503) is retryable."""
@@ -71,6 +87,44 @@ def records_request(
     if result is None:
         raise TaskNotFoundError
     return encode_response(result)
+
+
+def request_problem(error: Exception) -> web.Response:
+    """The answer for an error of a queue or record request, by the first entry of ``REQUEST_PROBLEMS`` that holds its
+    type. Any other error is one of the queue's ``unavailable_errors``."""
+    for types, status, code, message in REQUEST_PROBLEMS:
+        if isinstance(error, types):
+            return problem(status, code, str(error) if message is None else message)
+    return problem(503, "unavailable", "queue storage is unavailable")
+
+
+async def read_post_body(request: web.Request, key: str) -> bytes | web.Response:
+    """Read the body of a POST that the Idempotency-Key ``key`` names, or return the answer that refuses it."""
+    if not key or len(key) > 256 or key != key.strip():
+        return problem(400, "invalid_key", "a bounded Idempotency-Key is required")
+    if request.content_type != "application/json":
+        return problem(400, "invalid_request", "send a JSON object")
+    try:
+        raw = await request.read()
+    except web.HTTPRequestEntityTooLarge:
+        return problem(413, "limit_exceeded", "queue request exceeds the size limit")
+    return raw or problem(400, "invalid_request", "send a JSON object")
+
+
+async def poll_queue(run: Callable[[], tuple[int, bytes]], wait_seconds: float) -> tuple[int, bytes] | None:
+    """Run a queue request, again while it finds nothing to claim, for up to ``wait_seconds``. Return its status and
+    body, or None when it found nothing."""
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            return await asyncio.to_thread(run)
+        except EmptyPollError:
+            # A poll without a claim changes no state. Never hold a connection or write
+            # seven days of receipts for every idle 200 ms worker tick.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.2, remaining))
 
 
 def register_internal_routes(
@@ -110,78 +164,31 @@ def register_internal_routes(
         key = request.headers.get("Idempotency-Key", "")
         raw = b""
         if request.method == "POST":
-            if not key or len(key) > 256 or key != key.strip():
-                return problem(400, "invalid_key", "a bounded Idempotency-Key is required")
-            if request.content_type != "application/json":
-                return problem(400, "invalid_request", "send a JSON object")
-            try:
-                raw = await request.read()
-            except web.HTTPRequestEntityTooLarge:
-                return problem(413, "limit_exceeded", "queue request exceeds the size limit")
-            if not raw:
-                return problem(400, "invalid_request", "send a JSON object")
+            read = await read_post_body(request, key)
+            if isinstance(read, web.Response):
+                return read
+            raw = read
         try:
             body = cast(dict[str, JsonValue], await asyncio.to_thread(strict_json_object, raw)) if raw else {}
+            query = dict(request.query)
             if name == "records" and dispatcher is not None:
-                encoded = await asyncio.to_thread(
-                    records_request, dispatcher, role, action, item_id, dict(request.query), body
-                )
+                encoded = await asyncio.to_thread(records_request, dispatcher, role, action, item_id, query, body)
                 return web.Response(body=encoded, content_type="application/json")
-            wait = read_int(body, "wait_seconds", default=0) if action == "claims" else 0
-            deadline = time.monotonic() + wait
-            while True:
-                try:
-                    status, encoded = await asyncio.to_thread(
-                        queue_request,
-                        queue,
-                        role,
-                        principal,
-                        secret,
-                        name,
-                        item_id,
-                        action,
-                        key,
-                        body,
-                        dict(request.query),
-                    )
-                    break
-                except EmptyPollError:
-                    if action == "requeue-expired":
-                        return web.json_response({"items": [], "has_more": False})
-                    # A poll without a claim changes no state. Never hold a connection or write
-                    # seven days of receipts for every idle 200 ms worker tick.
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        # The read can sample the time of the database, so it must not block the event loop.
-                        server_time = await asyncio.to_thread(queue.current_time)
-                        return web.json_response(
-                            {
-                                "assignments": [],
-                                "server_time": utc_time(server_time),
-                                "poll_after_seconds": 0.2,
-                            }
-                        )
-                    await asyncio.sleep(min(0.2, remaining))
-        except PermissionError:
-            return problem(403, "forbidden", "the role cannot perform this operation")
-        except (TaskNotFoundError, ScenarioNotFoundError):
-            return problem(404, "not_found", "unknown resource or scenario")
-        except WorkLeaseLostError:
-            return problem(409, "lease_lost", "the assignment is no longer current")
-        except ControlLeaseConflictError:
-            return problem(409, "control_lease_lost", "the Control lease is no longer current")
-        except WorkRequestConflictError:
-            return problem(409, "idempotency_conflict", "the key already names a different request")
-        except RevisionConflictError as exc:
-            return problem(409, "revision_conflict", str(exc))
-        except (WorkConflictError, RecordConflictError) as exc:
-            return problem(409, "conflict", str(exc))
-        except QueueResponseTooLargeError:
-            return problem(413, "limit_exceeded", "queue response exceeds the size limit")
-        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
-            return problem(422, "invalid_request", str(exc))
-        except queue.unavailable_errors:
-            return problem(503, "unavailable", "queue storage is unavailable")
+            result = await poll_queue(
+                partial(queue_request, queue, role, principal, secret, name, item_id, action, key, body, query),
+                read_int(body, "wait_seconds", default=0) if action == "claims" else 0,
+            )
+            if result is None:
+                if action == "requeue-expired":
+                    return web.json_response({"items": [], "has_more": False})
+                # The read can sample the time of the database, so it must not block the event loop.
+                server_time = await asyncio.to_thread(queue.current_time)
+                return web.json_response(
+                    {"assignments": [], "server_time": utc_time(server_time), "poll_after_seconds": 0.2}
+                )
+            status, encoded = result
+        except (*REQUEST_ERRORS, *queue.unavailable_errors) as exc:
+            return request_problem(exc)
         return web.Response(body=encoded, status=status, content_type="application/json")
 
     for endpoint, name, action in DATA_ROUTES:

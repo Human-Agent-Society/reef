@@ -10,28 +10,33 @@ into its own step layout.
 
 from __future__ import annotations
 
-import bisect
+import heapq
 import random
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from typing import Literal
 
 from reef.core.trajectory.atif import source_record_id
-from reef.protocol.training.job_data import JobData, trajectories
+from reef.protocol.training.job_data import JobData, group_attempts, trajectories
 
-#: The rows one optimizer step keeps together: each sample alone, or the samples of one comparison set.
-RolloutUnit = Literal["sample", "comparison_set"]
+#: The rows one optimizer step keeps together: each sample alone, the segments of one attempt (``group_attempts``), or
+#: the samples of one comparison set.
+RolloutUnit = Literal["sample", "attempt", "comparison_set"]
 
 
 def rollout_ids(data: JobData, unit: RolloutUnit) -> list[int]:
-    """One rollout id per trajectory of ``data``: its own index, or its comparison set's.
+    """One rollout id per trajectory of ``data``: its own index, its attempt's, or its comparison set's.
 
-    A trajectory without a comparison set is its own rollout under either unit.
+    A trajectory without a comparison set is its own rollout under ``comparison_set``. ``ValueError``: under
+    ``attempt``, a segment mark is malformed (``group_attempts``).
     """
     samples = trajectories(data)
     if unit == "sample":
         return list(range(len(samples)))
+    if unit == "attempt":
+        return [index for index, attempt in enumerate(group_attempts(samples)) for _ in attempt]
     groups: dict[tuple[str, str | int], int] = {}
     return [
         groups.setdefault(("group", item.group_id) if item.group_id is not None else ("sample", index), len(groups))
@@ -106,7 +111,8 @@ def pack_rollouts(token_counts: Sequence[int], packing_length: int) -> list[list
     Counts must be non-negative integers and the limit must be a positive integer.
     The result lists every rollout index exactly once. Best-fit decreasing
     fills the packs: each rollout, longest first, goes into the pack whose
-    free tokens it fills most closely, or into a new pack. A rollout longer
+    free tokens it fills most closely, breaking ties by pack creation order.
+    When no open pack fits, start a new one. A rollout longer
     than ``packing_length`` is a pack of its own. Packs are ordered by their
     first rollout, and the rollouts in a pack keep their order.
     """
@@ -114,20 +120,29 @@ def pack_rollouts(token_counts: Sequence[int], packing_length: int) -> list[list
         raise ValueError(f"packing_length must be a positive int, got {packing_length!r}")
     check_token_counts(token_counts)
     packs: list[list[int]] = []
-    # (free tokens, pack index) of the packs that can take more, in ascending order.
-    free_tokens: list[tuple[int, int]] = []
-    for rollout in sorted(range(len(token_counts)), key=lambda index: (-token_counts[index], index)):
-        position = bisect.bisect_left(free_tokens, (token_counts[rollout], -1))
-        if position == len(free_tokens):
-            packs.append([rollout])
-            free, pack = packing_length - token_counts[rollout], len(packs) - 1
+    # Process equal sizes in source order. As sizes decrease, a pack that fits
+    # stays eligible until used. Promote each positive residual at most once
+    # from the largest waiting capacity to the smallest fitting capacity.
+    waiting: list[tuple[int, int]] = []  # (-free tokens, creation index)
+    fitting: list[tuple[int, int]] = []  # (free tokens, creation index)
+    for rollout in sorted(range(len(token_counts)), key=token_counts.__getitem__, reverse=True):
+        size = token_counts[rollout]
+        while waiting and -waiting[0][0] >= size:
+            negative_free, pack = heapq.heappop(waiting)
+            heapq.heappush(fitting, (-negative_free, pack))
+        if fitting:
+            free, pack = heapq.heappop(fitting)
         else:
-            free, pack = free_tokens.pop(position)
-            packs[pack].append(rollout)
-            free -= token_counts[rollout]
+            free, pack = packing_length, len(packs)
+            packs.append([])
+        packs[pack].append(rollout)
+        free -= size
         if free > 0:
-            bisect.insort(free_tokens, (free, pack))
-    return sorted((sorted(pack) for pack in packs), key=lambda pack: pack[0])
+            heapq.heappush(waiting, (-free, pack))
+    for members in packs:
+        members.sort()
+    packs.sort(key=lambda members: members[0])
+    return packs
 
 
 def schedule_seed(data_id: str) -> int:
@@ -176,6 +191,30 @@ class PlannedSchedule:
             raise ValueError("a planned schedule's steps hold every rollout of every epoch")
 
 
+def grouped_rows(rollout_ids: Sequence[int]) -> tuple[tuple[int, ...], ...]:
+    """Group rows in first-occurrence order. Release the mutable index before packing the groups."""
+    groups: dict[int, list[int]] = {}
+    for row, rollout_id in enumerate(rollout_ids):
+        groups.setdefault(rollout_id, []).append(row)
+    return tuple(tuple(group) for group in groups.values())
+
+
+def epoch_steps(
+    packs: list[list[int]] | None, count: int, step_size: int, shuffle_seed: str | None
+) -> tuple[tuple[int, ...], ...]:
+    """Chunk a single epoch of retained units, expanding packs after the step boundaries are set."""
+    order: Sequence[int] = range(count)
+    if shuffle_seed is not None:
+        shuffled = list(order)
+        random.Random(shuffle_seed).shuffle(shuffled)
+        order = shuffled
+    # Avoid allocating a whole batch when a small job requests a large partial step.
+    steps = batched(order, min(count, step_size))
+    if packs is None:
+        return tuple(steps)
+    return tuple(tuple(group for unit in step for group in packs[unit]) for step in steps)
+
+
 def plan_rollout_steps(
     rollout_ids: Sequence[int],
     scheduling: StepScheduling,
@@ -193,15 +232,13 @@ def plan_rollout_steps(
     """
     if isinstance(step_size, bool) or not isinstance(step_size, int) or step_size <= 0:
         raise ValueError(f"step_size must be a positive int, got {step_size!r}")
-    groups: dict[int, list[int]] = {}
-    for row, rollout_id in enumerate(rollout_ids):
-        groups.setdefault(rollout_id, []).append(row)
-    ordered_groups = tuple(tuple(group) for group in groups.values())
+    ordered_groups = grouped_rows(rollout_ids)
     if not ordered_groups:
         raise ValueError("cannot schedule empty job data")
     if scheduling.packing_length is None:
         unit_name = "rollouts"
-        units = [[group] for group in range(len(ordered_groups))]
+        packs = None
+        total = len(ordered_groups)
     else:
         if token_counts is None or len(token_counts) != len(rollout_ids):
             raise ValueError("packing needs the token count of every row")
@@ -209,12 +246,13 @@ def plan_rollout_steps(
         # Reject invalid rows before another row in the comparison set can mask them.
         check_token_counts(token_counts)
         group_tokens = [sum(token_counts[row] for row in group) for group in ordered_groups]
-        units = pack_rollouts(group_tokens, scheduling.packing_length)
+        packs = pack_rollouts(group_tokens, scheduling.packing_length)
+        total = len(packs)
 
-    total = len(units)
     dropped = 0
     tail_units = 0
-    if total % step_size:
+    remainder = total % step_size
+    if remainder:
         if scheduling.remainder == "error":
             raise ValueError(
                 f"{total} {unit_name} do not form complete optimizer steps of {step_size}; "
@@ -223,27 +261,26 @@ def plan_rollout_steps(
         if scheduling.remainder == "drop":
             if total < step_size:
                 raise ValueError(f"{total} {unit_name} do not form one complete optimizer step of {step_size}")
-            dropped = sum(len(unit) for unit in units[total - total % step_size :])
-            units = units[: total - total % step_size]
+            total -= remainder
+            dropped = remainder if packs is None else sum(map(len, packs[total:]))
         else:
-            tail_units = total % step_size
-    kept = sum(len(unit) for unit in units)
+            tail_units = remainder
 
-    step_groups: list[tuple[int, ...]] = []
-    for epoch in range(scheduling.epochs):
-        order = list(range(len(units)))
-        if scheduling.shuffle:
-            random.Random(f"{seed}:{epoch}").shuffle(order)
-        step_groups.extend(
-            tuple(group for unit in order[first : first + step_size] for group in units[unit])
-            for first in range(0, len(order), step_size)
+    if scheduling.shuffle:
+        step_groups = tuple(
+            step
+            for epoch in range(scheduling.epochs)
+            for step in epoch_steps(packs, total, step_size, f"{seed}:{epoch}")
         )
+    else:
+        # Equal epochs can share the immutable step tuples.
+        step_groups = epoch_steps(packs, total, step_size, None) * scheduling.epochs
 
     return PlannedSchedule(
         ordered_groups=ordered_groups,
-        step_groups=tuple(step_groups),
+        step_groups=step_groups,
         epochs=scheduling.epochs,
-        rollouts_per_epoch=kept,
+        rollouts_per_epoch=len(ordered_groups) - dropped,
         dropped_rollouts=dropped,
         tail_units=tail_units,
     )

@@ -30,7 +30,7 @@ from reef.control.operations.data_transfer import (
     transfer_status,
 )
 from reef.control.operations.file_export import export_archive_info, export_staging_path
-from reef.core.work.data import DataExportRequest
+from reef.core.work.data import DATA_QUEUE, DataExportRequest
 from reef.data.worker import DataExport, DataWorker
 from reef.storage.data.items import NewItem
 from reef.storage.data.local_tasks import LocalTaskFileStore
@@ -59,6 +59,12 @@ def wait_for_transfer(data: DataAccess, transfer_id: str, *, timeout_seconds: fl
         worker.run_once()
         time.sleep(0.05)
     return status
+
+
+def archive_id(data: DataAccess, transfer_id: str) -> str:
+    """The ID that the worker writes into the archive of the export ``transfer_id``."""
+    item = data.queue.read(DATA_QUEUE, transfer_id)
+    return f"{item.id}:{item.created_sequence}"
 
 
 def write_sample_archive(path: Path, *, export_id: str | None = None, payload: bytes = b'{"id":"t1"}\n') -> None:
@@ -107,7 +113,7 @@ def test_file_export_retries_after_mid_write_enospc_without_leaving_partial_targ
     assert status["result"]["items"] == 1
     assert leftover_temp_files(out_dir) == []
     with tarfile.open(target, "r:gz") as tar:
-        assert tar.pax_headers.get(EXPORT_HEADER) == transfer_id
+        assert tar.pax_headers.get(EXPORT_HEADER) == archive_id(data, transfer_id)
         manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
         assert [entry["id"] for entry in manifest] == ["t1"]
         assert json.loads(tar.extractfile(manifest[0]["path"]).read()) == TRAJECTORY
@@ -176,7 +182,7 @@ def test_file_export_retries_idempotently_after_worker_killed_post_write_across_
     assert target.read_bytes() == original_bytes
     assert leftover_temp_files(out_dir) == []
     with tarfile.open(target, "r:gz") as tar:
-        assert tar.pax_headers.get(EXPORT_HEADER) == transfer_id
+        assert tar.pax_headers.get(EXPORT_HEADER) == archive_id(data, transfer_id)
         manifest = [json.loads(line) for line in tar.extractfile("manifest.jsonl").read().splitlines()]
         by_id = {entry["id"]: entry for entry in manifest}
         assert sorted(by_id) == ["t1", "task-a"]
@@ -206,7 +212,24 @@ def test_distinct_exports_of_same_items_in_same_second_refuse_existing_target(
     assert target.read_bytes() == first_bytes
     assert leftover_temp_files(out_dir) == []
     with tarfile.open(target, "r:gz") as tar:
-        assert tar.pax_headers.get(EXPORT_HEADER) == first_id
+        assert tar.pax_headers.get(EXPORT_HEADER) == archive_id(data, first_id)
+
+
+def test_a_key_reused_after_retention_does_not_take_the_archive_of_the_deleted_export(tmp_path: Path) -> None:
+    data = opened_data(tmp_path)
+    data.require_store().create("acme", [NewItem("t1", TRAJECTORY, {"kind": "trajectory"})])
+    target = tmp_path / "export.tar.gz"
+    everything = {"uri": target.as_uri()}
+    first_id = str(start_transfer(data, "acme", "exports", everything, key="nightly")["id"])
+    assert wait_for_transfer(data, first_id)["state"] == "finished"
+    first_bytes = target.read_bytes()
+
+    assert data.queue.maintenance.delete_final(finished_before=time.time() + 1) == 1
+    tasks_only = {**everything, "kind": "task"}
+    assert start_transfer(data, "acme", "exports", tasks_only, key="nightly")["id"] == first_id
+    status = wait_for_transfer(data, first_id)
+    assert status["state"] == "failed" and "FileExistsError" in str(status["error"]), status
+    assert target.read_bytes() == first_bytes
 
 
 @pytest.mark.parametrize(
@@ -450,7 +473,7 @@ def test_retry_reports_retained_archive_metadata_when_selection_grows(tmp_path: 
     # First exercise a 0-item retained archive to ensure ExportResult(0, size) is not treated as falsy.
     empty_id = str(start_transfer(data, "acme", "exports", {"uri": target.as_uri()})["id"])
     request = DataExportRequest(owner="acme", uri=target.as_uri())
-    first_empty = run_export(data, ArchiveWriters(), request, export_id=empty_id)
+    first_empty = run_export(data, ArchiveWriters(), request, export_id=archive_id(data, empty_id))
     assert first_empty.items == 0
     empty_inode = target.stat().st_ino
     empty_bytes = target.read_bytes()
@@ -466,7 +489,10 @@ def test_retry_reports_retained_archive_metadata_when_selection_grows(tmp_path: 
     second_target = out_dir / "export-growing.tar.gz"
     transfer_id = str(start_transfer(data, "acme", "exports", {"uri": second_target.as_uri()})["id"])
     first_result = run_export(
-        data, ArchiveWriters(), DataExportRequest(owner="acme", uri=second_target.as_uri()), export_id=transfer_id
+        data,
+        ArchiveWriters(),
+        DataExportRequest(owner="acme", uri=second_target.as_uri()),
+        export_id=archive_id(data, transfer_id),
     )
     assert first_result.items == 1
     original_inode = second_target.stat().st_ino
@@ -902,12 +928,12 @@ def test_retry_by_ids_returns_retained_archive_after_item_deleted(tmp_path: Path
         data,
         ArchiveWriters(),
         DataExportRequest(owner="acme", uri=target.as_uri(), ids=("t1", "t2")),
-        export_id=transfer_id,
+        export_id=archive_id(data, transfer_id),
     )
     assert first_result.items == 2
     original_inode = target.stat().st_ino
     retained_bytes = target.read_bytes()
-    stale = export_staging_path(out_dir, transfer_id)
+    stale = export_staging_path(out_dir, archive_id(data, transfer_id))
     stale.write_bytes(retained_bytes[:-1])
 
     assert store.delete("acme", "t2") is True

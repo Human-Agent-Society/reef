@@ -541,6 +541,10 @@ class HarnessTrainingComponent(LocalJobComponent):
             )
         return {}
 
+    def progress_metrics(self, directory: Path) -> Mapping[str, Any]:
+        """None: a harness job trains no weights, and its one checkpoint is step 0."""
+        return {}
+
     def run_harness_job(self, job: TrainingJob, directory: Path) -> dict[str, Any] | None:
         """The outcome of ``job``: ``{steps, harness, metrics, checkpoint, error}``, or ``None`` when stopped.
         ``steps`` and ``harness`` are the count of jobs that ended and the state after this one; ``checkpoint`` is

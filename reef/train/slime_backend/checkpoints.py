@@ -97,7 +97,10 @@ class SlimeStart:
     can carry the next rollout ID for warm-up and checkpoint cadence
     without claiming that the workers loaded a local rollout. A start
     directory keeps the value in ``start.json``; ``record_rollout`` writes
-    it, and ``check_job`` and ``run`` read it.
+    it, and ``check_job`` and ``run`` read it. ``rollout_cursor`` is the
+    ``RolloutCursorState`` record of an overlapping task job after this
+    checkpoint's step, from which ``resume_step`` and a restart continue, or
+    ``None`` for other jobs.
     """
 
     rollout_id: int | None
@@ -106,6 +109,7 @@ class SlimeStart:
     schedule_state: LearningRateScheduleState | None
     scheduler_samples: int | None = None
     next_rollout_id: int | None = None
+    rollout_cursor: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.rollout_id is not None and (
@@ -132,6 +136,7 @@ class SlimeStart:
                 "algorithm_state": dict(self.algorithm_state),
                 **({} if self.scheduler_samples is None else {"scheduler_samples": self.scheduler_samples}),
                 **({} if self.next_rollout_id is None else {"next_rollout_id": self.next_rollout_id}),
+                **({} if self.rollout_cursor is None else {"rollout_cursor": dict(self.rollout_cursor)}),
                 "schedule_state": None if self.schedule_state is None else self.schedule_state.to_dict(),
             },
         )
@@ -150,6 +155,7 @@ class SlimeStart:
             None if schedule is None else LearningRateScheduleState.from_dict(schedule),
             value.get("scheduler_samples"),
             value.get("next_rollout_id"),
+            value.get("rollout_cursor"),
         )
 
     def state_for(self, objective: str) -> Mapping[str, Any]:
@@ -305,6 +311,7 @@ class SlimeRound:
     condition as in ``SlimeStart``: the job's next state on its last rollout,
     and the state of the job's start on an earlier one. ``run`` makes the
     value; ``train_and_save`` and ``record_rollout`` read it.
+    ``rollout_cursor`` is the cursor that the rollout's start records (``SlimeStart``).
     """
 
     rollout_id: int
@@ -313,6 +320,7 @@ class SlimeRound:
     next_schedule: LearningRateScheduleState | None
     objective: str | None
     algorithm_state: Mapping[str, Any]
+    rollout_cursor: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.rollout_id, bool) or not isinstance(self.rollout_id, int) or self.rollout_id < 0:
@@ -367,5 +375,6 @@ def write_rollout_start(
         rollout.objective,
         rollout.algorithm_state,
         schedule_state,
+        rollout_cursor=rollout.rollout_cursor,
     ).write(start_dir)
     return start_dir, artifact_dir

@@ -12,7 +12,7 @@ from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.core.cancellation import wait_ended
+from reef.core.cancellation import run_to_end
 from reef.core.http.wire import RequestHeaders, with_request_tags
 from reef.core.records_types import FALLBACK_RECORD_KEY, UNENCODABLE_RECORD_ERRORS, fallback_record_payload
 from reef.inference.api.served_models import TrafficChoice, provider_response
@@ -31,14 +31,7 @@ async def write_record[**Params](write: Callable[Params, str], /, *args: Params.
     Cancelling a bare to_thread await can discard the operation before a busy pool starts it. Wait
     through repeated cancellation so shutdown cannot close the store while it still has a writer.
     """
-    pending = asyncio.create_task(asyncio.to_thread(write, *args, **kwargs))
-    try:
-        return await asyncio.shield(pending)
-    except asyncio.CancelledError:
-        await wait_ended(pending)
-        if not pending.cancelled() and (error := pending.exception()) is not None:
-            logger.error("Could not record a model call after its client disconnected", exc_info=error)
-        raise
+    return await run_to_end(asyncio.to_thread(write, *args, **kwargs))
 
 
 @dataclass(frozen=True)
