@@ -16,6 +16,7 @@ from pathlib import Path
 from reef.artifact.backend import ArtifactBackend, RepositoryBackend
 from reef.artifact.components import ScenarioComponents
 from reef.artifact.repository import Repository
+from reef.artifact.temporary_contents import TEMPORARY_CONTENTS, TemporaryContents
 from reef.control.scenario.binding import ScenarioBinding
 from reef.control.scenario.factory_recovery import (
     RecoveredTrainerState,
@@ -367,6 +368,11 @@ class ScenarioFactory:
                 served_at_head=served_at_head,
                 checkpoint=checkpoint,
             )
+            if self.control_writer is not None and self.control_writer.writer_id is not None:
+                repository.temporary_contents = TemporaryContents(
+                    backend.contents, store.states.open(TEMPORARY_CONTENTS), self.control_writer.writer_id
+                )
+                repository.temporary_contents.discard_abandoned()
             root_artifacts = repository.selection(start_artifact, components.names or (RECORDS_COMPONENT,))
             trainers = self.recovered_trainers(
                 name,
