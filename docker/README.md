@@ -131,12 +131,15 @@ bit-identical to the engine's only when all of these are true:
   encodes images itself: with no `encoder` worker (EPD) and with
   `mm-enable-dp-encoder` off. The EPD encoder merges the images of up to
   `SGLANG_ENCODER_MAX_BATCH_SIZE` (default 8) requests in one call.
-* SGLang is the base image's. With another `SLIME_IMAGE_TAG`, check the
-  features again.
+* The trainer and engine use the same SGLang revision. If you change
+  `SLIME_IMAGE_TAG`, check the features again. Leave `rl_on_policy_target`
+  unset. In SGLang 1.0.1 this option forces rotary frequencies to be
+  computed on CPU, which can round differently from CUDA.
 
-The change was tested with transformers 5.12.1 and 5.13.0. The image has
-5.12.1, from the base image. The build fails if the image has a version outside 5.12 and
-5.13, because the change then does nothing.
+The vision patch accepts Transformers 5.12, 5.13 and 5.19. The Dockerfile
+separately requires the base image's Transformers 5.12.1. CPU tests covered
+SGLang 0.5.21 with Transformers 5.12.1 and SGLang 1.0.1 with Transformers
+5.19.0, plus both SGLang releases with Transformers 5.13.1.
 
 The build also applies `docker/patch/slime_thd_cp1_indices.patch`. Without it,
 Slime's Qwen3.5 vision-language trainer fails in the first training step.
