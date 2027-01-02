@@ -20,6 +20,9 @@ before it changes anything. An implementation checks the arguments with ``check_
 ``check_replacement_condition``, and adds a new set to its items with ``joining_items``. ``register_set`` of a recipe
 round needs ``create_set``.
 
+``DataStore.task_holds`` is None unless the store implements ``TaskHolds``, which ``register_tasks`` of a recipe round
+needs to give stored tasks a split. An implementation checks the splits with ``check_one_split``.
+
 A worker that requires its claim to cover the data commit uses ``TrajectoryPublisher`` with the queue and store on
 one PostgreSQL database. Each ``TrajectoryReceipt`` identifies the committed group even after work cancellation.
 
@@ -96,6 +99,7 @@ from reef.storage.data.sets import (
 from reef.storage.data.store import DataStore, EvaluationTaskPins
 from reef.storage.data.sync import ScenarioUses
 from reef.storage.data.task_collections import CollectionNotFoundError, TaskCollection, TaskCollectionStore
+from reef.storage.data.task_holds import TaskHolds, check_one_split
 from reef.storage.data.tasks import (
     MAX_TASK_DIRECTORY_ENTRIES,
     MAX_TASK_FILE_BYTES,
@@ -196,6 +200,7 @@ __all__ = [
     "TaskFileStore",
     "TaskFilesNotFoundError",
     "TaskFilesReference",
+    "TaskHolds",
     "TaskLimitChecker",
     "TaskLimitError",
     "TaskStoreError",
@@ -209,6 +214,7 @@ __all__ = [
     "check_expected_instance_id",
     "check_expected_instances",
     "check_expected_revisions",
+    "check_one_split",
     "check_owner",
     "check_publication",
     "check_replacement_condition",

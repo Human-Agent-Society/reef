@@ -385,7 +385,6 @@ class ItemSets(ScenarioHolds):
         check_hold(scenario, kind, name, split)
         if expected_instance_id is not None:
             check_expected_instance_id(kind, expected_instance_id)
-        holds = self.database.holds_table
         with self.database.transaction() as connection:
             # No item joins or leaves the set, no stored set is made or deleted, and no collection changes, until
             # this commits, and each new use gets its sequence under the scenario's lock (RFC #1219).
@@ -396,37 +395,50 @@ class ItemSets(ScenarioHolds):
             collections = self.collections_of(connection, owner)
             if kind == "collection" and name not in collections:
                 raise CollectionNotFoundError(f"{owner!r} stores no collection {name!r}")
-            this_hold = and_(
-                holds.c.owner == owner,
-                holds.c.scenario == scenario,
-                holds.c.kind == kind,
-                holds.c.name == name,
-                holds.c.split == split,
-            )
-            held = connection.execute(select(holds.c.generation).where(this_hold)).first()
-            generation = None if held is None else hold_generation(held.generation)
-            if held is None:
-                generation = uuid.uuid4().hex
-                before = self.effective_holds(connection, owner, [scenario], collections)
-                connection.execute(
-                    insert(holds).values(
-                        owner=owner,
-                        scenario=scenario,
-                        kind=kind,
-                        name=name,
-                        split=split,
-                        generation=generation,
-                    )
-                )
-                self.follow_holds(connection, owner, before, collections)
-            elif generation is None:
-                generation = uuid.uuid4().hex
-                connection.execute(update(holds).where(this_hold).values(generation=generation))
+            generation = self.hold_in(connection, owner, scenario, kind, name, split, collections)
             if kind == "collection":
                 count = self.collection_count(connection, owner, collection_benchmarks(collections, name))
             else:
                 count = self.set_count(connection, owner, kind, name)
             return ScenarioHold(scenario, kind, name, split, count, generation=generation)
+
+    def hold_in(
+        self,
+        connection: Connection,
+        owner: str,
+        scenario: str,
+        kind: str,
+        name: str,
+        split: str,
+        collections: Mapping[str, TaskCollection],
+    ) -> str:
+        """Write the hold that ``hold`` makes, with the uses that it gives, and return its generation. The caller's
+        transaction on ``connection`` holds ``HOLDS_LOCK`` and then the lock of ``scenario``, and ``collections`` are
+        the collections of ``owner``."""
+        holds = self.database.holds_table
+        this_hold = and_(
+            holds.c.owner == owner,
+            holds.c.scenario == scenario,
+            holds.c.kind == kind,
+            holds.c.name == name,
+            holds.c.split == split,
+        )
+        held = connection.execute(select(holds.c.generation).where(this_hold)).first()
+        generation = None if held is None else hold_generation(held.generation)
+        if generation is not None:
+            return generation
+        generation = uuid.uuid4().hex
+        if held is not None:
+            connection.execute(update(holds).where(this_hold).values(generation=generation))
+            return generation
+        before = self.effective_holds(connection, owner, [scenario], collections)
+        connection.execute(
+            insert(holds).values(
+                owner=owner, scenario=scenario, kind=kind, name=name, split=split, generation=generation
+            )
+        )
+        self.follow_holds(connection, owner, before, collections)
+        return generation
 
     def release(
         self, owner: str, scenario: str, kind: str, name: str, split: str, *, expected_generation: str | None = None

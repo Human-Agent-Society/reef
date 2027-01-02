@@ -7,7 +7,8 @@ The data store of a deployment: the data items of every owner, and the files and
   ``item_uses`` holds the reads of the uses of items by scenarios (``ItemUses``).
   ``metadata`` holds the rules of an item's metadata, and ``queries`` the checks of a read's arguments.
   ``item_writes`` checks creates and replacements and computes their stored digests.
-  ``trajectory_writes`` holds the optional writes of trajectories and their sets in one transaction.
+  ``trajectory_writes`` holds the optional writes of trajectories and their sets in one transaction, and
+  ``task_holds`` the optional hold of a benchmark together with its tasks.
 - ``item_kinds`` holds the kinds of data items and the rules of each kind's content.
 - ``tasks`` holds the contracts of the published Harbor tasks of a scenario, the task limits and the task file
   store. ``task_collections`` holds benchmarks and collections of task items.
