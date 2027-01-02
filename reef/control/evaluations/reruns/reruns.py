@@ -12,7 +12,7 @@ import logging
 import threading
 from dataclasses import asdict, dataclass
 
-from reef.control.evaluations.progress import CANCELLED_ERROR, archived_attempt_metadata, template_work
+from reef.control.evaluations.progress import CANCELLED_ERROR, archived_attempt_metadata, stop_metadata, template_work
 from reef.core.work.evaluation import (
     DECIDED_STOP_BYPASS_METADATA,
     EVALUATIONS_QUEUE,
@@ -186,7 +186,12 @@ class RerunPlan:
                     )
             except Exception:
                 try:
-                    queue.cancel_items(EVALUATIONS_QUEUE, [work.id], CANCELLED_ERROR)
+                    queue.cancel_items(
+                        EVALUATIONS_QUEUE,
+                        [work.id],
+                        CANCELLED_ERROR,
+                        metadata=stop_metadata("cancelled", CANCELLED_ERROR),
+                    )
                 except queue.unavailable_errors:
                     logger.exception("could not cancel pending-start item %s", work.id)
                 raise
