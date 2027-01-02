@@ -777,6 +777,31 @@ def test_an_https_engine_is_ready_with_a_certificate_that_only_this_host_trusts(
 
 
 @pytest.mark.property
+@given(failures=st.lists(st.sampled_from([socket.gaierror, OSError, RuntimeError]), max_size=4))
+def test_an_owner_check_that_cannot_run_is_tried_again(failures: list[type[Exception]]) -> None:
+    """An error must not leave ``start``, which would forget the running engine."""
+    runtime = LocalEngineRuntime(
+        command=["engine", "{model_path}", "{served_model_name}"],
+        base_url="http://engine.internal:8000",
+        health_path="/health",
+        ready_timeout_seconds=1,
+    )
+    pending = list(failures)
+
+    def check(*arguments: object) -> None:
+        if pending:
+            raise pending.pop(0)("lookup failed")
+
+    answer = nullcontext(SimpleNamespace(status=200))
+    this_process: Any = SimpleNamespace(pid=7)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(urllib.request.OpenerDirector, "open", lambda *arguments, **options: answer)
+        patch.setattr(local_engine, "check_server_owner", check)
+        answers = [runtime.is_ready(this_process) for _ in range(len(failures) + 1)]
+    assert answers == [False] * len(failures) + [True]
+
+
+@pytest.mark.property
 @settings(max_examples=25, deadline=None)
 @given(
     proxy=st.sampled_from([200, 403, 502]),

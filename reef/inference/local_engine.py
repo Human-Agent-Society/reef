@@ -172,8 +172,9 @@ class LocalEngineRuntime(InferenceProxyRuntime):
             check_server_owner(url.hostname or "", port, process.pid)
         except PortConflictError:
             raise
-        except RuntimeError:
-            # The engine exited or closed its port after the answer; the next look at the process reports it.
+        except (OSError, RuntimeError):
+            # The engine exited or closed its port after the answer, or its host name did not resolve this time.
+            # The next look at the process reports an exit.
             return False
         return True
 
