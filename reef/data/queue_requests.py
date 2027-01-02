@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from functools import partial
 from typing import cast
 
@@ -44,6 +44,7 @@ from reef.storage.sql.coordination.request_receipts import (
     request_transaction,
 )
 from reef.storage.sql.coordination.work_queue import SQLWorkQueue
+from reef.storage.sql.coordination.work_queue_claims import UNLOCKED_CLAIMS
 
 logger = logging.getLogger(__name__)
 
@@ -203,13 +204,14 @@ def mutation_receipt(
     body: dict[str, JsonValue],
     recovery_limit: int,
     excluded_item_ids: set[str],
+    next_ids: Collection[str] | None,
 ) -> dict[str, JsonValue]:
     """Apply one changing ``action`` in the transaction of ``bound`` and give its token-free receipt.
 
     Input: the transaction-bound queue, the caller's ``role`` and ``secret``, the queue ``name``, the ``item_id`` of
-    the path, the ``action``, the authorized request body, the most expired items
-    to requeue, and the IDs that a claim skips. Output: ``{"status": <HTTP status>, "body": <reply>}``. The reply has
-    no lease tokens, but the function checks its size with the leases that the caller attaches later.
+    the path, the ``action``, the authorized request body, the most expired items to requeue, the IDs that a claim
+    skips, and the only IDs that it can take, or None for any. Output: ``{"status": <HTTP status>, "body": <reply>}``.
+    The reply has no lease tokens, but the function checks its size with the leases that the caller attaches later.
 
     Failures: ``EmptyPollError`` for a claim without assignments or a recovery without expired items.
     ``QueueResponseTooLargeError`` when the reply exceeds the response limit, so that the transaction rolls back. For
@@ -245,6 +247,7 @@ def mutation_receipt(
             body,
             secret,
             exclude_item_ids=excluded_item_ids,
+            next_ids=next_ids,
         )
         if action == "claims" and not reply["assignments"]:
             raise EmptyPollError
@@ -322,17 +325,24 @@ def queue_request(
     queues = (name,) if name in CONTRACTS else tuple(CONTRACTS)
     recovery_limit = 16
     excluded_item_ids: set[str] = set()
+    next_ids: tuple[str, ...] | None = None
+    looks = 0
     # An oversized reply rolls back. Try again with one item: a claim skips each oversized assignment, and a
     # recovery of one oversized item commits without it.
     while True:
         if action == "claims":
-            _, claim_kinds, *_ = parse_claim_request(queue, CONTRACTS[name], body)
+            _, claim_kinds, _, _, fair_group, item_ids = parse_claim_request(queue, CONTRACTS[name], body)
             # Look for work first and for a receipt after it: a request of the same key that commits between the two
             # looks has its receipt seen, so this one replays it instead of answering that nothing came.
-            if not queue.has_claimable(
-                name, claim_kinds, exclude_item_ids=excluded_item_ids
-            ) and not has_active_receipt(queue, request_id):
+            next_ids = queue.next_ids(
+                name, claim_kinds, exclude_item_ids=excluded_item_ids, fair_group=fair_group, item_ids=item_ids
+            )
+            if not next_ids and not has_active_receipt(queue, request_id):
                 raise EmptyPollError
+            looks += 1
+            if looks > UNLOCKED_CLAIMS:
+                # Other workers took each item that this request read. Now read under the counter.
+                next_ids = None
         elif action == "requeue-expired":
             check_fields(body)
             if not queue.maintenance.has_expired() and not has_active_receipt(queue, request_id):
@@ -348,12 +358,16 @@ def queue_request(
             body=body,
             recovery_limit=recovery_limit,
             excluded_item_ids=excluded_item_ids,
+            next_ids=next_ids,
         )
         try:
             receipt, replayed = request_transaction(
                 queue, principal, "POST", path, key, fingerprint, operation, queues=queues
             )
             break
+        except EmptyPollError:
+            if not next_ids:
+                raise
         except QueueResponseTooLargeError:
             if action == "claims" and (len(excluded_item_ids) > previous_excluded or body.get("limit", 1) != 1):
                 body = {**body, "limit": 1}

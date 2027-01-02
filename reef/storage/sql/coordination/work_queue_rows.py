@@ -14,7 +14,7 @@ from functools import wraps
 from typing import Concatenate, cast
 
 import sqlalchemy
-from sqlalchemy import ColumnElement, Select, Table, case, delete, exists, func, literal, select, update
+from sqlalchemy import CTE, ColumnElement, Select, Table, case, delete, exists, func, literal, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Connection, RowMapping
 
@@ -76,6 +76,26 @@ def item_from_row(row: RowMapping) -> WorkItem:
         submission_mode=row["submission_mode"],
         cancelled=row["cancelled"],
     )
+
+
+def changed_values(sequence: object, moment: float, changes: Mapping[str, object]) -> dict[str, object]:
+    """The column values that store ``changes`` of an item as the change ``sequence`` at ``moment``.
+
+    The names in ``changes`` are columns, except ``progress`` and ``result``, which are stored as JSON, and
+    ``requeue_at_back``: when it is true, the item goes behind the items that its queue has now.
+    """
+    values: dict[str, object] = {"changed_sequence": sequence, "changed_at": moment}
+    for name, value in changes.items():
+        if name == "progress":
+            values["progress_json"] = canonical_json(list(cast(Sequence[object], value)))
+        elif name == "result":
+            values["result_json"] = None if value is None else canonical_json(value)
+        elif name == "requeue_at_back":
+            if value:
+                values["queue_sequence"] = sequence
+        else:
+            values[name] = value
+    return values
 
 
 def queue_operation[S: SQLWorkPart, **P, R](
@@ -180,14 +200,7 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
         self, connection: Connection, counters: QueueCounters, item: WorkItem, moment: float, **changes: object
     ) -> WorkItem:
         """Write ``changes`` to ``item`` as the change ``moment``, with the next change sequence."""
-        values: dict[str, object] = {"changed_sequence": counters.next(item.queue), "changed_at": moment}
-        for name, value in changes.items():
-            if name == "progress":
-                values["progress_json"] = canonical_json(list(cast(Sequence[object], value)))
-            elif name == "result":
-                values["result_json"] = None if value is None else canonical_json(value)
-            else:
-                values[name] = value
+        values = changed_values(counters.next(item.queue), moment, changes)
         written = update(self.table).where(*self.key(item.queue, item.id)).values(**values).returning(*self.table.c)
         saved = connection.execute(written).mappings().first()
         if saved is None:
@@ -202,6 +215,40 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
                 finished=item if changes["state"] == "finished" else None,
             )
         return item_from_row(saved)
+
+    def write_unchanged_item(
+        self, connection: Connection, item: WorkItem, moment: float, changes: Mapping[str, object]
+    ) -> WorkItem | None:
+        """Write ``changes`` to ``item`` in one statement, if no numbered change came after the read of ``item``.
+
+        The statement takes the next number, and with it the lock of the counter, before it locks the item. Return None
+        when it wrote nothing: the item changed or went, or its queue has no counter yet. A number that it took then
+        belongs to no change.
+        """
+        step = self.next_number(item.queue)
+        written = (
+            update(self.table)
+            .where(
+                *self.key(item.queue, item.id),
+                self.table.c.changed_sequence == item.changed_sequence,
+                self.table.c.changed_sequence < step.c.value,
+            )
+            .values(**changed_values(step.c.value, moment, changes))
+            .returning(*self.table.c)
+        )
+        saved = connection.execute(written).mappings().first()
+        return None if saved is None else item_from_row(saved)
+
+    def next_number(self, queue: str) -> CTE:
+        """The part of a statement that locks the counter of ``queue`` and takes its next number, ``value``."""
+        counter = self.database.tables.queue_sequence
+        return (
+            update(counter)
+            .where(counter.c.queue == queue)
+            .values(value=counter.c.value + 1)
+            .returning(counter.c.value)
+            .cte("step")
+        )
 
     @queue_operation
     def read(self, queue: str, item_id: str) -> WorkItem | None:
@@ -414,6 +461,7 @@ class SQLWorkQueueBase(WorkQueue, SQLWorkPart, QueueOutcomes, ScenarioPages):
 __all__ = [
     "SQLWorkPart",
     "SQLWorkQueueBase",
+    "changed_values",
     "item_columns",
     "item_from_row",
     "queue_operation",

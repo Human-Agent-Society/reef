@@ -33,6 +33,7 @@ from reef.execution.workers import QueueWorker
 from reef.protocol.base import JsonValue
 from reef.storage.coordination.work_queue import WorkBacklog, WorkConflictError, WorkLeaseLostError, WorkQueue
 from reef.storage.data.sync import data_sync_key
+from reef.storage.sql.coordination.work_queue import SQLWorkQueue
 from tests.support.queue_transport import expire_lease, headers, queue_server, remote
 
 KIND = "training_job:tinker"
@@ -1073,6 +1074,41 @@ def test_a_replayed_claim_gives_no_lease_that_ended_while_the_item_was_read(tmp_
             monkeypatch.setattr(local, "read", slow_read)
             async with claim() as late:
                 assert late.status == 409, await late.text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("looks_taken", [1, 3, 5])
+@pytest.mark.parametrize("fair_group", [{}, {"fair_group": "id_prefix"}])
+def test_a_claim_finds_work_when_others_took_the_items_that_it_read(tmp_path, monkeypatch, looks_taken, fair_group):
+    async def run():
+        async with queue_server(tmp_path / "coordination") as (server, local), TestClient(server) as client:
+            local.append_many([replace(job(f"group:{number:03}"), serial_key=None) for number in range(32 * 6)])
+            read = SQLWorkQueue.next_ids
+            looks = []
+
+            def read_then_lose(queue, *args, **kwargs):
+                found = read(queue, *args, **kwargs)
+                looks.append(found)
+                if len(looks) <= looks_taken:
+                    for _ in found:
+                        queue.take("jobs", "other", [KIND])
+                return found
+
+            monkeypatch.setattr(SQLWorkQueue, "next_ids", read_then_lose)
+            reply = await client.post(
+                "/internal/v1/training/jobs/claim",
+                json={"worker_id": "w1", "backends": ["tinker"], "limit": 2, **fair_group},
+                headers=headers("training", "claim"),
+            )
+            assert reply.status == 200, await reply.text()
+            # After three looks the request reads under the lock, where nobody takes an item first.
+            taken = 32 * min(looks_taken, 4)
+            assert [entry["job_id"] for entry in (await reply.json())["assignments"]] == [
+                f"group:{taken:03}",
+                f"group:{taken + 1:03}",
+            ]
+            assert len(looks) == min(looks_taken, 3) + 1
 
     asyncio.run(run())
 
