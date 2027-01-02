@@ -593,3 +593,31 @@ def test_a_publication_does_not_deadlock_with_an_update_of_an_item_that_it_just_
         with suppress(ItemNotFoundError):
             jobs[0].result(timeout=60)
         assert members(store) == {"a"}
+
+
+@settings(max_examples=25, deadline=None)
+@given(st.sets(st.sampled_from("abcd"), min_size=1), st.sets(st.sampled_from("abcd")))
+@example({"a", "b"}, {"a"})
+def test_a_retired_item_that_is_deleted_meanwhile_changes_nothing(retired, deleted):
+    """A delete that read an item before it joined a set holds no lock of the sets, so it can commit after the
+    publication read the item and before the publication locked its row."""
+    with (
+        TemporaryDirectory() as directory,
+        closing(LocalTaskFileStore(Path(directory) / "task-files")) as task_files,
+        closing(SQLiteDataStore(None, task_files)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        store.create("acme", [trajectory(name, trajectory_sets=["s", "other"]) for name in sorted(retired)])
+        rows, delete_rows = store.rows, store.trajectory_writes.item_writes.item_deletes.delete_rows
+
+        def rows_after_delete(connection, owner, item_ids, *, lock=False, content=True):
+            if lock:
+                patch.undo()
+                if gone := rows(connection, owner, sorted(deleted & retired), content=False):
+                    delete_rows(connection, owner, gone)
+            return rows(connection, owner, item_ids, lock=lock, content=content)
+
+        patch.setattr(store, "rows", rows_after_delete)
+        store.trajectory_writes.publish("acme", ["s"], [trajectory("new")], [], sorted(retired))
+        assert members(store) == {"new"}
+        assert members(store, "other") == retired - deleted

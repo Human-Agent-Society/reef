@@ -112,7 +112,7 @@ class SQLTrajectoryWrites(TrajectoryWrites):
         current = {
             item_id: names
             for item_id in publication.retire_ids
-            if (names := set(metadata.get(item_id, {}).get(TRAJECTORY_SETS_KEY, ()))) & left
+            if item_id in locked and (names := set(metadata[item_id].get(TRAJECTORY_SETS_KEY, ()))) & left
         }
         writes.update_lists(
             owner, [item_id for item_id, names in current.items() if names - left], leave, connection=connection
