@@ -178,7 +178,7 @@ def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -
     """The options of the KV cache in host memory that the deployment writes, as SGLang ``ServerArgs`` names.
 
     They are in ``arguments`` or in Slime's ``--custom-config-path`` file. The parsed values do not show them: Slime
-    gives each option a value, which can equal a written one.
+    gives each option a value, which can equal a written one. An option that the file sets to ``null`` is not written.
     """
     in_file: set[str] = set()
     if args.custom_config_path:
@@ -188,7 +188,8 @@ def written_host_cache_options(args: SlimeArguments, arguments: Sequence[str]) -
     return {
         name
         for name in ("enable_hierarchical_cache", *HOST_CACHE_SIZES)
-        if f"sglang_{name}" in in_file or option_values(arguments, f"--sglang-{name.replace('_', '-')}") is not None
+        if getattr(args, f"sglang_{name}") is not None
+        and (f"sglang_{name}" in in_file or option_values(arguments, f"--sglang-{name.replace('_', '-')}") is not None)
     }
 
 

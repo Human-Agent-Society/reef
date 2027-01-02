@@ -616,7 +616,7 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
 ) -> None:
     monkeypatch.setattr(preflight, "host_gpu_count", lambda at_least: max(at_least, host))
 
-    def fraction(*arguments: str, **written: float) -> float | None:
+    def fraction(*arguments: str, **written: float | None) -> float | None:
         """``written`` is in the --custom-config-path file, whose values Slime puts into its parsed arguments."""
         custom = tmp_path / "custom.yaml"
         custom.write_text(json.dumps(written))
@@ -640,6 +640,8 @@ def test_a_rollout_engine_gets_the_share_of_host_memory_of_its_gpus(
     assert fraction(sglang_hicache_size=30) == fraction(sglang_hicache_ratio=3.0) == 0.8
     assert fraction(sglang_hicache_host_memory_fraction=0.05) == 0.05
     assert fraction(sglang_hicache_host_memory_fraction=0.8) == 0.8
+    # A null leaves the size to Reef.
+    assert fraction(sglang_hicache_ratio=None) == fraction(sglang_hicache_size=None) == 0.75 * share
 
 
 @pytest.mark.parametrize(
