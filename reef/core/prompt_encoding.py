@@ -185,8 +185,7 @@ class PromptTokens:
         earlier = None if end_ids[: len(ended)] == ended else [*self.ids[:start], *ended]
         self.ids[start:] = end_ids
         self.text = text
-        del self.cuts[bisect_right(self.cuts, start, key=lambda cut: cut.id_count) :]
-        self.cuts.extend(cuts)
+        self.cuts[bisect_right(self.cuts, start, key=lambda cut: cut.id_count) :] = cuts
         return earlier
 
 

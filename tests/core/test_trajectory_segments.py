@@ -18,7 +18,7 @@ from reef.core.trajectory.rendering import (
     recorded_reply,
     trajectory_segments,
 )
-from tests.core.test_prompt_encoding import CHAT_TOKENS, FRAGMENTS, PIPELINES, full_encode
+from tests.support.prompt_pipelines import CHAT_TOKENS, FRAGMENTS, PIPELINES, full_encode
 
 transformers = pytest.importorskip("transformers")
 
