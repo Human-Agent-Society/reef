@@ -1751,7 +1751,7 @@ def test_postgres_finds_listed_items_and_their_uses_by_the_code_point_index(post
 @example(["d", "c", "b", "a"], {"b"})
 def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_config, names, stored):
     """Two creates that insert the same new IDs in different orders deadlock, and the sequences are the order in which
-    readers page the items."""
+    readers page the items and the uses."""
     url, schema = postgres_config
     with (
         closing(PostgresDataStore(url, LocalTaskFileStore(), schema=schema)) as store,
@@ -1769,11 +1769,13 @@ def test_a_create_inserts_in_id_order_and_numbers_in_the_order_given(postgres_co
             return rows
 
         patch.setattr(store, "in_lock_order", record_order)
-        created = store.create(owner, [trajectory(name) for name in names])
+        created = store.create(owner, [trajectory(name, scenarios={"coding": "train"}) for name in names])
         assert orders == [sorted(names)]
         assert [item.item_id for item in created] == list(names)
         new = [name for name in names if name not in stored]
         assert [item.item_id for item in store.query(owner, ItemFilter())] == [*sorted(stored), *new]
+        # A scenario reads its new items in the order given too.
+        assert [use.item.item_id for use in store.uses.page(owner, "coding", kinds=("trajectory",))] == new
 
 
 def test_creates_of_the_same_new_ids_in_opposite_orders_do_not_deadlock(postgres_config, tmp_path, monkeypatch):
