@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import os
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 from harbor.environments.docker.docker import DockerEnvironment
+from hypothesis import given
+from hypothesis import settings as hypothesis_settings
+from hypothesis import strategies as st
 from litellm.litellm_core_utils import logging_worker
 
 from reef.core.evaluation.policy import RolloutRequest
@@ -36,6 +43,7 @@ class BuildingLab:
 
     def __init__(self, work_dir: Path) -> None:
         self.work_dir = work_dir
+        self.store = SimpleNamespace(_conn=sqlite3.connect(":memory:"))
 
     async def run(self, task: str, agent: dict[str, object], **options: object) -> SimpleNamespace:
         async with DockerEnvironment._image_build_locks.setdefault(task, asyncio.Lock()):
@@ -59,6 +67,45 @@ def test_rollouts_of_one_task_on_several_loops_all_run_also_in_a_later_evaluatio
     with ThreadPoolExecutor(max_workers=4) as slots:
         for _ in range(2):
             assert list(slots.map(rollout, range(4))) == [RolloutRow({"reward": 1.0})] * 4
+
+
+@given(outcomes=st.lists(st.sampled_from(["reward", "error", "raise"]), min_size=1, max_size=6))
+@hypothesis_settings(max_examples=20, deadline=None)
+@pytest.mark.property
+def test_an_ended_rollout_keeps_no_connection_to_the_results(outcomes: list[str]) -> None:
+    """Without it, overlapping rollouts ran out of open files before the garbage collector closed the connections."""
+    reef_eval = pytest.importorskip("reef_eval")
+    executors = pytest.importorskip("reef_eval.executors")
+
+    class Executor:
+        def __init__(self, trials_dir: Path) -> None:
+            self.trials_dir = trials_dir
+
+        async def execute(self, spec) -> object:
+            outcome = Path(spec.task).name
+            if outcome == "raise":
+                raise OSError("the trial failed")
+            return executors.EpisodeResult(rewards={"reward": 1.0}, error="failed" if outcome == "error" else None)
+
+    async def rollouts(root: Path) -> list[RolloutRow | BaseException]:
+        lab = ReefEvalLab(root)
+        runs = (
+            lab.run(root / outcome, {"name": "nop"}, key=str(i), tags={}, overrides={})
+            for i, outcome in enumerate(outcomes)
+        )
+        return await asyncio.gather(*runs, return_exceptions=True)
+
+    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(reef_eval.lab, "HarborExecutor", Executor)
+        root = Path(directory).resolve()
+        gc.disable()
+        try:
+            rows = asyncio.run(rollouts(root))
+            opened = [os.path.realpath(entry) for entry in Path("/proc/self/fd").glob("*")]
+        finally:
+            gc.enable()
+    assert [isinstance(row, OSError) for row in rows] == [outcome == "raise" for outcome in outcomes]
+    assert not [path for path in opened if path.startswith(str(root))]
 
 
 def build_on_own_loops(locks: dict, rollouts: int) -> tuple[list[BaseException], int]:
