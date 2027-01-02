@@ -54,9 +54,10 @@ class SlotLimit:
         return self.now() - self.changed_at >= self.raise_wait_s
 
     def start(self) -> None:
-        """Say that work starts in a slot that ``take`` gave. A slot above ``limit`` raises it."""
+        """Say that work starts in a slot that ``take`` gave. A slot above ``limit`` raises it, unless a refusal since
+        ``take`` put it above."""
         with self.lock:
-            if self.taken <= self.limit:
+            if self.taken <= self.limit or not self.raise_is_due():
                 return
             if self.raised:
                 self.raise_wait_s = FIRST_RAISE_WAIT_S

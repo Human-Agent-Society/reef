@@ -34,7 +34,7 @@ class Provider:
     """A provider that runs at most ``quota`` sandboxes for the processes of ``limits``, which always have work.
 
     ``asking``, ``running`` and ``leaving`` count the sandboxes that each process asked for, got, and was refused
-    while it still holds the slot.
+    while it still holds the slot. ``looking`` says whether a process holds a slot and still looks for work.
     """
 
     def __init__(self, quota: int, limits: list[SlotLimit]) -> None:
@@ -42,13 +42,24 @@ class Provider:
         self.asking = [0] * len(limits)
         self.running = [0] * len(limits)
         self.leaving = [0] * len(limits)
+        self.looking = [False] * len(limits)
         #: The refusals of processes that already hold a sandbox.
         self.refusals = 0
 
     def ask(self, process: int) -> None:
-        while self.limits[process].take():
-            self.limits[process].start()
+        self.look(process)
+        while self.looking[process]:
+            limit = self.limits[process]
+            before, may_rise = limit.limit, limit.raise_is_due()
+            limit.start()
+            assert limit.limit == before or may_rise, "a refusal during the look for work keeps its wait"
+            self.looking[process] = False
             self.asking[process] += 1
+            self.look(process)
+
+    def look(self, process: int) -> None:
+        """Take a slot. The look for work takes a while, and a refusal of other work can come meanwhile."""
+        self.looking[process] = self.looking[process] or self.limits[process].take()
 
     def answer(self, process: int) -> None:
         if not self.asking[process]:
@@ -74,17 +85,19 @@ class Provider:
             self.limits[process].free()
 
     def check(self) -> None:
-        for limit, asking, running, leaving in zip(self.limits, self.asking, self.running, self.leaving, strict=True):
-            assert limit.taken == asking + running + leaving
+        counts = zip(self.limits, self.asking, self.running, self.leaving, self.looking, strict=True)
+        for limit, asking, running, leaving, looking in counts:
+            assert limit.taken == asking + running + leaving + looking
             assert 1 <= limit.limit <= limit.maximum
-            assert limit.taken <= limit.limit + leaving
             assert limit.limit >= running, "the limit counts every sandbox that the provider gave"
             assert FIRST_RAISE_WAIT_S <= limit.raise_wait_s <= LONGEST_RAISE_WAIT_S
 
 
 STEPS = st.lists(
     st.tuples(
-        st.sampled_from(["ask", "answer", "answer", "leave", "end", "wait"]), st.integers(0, 1), st.integers(1, 130)
+        st.sampled_from(["look", "ask", "answer", "answer", "leave", "end", "wait"]),
+        st.integers(0, 1),
+        st.integers(1, 130),
     ),
     max_size=80,
 )
@@ -158,6 +171,23 @@ def test_a_raise_needs_work_for_the_slot() -> None:
         raised.append(limit.limit)
         clock.now += FIRST_RAISE_WAIT_S
     assert raised == [2, 4, 8, 8]
+
+
+def test_a_refusal_while_another_slot_looks_for_work_keeps_its_wait() -> None:
+    clock = Clock()
+    limit = ClockedLimit(3, clock)
+    for _ in range(2):
+        assert limit.take()
+        limit.start()
+    assert limit.take()
+    assert limit.refused() == 2
+    limit.start()
+    limit.free()
+    assert limit.limit == 2 and not limit.take()
+    clock.now += FIRST_RAISE_WAIT_S
+    assert limit.take()
+    limit.start()
+    assert limit.limit == 3
 
 
 class CapacityWorker(QueueWorker):
