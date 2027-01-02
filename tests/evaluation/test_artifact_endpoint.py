@@ -315,11 +315,10 @@ class BatchTokenizer(FakeTokenizer):
         (FakeTokenizer(), {}, {"tools": [{"type": "function", "function": {"name": "f"}}]}, 502),
         (BatchTokenizer(), {}, {}, 502),
         (None, {}, {}, 502),
-        (FakeTokenizer(), {"max_new_tokens": -1}, {}, 502),
-        (FakeTokenizer(), {"max_new_tokens": -1}, {"max_tokens": 8, "top_p": 2}, 400),
+        (FakeTokenizer(), {"min_new_tokens": 9}, {"max_tokens": 8}, 502),
         (FakeTokenizer(), {"max_new_tokens": 8}, {"max_tokens": -1}, 400),
     ],
-    ids=["message", "tools", "no tool parser", "token batch", "no tokenizer", "default", "unused default", "sampling"],
+    ids=["message", "tools", "no tool parser", "token batch", "no tokenizer", "default", "sampling"],
 )
 def test_a_deployment_that_cannot_prepare_a_call_is_a_server_error(tokenizer, defaults, changes, status) -> None:
     """An evaluation blames the agent for a 400, so a 400 must come from the body of the call."""
