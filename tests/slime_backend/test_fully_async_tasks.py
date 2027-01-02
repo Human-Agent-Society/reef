@@ -244,6 +244,8 @@ def test_a_slow_task_holds_up_neither_the_steps_nor_their_checkpoints_and_trains
 def test_the_running_groups_end_with_their_driver(tmp_path, ending) -> None:
     with task_runs() as runs:
         runs.held = {"t2": asyncio.Event(), "t3": asyncio.Event()}
+        if ending == "broken rollout":
+            runs.held["t5"] = asyncio.Event()
         names = ["t0", "t1", "t2", "t3", "broken" if ending == "broken rollout" else "t4", "t5"]
         job = Job(tmp_path, names, batch_size=2)
         job.start_driver("first", RolloutCursorState())
@@ -253,7 +255,6 @@ def test_the_running_groups_end_with_their_driver(tmp_path, ending) -> None:
             job.pool.resume()
         elif ending == "broken rollout":
             # The other groups never complete, and the batch does not wait for them.
-            runs.held["t5"] = asyncio.Event()
             with pytest.raises(RuntimeError, match="rollout function is broken"):
                 job.batch(1)
         elif ending == "new driver":
@@ -261,9 +262,8 @@ def test_the_running_groups_end_with_their_driver(tmp_path, ending) -> None:
             job.start_driver("second", RolloutCursorState.from_record(recorded.cursor))
             assert {group.task for group in job.batch(1)[0].groups} == {"t2", "t3"}
         job.pool.close()
-        assert (
-            runs.cleaned == 4 + (runs.started["t5"] if "t5" in runs.held else 0) and not job.pool.running and not job.pool.ending
-        )
+        assert runs.cleaned == (6 if ending == "broken rollout" else 4)
+        assert not job.pool.running and not job.pool.ending
 
 
 @pytest.mark.integration
