@@ -61,14 +61,14 @@ def test_independent_processes_publish_all_endpoints_then_start_before_waiting(t
                 left,
                 endpoint="http://{host}:8001",
                 env={"PEER_URL": "${endpoints.right}"},
-                ready=f"test -f {left} && test -f {right}",
+                ready=f"test -s {left} && test -s {right}",
             ),
             service(
                 "right",
                 right,
                 endpoint="http://{host}:8002",
                 env={"PEER_URL": "${endpoints.left}"},
-                ready=f"test -f {left} && test -f {right}",
+                ready=f"test -s {left} && test -s {right}",
             ),
         ],
         backend,
@@ -107,7 +107,7 @@ def test_ready_branch_unlocks_dependents_without_waiting_for_unrelated_process(t
         tmp_path,
         [
             service("first", first),
-            service("slow", slow, ready=f"test -f {child}"),
+            service("slow", slow, ready=f"test -s {child}"),
             service("child", child, depends_on=["first"]),
         ],
     )
