@@ -305,12 +305,12 @@ def assemble_provider_processes(config: dict[str, Any]) -> None:
     if unsupported or "training" in config:
         raise DeployConfigError("set training.backend to train weights; Reef does not start custom process stacks")
     settings = service_config_from_mapping(config)
+    refuse_training_settings(settings)
     if config.get("reef", {}).get("runtime"):
         if not settings.host.strip() or not 1 <= settings.port <= 65535:
             raise DeployConfigError("invalid reef.host or reef.port")
         config["processes"] = [reef_server_process(config, settings)]
         return
-    refuse_training_settings(settings)
     if settings.inference_backend is not None:
         # Validate the public bind and timeout before checking GPU dependencies.
         if not 1 <= settings.port <= 65535 or settings.inference_timeout_s <= 0:

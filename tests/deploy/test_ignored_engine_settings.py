@@ -11,6 +11,7 @@ from reef.deploy.orchestrator import resolve_deployment_config
 
 DEPLOYMENTS: dict[str, dict[str, Any]] = {
     "local engine": {"backend": "sglang"},
+    "explicit runtime": {"runtime": {"type": "inference_proxy", "base_url": "http://127.0.0.1:1"}},
     "provider": {"upstream-url": "http://127.0.0.1:1"},
 }
 IGNORED = {
