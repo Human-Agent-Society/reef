@@ -36,6 +36,7 @@ from reef.core.chat_requests import strip_billing_header_blocks
 from reef.core.trajectory.atif_calls import CallShape, call_shape, plain_message
 from reef.core.trajectory.payloads import ANTHROPIC, ELEMENTS, atif_message, content_left_out, reply_messages, step
 from reef.core.trajectory.spelling import split_spelling
+from reef.core.trajectory.streams import recorded_response
 from reef.protocol.base import JsonValue, canonical_json
 from reef.protocol.records import AgentRecord, RequestType
 
@@ -394,13 +395,23 @@ def call_key(
     for value in request:
         previous = sha256_text(previous + value.sha256)
         prefixes.append(previous)
-    replies = [linked_form(message, provider) for message in reply_messages(payload.get("response")) or []]
+    response = payload.get("response")
+    # Reef keeps some streams as the bytes that it sent. Their reply is what these bytes add up to.
+    sent = recorded_response(response) if isinstance(response, Mapping) else None
+    replies = [linked_form(message, provider) for message in reply_messages(sent) or []]
+    try:
+        reply = reply_sha256(replies) if replies else None
+    except ValueError:
+        if sent is response:
+            raise
+        # The bytes of a stream can spell what a record cannot hold, such as half of a surrogate pair or NaN.
+        replies, reply = [], None
     return CallKey(
         trajectory,
         tuple(request),
         tuple(prefixes),
         len(replies),
-        reply_sha256(replies) if replies else None,
+        reply,
         require_unique_reply="scope" in identity and "session" not in identity,
     )
 
