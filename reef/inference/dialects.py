@@ -42,7 +42,7 @@ from reef.core.chat_requests import (
 from reef.core.errors import INFERENCE_ABORT_ERROR, UpstreamStatusError, inference_aborted
 from reef.core.trajectory.streams import without_partial_tool_calls
 from reef.inference.anthropic import LOCAL_THINKING_SIGNATURE, anthropic_tool_choice, thinking_signature
-from reef.inference.chat_streaming import sse_failure, sse_frame
+from reef.inference.chat_streaming import chat_stream, sse_failure, sse_frame
 from reef.inference.contracts import InferenceHandler
 from reef.inference.messages_replies import MessagesEvents, messages_reply
 from reef.inference.types import InferenceArtifact, InferenceStream
@@ -190,7 +190,9 @@ class ModelCall(ABC):
     non-empty name under which the backend serves the selected model, or None to keep the model that the body names.
     ``recorded`` is the body that a record of the call keeps, in the client's dialect. It holds the values that the
     handler set for the call, such as fixed sampling values. A converted call learns them when it is sent, so read
-    ``recorded`` after ``send`` or ``open_stream`` returned.
+    ``recorded`` after ``send`` or ``open_stream`` returned. ``asks_whole`` is False at first. While it is True, a
+    stream of Chat Completions asks the backend for its whole answer and is made from that, for a backend that refuses to stream
+    what the call asks for.
 
     Purpose: ``model_call`` makes one for each call to a model endpoint. The endpoint sends it, and can send it again
     after a failure: each send is a new request.
@@ -201,10 +203,20 @@ class ModelCall(ABC):
         self.payload = dict(payload)
         self.model_name = model_name
         self.recorded: dict[str, Any] = dict(payload)
+        self.asks_whole = False
 
     def addressed(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """``body`` as the backend receives it, under ``model_name``."""
         return dict(body) if self.model_name is None else self.handler.address_model(body, self.model_name)
+
+    async def backend_stream(self, artifact: InferenceArtifact, path: str, body: dict[str, Any]) -> InferenceStream:
+        """The handler's stream for ``body``, which asks for one, at ``path``; with ``asks_whole``, a stream of its
+        whole chat completion. Raise what the handler raises."""
+        if not self.asks_whole or path != CHAT_COMPLETIONS_PATH:
+            return await self.handler.inference_stream(artifact, path, body)
+        # An engine refuses stream options in a call that asks for no stream.
+        whole = {key: value for key, value in body.items() if key != "stream_options"}
+        return chat_stream(await self.handler.inference(artifact, path, {**whole, "stream": False}), body)
 
     @abstractmethod
     async def send(self, artifact: InferenceArtifact) -> dict[str, Any]:
@@ -237,7 +249,7 @@ class NativeCall(ModelCall):
         return await self.handler.inference(artifact, self.path, self.addressed(self.recorded))
 
     async def open_stream(self, artifact: InferenceArtifact) -> InferenceStream:
-        return await self.handler.inference_stream(artifact, self.path, self.addressed(self.recorded))
+        return await self.backend_stream(artifact, self.path, self.addressed(self.recorded))
 
 
 class ConvertedCall(ModelCall):
@@ -453,7 +465,7 @@ class ChatExchange(httpx.AsyncBaseTransport):
         """The handler's answer to ``converted``, a Chat Completions body: a stream when the body asks for one."""
         body = self.call.chat_body(converted, self.artifact.serving_config, with_effort=with_effort)
         if converted.get("stream") is True:
-            return await self.call.handler.inference_stream(self.artifact, CHAT_COMPLETIONS_PATH, body)
+            return await self.call.backend_stream(self.artifact, CHAT_COMPLETIONS_PATH, body)
         return await self.call.handler.inference(self.artifact, CHAT_COMPLETIONS_PATH, body)
 
     async def frames(self, chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
