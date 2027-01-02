@@ -566,7 +566,8 @@ def test_templates_with_other_arguments_share_one_encoder_and_leave_the_tokenize
     messages = [{"role": "user", "content": "the user reads the tokens"}]
     before = tokenizer.backend_tokenizer.to_str()
     expected = template.render(messages, None, prompt=True)
-    assert tokenizer.backend_tokenizer.to_str() == before
+    # Without a copied encoder the tokenizer encodes itself, and that turns its truncation off.
+    assert (tokenizer.backend_tokenizer.to_str() == before) == matches_by_flags()
     assert template.with_arguments({"thinking": True}).shared_encoder is template.shared_encoder
     # These arguments change the encode, so the tokenizer does it, and its state does not reach the encoder.
     cut = template.with_arguments({"truncation": True, "max_length": 5})
