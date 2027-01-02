@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from reef.control.evaluations.reruns import PENDING_RERUNS
+from reef.control.evaluations.reruns.reruns import PENDING_RERUNS
 from reef.control.scenario.access import ScenarioAccess
 from reef.control.scenario.registry import ScenarioRegistry
 from reef.control.scenario.scenario import Scenario

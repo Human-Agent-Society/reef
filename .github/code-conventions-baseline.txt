@@ -165,9 +165,9 @@ broad-except|recipes/tttd/examples/tttd/harness/search.py|1
 broad-except|reef/control/api/app.py|2
 broad-except|reef/control/dispatcher.py|3
 broad-except|reef/control/dispatcher_lifecycle.py|2
-broad-except|reef/control/evaluations/activations.py|3
-broad-except|reef/control/evaluations/automatic.py|7
-broad-except|reef/control/evaluations/results.py|6
+broad-except|reef/control/evaluations/activation/activations.py|3
+broad-except|reef/control/evaluations/activation/automatic.py|7
+broad-except|reef/control/evaluations/settlement/results.py|6
 broad-except|reef/control/operational_metrics.py|1
 broad-except|reef/control/operations/recipe_actions.py|1
 broad-except|reef/control/recipe/rounds/loop.py|1
@@ -193,7 +193,7 @@ broad-except|reef/execution/sandbox/e2b/executor.py|4
 broad-except|reef/execution/sandbox/e2b/trial.py|1
 broad-except|reef/execution/sandbox/modal/executor.py|1
 broad-except|reef/execution/sandbox/remote.py|1
-broad-except|reef/execution/work_logs.py|4
+broad-except|reef/execution/work_logs.py|1
 broad-except|reef/execution/workers.py|5
 broad-except|reef/harness/harbor/agent.py|3
 broad-except|reef/harness/run_calls.py|1
@@ -448,7 +448,7 @@ underscore-name|reef/inference/http.py|13
 underscore-name|reef/inference/null.py|2
 underscore-name|reef/inference/registry.py|1
 underscore-name|reef/inference/remote/runtime.py|2
-underscore-name|reef/inference/serving.py|10
+underscore-name|reef/inference/serving.py|6
 underscore-name|reef/inference/tinker.py|12
 underscore-name|reef/inference/types.py|10
 underscore-name|reef/integration/tinker/sampling.py|8

@@ -1,7 +1,7 @@
 """Pure rollout state, stop reason, progress and work-item helpers for artifact evaluations.
 
-``reef.control.evaluations.results`` holds ``EvaluationResults``, which advances and ends evaluations using
-these functions. ``evaluation_reads``, ``artifact_evaluations`` and ``automatic_evaluations`` import them directly.
+``reef.control.evaluations.settlement.results`` holds ``EvaluationResults``, which advances and ends evaluations using
+these functions. The other modules of the package import them directly.
 """
 
 from __future__ import annotations

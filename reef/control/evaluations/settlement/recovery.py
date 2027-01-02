@@ -8,14 +8,14 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 
-from reef.control.evaluation_progress import (
+from reef.control.evaluations.activation.activations import StorageEvaluationSource
+from reef.control.evaluations.progress import (
     STOPPED_ERROR,
     evaluation_stop_reason,
 )
-from reef.control.evaluation_work import EvaluationWork
-from reef.control.evaluations.activations import StorageEvaluationSource
-from reef.control.evaluations.polling import SettlementSchedule
-from reef.control.evaluations.reruns import PENDING_RERUNS
+from reef.control.evaluations.reruns.reruns import PENDING_RERUNS
+from reef.control.evaluations.settlement.polling import SettlementSchedule
+from reef.control.evaluations.work import EvaluationWork
 from reef.control.scenario.access import ScenarioAccess
 from reef.storage.scenario.evaluations import KeyedEvaluationStore, StoredEvaluation
 

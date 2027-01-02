@@ -14,8 +14,8 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from reef.control.api.app import assemble_evaluations
-from reef.control.evaluations.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
-from reef.control.evaluations.reruns import AutomaticOwnership
+from reef.control.evaluations.activation.automatic import AutomaticEvaluations, NewArtifact, NewArtifacts
+from reef.control.evaluations.reruns.reruns import AutomaticOwnership
 from reef.core.artifact_selection import ArtifactSelection
 from reef.core.evaluation.policy import PolicyEvaluation, PolicyHarness, PolicyModel
 from reef.core.evaluation.requests import ArtifactEvaluationRequest, ArtifactEvaluationSettings
@@ -581,7 +581,7 @@ def test_lazy_checkpoint_recovery_wakes_the_automatic_reader_once(commit_number,
 def test_automatic_recovery_retries_only_unread_scenarios_and_keeps_live_commits_in_order(
     idle_dispatcher, tmp_path, monkeypatch
 ):
-    from reef.control.evaluations import automatic
+    from reef.control.evaluations.activation import automatic
 
     monkeypatch.setattr(automatic, "MODEL_RETRY_SECONDS", 0.0)
     reader = assemble_evaluations(idle_dispatcher).automatic
@@ -788,7 +788,7 @@ def test_shutdown_waits_for_the_current_automatic_delivery_and_starts_no_more(id
 
 
 def test_recovery_notice_without_a_journal_cannot_drop_waiting_publications(monkeypatch):
-    from reef.control.evaluations.admission import ModelNotReadyError
+    from reef.control.evaluations.admission.admission import ModelNotReadyError
 
     registry = SimpleNamespace(storage=SimpleNamespace(journals_automatic_evaluations=False))
     reader = AutomaticEvaluations(
