@@ -5,9 +5,13 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import closing
+from contextlib import closing, suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.work.data import MAX_ITEMS_PER_CREATE
 from reef.storage.data.items import ItemConflictError, ItemNotFoundError, NewItem
@@ -15,6 +19,7 @@ from reef.storage.data.local_tasks import LocalTaskFileStore
 from reef.storage.data.queries import ItemFilter
 from reef.storage.data.sets import SetRevisionConflictError
 from reef.storage.data.store import DataStore
+from reef.storage.sql.data import writes
 from reef.storage.sql.data.sets import HOLDS_LOCK
 from reef.storage.sql.data.store import PostgresDataStore, SQLiteDataStore
 
@@ -413,3 +418,97 @@ def test_replacement_arguments_are_checked(store):
     with pytest.raises(ValueError, match="expected_digest"):
         replace_content(store, "short", "")
     assert state(store) == before
+
+
+@settings(max_examples=15, deadline=None)
+@given(st.sets(st.sampled_from("abcd")), st.sets(st.sampled_from("abcd"), min_size=1))
+@example(set(), {"a"})
+def test_a_replacement_numbers_each_use_under_the_lock_of_its_scenario(before, marked):
+    """A scenario can begin to use the trajectory after ``replace_trajectory`` read it. A use that gets its new
+    sequence without the lock of its scenario can commit after a later sequence, and a trainer then skips it."""
+    with (
+        TemporaryDirectory() as directory,
+        closing(LocalTaskFileStore(Path(directory) / "task-files")) as task_files,
+        closing(SQLiteDataStore(None, task_files)) as store,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        store.create("acme", [trajectory("t", "long", scenarios=dict.fromkeys(before, "train"))])
+        digest, lock_scenarios, begin_uses_again = (
+            writes.replaced_trajectory_digest,
+            store.lock_scenarios,
+            store.uses.begin_uses_again,
+        )
+        locked, used = set(), set()
+
+        def mark_after_read(*args):
+            store.update("acme", ["t"], {"scenarios": dict.fromkeys(marked, "train")})
+            locked.clear()
+            return digest(*args)
+
+        def record_locks(connection, owner, scenarios, *, shared=()):
+            names = list(scenarios)
+            locked.update(names)
+            lock_scenarios(connection, owner, names, shared=shared)
+
+        def record_uses(connection, owner, stored):
+            used.update(stored.metadata["scenarios"])
+            begin_uses_again(connection, owner, stored)
+
+        patch.setattr(writes, "replaced_trajectory_digest", mark_after_read)
+        patch.setattr(store, "lock_scenarios", record_locks)
+        patch.setattr(store.uses, "begin_uses_again", record_uses)
+        store.replace_trajectory("acme", "t", trajectory("t", "short").content)
+        assert used == before | marked
+        assert used <= locked
+
+
+@pytest.mark.parametrize("operation", ["replace_trajectory", "replace_content", "replace_task"])
+def test_a_trainer_reads_an_item_that_it_marked_while_a_replacement_began(
+    postgres_config, tmp_path, monkeypatch, operation
+):
+    """The mark commits between the replacement's read and its locks, and another item of the scenario is stored
+    while the replacement holds its new use sequences. A trainer that reads in between must not pass the item."""
+    url, schema = postgres_config
+    for name, text in (("first", "old"), ("second", "new")):
+        (tmp_path / name / "t").mkdir(parents=True)
+        (tmp_path / name / "t" / "task.toml").write_text("[metadata]\n")
+        (tmp_path / name / "t" / "instruction.md").write_text(text)
+    task = operation == "replace_task"
+    with (
+        closing(LocalTaskFileStore(tmp_path / "task-files")) as task_files,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as store,
+        closing(PostgresDataStore(url, task_files, schema=schema)) as other,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        kinds = ("trajectory", "task")
+        item = NewItem("t", tmp_path / "first" / "t", {"kind": "task"}) if task else trajectory("t", "long")
+        store.create("acme", [item])
+        source = digest_of(store)
+        lock_uses, begin_uses_again = store.uses.lock_uses, store.uses.begin_uses_again
+        read, jobs = [], []
+
+        def mark_before_locks(*args):
+            if not read:
+                other.update("acme", ["t"], {"scenarios": {"trainer": "train"}})
+                read.extend(other.uses.page("acme", "trainer", kinds=kinds))
+            return lock_uses(*args)
+
+        def store_another_item(*args):
+            begin_uses_again(*args)
+            jobs.append(pool.submit(other.create, "acme", [trajectory("later", scenarios={"trainer": "train"})]))
+            with suppress(FutureTimeoutError):
+                jobs[0].result(timeout=0.3)
+            read.extend(other.uses.page("acme", "trainer", kinds=kinds, after=read[-1].sequence))
+
+        monkeypatch.setattr(store.uses, "lock_uses", mark_before_locks)
+        monkeypatch.setattr(store.uses, "begin_uses_again", store_another_item)
+        if task:
+            store.replace_task("acme", "t", tmp_path / "second" / "t")
+        elif operation == "replace_trajectory":
+            store.replace_trajectory("acme", "t", trajectory("t", "short").content)
+        else:
+            assert replace_content(store, "short", source, []) == "replaced"
+        jobs[0].result(timeout=60)
+        read.extend(other.uses.page("acme", "trainer", kinds=kinds, after=read[-1].sequence))
+        assert digest_of(store) != source
+        assert [use.item.digest for use in read if use.item.item_id == "t"] == [source, digest_of(store)]

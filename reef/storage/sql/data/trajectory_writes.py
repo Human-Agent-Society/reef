@@ -21,9 +21,7 @@ from reef.storage.data.trajectory_writes import (
     check_replacement_condition,
 )
 from reef.storage.sql.data.database import SQLDataDatabase
-from reef.storage.sql.data.deletes import stored_item
 from reef.storage.sql.data.sets import HOLDS_LOCK
-from reef.storage.sql.data.uses import scenarios_of
 from reef.storage.sql.data.writes import ItemWrites
 from reef.storage.sql.tables import batches
 
@@ -114,41 +112,27 @@ class SQLTrajectoryWrites(TrajectoryWrites):
         unused_by: Sequence[str],
     ) -> ContentReplacement:
         protected = check_replacement_condition(expected_digest, unused_by)
+        writes = self.item_writes
         with self.database.transaction(read_only=True) as connection:
-            found = self.stored(connection, owner, item_id)
+            found = writes.stored(connection, owner, item_id)
         digest = replaced_trajectory_digest(found, content, self.database.task_files)
         if found.digest == digest:
             return "unchanged"
         if found.digest != expected_digest:
             return "conflict"
-        text, place = self.item_writes.staged_content(owner, content)
-        while True:
-            with self.database.transaction(segment_access="read" if place is not None else None) as connection:
-                # Under this lock no hold begins, and the sets of the item stay those of the next read.
-                self.database.lock_scenarios(connection, owner, [HOLDS_LOCK])
-                metadata = self.stored(connection, owner, item_id).metadata
-                self.item_writes.item_uses.lock_uses(connection, owner, [metadata])
-                current = self.stored(connection, owner, item_id, lock=True)
-                if not scenarios_of([current.metadata]) <= scenarios_of([metadata]):
-                    # A scenario began to use the item directly before its row was locked. A use gets its sequence
-                    # under the lock of its scenario, and locks are taken in one order, so start again.
-                    continue
-                if current.digest == digest:
-                    return "unchanged"
-                if current.digest != expected_digest:
-                    return "conflict"
-                if self.used_by(connection, owner, item_id, protected):
-                    return "protected"
-                self.item_writes.write_content(connection, owner, current, digest, text, place)
-                return "replaced"
+        text, place = writes.staged_content(owner, content)
 
-    def stored(self, connection: Connection, owner: str, item_id: str, *, lock: bool = False) -> StoredItem:
-        """The item ``item_id`` of ``owner`` without content, or ``ItemNotFoundError``. With ``lock``, the transaction
-        holds its row until it ends."""
-        row = self.database.rows(connection, owner, [item_id], lock=lock, content=False).get(item_id)
-        if row is None:
-            raise ItemNotFoundError(f"{owner!r} stores no item {item_id!r}")
-        return stored_item(row)
+        def write(connection: Connection, current: StoredItem) -> ContentReplacement:
+            if current.digest == digest:
+                return "unchanged"
+            if current.digest != expected_digest:
+                return "conflict"
+            if self.used_by(connection, owner, item_id, protected):
+                return "protected"
+            writes.write_content(connection, owner, current, digest, text, place)
+            return "replaced"
+
+        return writes.replace_locked(owner, item_id, write, segments=place is not None)
 
     def used_by(self, connection: Connection, owner: str, item_id: str, scenarios: Sequence[str]) -> bool:
         """Whether a scenario of ``scenarios`` uses the item, directly or through a set that it holds."""
