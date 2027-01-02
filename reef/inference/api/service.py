@@ -43,7 +43,8 @@ Rules:
   such a call and tries it again, at once and then after growing waits, until the engine accepts it. After
   ``REFUSAL_HOLD_SECONDS``, or at the call's own time limit when that is earlier: 503 with ``Retry-After``. A hold
   ends when the client disconnects. A call with binding headers is not held: its first refusal is the 503.
-- A non-streaming answer that the engine aborted is retried once, also after a hold. A second abort: 409.
+- A non-streaming answer that the engine aborted is retried once, also after a hold. A refusal of that retry starts a
+  new hold. A second abort: 409.
 - Before each of these retries the replica reads the row again, without running the split again. A request that
   selected its artifact keeps it: the split's artifact, the named row, or the artifact whose ID is the request's
   ``model``. When no row serves that artifact at the retry: 503 with ``Retry-After`` at once. Any other request
@@ -167,7 +168,9 @@ class RefusalHold:
     Values: ``call_ends_at`` is when the call's own time limit ends, on the running loop's clock. ``ends_at`` is when
     the hold ends: None before the first refusal. ``next_wait`` is the wait before the next retry, in seconds.
 
-    Purpose: ``InferenceReplica.answer`` makes one for each call and waits in it after each refusal.
+    Purpose: ``InferenceReplica.answer`` makes one for each call, and another after an aborted answer, and waits in it
+    after each refusal. One more retry follows the wait that reaches ``ends_at``, so a pause that ends during that
+    wait does not fail the call.
     """
 
     call_ends_at: float
@@ -395,6 +398,8 @@ class InferenceReplica:
                     if strict or aborted:
                         raise ResourceConflictError(INFERENCE_ABORT_ERROR)
                     aborted = True
+                    # The refusals before this answer belong to another pause: a later one has its own hold.
+                    hold = RefusalHold(hold.call_ends_at)
                 served, serving_config = await self.rows.row_for_retry(
                     parsed.scenario, payload, kept_row=kept_row, kept_artifact=kept_artifact
                 )

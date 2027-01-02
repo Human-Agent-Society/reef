@@ -6,10 +6,13 @@ import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from reef.core.http.wire import ARTIFACT_HEADER, RECORD_HEADER
 from reef.core.serving import ServedArtifact
@@ -31,7 +34,7 @@ class PausingEngine:
     """An engine whose answers follow a script, in front of a replica that serves scenario ``math``.
 
     Values: ``script`` holds the outcome of each next call: ``refuse`` (421), ``abort`` or ``ok``; the last one
-    repeats. During call number ``load_ends_at_call``, when set, ``artifact-2`` becomes active. ``third_call`` is set
+    repeats. An ``abort`` comes after ``abort_seconds``. During call number ``load_ends_at_call``, when set, ``artifact-2`` becomes active. ``third_call`` is set
     when the third call arrives. ``models`` holds the model name of each call.
 
     Purpose: the tests start it with ``replica`` and call the replica.
@@ -39,6 +42,7 @@ class PausingEngine:
 
     def __init__(self, root: Path) -> None:
         self.script = ["ok"]
+        self.abort_seconds = 0.0
         self.load_ends_at_call: int | None = None
         self.third_call = asyncio.Event()
         self.models: list[str] = []
@@ -74,6 +78,7 @@ class PausingEngine:
         if outcome == "refuse":
             return web.json_response({"error": {"message": "the binding is unavailable"}}, status=421)
         if outcome == "abort":
+            await asyncio.sleep(self.abort_seconds)
             return web.json_response({"choices": [{"message": {"content": ""}, "finish_reason": "abort"}]})
         if payload.get("stream") is True:
             return web.Response(
@@ -200,5 +205,58 @@ def test_the_replica_stops_trying_a_held_call_when_its_client_disconnects(engine
             tries = len(engine.models)
             await asyncio.sleep(1.5)
             assert len(engine.models) == tries
+
+    asyncio.run(check())
+
+
+@pytest.mark.property
+@settings(max_examples=6, deadline=None)
+@given(refusals=st.lists(st.integers(0, 2), min_size=1, max_size=3))
+@example(refusals=[1, 1])
+def test_each_pause_has_its_own_hold_when_an_aborted_generation_outlasts_the_first(refusals: list[int]) -> None:
+    """``refusals`` counts the refusals before each generation. Every generation but the last is aborted after a time
+    longer than a whole hold, as by the next weight load."""
+    outcomes = [outcome for count in refusals for outcome in ["refuse"] * count + ["abort"]]
+
+    async def check(engine: PausingEngine) -> tuple[int, int, int]:
+        async with engine.replica() as url, ClientSession() as client:
+            answer = await client.post(url + CHAT, headers=HEADERS, json=BODY)
+            return answer.status, len(engine.models), len(engine.records())
+
+    with TemporaryDirectory() as root, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(HOLD, 0.6)
+        engine = PausingEngine(Path(root))
+        engine.script, engine.abort_seconds = [*outcomes[:-1], "ok"], 0.7
+        try:
+            observed = asyncio.run(check(engine))
+        finally:
+            engine.close()
+    # Two generations at most, and no refusal ends the call.
+    calls = sum(refusals[:2]) + min(len(refusals), 2)
+    assert observed == ((409, calls, 0) if len(refusals) > 2 else (200, calls, 1))
+
+
+@pytest.mark.integration
+def test_held_calls_do_not_read_the_whole_serving_state_again_for_each_retry(
+    engine: PausingEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full reads take the scenario's lock in turn, so many held calls would starve the other scenarios' requests."""
+    engine.script = ["refuse"] * 60 + ["ok"]
+    table = engine.coordination.served_models
+    full_reads: list[str] = []
+    read_scenario = table.read_scenario
+
+    def count_read(scenario: str) -> dict[str, ServedArtifact]:
+        full_reads.append(scenario)
+        return dict(read_scenario(scenario))
+
+    monkeypatch.setattr(table, "read_scenario", count_read)
+
+    async def check() -> None:
+        async with engine.replica() as url, ClientSession() as client:
+            answers = await asyncio.gather(*(client.post(url + CHAT, headers=HEADERS, json=BODY) for _ in range(20)))
+            assert [answer.status for answer in answers] == [200] * 20
+            assert len(engine.models) == 80
+            assert len(full_reads) < 10
 
     asyncio.run(check())
