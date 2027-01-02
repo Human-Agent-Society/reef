@@ -260,8 +260,8 @@ The model
 - The architecture flags of ``training.options``, such as ``num-layers`` or ``swiglu``, describe the model of each
   scenario. A model of another type trains when ``training.options`` sets its layout, ``swiglu`` and
   ``normalization``. Otherwise its job fails.
-- Of the bundled objectives, ``sft``, ``sao``, ``importance_sampling`` and ``slime_dataset`` work with
-  ``context-parallel-size`` above 1. A job of another one is refused. An objective of a plugin says so itself
+- Of the bundled objectives, ``sft``, ``sao`` and ``slime_dataset`` work with ``context-parallel-size`` above 1. A job
+  of another one is refused. An objective of a plugin says so itself
   (``SlimeAlgorithm.supports_context_parallel``).
 - A job whose ``options`` turn on ``entropy-coef``, ``kl-coef``, ``use-kl-loss`` or ``use-tis`` is refused when its
   objective does not train that term. ``slime_dataset`` trains ``kl-coef`` only with an ``advantage-estimator`` that reads
