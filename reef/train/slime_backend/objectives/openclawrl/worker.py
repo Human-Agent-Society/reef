@@ -360,8 +360,6 @@ def openclawrl_loss(
         "grpo_pg_clipfrac": grpo_pg_clipfrac.clone().detach(),
         "opd_pg_clipfrac": opd_clipfrac_scalar.clone().detach(),
         "ppo_kl_sampled": ppo_kl_mean_sampled.clone().detach(),
-        "w_rl": torch.tensor(w_rl, device=loss.device),
-        "w_opd": torch.tensor(w_opd, device=loss.device),
     }
     if distillation is not None:
         reported["opd_teacher_student_logp_topk_abs_mean"] = distillation.teacher_gap.clone().detach()
@@ -376,11 +374,15 @@ def openclawrl_loss(
     if args.use_kl_loss:
         reported["kl_loss"] = kl_loss.clone().detach()
 
-    # Embed selection-mode / subset-mode tags as constant ints for wandb
-    # grouping without needing the run config.
-    mode_id = {"shortest": 0, "token_optimal": 1, "sequence_optimal": 2}[hint_selection]
-    subset_id = {"student": 0, "overlap": 1, "teacher": 2}[subset_mode]
-    reported["hint_selection_mode_id"] = torch.tensor(mode_id, device=loss.device)
-    reported["distill_subset_mode_id"] = torch.tensor(subset_id, device=loss.device)
+    # The weights and the modes, so that a tracker groups runs without their config. Slime sums each metric over the
+    # micro-batches and divides it by the samples of the step, so a constant is reduced as a value of each token.
+    constants = {
+        "w_rl": w_rl,
+        "w_opd": w_opd,
+        "hint_selection_mode_id": {"shortest": 0, "token_optimal": 1, "sequence_optimal": 2}[hint_selection],
+        "distill_subset_mode_id": {"student": 0, "overlap": 1, "teacher": 2}[subset_mode],
+    }
+    each_token = sum_of_sample_mean(torch.ones_like(new_log_probs, dtype=torch.float32))
+    reported.update({name: value * each_token for name, value in constants.items()})
 
     return loss, reported
