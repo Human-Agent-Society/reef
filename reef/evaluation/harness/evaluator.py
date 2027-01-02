@@ -371,9 +371,9 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
 
         Values: ``current`` is the position, 0 or 1, of the current tree in each pair.
 
-        A slow model can stop a run of the current tree. Its 0 is no match for a better score of the candidate that an
-        earlier job cached, when the model was faster, so both sides of such a pair run again, side by side. The other
-        way around the pair stays a loss: running both again could hide a candidate that hangs on its own.
+        A slow model can stop a run. Its 0 is no match for a score that an earlier job cached, when the model was
+        faster, so a pair that the candidate would win that way runs again, both sides beside each other. A pair that it
+        would lose stays as it is: running both again could hide a candidate that hangs on its own.
         """
         known = len(self.history.runs)
         records = self.run(requests, step=step)
@@ -381,11 +381,11 @@ class HarnessTaskEvaluator(HarnessCandidateEvaluator, RolloutRunner[ScoredRun]):
         again: list[int] = []
         for first in range(0, len(records), 2):
             old, candidate = records[first + current], records[first + 1 - current]
-            stopped = old.run_id in new and not old.is_reusable
-            if candidate.run_id in new or not stopped:
-                continue
             old_value, value = old.score.value, candidate.score.value
-            if old_value is not None and value is not None and value > old_value:
+            if old_value is None or value is None or value <= old_value:
+                continue
+            fresh = [record for record in (old, candidate) if record.run_id in new]
+            if len(fresh) == 1 and not fresh[0].is_reusable:
                 again += first, first + 1
         rerun = self.run([requests[index] for index in again], step=step, use_cache=False)
         for index, record in zip(again, rerun, strict=True):

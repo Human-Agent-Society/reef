@@ -120,16 +120,25 @@ def test_disconnected_process_resumes_only_within_both_retry_and_time_budgets(
     assert events == [*expected, ("pull", tmp_path)]
 
 
-def test_a_timeout_of_the_copy_into_the_sandbox_is_a_failed_launch(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("step", ["copy", "start"])
+def test_a_timeout_before_the_program_runs_is_a_failed_launch(tmp_path, monkeypatch, step) -> None:
     e2b = pytest.importorskip("e2b")
+    from reef.execution.sandbox.e2b import executor
 
-    def push(root: Path) -> None:
-        raise e2b.TimeoutException("the upload timed out")
+    now = 0.0
 
-    with closing(E2BSession(Mock())) as session:
-        monkeypatch.setattr(session, "push", push)
+    def time_out(*args: object, **kwargs: object) -> None:
+        nonlocal now
+        now += 60
+        raise e2b.TimeoutException("no answer")
+
+    sandbox = Mock()
+    with closing(E2BSession(sandbox)) as session:
+        monkeypatch.setattr(session, "push", time_out if step == "copy" else lambda root: None)
         monkeypatch.setattr(session, "pull", lambda root: None)
-        with pytest.raises(ProgramLaunchError, match="the upload timed out"):
+        monkeypatch.setattr(executor, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda delay: None))
+        sandbox.commands.run.side_effect = time_out
+        with pytest.raises(ProgramLaunchError, match="no answer"):
             session.launch(["pi"], root=tmp_path, workspace=tmp_path, env={}, timeout=60)
 
 

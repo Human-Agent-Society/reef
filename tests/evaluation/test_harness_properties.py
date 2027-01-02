@@ -230,14 +230,16 @@ def test_a_changed_task_directory_never_reuses_the_score_of_its_earlier_files(ve
 @pytest.mark.property
 @settings(max_examples=25, deadline=None)
 @given(
-    st.lists(st.tuples(*[st.sampled_from(["solves", "misses", "hangs"])] * 3), min_size=1, max_size=3),
+    st.lists(st.tuples(*[st.sampled_from(["solves", "misses", "harms", "hangs"])] * 3), min_size=1, max_size=3),
     st.lists(st.tuples(st.booleans(), st.sampled_from([1, 2]), st.booleans()), min_size=1, max_size=4),
 )
 @example([("solves", "solves", "misses")], [(True, 1, False), (False, 1, True)])
 @example([("solves", "hangs", "misses"), ("misses", "solves", "misses")], [(False, 1, False), (False, 1, True)])
+@example([("harms", "harms", "misses")], [(False, 2, False), (False, 1, True)])
 def test_a_slow_model_never_makes_a_candidate_win_with_a_cached_score(behaviours, jobs):
     """Each task names what the current tree and two candidates do with it. Each job is
     whether the candidate runs alone, its number, and whether the model is so slow that every run passes its limit."""
+    values = {"solves": 1.0, "misses": 0.0, "harms": -1.0, "hangs": 0.0}
     trees = [PI_SEED, *(PI_SEED.apply(TreePatch(changed_rules(f"candidate {number}\n"))) for number in (1, 2))]
     tasks = [str(task) for task in range(len(behaviours))]
     with TemporaryDirectory() as root:
@@ -255,7 +257,7 @@ def test_a_slow_model_never_makes_a_candidate_win_with_a_cached_score(behaviours
                 for index, request in enumerate(requests):
                     end = "hangs" if slow else behaviours[int(request.task)][files.index(request.harness.plugin)]
                     failure = FailureObservation(request.task, "timeout", "too slow") if end == "hangs" else None
-                    scored[index] = ScoredRun(RolloutScore.scored(float(end == "solves")), failure)
+                    scored[index] = ScoredRun(RolloutScore.scored(values[end]), failure)
                 return BatchRuns(len(requests), scored, None)
 
             evaluator.run_batch = batch
@@ -273,13 +275,13 @@ def test_a_slow_model_never_makes_a_candidate_win_with_a_cached_score(behaviours
                 metrics = evaluator.evaluate(candidate).metrics
                 sides = [RolloutScores.from_json(metrics[f"{side}_scores"]) for side in ("candidate", "current")]
                 compared = compare_scores(*sides)
-                solved = [(ends[number] == "solves", ends[0] == "solves") for ends in behaviours]
-                assert compared.wins <= solved.count((True, False))
+                wins = sum(values[ends[number]] > values[ends[0]] for ends in behaviours)
+                losses = sum(values[ends[number]] < values[ends[0]] for ends in behaviours)
+                assert compared.wins <= wins
                 if compared.wins > compared.losses:
-                    assert solved.count((True, False)) > solved.count((False, True))
+                    assert wins > losses
                 if not slow:
-                    assert compared.wins == solved.count((True, False))
-                    assert compared.losses == solved.count((False, True))
+                    assert (compared.wins, compared.losses) == (wins, losses)
 
 
 @pytest.mark.property

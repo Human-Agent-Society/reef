@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import random
 import threading
 import time
@@ -570,7 +571,7 @@ class E2BSession(RemoteSession, RecordedCommandIO):
         cwd = f"{remote_root(root)}/{workspace.relative_to(root).as_posix()}"
         process_id: int | None = None
         finished = False
-        deadline: float | None = None
+        deadline = math.inf
         try:
             self.push(root)
             deadline = time.monotonic() + timeout
@@ -583,8 +584,8 @@ class E2BSession(RemoteSession, RecordedCommandIO):
             finished = True
             return ProcessOutcome(exc.exit_code, exc.stdout, exc.stderr)
         except TimeoutException as exc:
-            # The SDK also raises it for its own requests, such as one of the copy before the program started.
-            if deadline is None or time.monotonic() < deadline - CLOCK_SLACK_S:
+            # The SDK also raises it for its own requests, such as the start, and for a lost connection.
+            if process_id is None or time.monotonic() < deadline - CLOCK_SLACK_S:
                 raise ProgramLaunchError(f"the E2B sandbox could not run the process: {exc}") from exc
             raise ProgramTimeoutError(f"the process ran past its {timeout:g} s limit in the E2B sandbox") from exc
         except Exception as exc:
